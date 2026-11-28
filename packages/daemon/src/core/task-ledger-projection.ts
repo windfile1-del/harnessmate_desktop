@@ -1,19 +1,105 @@
-import { sessionDataStreamKey } from '@harnessmate/plugin-api';
-import type { Session, SessionTaskState } from '@harnessmate/protocol';
-import type { HarnessMateStore } from '../db/sqlite.js';
+import { sessionDataStreamKey, type SessionRecordDto } from '@harnessmate/plugin-api';
+import type {
+  CanonicalEvent,
+  CanonicalEventType,
+  PermissionMode,
+  ReasoningEffort,
+  Session,
+  SessionStatus,
+  SessionTaskState,
+} from '@harnessmate/protocol';
+import type { KernelDatabase } from '../db/kernel-db.js';
 import { GLOBAL_WORKSPACE_SCOPE } from '../plugin-host/permissions/permissions.js';
+import type { TaskLedgerRepository } from '../plugins/task-ledger/persistence.js';
 import type { DaemonEventBus } from './event-bus.js';
 import type { SessionChangeFeedService } from './session-change-feed.js';
+import type { SessionDataClient } from './session-data-client.js';
 import type { TaskLedgerService } from './task-ledger-service.js';
 
 const cursorKey = (id: string) => `projection:${id}`;
 const streamCursorKey = (id: string) => `projection_stream:${id}`;
 const terminalEvents = new Set(['turn.completed', 'turn.failed', 'turn.cancelled']);
 const syncEvents = new Set(['checkpoint.reverted', 'session.harness_switched']);
+const TRIGGER_LEDGER_EVENTS = new Set([
+  'turn.completed',
+  'turn.failed',
+  'turn.cancelled',
+  'checkpoint.reverted',
+  'session.harness_switched',
+]);
+
+function toSessionModel(dto: SessionRecordDto): Session {
+  return {
+    id: dto.id,
+    workspaceId: dto.workspaceId,
+    harnessId: dto.harnessId,
+    harnessKind: dto.harnessKind,
+    nativeSessionId: dto.nativeSessionId,
+    parentSessionId: dto.parentSessionId ?? null,
+    forkedFromTurnSeq: dto.forkedFromTurnSeq ?? null,
+    forkMode: dto.forkMode === 'clean_fork' ? 'native' : dto.forkMode === 'with_context' ? 'portable' : null,
+    importMode: dto.importMode ?? null,
+    importSource: dto.importSource ?? null,
+    participatingHarnesses: dto.participatingHarnesses ?? [dto.harnessId],
+    contextSyncMode: dto.contextSyncMode ?? 'auto',
+    cwd: dto.cwd,
+    worktreeBranch: dto.worktreeBranch ?? null,
+    title: dto.title,
+    status: dto.status as SessionStatus,
+    model: dto.model,
+    actualModel: dto.actualModel ?? null,
+    modelReroutedReason: dto.modelReroutedReason ?? null,
+    reasoningEffort: (dto.reasoningEffort as ReasoningEffort | null) ?? null,
+    permissionMode: dto.permissionMode as PermissionMode,
+    lastSeq: dto.lastSeq,
+    usage: dto.usage ?? null,
+    pendingApprovalCount: dto.pendingApprovalCount,
+    createdAt: dto.createdAt,
+    updatedAt: dto.updatedAt,
+  };
+}
+
+async function readEventsFromClient(
+  dataClient: SessionDataClient,
+  sessionId: string,
+  afterSeq: number,
+  throughSeq: number,
+  turnId?: string,
+): Promise<CanonicalEvent[]> {
+  const result: CanonicalEvent[] = [];
+  let cursor = afterSeq;
+  while (cursor < throughSeq) {
+    const page = await dataClient.listEvents({
+      sessionId,
+      afterSeq: cursor,
+      limit: 500,
+    });
+    if (!page.events.length) break;
+    for (const ev of page.events) {
+      if (ev.seq > throughSeq) break;
+      const matches = turnId === undefined ? TRIGGER_LEDGER_EVENTS.has(ev.type) : ev.turnId === turnId;
+      if (matches) {
+        result.push({
+          sessionId: ev.sessionId,
+          seq: ev.seq,
+          turnId: ev.turnId ?? null,
+          type: ev.type as CanonicalEventType,
+          payload: ev.payload,
+          createdAt: ev.createdAt,
+        });
+      }
+      cursor = ev.seq;
+    }
+    if (!page.hasMore || page.events[page.events.length - 1]!.seq >= throughSeq) break;
+  }
+  return result;
+}
 
 export function startTaskLedgerProjection(options: {
-  store: HarnessMateStore;
-  changes: SessionChangeFeedService;
+  kernelDb: KernelDatabase;
+  dataClient: SessionDataClient;
+  ledgerRepo?: TaskLedgerRepository;
+  changes?: SessionChangeFeedService;
   events: DaemonEventBus;
   instanceId: string;
   ledger: TaskLedgerService;
@@ -21,22 +107,48 @@ export function startTaskLedgerProjection(options: {
   publish(state: SessionTaskState): void;
   report(error: unknown): void;
 }): () => void {
-  const { store, changes, events, instanceId, ledger, owns, publish, report } = options;
+  const { kernelDb, dataClient, ledgerRepo, changes, events, instanceId, ledger, owns, publish, report } = options;
   const scope = GLOBAL_WORKSPACE_SCOPE;
-  const pending = new Set(store.listSessionIds());
-  const startupMirrors = new Set(pending);
+  const pending = new Set<string>();
+  const startupMirrors = new Set<string>();
   const deleted = new Set<string>();
   let currentStreamKey = 'hm.plugin.session-data-default::sqlite-main';
-  let changeSeq = changes.getLatestSeq();
+  let changeSeq = changes?.getLatestSeq() ?? 0;
+  let seededInitial = false;
   let active = true;
   let running = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
+  async function seedAllSessions() {
+    if (seededInitial) return;
+    seededInitial = true;
+    for (const provider of dataClient.listActiveProviders()) {
+      try {
+        const res = await provider.service.listSessions({ includeArchived: true });
+        if (res.ok) {
+          for (const s of res.value.sessions) {
+            pending.add(s.id);
+            startupMirrors.add(s.id);
+          }
+        }
+      } catch {
+        // Provider may be unavailable
+      }
+    }
+  }
+
   async function project(id: string) {
-    const session = store.getSession(id);
-    if (!session || !owns(session)) return;
-    const rawValue = store.getPluginStorageValue(scope, instanceId, cursorKey(id));
-    const storedStream = store.getPluginStorageValue(scope, instanceId, streamCursorKey(id));
+    let dto: SessionRecordDto | null = null;
+    try {
+      dto = await dataClient.getSession(id);
+    } catch {
+      return;
+    }
+    if (!dto) return;
+    const session = toSessionModel(dto);
+    if (!owns(session)) return;
+    const rawValue = kernelDb.getPluginStorageValue(scope, instanceId, cursorKey(id));
+    const storedStream = kernelDb.getPluginStorageValue(scope, instanceId, streamCursorKey(id));
     let cursor = 0;
     if (typeof storedStream === 'string' && storedStream !== currentStreamKey) {
       cursor = 0;
@@ -49,13 +161,14 @@ export function startTaskLedgerProjection(options: {
       }
     }
     if (cursor > session.lastSeq) cursor = 0;
-    const records = store.readCommittedLedgerEvents(id, { afterSeq: cursor, throughSeq: session.lastSeq })
-      .filter((event) => event.payload.maintenance !== true);
+    const records = (await readEventsFromClient(dataClient, id, cursor, session.lastSeq)).filter(
+      (event) => event.payload.maintenance !== true,
+    );
     if (records.length === 0) {
       if (rawValue === undefined) {
         ledger.syncSession(session);
-        store.setPluginStorageValue(scope, instanceId, streamCursorKey(id), currentStreamKey);
-        store.setPluginStorageValue(scope, instanceId, cursorKey(id), 0);
+        kernelDb.setPluginStorageValue(scope, instanceId, streamCursorKey(id), currentStreamKey);
+        kernelDb.setPluginStorageValue(scope, instanceId, cursorKey(id), 0);
       } else if (startupMirrors.has(id) && cursor > 0) {
         ledger.syncSession(session);
       }
@@ -64,25 +177,30 @@ export function startTaskLedgerProjection(options: {
     }
     for (const event of records) {
       const git = event.turnId && terminalEvents.has(event.type) ? await ledger.readGitChanges(session) : [];
-      if (!active || !store.isOpen()) return;
-      const current = store.getSession(id);
-      if (!current || !owns(current) || current.lastSeq < event.seq) return;
-      const state = store.runInImmediateTransaction(() => {
+      if (!active || !kernelDb.isOpen()) return;
+      const currentDto = await dataClient.getSession(id).catch(() => null);
+      if (!currentDto) return;
+      const current = toSessionModel(currentDto);
+      if (!owns(current) || current.lastSeq < event.seq) return;
+      const turnEvents =
+        event.turnId && terminalEvents.has(event.type)
+          ? await readEventsFromClient(dataClient, id, 0, event.seq, event.turnId)
+          : [];
+      if (!active || !kernelDb.isOpen()) return;
+      const state = kernelDb.runInImmediateTransaction(() => {
         let updated: SessionTaskState | undefined;
         if (event.turnId && terminalEvents.has(event.type)) {
-          const turn = store.readCommittedLedgerEvents(id, { afterSeq: 0, throughSeq: event.seq }, event.turnId);
           const harnessId = typeof event.payload.harnessId === 'string' ? event.payload.harnessId : current.harnessId;
-          updated = ledger.applyTurnEvents(current, event.turnId, harnessId, turn, git, false);
+          updated = ledger.applyTurnEvents(current, event.turnId, harnessId, turnEvents, git, false);
         } else {
           ledger.syncSession(current);
         }
-        store.setPluginStorageValue(scope, instanceId, streamCursorKey(id), currentStreamKey);
-        store.setPluginStorageValue(scope, instanceId, cursorKey(id), event.seq);
+        kernelDb.setPluginStorageValue(scope, instanceId, streamCursorKey(id), currentStreamKey);
+        kernelDb.setPluginStorageValue(scope, instanceId, cursorKey(id), event.seq);
         return updated;
       });
       if (state) {
         ledger.syncSession(current);
-        // Imported turns keep their recorded event sequence while the ledger catches up.
         if (event.payload.imported !== true) publish(ledger.getOrCreate(current));
       }
     }
@@ -102,21 +220,28 @@ export function startTaskLedgerProjection(options: {
     running = true;
     const retry = new Set<string>();
     try {
-      let more = true;
-      while (active && more) {
-        const page = changes.readCommittedChanges({ afterSeq: changeSeq });
-        for (const change of page.changes) {
-          if (change.kind === 'delete_session') deleted.add(change.sessionId);
-          if (change.kind === 'upsert_session') pending.add(change.sessionId);
-          changeSeq = change.changeSeq;
+      await seedAllSessions();
+      if (changes) {
+        let more = true;
+        while (active && more) {
+          const page = changes.readCommittedChanges({ afterSeq: changeSeq });
+          for (const change of page.changes) {
+            if (change.kind === 'delete_session') deleted.add(change.sessionId);
+            if (change.kind === 'upsert_session') pending.add(change.sessionId);
+            changeSeq = change.changeSeq;
+          }
+          more = page.hasMore;
         }
-        more = page.hasMore;
       }
       for (const id of deleted) {
-        store.runInImmediateTransaction(() => {
-          store.deletePluginStorageValue(scope, instanceId, cursorKey(id));
-          store.deletePluginStorageValue(scope, instanceId, streamCursorKey(id));
-          if (instanceId !== 'core.task-ledger') store.deletePluginStorageValue(id, instanceId, 'task-state');
+        kernelDb.runInImmediateTransaction(() => {
+          kernelDb.deletePluginStorageValue(scope, instanceId, cursorKey(id));
+          kernelDb.deletePluginStorageValue(scope, instanceId, streamCursorKey(id));
+          if (instanceId !== 'core.task-ledger') {
+            kernelDb.deletePluginStorageValue(id, instanceId, 'task-state');
+          } else {
+            ledgerRepo?.deleteTaskState(id);
+          }
         });
         deleted.delete(id);
       }
@@ -135,22 +260,36 @@ export function startTaskLedgerProjection(options: {
     } finally {
       running = false;
       for (const id of retry) pending.add(id);
-      if (active && (pending.size || deleted.size || changes.getLatestSeq() > changeSeq)) schedule(1_000);
+      if (active && (pending.size || deleted.size || (changes && changes.getLatestSeq() > changeSeq))) schedule(1_000);
     }
   }
 
-  const unsubChanges = changes.onCommitted((_latestSeq, ev) => {
-    if (ev?.stream) {
-      const nextKey = sessionDataStreamKey(ev.stream);
-      if (nextKey !== currentStreamKey) {
-        currentStreamKey = nextKey;
-        changeSeq = 0;
-      }
-      if (ev.sessionId && ev.kind === 'events_committed') {
-        pending.add(ev.sessionId);
-      }
+  const unsubChanges = changes
+    ? changes.onCommitted((_latestSeq, ev) => {
+        if (ev?.stream) {
+          const nextKey = sessionDataStreamKey(ev.stream);
+          if (nextKey !== currentStreamKey) {
+            currentStreamKey = nextKey;
+            changeSeq = 0;
+          }
+          if (ev.sessionId && ev.kind === 'events_committed') {
+            pending.add(ev.sessionId);
+          }
+        }
+        schedule();
+      })
+    : undefined;
+  const unsubDataChannel = dataClient.subscribeChanges(({ payload }) => {
+    const kind = typeof payload.kind === 'string' ? payload.kind : '';
+    const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : '';
+    if (!sessionId) return;
+    if (kind === 'session_deleted') {
+      deleted.add(sessionId);
+      schedule();
+    } else if (kind === 'session_changed' || kind === 'events_committed') {
+      pending.add(sessionId);
+      schedule();
     }
-    schedule();
   });
   const unsubEvents = events.subscribeEvents((event) => {
     if (!terminalEvents.has(event.type) && !syncEvents.has(event.type)) return;
@@ -161,7 +300,8 @@ export function startTaskLedgerProjection(options: {
   return () => {
     active = false;
     clearTimeout(timer);
-    unsubChanges();
+    unsubChanges?.();
+    unsubDataChannel();
     unsubEvents();
   };
 }

@@ -158,7 +158,7 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
         return value;
       },
       kernelDb,
-      store: storeView,
+      store: storeView as unknown as import('../db/sqlite.js').HarnessMateStore,
       authRegistry,
       permissions: pluginPermissions,
       pluginSecrets,
@@ -170,7 +170,7 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
   );
 
   const pluginCapabilities = new PluginCapabilities(
-    storeView,
+    storeView as unknown as import('../db/sqlite.js').HarnessMateStore,
     pluginManager,
     () => `http://127.0.0.1:${boundPort}/api/v1/plugin-tools`,
     pluginPermissions,

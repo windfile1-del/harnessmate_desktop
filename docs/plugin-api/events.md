@@ -17,7 +17,7 @@
 | `triage.snooze_expired` | emit | `session:read` | core/triage-inbox-service.ts | — |
 | `session.harness_switched` | emit | `session:read` | plugin-host/runtime/map-event.ts | — |
 | `handoff.delivered` | emit | `session:read` | plugin-host/runtime/map-event.ts | — |
-| `plugin.state` | emit | — | plugin-host/runtime/lifecycle.ts | — |
+| `plugin.state` | emit | — | plugin-host/runtime/lifecycle.ts | plugins/requests-default/index.ts |
 | `handoff.compose` | waterfall | `handoff:section` | core/context-compiler.ts | — |
 | `handoff.shouldOffer` | bail | `session:read` | core/session-manager.ts | — |
 | `approval.annotate` | waterfall | `approvals:annotate` | plugins/requests-default/index.ts | — |

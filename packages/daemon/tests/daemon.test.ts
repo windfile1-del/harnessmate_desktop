@@ -8,6 +8,7 @@ import { ClaudeStreamJsonAdapter } from '../src/harnesses/claude-adapter.js';
 import { CodexAppServerAdapter } from '../src/harnesses/codex-adapter.js';
 import { ResilientJsonLineParser } from '../src/harnesses/process.js';
 import { createDaemon, type DaemonInstance } from '../src/server/app.js';
+import { ApprovalRepository } from '../src/plugins/requests-default/persistence.js';
 
 const tempDirs: string[] = [];
 const daemons: DaemonInstance[] = [];
@@ -78,10 +79,11 @@ it('replays a resolution for legacy expired approvals on startup', async () => {
       input: null, summary: 'Review edit', diffPreview: null, riskLevel: 'medium', status: 'pending',
       resolvedBy: null, decision: null, comment: null, createdAt: Date.now(), resolvedAt: null,
     } as const;
-    original.store.createApproval(approval);
+    const approvalRepo = new ApprovalRepository(original.kernelDb.createScopedSqlResource(() => {}));
+    approvalRepo.createApproval(approval);
     original.store.appendEvent(sessionId, 'approval.requested', { approval }, 'turn_legacy');
     original.store.updateSession(sessionId, { status: 'awaiting_approval' });
-    original.store.expirePendingApprovals(sessionId);
+    approvalRepo.expirePendingApprovals(sessionId);
   } finally {
     await original.stop();
   }

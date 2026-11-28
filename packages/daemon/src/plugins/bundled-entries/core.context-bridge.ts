@@ -1,7 +1,6 @@
-import { PEER_CONTRACTS, type GitWorkspaceServiceV1 } from '@harnessmate/plugin-api';
+import { PEER_CONTRACTS, PluginApiError, type GitWorkspaceServiceV1 } from '@harnessmate/plugin-api';
 import type { GitStatusSummary } from '@harnessmate/protocol';
 import type { HostPluginContext } from '../../plugin-host/runtime/lifecycle.js';
-import { readSessionLedger } from '../../server/routes/session-assistance-compat.js';
 import type { GitService } from '../git-inspector/git-service-facade.js';
 import { createSessionHandoffPlugin, SESSION_HANDOFF_DEFAULT_PLUGIN_ID } from '../session-handoff-default/index.js';
 import { requireKernelRuntime } from './_kernel-runtime.js';
@@ -30,16 +29,36 @@ async function lookupOptionalGitStatusFromCtx(
 }
 
 export function apply(ctx: HostPluginContext, config: Readonly<Record<string, unknown>>): void {
+  if (!ctx.db) {
+    throw new PluginApiError('E_SERVICE_UNAVAILABLE', `${SESSION_HANDOFF_DEFAULT_PLUGIN_ID} requires public ctx.db`);
+  }
   const kernel = requireKernelRuntime(ctx, SESSION_HANDOFF_DEFAULT_PLUGIN_ID);
-  const store = kernel.getStoreView();
   const plugin = createSessionHandoffPlugin({
-    store,
+    db: ctx.db,
+    kernelDb: kernel.kernelDb,
     registry: kernel.registry,
     assistance: {
       plugins: () => kernel.pluginManager,
       changes: ctx.host?.get('session.change-feed.internal') as never,
       events: kernel.eventBus,
-      readLedger: (session) => readSessionLedger(kernel.pluginManager, store, session.id),
+      readLedger: async (session) => {
+        const svc = kernel.pluginManager.host.getServiceByInstance<{ get(id: string): Promise<import('@harnessmate/protocol').SessionTaskState | null> }>(
+          kernel.pluginManager.resolveServiceSelection('session.ledger.v1', {
+            sessionId: session.id,
+            workspaceId: session.workspaceId,
+            allowSingleCandidate: true,
+          }).instanceId ?? '',
+          'session.ledger.v1',
+        );
+        if (svc) {
+          try {
+            return await svc.get(session.id);
+          } catch {
+            // ledger unavailable
+          }
+        }
+        return null;
+      },
       ledgerUpdated: () => {},
       inboxUpdated: () => {},
       report: kernel.report,

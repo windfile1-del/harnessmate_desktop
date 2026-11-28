@@ -12,8 +12,7 @@ import { requireKernelRuntime } from './_kernel-runtime.js';
 
 export function apply(ctx: HostPluginContext): void {
   const kernel = requireKernelRuntime(ctx, 'core.account-usage');
-  const store = kernel.getStoreView();
-  const usage = new UsageService(store, kernel.registry, {
+  const usage = new UsageService(null, kernel.registry, {
     getSessionDataServices: () => {
       const pm = kernel.pluginManager;
       return pm.host

@@ -2883,11 +2883,11 @@ export class SessionManager {
   // Compatibility facade; the selected request plugin owns all lifecycle writes.
   async resolveRuntimeRequest(approvalId: string, req: ResolveApprovalRequest, resolvedBy: 'desktop' | 'mobile') {
     await this.pluginManager.ensureBootstrapped();
-    const result = await getRequestBroker(this.pluginManager, this.store.getApproval(approvalId)?.sessionId, approvalId).resolve({ requestId: approvalId, ...req, actor: resolvedBy });
+    const result = await getRequestBroker(this.pluginManager, undefined, approvalId).resolve({ requestId: approvalId, ...req, actor: resolvedBy });
     return { updated: result.accepted, conflict: result.conflict, approval: result.request.approval as unknown as ApprovalRequest };
   }
   async resolveApproval(approvalId: string, decision: ApprovalDecision, resolvedBy: 'desktop' | 'mobile' | 'auto', comment?: string): Promise<ApprovalRequest> {
-    const result = await getRequestBroker(this.pluginManager, this.store.getApproval(approvalId)?.sessionId, approvalId).resolve({ requestId: approvalId, decision, actor: resolvedBy, comment });
+    const result = await getRequestBroker(this.pluginManager, undefined, approvalId).resolve({ requestId: approvalId, decision, actor: resolvedBy, comment });
     return result.request.approval as unknown as ApprovalRequest;
   }
   private cancelSessionApprovals(sessionId: string, reason = 'session_interrupted'): void { for (const broker of activeRequestBrokers(this.pluginManager)) broker.cancelSession(sessionId, reason); }

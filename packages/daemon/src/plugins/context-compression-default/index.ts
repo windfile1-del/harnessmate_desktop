@@ -10,9 +10,9 @@ import type { CanonicalEvent } from '@harnessmate/protocol';
 import {
   ContextCompressionService,
   CONTEXT_COMPRESSION_PLUGIN_ID,
+  type ContextCompressionStorePort,
 } from '../../core/context-compression-service.js';
 import type { TaskLedgerService } from '../../core/task-ledger-service.js';
-import type { HarnessMateStore } from '../../db/sqlite.js';
 import type { HarnessRegistry } from '../../harnesses/registry.js';
 import type { HostPlugin } from '../../plugin-host/runtime/lifecycle.js';
 import type { PluginManager } from '../plugin-manager.js';
@@ -31,7 +31,10 @@ function peerErr<T = never>(
 }
 
 export function createContextCompressionPlugin(params: {
-  store: HarnessMateStore;
+  store: ContextCompressionStorePort & {
+    appendEvent?(sessionId: string, type: CanonicalEvent['type'], payload: Record<string, unknown>, turnId?: string | null): CanonicalEvent;
+    getTaskState?(sessionId: string): import('@harnessmate/protocol').SessionTaskState | null;
+  };
   registry: HarnessRegistry;
   emitCanonical?: (
     sessionId: string,
@@ -53,7 +56,10 @@ export function createContextCompressionPlugin(params: {
           if (params.emitCanonical) {
             return params.emitCanonical(sessionId, type, payload, null);
           }
-          return params.store.appendEvent(sessionId, type, payload, null);
+          if (params.store.appendEvent) {
+            return params.store.appendEvent(sessionId, type, payload, null);
+          }
+          return { sessionId, seq: 0, turnId: null, type, payload, createdAt: Date.now() };
         },
         getTaskState: (sessionId) => {
           const session = params.store.getSession(sessionId);
@@ -77,7 +83,7 @@ export function createContextCompressionPlugin(params: {
               return hostLedger.getOrCreate(session);
             }
           }
-          return params.store.getTaskState(sessionId) ?? undefined;
+          return params.store.getTaskState?.(sessionId) ?? undefined;
         },
       });
 

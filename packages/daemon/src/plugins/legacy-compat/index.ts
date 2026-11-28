@@ -1275,8 +1275,7 @@ export function apply(ctx: HostPluginContext): void {
     app.post('/api/v1/approvals/:id/close', async (request, reply) => {
       const { id } = request.params as { id: string };
       try {
-        const sessionId = store.getApproval(id)?.sessionId;
-        const closed = requireSessionManager().getRequestBroker(sessionId, id).close(id);
+        const closed = requireSessionManager().getRequestBroker(undefined, id).close(id);
         return reply.code(closed ? 200 : 409).send({ closed });
       } catch (err) {
         return sendPluginError(reply, err, 409);

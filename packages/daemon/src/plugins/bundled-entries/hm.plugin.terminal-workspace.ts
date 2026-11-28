@@ -4,6 +4,7 @@ import {
   type ServiceMethodResult,
   type TerminalWorkspaceServiceV1,
 } from '@harnessmate/plugin-api';
+import { SessionDataClient } from '../../core/session-data-client.js';
 import { TerminalWorkspaceService } from '../../core/terminal-workspace-service.js';
 import type { HostPluginContext } from '../../plugin-host/runtime/lifecycle.js';
 import type { GitService } from '../git-inspector/git-service-facade.js';
@@ -19,8 +20,8 @@ function peerErr(err: unknown, fallbackCode = 'conflict'): ServiceMethodResult<n
 
 export function apply(ctx: HostPluginContext): void {
   const kernel = requireKernelRuntime(ctx, 'hm.plugin.terminal-workspace');
-  const store = kernel.getStoreView();
-  const svc = new TerminalWorkspaceService(store, { initialActive: true });
+  const dataClient = new SessionDataClient(kernel.pluginManager);
+  const svc = new TerminalWorkspaceService(dataClient, { initialActive: true });
   svc.attachGitService(() => ctx.get<GitService>('git'));
   svc.attachWorktreeLister(async (repoRoot) => {
     try {

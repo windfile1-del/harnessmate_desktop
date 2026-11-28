@@ -16,7 +16,8 @@ import type { HarnessMateStore } from '../../db/sqlite.js';
 import type { HarnessRegistry } from '../../harnesses/registry.js';
 import type { HostPlugin } from '../../plugin-host/runtime/lifecycle.js';
 import type { PluginManager } from '../plugin-manager.js';
-import { sessionSearchFtsMigration } from '../session-search-fts/persistence.js';
+import { SessionDataClient } from '../../core/session-data-client.js';
+import { SearchFtsRepository, sessionSearchFtsMigration } from '../session-search-fts/persistence.js';
 
 export const SESSION_COLLABORATION_DEFAULT_PLUGIN_ID = 'hm.plugin.session-explorer';
 
@@ -84,10 +85,16 @@ export function createSessionCollaborationPlugin(params: {
   return {
     provides: [SESSION_COLLABORATION_CONTRACT, 'session-search'],
     apply(ctx) {
-      if (ctx.db) ctx.db.runMigration(sessionSearchFtsMigration);
-      else params.store.kernelDb.runMigration(sessionSearchFtsMigration);
+      const sqlResource = ctx.db ?? params.store.kernelDb.createScopedSqlResource(() => {});
+      const searchRepo = new SearchFtsRepository(sqlResource);
+      searchRepo.ensureMigrated();
       let active = true;
       const explorer = new SessionExplorerService(params.store, params.registry);
+      const pmForSearch = params.getPluginManager?.();
+      explorer.attachSearchDeps({
+        searchRepo,
+        dataClient: pmForSearch?.host ? new SessionDataClient(pmForSearch) : undefined,
+      });
 
       explorer.attachHooks({
         emitCanonical: (sessionId, type, payload, turnId) => {

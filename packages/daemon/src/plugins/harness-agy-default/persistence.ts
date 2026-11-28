@@ -1,8 +1,48 @@
+import type { DatabaseSync } from 'node:sqlite';
 import type { PluginSqlMigrationSpecV1, PluginSqlTxV1 } from '@harnessmate/plugin-api';
 import {
   AGY_NATIVE_MIGRATION_COMPONENT,
   AGY_NATIVE_MIGRATION_VERSION,
 } from '@harnessmate/protocol';
+
+export interface NativeRuntimeSchemaStatus {
+  component: typeof AGY_NATIVE_MIGRATION_COMPONENT;
+  supportedVersion: number;
+  storedVersion: number;
+  compatible: boolean;
+  newerThanReader: boolean;
+}
+
+export interface AgyNativeSqlStore {
+  isOpen(): boolean;
+  runInImmediateTransaction<T>(fn: (db: DatabaseSync) => T): T;
+  getDatabaseSync(): DatabaseSync;
+}
+
+export function getNativeRuntimeSchemaStatus(store: AgyNativeSqlStore): NativeRuntimeSchemaStatus {
+  if (!store.isOpen()) {
+    return {
+      component: AGY_NATIVE_MIGRATION_COMPONENT,
+      supportedVersion: AGY_NATIVE_MIGRATION_VERSION,
+      storedVersion: 0,
+      compatible: false,
+      newerThanReader: false,
+    };
+  }
+  const row = store
+    .getDatabaseSync()
+    .prepare('SELECT version FROM component_schema_migrations WHERE component = ?')
+    .get(AGY_NATIVE_MIGRATION_COMPONENT) as { version?: number } | undefined;
+  const storedVersion = typeof row?.version === 'number' ? row.version : 0;
+  const newerThanReader = storedVersion > AGY_NATIVE_MIGRATION_VERSION;
+  return {
+    component: AGY_NATIVE_MIGRATION_COMPONENT,
+    supportedVersion: AGY_NATIVE_MIGRATION_VERSION,
+    storedVersion,
+    compatible: !newerThanReader,
+    newerThanReader,
+  };
+}
 
 export function initializeAgyNativeSchema(tx: PluginSqlTxV1): void {
   tx.exec(`

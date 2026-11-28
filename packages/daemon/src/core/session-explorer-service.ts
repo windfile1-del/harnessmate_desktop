@@ -21,6 +21,8 @@ import type {
 } from '@harnessmate/protocol';
 import { PortableSessionBundleV2Schema } from '@harnessmate/protocol';
 import type { HarnessMateStore } from '../db/sqlite.js';
+import type { SearchFtsRepository } from '../plugins/session-search-fts/persistence.js';
+import type { SessionDataClient } from './session-data-client.js';
 import {
   clearScannerCache,
   findLocalSession,
@@ -196,9 +198,25 @@ export class SessionExplorerService {
 
   // ── FTS5 Global Search & Low-Priority Async Indexing ─────────────────
 
+  private searchRepo?: SearchFtsRepository;
+  private dataClient?: SessionDataClient;
+
+  attachSearchDeps(deps: { searchRepo?: SearchFtsRepository; dataClient?: SessionDataClient }): void {
+    this.searchRepo = deps.searchRepo;
+    this.dataClient = deps.dataClient;
+  }
+
   query(opts: SessionExplorerQueryOptions): SessionSearchResponse {
     const start = Date.now();
-    const { hits, fallbackUsed } = this.store.searchSessionFtsV2(opts);
+    if (this.searchRepo) {
+      const { hits, fallbackUsed } = this.searchRepo.searchSessionFtsV2(opts);
+      return { hits, fallbackUsed, tookMs: Math.max(0, Date.now() - start) };
+    }
+    const searchFn = (this.store as { searchSessionFtsV2?: (o: SessionExplorerQueryOptions) => { hits: SessionSearchResponse['hits']; fallbackUsed: boolean } }).searchSessionFtsV2;
+    if (!searchFn) {
+      return { hits: [], fallbackUsed: false, tookMs: Math.max(0, Date.now() - start) };
+    }
+    const { hits, fallbackUsed } = searchFn.call(this.store, opts);
     return {
       hits,
       fallbackUsed,
@@ -229,11 +247,19 @@ export class SessionExplorerService {
   flushIndexQueue(): number {
     this.indexFlushScheduled = false;
     let indexed = 0;
+    const indexFn = this.searchRepo
+      ? (entry: { sessionId: string; itemId: string; turnId: string | null; driverId: string; title: string; body: string }) =>
+          this.searchRepo!.indexSearchItem(entry)
+      : (this.store as { indexSearchItem?: (entry: { sessionId: string; itemId: string; turnId: string | null; driverId: string; title: string; body: string }) => void }).indexSearchItem?.bind(this.store);
+    if (!indexFn) {
+      this.indexQueue.length = 0;
+      return 0;
+    }
     while (this.indexQueue.length > 0 && !this.disposed) {
       const batch = this.indexQueue.splice(0, 20);
       for (const item of batch) {
         try {
-          this.store.indexSearchItem(item);
+          indexFn(item);
           indexed += 1;
         } catch {
           // FTS indexing errors are isolated
@@ -284,15 +310,60 @@ export class SessionExplorerService {
     if (this.backfillRunning || this.disposed) {
       return { indexedCount: 0 };
     }
+    if (this.searchRepo && this.dataClient) {
+      this.backfillRunning = true;
+      let totalIndexed = 0;
+      try {
+        for (const provider of this.dataClient.listActiveProviders()) {
+          let cursor: string | undefined;
+          let snapshotId: string | undefined;
+          while (!this.disposed) {
+            const res = await provider.service
+              .readSearchSnapshot({ snapshotId, cursor, limit: Math.max(20, batchSize) })
+              .catch(() => null);
+            if (!res?.ok) break;
+            snapshotId = res.value.snapshotId;
+            for (const item of res.value.items) {
+              if (!item.textBody?.trim()) continue;
+              if (item.blockType === 'secret_request') continue;
+              try {
+                this.searchRepo.indexSearchItem({
+                  sessionId: item.sessionId,
+                  itemId: item.itemId,
+                  turnId: item.turnId || null,
+                  driverId: item.driverId,
+                  title: item.sessionTitle,
+                  body: item.textBody,
+                });
+                totalIndexed += 1;
+              } catch {
+                // ignore single row
+              }
+            }
+            if (!res.value.nextCursor) break;
+            cursor = res.value.nextCursor;
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          }
+        }
+      } finally {
+        this.backfillRunning = false;
+      }
+      return { indexedCount: totalIndexed };
+    }
+    const listUnindexed = (this.store as { listUnindexedTurnItems?: (limit?: number) => Array<{ sessionId: string; itemId: string; turnId: string | null; driverId: string; sessionTitle: string; textBody: string }> }).listUnindexedTurnItems;
+    const indexFn = (this.store as { indexSearchItem?: (entry: { sessionId: string; itemId: string; turnId: string | null; driverId: string; title: string; body: string }) => void }).indexSearchItem;
+    if (!listUnindexed || !indexFn) {
+      return { indexedCount: 0 };
+    }
     this.backfillRunning = true;
     let totalIndexed = 0;
     try {
       while (!this.disposed) {
-        const missing = this.store.listUnindexedTurnItems(batchSize);
+        const missing = listUnindexed.call(this.store, batchSize);
         if (missing.length === 0) break;
         for (const item of missing) {
           try {
-            this.store.indexSearchItem({
+            indexFn.call(this.store, {
               sessionId: item.sessionId,
               itemId: item.itemId,
               turnId: item.turnId,
@@ -569,7 +640,7 @@ export class SessionExplorerService {
         seq: seqCursor++,
       };
       this.store.upsertTurnItem(record);
-      this.store.indexSearchItem({
+      this.enqueueIndexItem({
         sessionId: created.id,
         itemId: record.itemId,
         turnId: record.turnId,
@@ -1362,7 +1433,7 @@ export class SessionExplorerService {
       };
       this.store.upsertTurnItem(record);
       if (record.textBody.trim() && record.blockType !== 'secret_request') {
-        this.store.indexSearchItem({
+        this.enqueueIndexItem({
           sessionId: created.id,
           itemId: record.itemId,
           turnId: record.turnId,

@@ -15,7 +15,14 @@ import {
   type SessionTaskState,
   type UpdateCompressionConfigRequest,
 } from '@harnessmate/protocol';
-import type { HarnessMateStore } from '../db/sqlite.js';
+import type { Session, Workspace } from '@harnessmate/protocol';
+import type { KernelKvStore } from '../db/kernel-db.js';
+
+export interface ContextCompressionStorePort extends KernelKvStore {
+  listWorkspaces(): Workspace[];
+  getSession(sessionId: string): Session | null;
+  iterateEvents(sessionId: string, afterSeq?: number, throughSeq?: number): Iterable<CanonicalEvent>;
+}
 import type { HarnessRegistry } from '../harnesses/registry.js';
 import type { NormalizedAdapterEvent } from '../harnesses/types.js';
 
@@ -661,7 +668,7 @@ export class ContextCompressionService implements ContextCompressorProvider {
   private readonly pendingRollupTimers = new Set<ReturnType<typeof setTimeout>>();
 
   constructor(
-    private readonly store: HarnessMateStore,
+    private readonly store: ContextCompressionStorePort,
     private readonly registry: HarnessRegistry,
     private readonly options: ContextCompressionServiceOptions = {},
   ) {

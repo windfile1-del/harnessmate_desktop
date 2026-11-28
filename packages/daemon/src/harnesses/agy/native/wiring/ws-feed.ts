@@ -11,7 +11,7 @@ import { PluginApiError } from '@harnessmate/plugin-api';
 import { WebSocket, WebSocketServer } from 'ws';
 import { resolveAgyRuntimeProvider } from '../../../../core/agy-peer-router.js';
 import type { SessionManager } from '../../../../core/session-manager.js';
-import type { HarnessMateStore } from '../../../../db/sqlite.js';
+import type { KernelResourceOwnerStore } from '../../../../db/kernel-db.js';
 import type { PluginManager } from '../../../../plugins/plugin-manager.js';
 import {
   AGY_RUNTIME_INTERNAL_SERVICE,
@@ -30,7 +30,7 @@ export interface NativeWsFeedGatewayDeps {
   readonly getSessionManager?: () => SessionManager | undefined;
   readonly nativeRegistry?: AgyNativeRuntimeRegistry;
   readonly pluginManager?: PluginManager;
-  readonly store?: HarnessMateStore;
+  readonly store?: KernelResourceOwnerStore;
   readonly maxReplayEvents?: number;
   readonly maxLiveBuffer?: number;
   readonly maxBufferedBytes?: number;

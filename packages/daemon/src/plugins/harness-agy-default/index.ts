@@ -51,7 +51,9 @@ import {
 import type { DaemonPersistedConfig } from '../../config.js';
 import { EffectOutboxWorker } from '../../core/effect-outbox.js';
 import type { SessionManager } from '../../core/session-manager.js';
-import type { HarnessMateStore } from '../../db/sqlite.js';
+import { RuntimeOutboxRepository } from '../session-runtime-default/persistence.js';
+import type { KernelDatabase } from '../../db/kernel-db.js';
+import type { Session } from '@harnessmate/protocol';
 import { listAgySessionArtifacts, readAgySessionArtifact } from '../../harnesses/agy/agy-artifacts.js';
 import { AgyAuthService } from '../../harnesses/agy/agy-auth-service.js';
 import { listAgySubagentRecords, readAgySubagentDetail } from '../../harnesses/agy/agy-child-work.js';
@@ -107,7 +109,15 @@ export interface AgyRuntimeInternalHandle {
 }
 
 export interface CreateAgyDriverPluginParams {
-  store: HarnessMateStore;
+  kernelDb?: KernelDatabase;
+  /** Optional standalone unit-test compat store */
+  store?: {
+    kernelDb: KernelDatabase;
+    isOpen(): boolean;
+    runInImmediateTransaction: KernelDatabase['runInImmediateTransaction'];
+    getDatabaseSync: KernelDatabase['getDatabaseSync'];
+    getSession?(id: string): Session | null;
+  };
   registry: HarnessRegistry;
   config: DaemonPersistedConfig;
   profilesRootDir: string;
@@ -272,8 +282,9 @@ export function createAgyDriverPlugin(
       AGY_RUNTIME_INTERNAL_SERVICE,
     ],
     apply(ctx, settings) {
+      const nativeSqlStore = params.kernelDb ?? params.store!;
       if (ctx.db) ctx.db.runMigration(agyNativeMigration);
-      else params.store.kernelDb.runMigration(agyNativeMigration);
+      else (params.kernelDb ?? params.store?.kernelDb)?.runMigration(agyNativeMigration);
       ctx.host?.setRegistryBridge(params.registry);
       const providerInstanceId = ctx.instanceId ?? HARNESS_AGY_DEFAULT_INSTANCE_ID;
       const isPrimaryInstance =
@@ -313,7 +324,7 @@ export function createAgyDriverPlugin(
           : path.join(params.profilesRootDir, '__plugin_instances', providerInstanceId.replace(/[^a-z0-9._-]/gi, '_')));
 
       // Own native persistence schema + outbox + registry + wiring inside this plugin instance
-      const nativeRegistry = new AgyNativeRuntimeRegistry(params.store, {
+      const nativeRegistry = new AgyNativeRuntimeRegistry(nativeSqlStore, {
         ...params.initialNativeFeatureFlags,
         ...cfg.nativeFeatureFlags,
       });
@@ -324,7 +335,17 @@ export function createAgyDriverPlugin(
         nativeRegistry.persistence.markProviderBindingsReconciling(providerInstanceId);
       }
 
-      const outboxWorker = new EffectOutboxWorker(params.store);
+      const outboxSql = ctx.db ?? (params.kernelDb ?? params.store?.kernelDb)?.createScopedSqlResource(() => {});
+      const outboxRepo = outboxSql ? new RuntimeOutboxRepository(outboxSql) : undefined;
+      outboxRepo?.ensureMigrated();
+      const outboxWorker = new EffectOutboxWorker(
+        outboxRepo ??
+          ({
+            claimPendingOutboxEffects: () => [],
+            completeOutboxEffect: () => {},
+            failOutboxEffect: () => {},
+          }),
+      );
       const lazySessionManager = createLazySessionManagerProxy(params.getSessionManager);
       const disposeNativeWiring = wireAgyNativeRuntime(
         nativeRegistry,
@@ -618,7 +639,7 @@ export function createAgyDriverPlugin(
         sessionId: string,
       ):
         | { ok: false; error: ServiceMethodResult<never> }
-        | { ok: true; session: NonNullable<ReturnType<HarnessMateStore['getSession']>>; adapter: AgyAdapter | null } => {
+        | { ok: true; session: Session; adapter: AgyAdapter | null } => {
         if (!accepting) {
           return { ok: false, error: peerErr('plugin_disabled', `AGY 运行时插件实例 (${providerInstanceId}) 已停用`) };
         }
@@ -632,7 +653,7 @@ export function createAgyDriverPlugin(
             ),
           };
         }
-        const session = params.getSessionManager?.()?.getSession(sessionId) ?? params.store.getSession(sessionId);
+        const session = params.getSessionManager?.()?.getSession(sessionId) ?? params.store?.getSession?.(sessionId) ?? null;
         if (!session) {
           return { ok: false, error: peerErr('NOT_FOUND', 'Session not found') };
         }

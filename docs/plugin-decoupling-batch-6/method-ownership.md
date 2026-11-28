@@ -8,14 +8,14 @@
 
 ## 1. 运行时导入 vs 纯类型引用区分（`packages/daemon/src`）
 
-### 1.1 实际运行时导入（共 6 处，均须在对应批次清零）
+### 1.1 实际运行时导入（初始 6 处；W2 清除 2 处，剩余 3 处归 W3）
 
-| 文件与行号 | 导入语句 | 说明 | 删除责任人 |
+| 文件与行号 | 导入语句 | 说明 | 状态与删除责任人 |
 | --- | --- | --- | --- |
-| `packages/daemon/src/db/sqlite-view.ts:1` | `import { ApprovalRepository } from './approval-queries.js'` | 审批领域实现被总 view 静态导入 | W2（迁入 `requests-default` 后移除代理） / W3（总 view 退出生产） |
+| `packages/daemon/src/db/sqlite-view.ts:1` | ~~`import { ApprovalRepository } from './approval-queries.js'`~~ | 审批领域实现被总 view 静态导入 | **W2 已删除**（`db/approval-queries.ts` 已删除） |
+| `packages/daemon/src/plugins/requests-default/persistence.ts:2` | ~~`export { ApprovalRepository } from '../../db/approval-queries.js'`~~ | 审批持久化透传旧 `db/approval-queries.ts` | **W2 已关闭**（`ApprovalRepository` 实体已迁入 `plugins/requests-default/persistence.ts`） |
 | `packages/daemon/src/db/sqlite.ts:12,14` | `import { HarnessMateStoreView } from './sqlite-view.js'; export * from './sqlite-view.js'` | 单元测试兼容拼装器（不应进入生产包） | W3（迁入 `tests/support`） |
-| `packages/daemon/src/plugins/bundled-entries/_kernel-runtime.ts:7` | `import { HarnessMateStore } from '../../db/sqlite.js'` | 过渡 `getStoreViewFromKernelDb` 构造回落与缓存 | W3（所有 bundled-entry 迁出 `getStoreView` 后删除） |
-| `packages/daemon/src/plugins/requests-default/persistence.ts:2` | `export { ApprovalRepository } from '../../db/approval-queries.js'` | 审批持久化透传旧 `db/approval-queries.ts` | W2（将 `ApprovalRepository` 实体迁入 `plugins/requests-default/` 并删旧文件） |
+| `packages/daemon/src/plugins/bundled-entries/_kernel-runtime.ts:7` | `import { HarnessMateStore } from '../../db/sqlite.js'` | 过渡 `getStoreViewFromKernelDb` 构造回落与缓存 | W3（剩余 4 处过渡入口清完后删除） |
 | `packages/daemon/src/server/app.ts:36` | `import { HarnessMateStoreView, type HarnessMateStoreView as HarnessMateStore } from '../db/sqlite-view.js'` | 宿主启动仍构造 `storeView` 并注入 `getStoreView` | W3（全部消费者退场后从 `app.ts` 删除） |
 
 > 注：`hm.plugin.session-data-default` 在 W1 完成后不再通过 `kernel.getStoreView()` 获取仓库，改为从 `ctx.db` 直接构造自有 `SessionDataRepository`。
@@ -158,19 +158,19 @@
 | `upsertSessionTurnReceipt` | `session-data-default` | `SessionDataRepository`（`session.data.v1` 契约拥有） | `TX-COMMIT-BATCH` | `sqlite-view` 代理 `sessionDataRepo` | W3 |
 | `updateSessionTurnReceiptStatus` | 无生产调用方 | `SessionDataRepository`（`session.data.v1` 契约拥有） | `TX-RECOVER-DATA` | `sqlite-view` 代理 `sessionDataRepo` | W3 |
 
-### 3.3 其余业务领域方法（54 项 → 最终所有者：各领域插件，由 W2 迁移、W3 清除总 view）
+### 3.3 其余业务领域方法（54 项 → W2 已全部迁入各自领域仓库，零原始 SQL 残留于 `sqlite-view.ts`）
 
-| 领域 / 最终所有者 | 成员名列表 | 生产调用方（基线） | 事务组 | 删除责任人 |
-| --- | --- | --- | --- | --- |
-| **任务账本** (`core.task-ledger`) | `getTaskState`, `upsertTaskState` | `context-compression`, `session-explorer`, `session-manager`, `task-ledger-service`, `rpc-router`, `context-compression-default`, `session-assistance-compat`, `history-import-adapter` | 账本单表写 | W2 迁出，W3 删 view |
-| **审批/请求** (`hm.plugin.requests-default` + `db/approval-queries.ts` 全部 11 项) | `createApproval`, `getApproval`, `listPendingApprovals`, `listApprovals`, `addApprovalAnnotation`, `setApprovalAnnotationsAndRisk`, `resolveApprovalIfPending`, `cancelPendingApprovals`, `expirePendingApprovals`, `expireApprovalIfPending`, `listUnpublishedExpiredApprovals` | `requests-default/index.ts`, `session-manager`, `rpc-router`, `legacy-compat`, `orchestrator-service`（`listApprovals`/`cancelPendingApprovals`/`expire*`/`listUnpublishedExpiredApprovals` 仅内部或测试调用） | `TX-APPROVAL` | W2 迁实体入 `requests-default` 并删 `db/approval-queries.ts`，W3 删 view |
-| **远程设备** (`core.remote-mobile`) | `createPairedDevice`, `listPairedDevices`, `findActiveDeviceByTokenHash`, `revokePairedDevice` | **零生产调用方**（远程插件已使用 `RemoteDeviceRepository(ctx.db)`） | — | W2 核对单测后直接删除重复实现 |
-| **运行命令收据 & Outbox** (`hm.plugin.session-runtime-default`) | `recordCommandReceipt`, `getCommandReceiptByKey`, `enqueueOutboxEffect`, `claimPendingOutboxEffects`, `completeOutboxEffect`, `failOutboxEffect`, `listOutboxEffects`, `recoverCrashStateOnStartup` | `core/effect-outbox.ts`（`recordCommandReceipt`/`getCommandReceiptByKey`/`enqueueOutboxEffect`/`listOutboxEffects`/`recoverCrashStateOnStartup` 在生产无直接调用） | `TX-OUTBOX` | W2 迁入 runtime 仓库并拆分跨领域 `recoverCrashStateOnStartup` |
-| **交接** (`hm.plugin.session-handoff-default`) | `createHandoffRecord`, `updateHandoffDeliveryStatus`, `getLatestHandoffRecord`, `listHandoffRecords` | `context-compiler`, `session-handoff-default`, `plugin-mcp` | 交接单表写 | W2 迁出，W3 删 view |
-| **Git 检查点** (`core.git-inspector`) | `createCheckpointRecord`, `listCheckpointRecords`, `getCheckpointRecord`, `deleteCheckpointRecords` | `checkpoint-service`, `session-manager`, `checkpoints-compat`, `core.git-inspector` | 检查点单表写 | W2 迁出，W3 删 view |
-| **多引擎子任务编排** (`hm.plugin.multi-harness-orchestrator`) | `createSubagentRun`, `getSubagentRun`, `getSubagentRunByChildSession`, `listSubagentRuns`, `updateSubagentRun`, `settleActiveSubagentRuns`, `hasRunningSubagents` | `orchestrator-service`, `triage-inbox-service` (`hasRunningSubagents`) | 编排单表写 | W2 迁出，W3 删 view |
-| **全文搜索 FTS** (`hm.plugin.session-search-fts`) | `indexSearchItem`, `deleteSessionSearchIndex`, `listUnindexedTurnItems`, `searchSessionFts`, `searchSessionFtsV2` | `session-explorer-service`, `session-search-compat`（`deleteSessionSearchIndex`/`searchSessionFts` 无生产调用） | 搜索投影库 | W2 迁出并改为消费数据插件快照/变更流，W3 删 view |
-| **AGY 原生模式版本检查** (`core.harness.agy`) | `getNativeRuntimeSchemaStatus` | `harnesses/agy/native/wiring/persistence.ts` | — | W2 迁入 `harness-agy-default/persistence.ts`（读 `component_schema_migrations` 或 `ctx.db.runMigration` 返回值） |
+| 领域 / 最终所有者 | 成员名列表 | W2 迁移与删除状态 | 事务组 / 恢复入口 |
+| --- | --- | --- | --- |
+| **任务账本** (`core.task-ledger`) | `getTaskState`, `upsertTaskState` | **W2 已迁入 `TaskLedgerRepository`**；`sqlite-view.ts` 删原始 SQL 仅留单行过渡代理（供 W3 `rpc-router`），移除 `createSession` 隐式初始化 | 账本单表写；`startTaskLedgerProjection` 消费 `SessionDataClient` |
+| **审批/请求** (`hm.plugin.requests-default`) | `ApprovalRepository` 全部 11 项 + `mapApproval` | **W2 已关闭并从 `sqlite-view.ts` 完全删除**；`db/approval-queries.ts` 已删除；`ApprovalRepository(ctx.db)` 归 `plugins/requests-default/persistence.ts` | `TX-APPROVAL`；`RequestBroker` 自有启动恢复 |
+| **远程设备** (`core.remote-mobile`) | `createPairedDevice`, `listPairedDevices`, `findActiveDeviceByTokenHash`, `revokePairedDevice` | **W2 已关闭并从 `sqlite-view.ts` 彻底删除**（保留 `RemoteDeviceRepository(ctx.db)`） | — |
+| **运行命令收据 & Outbox** (`hm.plugin.session-runtime-default`) | `recordCommandReceipt`, `getCommandReceiptByKey`, `enqueueOutboxEffect`, `claimPendingOutboxEffects`, `completeOutboxEffect`, `failOutboxEffect`, `listOutboxEffects`, `recoverCrashStateOnStartup` | **W2 已关闭并从 `sqlite-view.ts` 完全删除**；迁入 `RuntimeOutboxRepository(ctx.db)`；跨领域总恢复已删除 | `TX-OUTBOX`；`RuntimeOutboxRepository.recoverCrashState()` |
+| **交接** (`core.context-bridge`) | `createHandoffRecord`, `updateHandoffDeliveryStatus`, `getLatestHandoffRecord`, `listHandoffRecords` | **W2 已迁入 `HandoffRepository(ctx.db)`**；`sqlite-view.ts` 删原始 SQL 仅留单行过渡代理（供 W3 `plugin-mcp`） | `HandoffRepository.recoverPendingHandoffs()` |
+| **Git 检查点** (`core.git-inspector`) | `createCheckpointRecord`, `listCheckpointRecords`, `getCheckpointRecord`, `deleteCheckpointRecords` | **W2 已迁入 `CheckpointRepository(ctx.db)`**；`sqlite-view.ts` 删原始 SQL 仅留单行过渡代理 | 检查点单表写 |
+| **多引擎子任务编排** (`hm.plugin.multi-harness-orchestrator`) | `createSubagentRun`, `getSubagentRun`, `getSubagentRunByChildSession`, `listSubagentRuns`, `updateSubagentRun`, `settleActiveSubagentRuns`, `hasRunningSubagents` | **W2 已迁入 `OrchestratorRepository(ctx.db)`**；`sqlite-view.ts` 删原始 SQL 仅留单行过渡代理 | `OrchestratorRepository.settleActiveSubagentRuns()` |
+| **全文搜索 FTS** (`hm.plugin.session-search-fts`) | `indexSearchItem`, `deleteSessionSearchIndex`, `listUnindexedTurnItems`, `searchSessionFts`, `searchSessionFtsV2` + `escapeFts5Query`/`escapeHtml`/高亮辅助 | **W2 已关闭并从 `sqlite-view.ts` 完全删除**；迁入 `SearchFtsRepository(ctx.db)`；移除 `session-data-default` `commitBatch`/`deleteSession` 中的 FTS 写入；`SessionSearchEngineInstance` 新增 `stream_key` 切源校验 | 快照 + 提交变更流投影；无默认库扫描依赖 |
+| **AGY 原生模式版本检查** (`core.harness.agy`) | `getNativeRuntimeSchemaStatus`, `NativeRuntimeSchemaStatus` | **W2 已关闭并从 `sqlite-view.ts` 完全删除**；迁入 `plugins/harness-agy-default/persistence.ts` | 读 `component_schema_migrations` |
 
 ---
 

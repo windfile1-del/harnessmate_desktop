@@ -705,7 +705,7 @@ describe('Phase 3.2 · Multi-Harness Parallel Orchestrator (Scenario D)', { time
       prompt: '__APPROVAL__ run risky command',
       isolation: 'read_only',
     });
-    await waitForCondition(() => daemon.store.listPendingApprovals(approvalSub.childSessionId).length === 1);
+    await waitForCondition(() => daemon.sessionManager.listPendingApprovals(approvalSub.childSessionId).length === 1);
     const globalPending = daemon.sessionManager.listPendingApprovals();
     const childApproval = globalPending.find((a) => a.sessionId === approvalSub.childSessionId);
     expect(childApproval).toBeDefined();

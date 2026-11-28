@@ -1,5 +1,6 @@
 import {
   PEER_CONTRACTS,
+  PluginApiError,
   type GitCheckpointServiceV1,
   type GitWorkspaceServiceV1,
   type ServiceMethodResult,
@@ -8,6 +9,7 @@ import type { SessionCheckpointRecord } from '@harnessmate/protocol';
 import type { HostPluginContext } from '../../plugin-host/runtime/lifecycle.js';
 import { CheckpointService } from '../../core/checkpoint-service.js';
 import { resolveGitRepoLockKey } from '../../core/git-repo-lock.js';
+import { SessionDataClient } from '../../core/session-data-client.js';
 import { toPublicGitStatusSummary } from '../../core/w1-service-helpers.js';
 import {
   createGitWorktree,
@@ -28,9 +30,9 @@ import {
   setSetupScriptTrust,
   workspaceTruthDigest,
 } from '../../core/git-service.js';
-import type { HarnessMateStore } from '../../db/sqlite.js';
+import type { KernelKvStore } from '../../db/kernel-db.js';
 import { gitService } from '../git-inspector/git-service-facade.js';
-import { gitInspectorMigration } from '../git-inspector/persistence.js';
+import { CheckpointRepository } from '../git-inspector/persistence.js';
 import { requireKernelRuntime } from './_kernel-runtime.js';
 
 function peerOk<T>(value: T): ServiceMethodResult<T> {
@@ -56,14 +58,28 @@ function peerErr(err: unknown, fallbackCode = 'conflict'): ServiceMethodResult<n
   return { ok: false, error: { code: codeMap[rawCode] ?? (rawCode || fallbackCode), message } };
 }
 
-function createGitWorkspacePeerService(store: HarnessMateStore, instanceId = 'git'): GitWorkspaceServiceV1 {
+function createGitWorkspacePeerService(
+  kv: KernelKvStore,
+  dataClient: SessionDataClient,
+  instanceId = 'git',
+): GitWorkspaceServiceV1 {
   return {
     async getStatus(req) {
-      const targetCwd =
-        req.cwd ||
-        (req.sessionId ? store.getSession(req.sessionId)?.cwd : undefined) ||
-        (req.workspaceId ? store.getWorkspace(req.workspaceId)?.rootPath : undefined) ||
-        '';
+      let targetCwd = req.cwd || '';
+      if (!targetCwd && req.sessionId) {
+        try {
+          targetCwd = (await dataClient.getSession(req.sessionId))?.cwd || '';
+        } catch {
+          // ignore unavailable data provider when falling back to workspace/cwd
+        }
+      }
+      if (!targetCwd && req.workspaceId) {
+        try {
+          targetCwd = (await dataClient.getWorkspace(req.workspaceId))?.rootPath || '';
+        } catch {
+          // ignore
+        }
+      }
       if (!targetCwd) {
         return peerOk({ available: false, reason: 'unavailable', instanceId, status: null });
       }
@@ -167,7 +183,7 @@ function createGitWorkspacePeerService(store: HarnessMateStore, instanceId = 'gi
         const sessions =
           (req as { sessions?: Array<{ sessionId: string; cwd: string }> }).sessions ??
           (req.workspaceId
-            ? store.listSessions({ workspaceId: req.workspaceId, includeArchived: true }).map((s) => ({
+            ? (await dataClient.listSessions({ workspaceId: req.workspaceId, includeArchived: true }).catch(() => [])).map((s) => ({
                 sessionId: s.id,
                 cwd: s.cwd,
               }))
@@ -218,23 +234,23 @@ function createGitWorkspacePeerService(store: HarnessMateStore, instanceId = 'gi
     },
     async getSetupScriptInfo(req) {
       try {
-        return peerOk(inspectSetupScript(req.repoRoot, store));
+        return peerOk(inspectSetupScript(req.repoRoot, kv));
       } catch (err) {
         return peerErr(err);
       }
     },
     async setSetupScriptTrust(req) {
       try {
-        const current = inspectSetupScript(req.repoRoot, store);
+        const current = inspectSetupScript(req.repoRoot, kv);
         const expectedSha = (req as { expectedSha256?: string }).expectedSha256 ?? current.sha256 ?? '';
-        return peerOk(setSetupScriptTrust(req.repoRoot, store, expectedSha, req.trusted));
+        return peerOk(setSetupScriptTrust(req.repoRoot, kv, expectedSha, req.trusted));
       } catch (err) {
         return peerErr(err);
       }
     },
     async runSetupScript(req) {
       try {
-        return peerOk((await executeTrustedSetupScript(req.repoRoot, req.targetDir, store)) as unknown as Record<string, unknown>);
+        return peerOk((await executeTrustedSetupScript(req.repoRoot, req.targetDir, kv)) as unknown as Record<string, unknown>);
       } catch (err) {
         return peerErr(err);
       }
@@ -242,7 +258,7 @@ function createGitWorkspacePeerService(store: HarnessMateStore, instanceId = 'gi
   };
 }
 
-function createGitCheckpointPeerService(store: HarnessMateStore, checkpointSvc: CheckpointService): GitCheckpointServiceV1 {
+function createGitCheckpointPeerService(repo: CheckpointRepository, checkpointSvc: CheckpointService): GitCheckpointServiceV1 {
   return {
     async list(req) {
       return peerOk({ checkpoints: checkpointSvc.list(req.sessionId, req.limit) as unknown as Record<string, unknown>[] });
@@ -303,7 +319,7 @@ function createGitCheckpointPeerService(store: HarnessMateStore, checkpointSvc: 
     },
     async deleteSession(req) {
       try {
-        const removed = store.deleteCheckpointRecords(req.sessionId);
+        const removed = repo.deleteCheckpointRecords(req.sessionId);
         return peerOk({ removed });
       } catch (err) {
         return peerErr(err);
@@ -313,12 +329,16 @@ function createGitCheckpointPeerService(store: HarnessMateStore, checkpointSvc: 
 }
 
 export function apply(ctx: HostPluginContext): void {
+  if (!ctx.db) {
+    throw new PluginApiError('E_SERVICE_UNAVAILABLE', 'core.git-inspector requires public ctx.db');
+  }
   const kernel = requireKernelRuntime(ctx, 'core.git-inspector');
-  ctx.db?.runMigration(gitInspectorMigration);
-  const store = kernel.getStoreView();
-  const checkpointSvc = new CheckpointService(store);
-  const gitPeer = createGitWorkspacePeerService(store, ctx.instanceId ?? 'git');
-  const ckptPeer = createGitCheckpointPeerService(store, checkpointSvc);
+  const checkpointRepo = new CheckpointRepository(ctx.db);
+  checkpointRepo.ensureMigrated();
+  const dataClient = new SessionDataClient(kernel.pluginManager);
+  const checkpointSvc = new CheckpointService(checkpointRepo);
+  const gitPeer = createGitWorkspacePeerService(kernel.kernelDb, dataClient, ctx.instanceId ?? 'git');
+  const ckptPeer = createGitCheckpointPeerService(checkpointRepo, checkpointSvc);
 
   ctx.provide('git', gitService);
   ctx.provide('checkpoints', checkpointSvc);

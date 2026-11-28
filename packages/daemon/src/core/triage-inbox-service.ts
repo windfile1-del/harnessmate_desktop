@@ -11,10 +11,19 @@ import {
   type TriageSnoozeExpired,
   type UpdateSessionTriageRequest,
 } from '@harnessmate/protocol';
-import type { HarnessMateStore } from '../db/sqlite.js';
+import type { KernelKvStore } from '../db/kernel-db.js';
 import { GLOBAL_WORKSPACE_SCOPE } from '../plugin-host/permissions/permissions.js';
 import type { DaemonEventBus } from './event-bus.js';
 import type { SessionChangeFeedService } from './session-change-feed.js';
+
+export interface TriageInboxStorePort extends KernelKvStore {
+  runInImmediateTransaction<T>(fn: () => T): T;
+  getSession(sessionId: string): Session | null;
+  listSessions(): Session[];
+  listSessionIds(): string[];
+  getLatestCompletedTurnSeq(sessionId: string): number;
+  hasRunningSubagents(sessionId: string): boolean;
+}
 
 const scope = GLOBAL_WORKSPACE_SCOPE;
 const reminderScope = 'session-snooze-notifications';
@@ -26,7 +35,7 @@ const triageEvents = new Set<CanonicalEventType>([
 
 export class TriageInboxService {
   constructor(
-    private readonly store: HarnessMateStore,
+    private readonly store: TriageInboxStorePort,
     private readonly publish: (state: SessionTriageState, event?: TriageSnoozeExpired) => void,
     private readonly instanceId = TRIAGE_INBOX_PLUGIN_ID,
     private readonly owns: (session: Session) => boolean = () => true,
@@ -181,7 +190,7 @@ export class TriageInboxService {
     return { state: updated, event };
   }
 
-  private collectOrphans(): void {
+  collectOrphans(): void {
     const ids = new Set(this.store.listSessionIds());
     for (const id of this.store.listPluginStorageKeys(scope, this.instanceId)) {
       if (!ids.has(id)) this.store.deletePluginStorageValue(scope, this.instanceId, id);

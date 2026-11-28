@@ -1,10 +1,15 @@
 import type { EffectOutboxRecord } from '@harnessmate/protocol';
-import type { HarnessMateStore } from '../db/sqlite.js';
 
 export type EffectHandler = (effect: EffectOutboxRecord) => Promise<void>;
 
 export interface EffectOutboxWorkerOptions {
   maxAttempts?: number;
+}
+
+export interface EffectOutboxStore {
+  claimPendingOutboxEffects(limit?: number): EffectOutboxRecord[];
+  completeOutboxEffect(effectId: string): void;
+  failOutboxEffect(effectId: string, error: string, retryable?: boolean): void;
 }
 
 /**
@@ -18,7 +23,7 @@ export class EffectOutboxWorker {
   private draining = false;
 
   constructor(
-    private readonly store: HarnessMateStore,
+    private readonly store: EffectOutboxStore,
     opts: EffectOutboxWorkerOptions = {},
   ) {
     this.maxAttempts = Math.max(1, opts.maxAttempts ?? 3);

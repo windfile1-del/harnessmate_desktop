@@ -1,15 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
+  PluginApiError,
   SESSION_HANDOFF_CONTRACT,
   SESSION_HANDOFF_CONTRACT_VERSION,
   type CompiledHandoffPacketDto,
   type HandoffComposeEvent,
+  type PluginSqlResourceV1,
   type ServiceMethodResult,
   type SessionHandoffServiceV1,
   type SessionRecordDto,
 } from '@harnessmate/plugin-api';
 import type {
+  CanonicalEvent,
+  CanonicalEventType,
   ContextSyncMode,
   GitStatusSummary,
   HarnessHistoryInjectionMode,
@@ -18,20 +22,25 @@ import type {
   ReasoningEffort,
   Session,
   SessionHarnessBinding,
+  TurnBlockRecord,
 } from '@harnessmate/protocol';
-import { ContextCompiler, type CompiledContextPacket } from '../../core/context-compiler.js';
+import {
+  ContextCompiler,
+  type CompiledContextPacket,
+  type ContextCompilerStorePort,
+} from '../../core/context-compiler.js';
 import type { ContextCompressorProvider } from '../../core/context-compression-service.js';
 import { resolveDriverForScope } from '../../core/driver-peer-router.js';
 import type { getGitStatusSummary } from '../../core/git-service.js';
-import { findSessionWithProvider } from '../../core/session-peer-router.js';
+import { SessionDataClient } from '../../core/session-data-client.js';
 import { renderTaskLedgerMarkdown } from '../../core/task-ledger-service.js';
-import type { HarnessMateStore } from '../../db/sqlite.js';
+import type { KernelDatabase } from '../../db/kernel-db.js';
 import type { HarnessRegistry } from '../../harnesses/registry.js';
 import type { SessionAssistanceDependencies } from '../../plugin-host/builtin/session-assistance.js';
 import type { PluginEvents } from '../../plugin-host/runtime/events.js';
 import type { HostPlugin } from '../../plugin-host/runtime/lifecycle.js';
 import type { PluginManager } from '../plugin-manager.js';
-import { sessionHandoffMigration } from './persistence.js';
+import { HandoffRepository } from './persistence.js';
 
 import { handoffRedactionMap } from '../../core/handoff-redaction-map.js';
 export { handoffRedactionMap };
@@ -115,7 +124,15 @@ function toCompiledPacketDto(packet: CompiledContextPacket): CompiledHandoffPack
 }
 
 export function createSessionHandoffPlugin(params: {
-  store: HarnessMateStore;
+  db?: PluginSqlResourceV1;
+  kernelDb?: KernelDatabase;
+  /** Optional standalone unit-test compat input */
+  store?: ContextCompilerStorePort & {
+    kernelDb: KernelDatabase;
+    getSession(id: string): Session | null;
+    getSessionBinding(sessionId: string, harnessId: string): SessionHarnessBinding | null;
+    listHandoffRecords(sessionId: string, limit?: number): import('@harnessmate/protocol').SessionHandoffRecord[];
+  };
   registry: HarnessRegistry;
   assistance: Omit<SessionAssistanceDependencies, 'store'>;
   events: () => PluginEvents;
@@ -128,23 +145,156 @@ export function createSessionHandoffPlugin(params: {
   return {
     provides: [SESSION_HANDOFF_CONTRACT, 'handoff'],
     apply(ctx, settings) {
-      if (ctx.db) ctx.db.runMigration(sessionHandoffMigration);
-      else params.store.kernelDb.runMigration(sessionHandoffMigration);
+      let active = true;
+      const sqlResource: PluginSqlResourceV1 =
+        params.db ??
+        ctx.db ??
+        (params.kernelDb ?? params.store?.kernelDb)?.createScopedSqlResource(() => {
+          if (!active) throw new PluginApiError('E_STALE_RUN', '交接插件已停用');
+        }) ??
+        (() => {
+          throw new PluginApiError('E_SERVICE_UNAVAILABLE', '交接插件缺少公开数据库句柄 ctx.db');
+        })();
+      const kernelDb = params.kernelDb ?? params.store?.kernelDb;
+      const handoffRepo = new HandoffRepository(sqlResource);
+      handoffRepo.ensureMigrated();
+      handoffRepo.recoverPendingHandoffs();
+
       ctx.host?.setRegistryBridge(params.registry);
       const instanceId = ctx.instanceId ?? 'handoff';
       const runId = `handoff-run-${++runSeq}`;
-      let active = true;
+
+      const getDataClient = (): SessionDataClient | null => {
+        const pm = params.getPluginManager?.();
+        return pm?.host ? new SessionDataClient(pm) : null;
+      };
+
+      const resolveSession = async (sessionId: string): Promise<Session | null> => {
+        const dataClient = getDataClient();
+        if (dataClient) {
+          const dto = await dataClient.getSession(sessionId).catch(() => null);
+          if (dto) return toSessionModel(dto);
+        }
+        return params.store?.getSession(sessionId) ?? null;
+      };
+
+      const resolveBinding = async (sessionId: string, harnessId: string): Promise<SessionHarnessBinding | null> => {
+        const dataClient = getDataClient();
+        if (dataClient) {
+          try {
+            const bindings = await dataClient.listHarnessBindings(sessionId);
+            const found = bindings.find((b) => b.harnessId === harnessId);
+            if (found) {
+              return {
+                sessionId: found.sessionId,
+                harnessId: found.harnessId,
+                harnessKind: found.harnessKind as HarnessKind,
+                nativeSessionId: found.nativeSessionId,
+                lastModel: found.lastModel ?? null,
+                lastActualModel: found.lastActualModel ?? null,
+                lastEffort: (found.lastEffort as ReasoningEffort | null) ?? null,
+                syncedUpToSeq: found.syncedUpToSeq,
+                driverUsed: (found.driverUsed as SessionHarnessBinding['driverUsed']) ?? null,
+                updatedAt: found.updatedAt,
+              };
+            }
+            return null;
+          } catch {
+            // fall through to optional unit-test store
+          }
+        }
+        return params.store?.getSessionBinding(sessionId, harnessId) ?? null;
+      };
+
+      const resetBinding = async (sessionId: string, targetHarnessId: string, isCurrentHarness: boolean): Promise<void> => {
+        const dataClient = getDataClient();
+        if (dataClient) {
+          try {
+            const session = await resolveSession(sessionId);
+            const bindings = await dataClient.listHarnessBindings(sessionId).catch(() => []);
+            const existing = bindings.find((b) => b.harnessId === targetHarnessId);
+            await dataClient.upsertHarnessBinding({
+              sessionId,
+              harnessId: targetHarnessId,
+              harnessKind: existing?.harnessKind ?? session?.harnessKind ?? 'acp',
+              nativeSessionId: null,
+              lastModel: existing?.lastModel ?? null,
+              lastActualModel: existing?.lastActualModel ?? null,
+              lastEffort: existing?.lastEffort ?? null,
+              syncedUpToSeq: 0,
+              driverUsed: null,
+              updatedAt: Date.now(),
+            });
+            if (isCurrentHarness || (session && session.harnessId === targetHarnessId)) {
+              await dataClient.updateSession(sessionId, { nativeSessionId: null });
+            }
+            return;
+          } catch {
+            // fall through to optional unit-test store
+          }
+        }
+        params.store?.setSessionBindingExact?.(sessionId, targetHarnessId, {
+          nativeSessionId: null,
+          syncedUpToSeq: 0,
+          driverUsed: null,
+        });
+        if (isCurrentHarness) {
+          params.store?.updateSession?.(sessionId, { nativeSessionId: null });
+        }
+      };
+
+      const compilerStorePort: ContextCompilerStorePort = {
+        getLatestHandoffRecord: (sessionId, toInstanceId) => handoffRepo.getLatestHandoffRecord(sessionId, toInstanceId),
+        createHandoffRecord: (record) => handoffRepo.createHandoffRecord(record),
+        updateHandoffDeliveryStatus: (handoffId, status, confirmedAt) =>
+          handoffRepo.updateHandoffDeliveryStatus(handoffId, status, confirmedAt),
+        readEvents: async (sessionId, afterSeq, throughSeq) => {
+          const dataClient = getDataClient();
+          if (dataClient) {
+            const events: CanonicalEvent[] = [];
+            let cursor = afterSeq;
+            while (cursor < throughSeq) {
+              const page = await dataClient.listEvents({ sessionId, afterSeq: cursor, limit: 500 });
+              if (!page.events.length) break;
+              for (const ev of page.events) {
+                if (ev.seq > throughSeq) break;
+                events.push({
+                  sessionId: ev.sessionId,
+                  seq: ev.seq,
+                  turnId: ev.turnId ?? null,
+                  type: ev.type as CanonicalEventType,
+                  payload: ev.payload,
+                  createdAt: ev.createdAt,
+                });
+                cursor = ev.seq;
+              }
+              if (!page.hasMore || page.events[page.events.length - 1]!.seq >= throughSeq) break;
+            }
+            return events;
+          }
+          return params.store?.iterateEvents ? [...params.store.iterateEvents(sessionId, afterSeq, throughSeq)] : [];
+        },
+        readTurnItems: async (sessionId, opts) => {
+          const dataClient = getDataClient();
+          if (dataClient) {
+            const page = await dataClient.listTurnItems({ sessionId, afterSeq: opts.afterSeq, limit: opts.limit });
+            return page.items as unknown as TurnBlockRecord[];
+          }
+          return params.store?.listTurnItems ? params.store.listTurnItems(sessionId, opts) : [];
+        },
+        resetBinding,
+      };
 
       const ledger = {
         get: async (sessionId: string) => {
-          const session = params.store.getSession(sessionId);
+          const session = await resolveSession(sessionId);
           return session ? params.assistance.readLedger(session) : null;
         },
         renderLedgerMarkdown: renderTaskLedgerMarkdown,
       };
       const options = handoffConfigSchema.parse(settings);
       const compiler = new ContextCompiler(
-        params.store,
+        compilerStorePort,
         ledger,
         options,
         (cwd) => params.lookupGitStatus(ctx, cwd) as unknown as ReturnType<typeof getGitStatusSummary>,
@@ -225,15 +375,6 @@ export function createSessionHandoffPlugin(params: {
         return updated;
       };
 
-      const resolveSession = async (sessionId: string): Promise<Session | null> => {
-        const pm = params.getPluginManager?.();
-        if (pm) {
-          const found = await findSessionWithProvider(pm, sessionId).catch(() => null);
-          if (found) return toSessionModel(found.session);
-        }
-        return params.store.getSession(sessionId);
-      };
-
       const serviceV1: SessionHandoffServiceV1 = {
         async getProviderInfo() {
           if (!active) return peerErr('plugin_disabled', '交接插件已停用');
@@ -255,14 +396,14 @@ export function createSessionHandoffPlugin(params: {
                 harnessId: targetId,
                 workspaceId: session.workspaceId,
                 sessionId: session.id,
-                store: params.store,
+                store: kernelDb,
               })
             : null;
           const adapter = resolvedAdapter?.adapter ?? params.registry.get(targetId);
           if (!adapter) {
             return peerErr('not_found', `Harness not registered: ${targetId}`);
           }
-          const binding = params.store.getSessionBinding(session.id, targetId);
+          const binding = await resolveBinding(session.id, targetId);
           const packet = await compiler.compile({
             session,
             targetHarnessId: targetId,
@@ -311,18 +452,10 @@ export function createSessionHandoffPlugin(params: {
         async stagePending(request) {
           if (!active) return peerErr('plugin_disabled', '交接插件已停用');
           if (request.forceFreshNativeSession) {
-            params.store.setSessionBindingExact(request.sessionId, request.targetHarnessId, {
-              nativeSessionId: null,
-              syncedUpToSeq: 0,
-              driverUsed: null,
-            });
-            const currentSession = params.store.getSession(request.sessionId);
-            if (currentSession && currentSession.harnessId === request.targetHarnessId) {
-              params.store.updateSession(request.sessionId, { nativeSessionId: null });
-            }
+            await resetBinding(request.sessionId, request.targetHarnessId, false);
           }
           const handoffId = randomUUID();
-          params.store.createHandoffRecord({
+          handoffRepo.createHandoffRecord({
             handoffId,
             sessionId: request.sessionId,
             turnId: request.turnId ?? null,
@@ -343,29 +476,21 @@ export function createSessionHandoffPlugin(params: {
         },
         async confirmDelivery(request) {
           if (!active) return peerErr('plugin_disabled', '交接插件已停用');
-          params.store.updateHandoffDeliveryStatus(request.handoffId, 'confirmed', Date.now());
+          handoffRepo.updateHandoffDeliveryStatus(request.handoffId, 'confirmed', Date.now());
           return peerOk({ ok: true });
         },
         async failDelivery(request) {
           if (!active) return peerErr('plugin_disabled', '交接插件已停用');
           const deliveryStatus = request.uncertain ? 'uncertain' : 'failed';
-          params.store.updateHandoffDeliveryStatus(request.handoffId, deliveryStatus);
+          handoffRepo.updateHandoffDeliveryStatus(request.handoffId, deliveryStatus);
           if (request.resetBinding) {
-            params.store.setSessionBindingExact(request.sessionId, request.targetHarnessId, {
-              nativeSessionId: null,
-              syncedUpToSeq: 0,
-              driverUsed: null,
-            });
-            const currentSession = params.store.getSession(request.sessionId);
-            if (currentSession && currentSession.harnessId === request.targetHarnessId) {
-              params.store.updateSession(request.sessionId, { nativeSessionId: null });
-            }
+            await resetBinding(request.sessionId, request.targetHarnessId, false);
           }
           return peerOk({ deliveryStatus });
         },
         async listHandoffs(request) {
           if (!active) return peerErr('plugin_disabled', '交接插件已停用');
-          const records = params.store.listHandoffRecords(request.sessionId, request.limit ?? 50);
+          const records = handoffRepo.listHandoffRecords(request.sessionId, request.limit ?? 50);
           return peerOk({
             handoffs: records.map((r) => ({
               handoffId: r.handoffId,
@@ -388,9 +513,9 @@ export function createSessionHandoffPlugin(params: {
         },
         async evaluateOffer(request) {
           if (!active) return peerErr('plugin_disabled', '交接插件已停用');
-          const latest = params.store.getLatestHandoffRecord(request.sessionId, request.harnessId);
+          const latest = handoffRepo.getLatestHandoffRecord(request.sessionId, request.harnessId);
           const session = await resolveSession(request.sessionId);
-          const binding = params.store.getSessionBinding(request.sessionId, request.harnessId);
+          const binding = await resolveBinding(request.sessionId, request.harnessId);
           const uncertain = latest?.deliveryStatus === 'pending' || latest?.deliveryStatus === 'uncertain';
           const unsynced = session ? session.lastSeq > (binding?.syncedUpToSeq ?? 0) : false;
           return peerOk({

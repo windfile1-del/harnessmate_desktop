@@ -14,7 +14,7 @@ import type {
   SubagentDiffStat,
   WorkspaceSetupScriptInfo,
 } from '@harnessmate/protocol';
-import type { HarnessMateStore } from '../db/sqlite.js';
+import type { KernelKvStore } from '../db/kernel-db.js';
 import { sharedGitRepoCoordinator } from './git-repo-lock.js';
 
 const execFileAsync = promisify(execFile);
@@ -656,7 +656,7 @@ function setupTrustKvKey(repoRoot: string): string {
 
 export function inspectSetupScript(
   repoRoot: string,
-  store?: HarnessMateStore,
+  store?: KernelKvStore,
 ): WorkspaceSetupScriptInfo {
   const resolvedRoot = path.resolve(repoRoot);
   let foundRel: string | null = null;
@@ -703,7 +703,7 @@ export function inspectSetupScript(
 
 export function setSetupScriptTrust(
   repoRoot: string,
-  store: HarnessMateStore,
+  store: KernelKvStore,
   sha256: string,
   trusted: boolean,
 ): WorkspaceSetupScriptInfo {
@@ -737,7 +737,7 @@ export function setSetupScriptTrust(
 export async function executeTrustedSetupScript(
   repoRoot: string,
   worktreePath: string,
-  store: HarnessMateStore,
+  store: KernelKvStore,
 ): Promise<GitActionResult> {
   const info = inspectSetupScript(repoRoot, store);
   if (!info.exists || !info.scriptPath || !info.sha256) {

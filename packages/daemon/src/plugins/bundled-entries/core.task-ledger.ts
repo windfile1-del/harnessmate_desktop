@@ -1,6 +1,7 @@
-import type { SessionRecordDto } from '@harnessmate/plugin-api';
+import { PluginApiError, type SessionRecordDto } from '@harnessmate/plugin-api';
 import type {
   CanonicalEvent,
+  CanonicalEventType,
   PermissionMode,
   ReasoningEffort,
   Session,
@@ -9,22 +10,65 @@ import type {
   UpdateTaskStateRequest,
 } from '@harnessmate/protocol';
 import type { SessionChangeFeedService } from '../../core/session-change-feed.js';
-import { findSessionWithProvider } from '../../core/session-peer-router.js';
+import { SessionDataClient } from '../../core/session-data-client.js';
 import { startTaskLedgerProjection } from '../../core/task-ledger-projection.js';
-import { TaskLedgerService } from '../../core/task-ledger-service.js';
+import { TaskLedgerService, type TaskLedgerStorePort } from '../../core/task-ledger-service.js';
 import { lookupOptionalGitStatus } from '../../core/w1-service-helpers.js';
 import { LEDGER, SUMMARY } from '../../plugin-host/builtin/session-assistance.js';
 import type { HostPluginContext } from '../../plugin-host/runtime/lifecycle.js';
-import { taskLedgerMigration } from '../task-ledger/persistence.js';
+import { TaskLedgerRepository } from '../task-ledger/persistence.js';
 import { requireKernelRuntime } from './_kernel-runtime.js';
 
+function toSessionModel(dto: SessionRecordDto): Session {
+  return {
+    id: dto.id,
+    workspaceId: dto.workspaceId,
+    harnessId: dto.harnessId,
+    harnessKind: dto.harnessKind,
+    nativeSessionId: dto.nativeSessionId,
+    parentSessionId: dto.parentSessionId ?? null,
+    forkedFromTurnSeq: dto.forkedFromTurnSeq ?? null,
+    forkMode: dto.forkMode === 'clean_fork' ? 'native' : dto.forkMode === 'with_context' ? 'portable' : null,
+    importMode: dto.importMode ?? null,
+    importSource: dto.importSource ?? null,
+    participatingHarnesses: dto.participatingHarnesses ?? [dto.harnessId],
+    contextSyncMode: dto.contextSyncMode ?? 'auto',
+    cwd: dto.cwd,
+    worktreeBranch: dto.worktreeBranch ?? null,
+    title: dto.title,
+    status: dto.status as SessionStatus,
+    model: dto.model,
+    actualModel: dto.actualModel ?? null,
+    modelReroutedReason: dto.modelReroutedReason ?? null,
+    reasoningEffort: (dto.reasoningEffort as ReasoningEffort | null) ?? null,
+    permissionMode: dto.permissionMode as PermissionMode,
+    lastSeq: dto.lastSeq,
+    usage: dto.usage ?? null,
+    pendingApprovalCount: dto.pendingApprovalCount,
+    createdAt: dto.createdAt,
+    updatedAt: dto.updatedAt,
+  };
+}
+
 export function apply(ctx: HostPluginContext): void {
+  if (!ctx.db) {
+    throw new PluginApiError('E_SERVICE_UNAVAILABLE', 'core.task-ledger requires public ctx.db');
+  }
   const kernel = requireKernelRuntime(ctx, 'core.task-ledger');
-  ctx.db?.runMigration(taskLedgerMigration);
-  const store = kernel.getStoreView();
+  const ledgerRepo = new TaskLedgerRepository(ctx.db);
+  ledgerRepo.ensureMigrated();
   const plugins = kernel.pluginManager;
+  const dataClient = new SessionDataClient(plugins);
   const instanceId = ctx.instanceId ?? 'ledger';
   const dataId = instanceId === 'ledger' ? 'core.task-ledger' : `ledger-instance:${instanceId}`;
+
+  const storePort: TaskLedgerStorePort = {
+    getTaskState: (sessionId) => ledgerRepo.getTaskState(sessionId),
+    upsertTaskState: (state) => ledgerRepo.upsertTaskState(state),
+    getPluginStorageValue: (scope, pluginId, key) => kernel.kernelDb.getPluginStorageValue(scope, pluginId, key),
+    setPluginStorageValue: (scope, pluginId, key, val) => kernel.kernelDb.setPluginStorageValue(scope, pluginId, key, val),
+    isOpen: () => kernel.kernelDb.isOpen(),
+  };
 
   const selected = (contract: string, session?: Session) =>
     plugins.resolveServiceSelection(contract, {
@@ -46,37 +90,29 @@ export function apply(ctx: HostPluginContext): void {
       touchedFilesCount: state.touchedFiles.length,
       ledgerFilePath: state.ledgerFilePath ?? null,
     };
-    if (store.getSession(state.sessionId)) {
-      kernel.eventBus.publishEvent(store.appendEvent(state.sessionId, 'task.state_updated', payload));
-      return;
-    }
     if (!plugins.hasLoadedRegistry()) return;
-    void findSessionWithProvider(plugins, state.sessionId)
-      .then(async (found) => {
-        if (!found) return;
-        const appended = await found.provider.service.appendEvent({
-          sessionId: state.sessionId,
-          type: 'task.state_updated',
-          turnId: null,
-          payload,
+    void dataClient
+      .appendEvent({
+        sessionId: state.sessionId,
+        type: 'task.state_updated',
+        turnId: null,
+        payload,
+      })
+      .then((ev) => {
+        kernel.eventBus.publishEvent({
+          sessionId: ev.sessionId,
+          seq: ev.seq,
+          turnId: ev.turnId,
+          type: ev.type as CanonicalEvent['type'],
+          payload: ev.payload,
+          createdAt: ev.createdAt,
         });
-        if (appended.ok) {
-          const ev = appended.value.event;
-          kernel.eventBus.publishEvent({
-            sessionId: ev.sessionId,
-            seq: ev.seq,
-            turnId: ev.turnId,
-            type: ev.type as CanonicalEvent['type'],
-            payload: ev.payload,
-            createdAt: ev.createdAt,
-          });
-        }
       })
       .catch((error) => kernel.report(error));
   };
 
   const ledger = new TaskLedgerService(
-    store,
+    storePort,
     async (cwd, session) => {
       const result = await lookupOptionalGitStatus(plugins, {
         cwd,
@@ -90,40 +126,9 @@ export function apply(ctx: HostPluginContext): void {
   ctx.provide('ledger', ledger);
 
   const resolveSession = async (id: string): Promise<Session | undefined> => {
-    const local = store.getSession(id);
-    if (local) return local;
     if (!plugins.hasLoadedRegistry()) return undefined;
-    const found = await findSessionWithProvider(plugins, id);
-    if (!found) return undefined;
-    const dto: SessionRecordDto = found.session;
-    return {
-      id: dto.id,
-      workspaceId: dto.workspaceId,
-      harnessId: dto.harnessId,
-      harnessKind: dto.harnessKind,
-      nativeSessionId: dto.nativeSessionId,
-      parentSessionId: dto.parentSessionId ?? null,
-      forkedFromTurnSeq: dto.forkedFromTurnSeq ?? null,
-      forkMode: dto.forkMode === 'clean_fork' ? 'native' : dto.forkMode === 'with_context' ? 'portable' : null,
-      importMode: dto.importMode ?? null,
-      importSource: dto.importSource ?? null,
-      participatingHarnesses: dto.participatingHarnesses ?? [dto.harnessId],
-      contextSyncMode: dto.contextSyncMode ?? 'auto',
-      cwd: dto.cwd,
-      worktreeBranch: dto.worktreeBranch ?? null,
-      title: dto.title,
-      status: dto.status as SessionStatus,
-      model: dto.model,
-      actualModel: dto.actualModel ?? null,
-      modelReroutedReason: dto.modelReroutedReason ?? null,
-      reasoningEffort: (dto.reasoningEffort as ReasoningEffort | null) ?? null,
-      permissionMode: dto.permissionMode as PermissionMode,
-      lastSeq: dto.lastSeq,
-      usage: dto.usage ?? null,
-      pendingApprovalCount: dto.pendingApprovalCount,
-      createdAt: dto.createdAt,
-      updatedAt: dto.updatedAt,
-    };
+    const dto = await dataClient.getSession(id).catch(() => null);
+    return dto ? toSessionModel(dto) : undefined;
   };
 
   const requireSession = async (id: string) => {
@@ -142,7 +147,25 @@ export function apply(ctx: HostPluginContext): void {
     summarize: async (id: string) => {
       const session = await requireSession(id);
       if (selected(SUMMARY, session).status !== 'ready') throw new Error('会话任务摘要已停用');
-      const state = ledger.generateDeterministicDigest(session);
+      const events: CanonicalEvent[] = [];
+      let cursor = 0;
+      while (cursor < session.lastSeq) {
+        const page = await dataClient.listEvents({ sessionId: session.id, afterSeq: cursor, limit: 500 });
+        if (!page.events.length) break;
+        for (const ev of page.events) {
+          events.push({
+            sessionId: ev.sessionId,
+            seq: ev.seq,
+            turnId: ev.turnId ?? null,
+            type: ev.type as CanonicalEventType,
+            payload: ev.payload,
+            createdAt: ev.createdAt,
+          });
+          cursor = ev.seq;
+        }
+        if (!page.hasMore) break;
+      }
+      const state = ledger.generateDeterministicDigest(session, events);
       ledgerUpdated(state);
       return state;
     },
@@ -153,9 +176,10 @@ export function apply(ctx: HostPluginContext): void {
     const attach = () => {
       if (stopProjection) return;
       const changes = ctx.host?.get<SessionChangeFeedService>('session.change-feed.internal');
-      if (!changes) return;
       stopProjection = startTaskLedgerProjection({
-        store,
+        kernelDb: kernel.kernelDb,
+        dataClient,
+        ledgerRepo,
         changes,
         events: kernel.eventBus,
         instanceId: dataId,

@@ -10,7 +10,10 @@ import type {
   TerminalBackendKind,
   TerminalContextChip,
 } from '@harnessmate/protocol';
-import type { HarnessMateStore } from '../db/sqlite.js';
+export interface TerminalWorkspaceDataPort {
+  getWorkspace(workspaceId: string): Promise<{ id: string; rootPath: string; isGitRepo?: boolean } | null> | { id: string; rootPath: string; isGitRepo?: boolean } | null;
+  listSessions(filter: { workspaceId?: string; includeArchived?: boolean }): Promise<Array<{ cwd: string }>> | Array<{ cwd: string }>;
+}
 import { DEFAULT_STRIP_ENV_KEYS, killProcessTree } from '../harnesses/process.js';
 import type { GitService } from '../plugins/git-inspector/git-service-facade.js';
 
@@ -731,7 +734,7 @@ export class TerminalWorkspaceService {
   private titleCounter = 0;
 
   constructor(
-    private readonly store: HarnessMateStore,
+    private readonly store: TerminalWorkspaceDataPort,
     opts: TerminalWorkspaceServiceOptions = {},
   ) {
     this.maxRingBytes = Math.max(4_096, opts.maxRingBytes ?? DEFAULT_RING_BUFFER_BYTES);
@@ -788,7 +791,7 @@ export class TerminalWorkspaceService {
    * one of its session directories, or an active Git worktree for that workspace.
    */
   async validateAuthorizedCwd(workspaceId: string, requestedCwd?: string): Promise<string> {
-    const workspace = this.store.getWorkspace(workspaceId);
+    const workspace = await this.store.getWorkspace(workspaceId);
     if (!workspace) {
       throw new TerminalWorkspaceError('E_WORKSPACE_NOT_FOUND', `工作区不存在: ${workspaceId}`);
     }
@@ -802,7 +805,7 @@ export class TerminalWorkspaceService {
     }
 
     const allowedRoots = new Set<string>([path.resolve(workspace.rootPath)]);
-    for (const s of this.store.listSessions({ workspaceId, includeArchived: true })) {
+    for (const s of await this.store.listSessions({ workspaceId, includeArchived: true })) {
       if (s.cwd) allowedRoots.add(path.resolve(s.cwd));
     }
     const git = this.getGitService?.();

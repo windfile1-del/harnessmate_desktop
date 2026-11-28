@@ -13,6 +13,7 @@ import {
 import type { DaemonEventBus } from '../../core/event-bus.js';
 import type { SessionChangeFeedService } from '../../core/session-change-feed.js';
 import { findSessionWithProvider } from '../../core/session-peer-router.js';
+import { SessionDataClient } from '../../core/session-data-client.js';
 import { startTaskLedgerProjection } from '../../core/task-ledger-projection.js';
 import { TaskLedgerService } from '../../core/task-ledger-service.js';
 import { TriageInboxService } from '../../core/triage-inbox-service.js';
@@ -134,7 +135,7 @@ export function registerSessionAssistance(
         },
       });
       ctx.effect(() => startTaskLedgerProjection({
-        store, changes, events, instanceId: dataId, ledger, publish: ledgerUpdated, report,
+        kernelDb: store.kernelDb, dataClient: new SessionDataClient(plugins()), changes, events, instanceId: dataId, ledger, publish: ledgerUpdated, report,
         owns: (session) => owns(LEDGER, instanceId, session),
       }));
     },

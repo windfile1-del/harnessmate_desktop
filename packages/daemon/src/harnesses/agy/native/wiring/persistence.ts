@@ -31,7 +31,11 @@ import {
   type RuntimeBinding,
   type RuntimeId,
 } from '@harnessmate/protocol';
-import type { HarnessMateStore, NativeRuntimeSchemaStatus } from '../../../../db/sqlite.js';
+import {
+  getNativeRuntimeSchemaStatus,
+  type AgyNativeSqlStore,
+  type NativeRuntimeSchemaStatus,
+} from '../../../../plugins/harness-agy-default/persistence.js';
 import type { NativeCommitMutation, NativeEventDraft } from './types.js';
 
 export interface StoredNativeBinding {
@@ -296,14 +300,14 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
 }
 
 export class NativeRuntimeStore {
-  constructor(private readonly store: HarnessMateStore) {}
+  constructor(private readonly store: AgyNativeSqlStore) {}
 
   getSchemaStatus(): NativeRuntimeSchemaStatus {
-    return this.store.getNativeRuntimeSchemaStatus();
+    return getNativeRuntimeSchemaStatus(this.store);
   }
 
   private assertSchemaCompatible(): void {
-    const status = this.store.getNativeRuntimeSchemaStatus();
+    const status = getNativeRuntimeSchemaStatus(this.store);
     if (!status.compatible) {
       throw new NativePersistenceError(
         'NATIVE_SCHEMA_NEWER_THAN_READER',
@@ -1505,7 +1509,7 @@ export class NativeRuntimeStore {
   }
 
   markAttachedBindingsReconcilingOnStartup(): number {
-    const status = this.store.getNativeRuntimeSchemaStatus();
+    const status = getNativeRuntimeSchemaStatus(this.store);
     if (!status.compatible) return 0;
     return this.store.runInImmediateTransaction((db) => {
       const now = Date.now();
@@ -1536,7 +1540,7 @@ export class NativeRuntimeStore {
    * can read back all native bindings/events/receipts without version incompatibility.
    */
   ensureProviderMappingSchema(): void {
-    const status = this.store.getNativeRuntimeSchemaStatus();
+    const status = getNativeRuntimeSchemaStatus(this.store);
     if (!status.compatible) return;
     this.store.runInImmediateTransaction((db) => {
       db.exec(`
@@ -1600,7 +1604,7 @@ export class NativeRuntimeStore {
     harnessId: string;
     updatedAt: number;
   } | null {
-    const status = this.store.getNativeRuntimeSchemaStatus();
+    const status = getNativeRuntimeSchemaStatus(this.store);
     if (!status.compatible) return null;
     this.ensureProviderMappingSchema();
     return this.store.runInImmediateTransaction((db) => {
@@ -1635,7 +1639,7 @@ export class NativeRuntimeStore {
    * when that instance stops or is disabled, leaving all other AGY instances untouched.
    */
   markProviderBindingsReconciling(runtimeProviderInstanceId: string): number {
-    const status = this.store.getNativeRuntimeSchemaStatus();
+    const status = getNativeRuntimeSchemaStatus(this.store);
     if (!status.compatible) return 0;
     this.ensureProviderMappingSchema();
     return this.store.runInImmediateTransaction((db) => {

@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 import {
+  PluginApiError,
   SESSION_ORCHESTRATION_CONTRACT,
   SESSION_ORCHESTRATION_CONTRACT_VERSION,
+  type PluginSqlResourceV1,
   type ServiceMethodResult,
   type SessionOrchestrationServiceV1,
   type SessionRecordDto,
@@ -9,6 +11,7 @@ import {
 
 const SESSION_LEDGER_CONTRACT = 'session.ledger.v1';
 import type {
+  ApprovalRequest,
   AttentionItem,
   CanonicalEvent,
   PermissionMode,
@@ -21,6 +24,7 @@ import {
   ORCHESTRATOR_PLUGIN_ID,
   OrchestratorError,
   OrchestratorService,
+  type OrchestratorStorePort,
   type OrchestratorWorktreePolicy,
 } from '../../core/orchestrator-service.js';
 import {
@@ -30,12 +34,14 @@ import {
   resolveSessionDataProvider,
   resolveSessionRuntimeProvider,
 } from '../../core/session-peer-router.js';
+import { SessionDataClient } from '../../core/session-data-client.js';
 import type { TaskLedgerService } from '../../core/task-ledger-service.js';
 import { resolveOptionalGitWorkspaceProvider, unwrapPeerServiceResult } from '../../core/w1-service-helpers.js';
-import type { HarnessMateStore } from '../../db/sqlite.js';
+import type { KernelDatabase } from '../../db/kernel-db.js';
 import type { HarnessRegistry } from '../../harnesses/registry.js';
 import { gitService as defaultGitService, type GitService } from '../git-inspector/git-service-facade.js';
-import { orchestratorMigration } from './persistence.js';
+import { activeRequestBrokers } from '../requests-default/index.js';
+import { OrchestratorRepository } from './persistence.js';
 import { sessionPluginEvent } from '../../plugin-host/runtime/events.js';
 import type { HostPlugin } from '../../plugin-host/runtime/lifecycle.js';
 import type { PluginManager } from '../plugin-manager.js';
@@ -107,6 +113,8 @@ function toSessionModel(dto: SessionRecordDto): Session {
 }
 
 export interface OrchestratorRuntimeBridge {
+  getSessionSync?: (sessionId: string) => Session | null;
+  getWorkspaceSync?: (workspaceId: string) => { id: string; rootPath: string; name: string } | null;
   emitCanonical?: (
     sessionId: string,
     type: CanonicalEvent['type'],
@@ -124,7 +132,14 @@ export interface OrchestratorRuntimeBridge {
 }
 
 export function createOrchestratorPlugin(params: {
-  store: HarnessMateStore;
+  db?: PluginSqlResourceV1;
+  kernelDb?: KernelDatabase;
+  /** Optional standalone unit-test compat store */
+  store?: OrchestratorStorePort & {
+    kernelDb: KernelDatabase;
+    createSession?(session: Session): Session;
+    appendEvent?(sessionId: string, type: CanonicalEvent['type'], payload: Record<string, unknown>, turnId?: string | null): CanonicalEvent;
+  };
   registry: HarnessRegistry;
   getPluginManager?: () => PluginManager;
   bridge?: OrchestratorRuntimeBridge;
@@ -133,16 +148,54 @@ export function createOrchestratorPlugin(params: {
     provides: [SESSION_ORCHESTRATION_CONTRACT, 'orchestrator'],
     inject: ['git'],
     apply(ctx, settings) {
-      if (ctx.db) ctx.db.runMigration(orchestratorMigration);
-      else params.store.kernelDb.runMigration(orchestratorMigration);
       let active = true;
+      const sqlResource: PluginSqlResourceV1 =
+        params.db ??
+        ctx.db ??
+        (params.kernelDb ?? params.store?.kernelDb)?.createScopedSqlResource(() => {
+          if (!active) throw new PluginApiError('E_STALE_RUN', '多引擎并行编排插件已停用');
+        }) ??
+        (() => {
+          throw new PluginApiError('E_SERVICE_UNAVAILABLE', '多引擎并行编排插件缺少公开数据库句柄 ctx.db');
+        })();
+      const kernelDb = params.kernelDb ?? params.store?.kernelDb;
+      const repo = new OrchestratorRepository(sqlResource);
+      repo.ensureMigrated();
       const cfg = (settings ?? {}) as {
         maxDepth?: number;
         maxConcurrent?: number;
         defaultTimeoutMs?: number;
         worktreePolicy?: OrchestratorWorktreePolicy;
       };
-      const orchestrator = new OrchestratorService(params.store, params.registry, {
+      const sessionCache = new Map<string, Session>();
+      const workspaceCache = new Map<string, { id: string; rootPath: string; name: string }>();
+      const orchestratorStorePort: OrchestratorStorePort = {
+        createSubagentRun: (r) => repo.createSubagentRun(r),
+        getSubagentRun: (id) => repo.getSubagentRun(id),
+        getSubagentRunByChildSession: (id) => repo.getSubagentRunByChildSession(id),
+        listSubagentRuns: (f) => repo.listSubagentRuns(f),
+        updateSubagentRun: (id, p) => repo.updateSubagentRun(id, p),
+        settleActiveSubagentRuns: (reason) => repo.settleActiveSubagentRuns(reason),
+        hasRunningSubagents: (id) => repo.hasRunningSubagents(id),
+        getSession: (id) => params.bridge?.getSessionSync?.(id) ?? params.store?.getSession?.(id) ?? sessionCache.get(id) ?? null,
+        getWorkspace: (id) => params.bridge?.getWorkspaceSync?.(id) ?? params.store?.getWorkspace?.(id) ?? workspaceCache.get(id) ?? null,
+        getTurnItem: (id) => params.store?.getTurnItem?.(id) ?? null,
+        upsertTurnItem: (item) => {
+          if (params.store?.upsertTurnItem) {
+            params.store.upsertTurnItem(item);
+            return;
+          }
+          const pm = params.getPluginManager?.();
+          if (pm?.host) {
+            void new SessionDataClient(pm)
+              .commitBatch({ sessionId: item.sessionId, turnItems: [item as never] })
+              .catch(() => {});
+          }
+        },
+        listTurnItems: (sessionId, opts) => params.store?.listTurnItems?.(sessionId, opts) ?? [],
+        getEventsAfter: (sessionId, afterSeq, limit) => params.store?.getEventsAfter?.(sessionId, afterSeq, limit) ?? [],
+      };
+      const orchestrator = new OrchestratorService(orchestratorStorePort, params.registry, {
         maxDepth: typeof cfg.maxDepth === 'number' ? cfg.maxDepth : undefined,
         maxConcurrent: typeof cfg.maxConcurrent === 'number' ? cfg.maxConcurrent : undefined,
         defaultTimeoutMs: typeof cfg.defaultTimeoutMs === 'number' ? cfg.defaultTimeoutMs : undefined,
@@ -153,6 +206,15 @@ export function createOrchestratorPlugin(params: {
 
       orchestrator.attachHooks({
         isOrchestratorEnabled: () => active,
+        listPendingApprovals: (sessionId) => {
+          const pm = resolvePluginManager();
+          if (pm?.host) {
+            return activeRequestBrokers(pm)
+              .flatMap((broker) => broker.list(sessionId))
+              .map((f) => f.approval as unknown as ApprovalRequest);
+          }
+          return params.store?.listPendingApprovals?.(sessionId) ?? [];
+        },
         resolveTargetAdapter: (targetInstanceId, parentSession) => {
           const pm = resolvePluginManager();
           if (!pm) return params.registry.get(targetInstanceId);
@@ -160,24 +222,31 @@ export function createOrchestratorPlugin(params: {
             harnessId: targetInstanceId,
             workspaceId: parentSession.workspaceId,
             sessionId: parentSession.id,
-            store: params.store,
+            store: kernelDb,
           }).adapter;
         },
         getSession: async (sessionId) => {
           const pm = resolvePluginManager();
           if (pm) {
             const found = await findSessionWithProvider(pm, sessionId).catch(() => null);
-            if (found) return toSessionModel(found.session);
+            if (found) {
+              const model = toSessionModel(found.session);
+              sessionCache.set(sessionId, model);
+              return model;
+            }
           }
-          return params.store.getSession(sessionId);
+          return params.store?.getSession?.(sessionId) ?? sessionCache.get(sessionId) ?? null;
         },
         getWorkspace: async (workspaceId) => {
           const pm = resolvePluginManager();
           if (pm) {
             const found = await findWorkspaceWithProvider(pm, workspaceId).catch(() => null);
-            if (found) return found.workspace;
+            if (found) {
+              workspaceCache.set(workspaceId, found.workspace);
+              return found.workspace;
+            }
           }
-          return params.store.getWorkspace(workspaceId);
+          return params.store?.getWorkspace?.(workspaceId) ?? workspaceCache.get(workspaceId) ?? null;
         },
         createChildSession: async ({
           parentSession,
@@ -194,7 +263,7 @@ export function createOrchestratorPlugin(params: {
                 harnessId: targetInstanceId,
                 workspaceId: parentSession.workspaceId,
                 sessionId: parentSession.id,
-                store: params.store,
+                store: kernelDb,
               })
             : null;
           const adapter = driverSelection?.adapter ?? params.registry.get(targetInstanceId);
@@ -239,8 +308,11 @@ export function createOrchestratorPlugin(params: {
                   },
                 }),
               );
-              recordResourceOwner(params.store, 'session', createdRes.session.id, dataProvider.instanceId, parentSession.workspaceId);
+              if (kernelDb) {
+                recordResourceOwner(kernelDb, 'session', createdRes.session.id, dataProvider.instanceId, parentSession.workspaceId);
+              }
               const childModel = toSessionModel(createdRes.session);
+              sessionCache.set(childModel.id, childModel);
               if (params.bridge?.emitCanonical) {
                 params.bridge.emitCanonical(childModel.id, 'session.status', { status: 'idle' });
               }
@@ -251,11 +323,11 @@ export function createOrchestratorPlugin(params: {
               return childModel;
             } catch (err) {
               if (err instanceof OrchestratorError) throw err;
-              // Fall back to direct SQLite createSession below when session.data.v1 is unavailable in pure unit tests
+              if (!params.store?.createSession) throw err;
             }
           }
 
-          const child = params.store.createSession({
+          const child = params.store!.createSession!({
             id: childId,
             workspaceId: parentSession.workspaceId,
             harnessId: resolvedHarnessId,
@@ -279,11 +351,12 @@ export function createOrchestratorPlugin(params: {
             createdAt: now,
             updatedAt: now,
           });
+          sessionCache.set(child.id, child);
           params.bridge?.emitCanonical?.(child.id, 'session.status', { status: 'idle' });
           if (pm) {
             await pm.dispatchLifecycleEvent(sessionPluginEvent('session.created', child), child.workspaceId);
           }
-          return params.store.getSession(child.id) ?? child;
+          return params.store?.getSession?.(child.id) ?? child;
         },
         sendTurn: async (sessionId, text, opts) => {
           if (params.bridge?.sendTurn) {
@@ -291,7 +364,7 @@ export function createOrchestratorPlugin(params: {
           }
           const pm = resolvePluginManager();
           if (pm) {
-            const session = params.store.getSession(sessionId);
+            const session = (await findSessionWithProvider(pm, sessionId).catch(() => null))?.session;
             const runtimeProvider = resolveSessionRuntimeProvider(pm, {
               sessionId,
               workspaceId: session?.workspaceId,
@@ -314,7 +387,7 @@ export function createOrchestratorPlugin(params: {
           }
           const pm = resolvePluginManager();
           if (pm) {
-            const session = params.store.getSession(sessionId);
+            const session = (await findSessionWithProvider(pm, sessionId).catch(() => null))?.session;
             const runtimeProvider = resolveSessionRuntimeProvider(pm, {
               sessionId,
               workspaceId: session?.workspaceId,
@@ -331,7 +404,14 @@ export function createOrchestratorPlugin(params: {
           if (params.bridge?.emitCanonical) {
             return params.bridge.emitCanonical(sessionId, type, payload, turnId ?? null);
           }
-          return params.store.appendEvent(sessionId, type, payload, turnId ?? null);
+          if (params.store?.appendEvent) {
+            return params.store.appendEvent(sessionId, type, payload, turnId ?? null);
+          }
+          const pm = resolvePluginManager();
+          if (pm?.host) {
+            void new SessionDataClient(pm).appendEvent({ sessionId, type, payload, turnId: turnId ?? null }).catch(() => {});
+          }
+          return { sessionId, seq: 0, turnId: turnId ?? null, type, payload, createdAt: Date.now() };
         },
         publishAttention: (item) => {
           params.bridge?.publishAttention?.(item);

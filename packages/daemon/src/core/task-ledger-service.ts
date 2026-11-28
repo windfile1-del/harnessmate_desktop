@@ -10,7 +10,14 @@ import type {
   TaskVerification,
   UpdateTaskStateRequest,
 } from '@harnessmate/protocol';
-import type { HarnessMateStore } from '../db/sqlite.js';
+import type { KernelKvStore } from '../db/kernel-db.js';
+
+export interface TaskLedgerStorePort extends Pick<KernelKvStore, 'getPluginStorageValue' | 'setPluginStorageValue'> {
+  getTaskState(sessionId: string): SessionTaskState | null;
+  upsertTaskState(state: SessionTaskState): SessionTaskState;
+  isOpen(): boolean;
+  iterateEvents?(sessionId: string, afterSeq?: number, throughSeq?: number): Iterable<CanonicalEvent>;
+}
 
 const VERIFICATION_CMD_RE =
   /\b(vitest|jest|pytest|mocha|phpunit|rspec|tsc|eslint|biome|gradle|gradlew)\b|\b(cargo\s+(?:test|check|build|clippy)|go\s+(?:test|vet|build))\b|\b((?:pnpm|npm|yarn|bun)\s+(?:-\S+(?:\s+(?:"[^"]*"|'[^']*'|[^-\s]\S*))?\s+|run\s+)*(?:\S*:)?(?:test|build|typecheck|lint|check)|npm\s+t)\b|\b(make|cmake|ninja|msbuild|dotnet)\s+(?:test|build|check)\b/i;
@@ -87,7 +94,7 @@ interface WorkspaceLedgerMeta {
 }
 
 export class TaskLedgerService {
-  constructor(private readonly store: HarnessMateStore,
+  constructor(private readonly store: TaskLedgerStorePort,
     private readonly gitStatus: (cwd: string, session: Session) => Promise<{
       isGitRepo: boolean;
       changes: ReadonlyArray<{ path: string }>;
@@ -442,9 +449,9 @@ export class TaskLedgerService {
    * Builds a deterministic high-signal rolling digest of the session history
    * on user demand (zero extra LLM latency/cost).
    */
-  generateDeterministicDigest(session: Session): SessionTaskState {
+  generateDeterministicDigest(session: Session, preloadedEvents?: Iterable<CanonicalEvent>): SessionTaskState {
     const current = this.getOrCreate(session);
-    const events = this.store.iterateEvents(session.id, 0, session.lastSeq);
+    const events = preloadedEvents ?? this.store.iterateEvents?.(session.id, 0, session.lastSeq) ?? [];
     const lines: string[] = [];
     let turnNum = 0;
 

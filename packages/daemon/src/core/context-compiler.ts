@@ -7,12 +7,39 @@ import type {
   ContextInjectionDriver,
   ContextPreview,
   ContextSyncMode,
+  HandoffDeliveryStatus,
   HarnessHistoryInjectionMode,
   HarnessKind,
   Session,
+  SessionHandoffRecord,
   SessionHarnessBinding,
+  TurnBlockRecord,
 } from '@harnessmate/protocol';
-import type { HarnessMateStore } from '../db/sqlite.js';
+export interface ContextCompilerStorePort {
+  getLatestHandoffRecord(sessionId: string, toInstanceId: string): SessionHandoffRecord | null;
+  createHandoffRecord(record: SessionHandoffRecord): SessionHandoffRecord;
+  updateHandoffDeliveryStatus(
+    handoffId: string,
+    status: HandoffDeliveryStatus,
+    confirmedAt?: number | null,
+  ): void;
+  readEvents?(sessionId: string, afterSeq: number, throughSeq: number): Promise<CanonicalEvent[]>;
+  iterateEvents?(sessionId: string, afterSeq?: number, throughSeq?: number): Iterable<CanonicalEvent>;
+  readTurnItems?(sessionId: string, opts: { afterSeq: number; limit: number }): Promise<TurnBlockRecord[]>;
+  listTurnItems?(sessionId: string, opts?: { afterSeq?: number; limit?: number }): TurnBlockRecord[];
+  getLastHandoffReceipt?(
+    sessionId: string,
+    harnessId: string,
+    nativeSessionId: string,
+  ): { snapshotId: string; sectionHashes: Record<string, string> } | undefined;
+  resetBinding?(sessionId: string, harnessId: string, isCurrentHarness: boolean): void | Promise<void>;
+  setSessionBindingExact?(
+    sessionId: string,
+    harnessId: string,
+    patch: { nativeSessionId: string | null; syncedUpToSeq: number; driverUsed: ContextInjectionDriver | null },
+  ): void;
+  updateSession?(sessionId: string, patch: { nativeSessionId: string | null }): void;
+}
 import type { getGitStatusSummary } from './git-service.js';
 import type { TaskLedgerService } from './task-ledger-service.js';
 import { composeSnapshot, type HandoffSnapshot } from './handoff-snapshot.js';
@@ -99,7 +126,7 @@ export class ContextCompiler {
   private readonly sections = new Map<string, { source: string; order: number; text: string }>();
 
   constructor(
-    private readonly store: HarnessMateStore,
+    private readonly store: ContextCompilerStorePort,
     private readonly taskLedger: TaskLedgerService | {
       get(sessionId: string): Promise<SessionTaskState | null>;
       renderLedgerMarkdown?: TaskLedgerService['renderLedgerMarkdown'];
@@ -111,6 +138,16 @@ export class ContextCompiler {
     private readonly redactor: HandoffRedactor = new HandoffRedactor(),
     private readonly getCompressor?: () => ContextCompressorProvider | undefined,
   ) {}
+
+  private async readEventsRange(sessionId: string, afterSeq: number, throughSeq: number): Promise<CanonicalEvent[]> {
+    if (this.store.readEvents) {
+      return this.store.readEvents(sessionId, afterSeq, throughSeq);
+    }
+    if (this.store.iterateEvents) {
+      return [...this.store.iterateEvents(sessionId, afterSeq, throughSeq)];
+    }
+    return [];
+  }
 
   registerRedactor(hook: HandoffRedactHook): Disposer {
     return this.redactor.registerHook(hook);
@@ -214,7 +251,7 @@ export class ContextCompiler {
       taskState.blockers.length > 0 ||
       (taskState.failedAttempts?.length ?? 0) > 0;
 
-    let rawEvents = [...this.store.iterateEvents(session.id, syncedUpToSeq, targetSeq)];
+    let rawEvents = await this.readEventsRange(session.id, syncedUpToSeq, targetSeq);
 
     const workspaceInfo = await inspectWorkspaceTruth(
       session,
@@ -269,7 +306,7 @@ export class ContextCompiler {
         forceFreshReason = 'context_budget_overflow';
         syncedUpToSeq = 0;
         isWarmBinding = false;
-        rawEvents = [...this.store.iterateEvents(session.id, 0, targetSeq)];
+        rawEvents = await this.readEventsRange(session.id, 0, targetSeq);
         mutatedFiles = extractMutatedFilesFromEvents(
           rawEvents,
           session.cwd,
@@ -368,7 +405,7 @@ export class ContextCompiler {
     const overflowTurns = overflowCount > 0 ? unsyncedTurns.slice(0, overflowCount) : [];
 
     // Collect omitted TurnBlockRecord item IDs for hm_session_read pull-on-demand
-    const omittedInfo = collectOmittedItemIds(
+    const omittedInfo = await collectOmittedItemIds(
       this.store,
       session.id,
       syncedUpToSeq,
@@ -524,7 +561,8 @@ export class ContextCompiler {
 
     const sectionText = [...coreSections, ...extraSections];
     const previous = referenceOnly && syncMode !== 'full_ledger' && binding?.nativeSessionId
-      ? this.store.getLastHandoffReceipt(session.id, targetHarnessId, binding.nativeSessionId)
+      ? (this.store.getLastHandoffReceipt?.(session.id, targetHarnessId, binding.nativeSessionId) ??
+          extractLastHandoffReceiptFromEvents(rawEvents, targetHarnessId, binding.nativeSessionId))
       : undefined;
     const snapshot = composeSnapshot(sectionText, previous, { redact: true });
     const totalRedactedCount = compilerRedactedCount + (snapshot.redactedCount ?? 0);
@@ -651,13 +689,17 @@ export class ContextCompiler {
     const deliveryLifecycle: HandoffDeliveryLifecycle = {
       stagePending: ({ turnId, driver, fromInstanceId }) => {
         if (forceFreshNativeSession) {
-          compilerStore.setSessionBindingExact(session.id, targetHarnessId, {
-            nativeSessionId: null,
-            syncedUpToSeq: 0,
-            driverUsed: null,
-          });
-          if (session.harnessId === targetHarnessId) {
-            compilerStore.updateSession(session.id, { nativeSessionId: null });
+          if (compilerStore.resetBinding) {
+            void compilerStore.resetBinding(session.id, targetHarnessId, session.harnessId === targetHarnessId);
+          } else {
+            compilerStore.setSessionBindingExact?.(session.id, targetHarnessId, {
+              nativeSessionId: null,
+              syncedUpToSeq: 0,
+              driverUsed: null,
+            });
+            if (session.harnessId === targetHarnessId) {
+              compilerStore.updateSession?.(session.id, { nativeSessionId: null });
+            }
           }
         }
         const handoffId = randomUUID();
@@ -692,13 +734,17 @@ export class ContextCompiler {
       failDelivery: (handoffId, resetBinding = false, uncertain = false) => {
         compilerStore.updateHandoffDeliveryStatus(handoffId, uncertain ? 'uncertain' : 'failed');
         if (resetBinding) {
-          compilerStore.setSessionBindingExact(session.id, targetHarnessId, {
-            nativeSessionId: null,
-            syncedUpToSeq: 0,
-            driverUsed: null,
-          });
-          if (session.harnessId === targetHarnessId) {
-            compilerStore.updateSession(session.id, { nativeSessionId: null });
+          if (compilerStore.resetBinding) {
+            void compilerStore.resetBinding(session.id, targetHarnessId, session.harnessId === targetHarnessId);
+          } else {
+            compilerStore.setSessionBindingExact?.(session.id, targetHarnessId, {
+              nativeSessionId: null,
+              syncedUpToSeq: 0,
+              driverUsed: null,
+            });
+            if (session.harnessId === targetHarnessId) {
+              compilerStore.updateSession?.(session.id, { nativeSessionId: null });
+            }
           }
         }
       },
@@ -921,19 +967,42 @@ function extractMutatedFilesFromEvents(
   return [...mutated];
 }
 
-function collectOmittedItemIds(
-  store: HarnessMateStore,
+function extractLastHandoffReceiptFromEvents(
+  events: readonly CanonicalEvent[],
+  targetHarnessId: string,
+  nativeSessionId: string,
+): { snapshotId: string; sectionHashes: Record<string, string> } | undefined {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i]!;
+    if (String(ev.type) !== 'context.synced' && String(ev.type) !== 'context.handoff_applied') continue;
+    const p = ev.payload;
+    if (p.targetHarnessId !== targetHarnessId || p.nativeSessionId !== nativeSessionId) continue;
+    const snapshotId = typeof p.snapshotId === 'string' ? p.snapshotId : '';
+    const hashes = p.sectionHashes && typeof p.sectionHashes === 'object' ? (p.sectionHashes as Record<string, string>) : null;
+    if (snapshotId && hashes) {
+      return { snapshotId, sectionHashes: hashes };
+    }
+  }
+  return undefined;
+}
+
+async function collectOmittedItemIds(
+  store: ContextCompilerStorePort,
   sessionId: string,
   syncedUpToSeq: number,
   targetSeq: number,
   overflowTurns: CompiledTurn[],
   budgetTokens: number,
-): { count: number; itemIds: string[]; displayedItemIds: string[] } {
+): Promise<{ count: number; itemIds: string[]; displayedItemIds: string[] }> {
   const overflowTurnIds = new Set(overflowTurns.map((t) => t.turnId));
-  const itemsInRange: ReturnType<HarnessMateStore['listTurnItems']> = [];
+  const itemsInRange: TurnBlockRecord[] = [];
   let cursorSeq = syncedUpToSeq;
   while (cursorSeq < targetSeq) {
-    const batch = store.listTurnItems(sessionId, { afterSeq: cursorSeq, limit: 2000 });
+    const batch = store.readTurnItems
+      ? await store.readTurnItems(sessionId, { afterSeq: cursorSeq, limit: 2000 })
+      : store.listTurnItems
+        ? store.listTurnItems(sessionId, { afterSeq: cursorSeq, limit: 2000 })
+        : [];
     if (batch.length === 0) break;
     let reachedEnd = false;
     for (const item of batch) {

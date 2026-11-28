@@ -13,7 +13,10 @@ import {
   type RuntimeBinding,
   type RuntimeId,
 } from '@harnessmate/protocol';
-import type { HarnessMateStore, NativeRuntimeSchemaStatus } from '../../../../db/sqlite.js';
+import type {
+  AgyNativeSqlStore,
+  NativeRuntimeSchemaStatus,
+} from '../../../../plugins/harness-agy-default/persistence.js';
 import {
   NativeRuntimeStore,
   encodeNativeCursor,
@@ -56,7 +59,7 @@ export class AgyNativeRuntimeRegistry {
   private readonly activeBindingsBySession = new Map<string, RuntimeBinding>();
 
   constructor(
-    store: HarnessMateStore,
+    store: AgyNativeSqlStore,
     initialFlags?: Partial<AgyNativeFeatureFlags>,
   ) {
     this.persistence = new NativeRuntimeStore(store);

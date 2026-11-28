@@ -3,10 +3,16 @@ import type {
   DailyTokenBucket,
   HarnessAccountUsage,
   InstanceBillingTier,
+  Session,
 } from '@harnessmate/protocol';
-import type { HarnessMateStore, LocalInstanceUsageAggregate } from '../db/sqlite.js';
+import type { LocalInstanceUsageAggregate } from '../plugins/session-data-default/repository.js';
 import type { HarnessRegistry } from '../harnesses/registry.js';
 import type { AdapterUsageLimitResult, HarnessAdapter } from '../harnesses/types.js';
+
+export interface UsageStorePort {
+  getUsageAggregatesByInstance?(): Map<string, LocalInstanceUsageAggregate>;
+  getSession?(id: string): Session | null;
+}
 
 export interface UsageServiceOptions {
   /** Cache TTL for remote `readUsageLimits()` queries (defaults to 60s). */
@@ -54,7 +60,7 @@ export class UsageService {
   private stopped = false;
 
   constructor(
-    private readonly store: HarnessMateStore,
+    private readonly store: UsageStorePort | null,
     private readonly registry: HarnessRegistry,
     opts?: UsageServiceOptions | Record<string, string>,
   ) {
@@ -70,7 +76,7 @@ export class UsageService {
   private async readLocalAggregates(): Promise<Map<string, LocalInstanceUsageAggregate>> {
     const services = this.getSessionDataServices?.() ?? [];
     if (services.length === 0) {
-      return this.store.getUsageAggregatesByInstance();
+      return this.store?.getUsageAggregatesByInstance?.() ?? new Map();
     }
     const merged = new Map<string, LocalInstanceUsageAggregate>();
     for (const svc of services) {
@@ -112,7 +118,7 @@ export class UsageService {
     const forceRefresh = opts?.forceRefresh === true;
     const services = this.getSessionDataServices?.() ?? [];
     const localAggs = services.length === 0
-      ? this.store.getUsageAggregatesByInstance()
+      ? (this.store?.getUsageAggregatesByInstance?.() ?? new Map())
       : await this.readLocalAggregates();
     const adapters = this.registry.listAdapters();
 
@@ -133,7 +139,7 @@ export class UsageService {
     const forceRefresh = opts?.forceRefresh === true;
     const services = this.getSessionDataServices?.() ?? [];
     const local = (services.length === 0
-      ? this.store.getUsageAggregatesByInstance()
+      ? (this.store?.getUsageAggregatesByInstance?.() ?? new Map())
       : await this.readLocalAggregates()
     ).get(instanceId);
     const adapter = this.registry.get(instanceId);
@@ -189,7 +195,7 @@ export class UsageService {
    * Computes session-level context window occupancy & Prompt Cache hit rate.
    */
   getSessionContextMeter(sessionId: string): SessionContextMeterSnapshot | null {
-    const session = this.store.getSession(sessionId);
+    const session = this.store?.getSession?.(sessionId) ?? null;
     if (!session?.usage) return null;
     const usage = session.usage;
     const usedTokens = usage.contextTokens ?? (usage.inputTokens + usage.outputTokens);

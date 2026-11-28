@@ -6,10 +6,11 @@ import { requireKernelRuntime } from './_kernel-runtime.js';
 
 export function apply(ctx: HostPluginContext): void {
   const kernel = requireKernelRuntime(ctx, 'core.auto-failover');
-  const store = kernel.getStoreView();
-  const coordinator = new FailoverCoordinator(store, kernel.registry, () => ctx.get<UsageService>('usage'), {
+  const coordinator = new FailoverCoordinator(kernel.kernelDb, kernel.registry, () => ctx.get<UsageService>('usage'), {
     storageId: ctx.instanceId,
   });
+  const unsubEvents = kernel.eventBus.subscribeEvents((ev) => coordinator.observeEvent(ev));
+  ctx.effect(() => unsubEvents);
   ctx.provide('failover', coordinator);
   ctx.provide(failoverContract, {
     getPolicy: coordinator.getPolicy.bind(coordinator),

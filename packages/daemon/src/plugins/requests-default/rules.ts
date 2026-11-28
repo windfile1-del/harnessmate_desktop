@@ -10,7 +10,7 @@ import type {
   ToolKind,
 } from '@harnessmate/protocol';
 import { CustomRiskRuleSchema } from '@harnessmate/protocol';
-import type { HarnessMateStore } from '../../db/sqlite.js';
+import type { KernelKvStore } from '../../db/kernel-db.js';
 
 export const APPROVAL_CENTER_PLUGIN_ID = 'hm.plugin.approval-center';
 const CUSTOM_RULES_KV_KEY = 'custom_risk_rules';
@@ -299,7 +299,7 @@ export function validateSafeRegex(pattern: string): RegExp {
 export class ApprovalCenterService {
   private readonly externalAnnotators = new Map<string, ExternalApprovalAnnotator>();
 
-  constructor(private readonly store: HarnessMateStore, private readonly owner = APPROVAL_CENTER_PLUGIN_ID, private readonly config: Readonly<Record<string, unknown>> = {}) {}
+  constructor(private readonly store: KernelKvStore, private readonly owner = APPROVAL_CENTER_PLUGIN_ID, private readonly config: Readonly<Record<string, unknown>> = {}) {}
 
   registerAnnotator(annotator: ExternalApprovalAnnotator): () => void {
     this.externalAnnotators.set(annotator.pluginId, annotator);

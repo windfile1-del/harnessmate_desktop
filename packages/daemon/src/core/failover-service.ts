@@ -5,7 +5,12 @@ import {
   type FailoverRecommendation,
   type InstanceBillingTier,
 } from '@harnessmate/protocol';
-import type { HarnessMateStore } from '../db/sqlite.js';
+import type { KernelKvStore } from '../db/kernel-db.js';
+import type { CanonicalEvent } from '@harnessmate/protocol';
+
+export interface FailoverStorePort extends Pick<KernelKvStore, 'getPluginStorageValue' | 'setPluginStorageValue'> {
+  iterateEvents?(sessionId: string): Iterable<CanonicalEvent>;
+}
 import { AgyAdapter } from '../harnesses/agy/agy-driver.js';
 import {
   evaluateAgyConsumerProvenance,
@@ -60,14 +65,37 @@ export class FailoverCoordinator {
   private readonly now: () => number;
   private readonly storageId: string;
 
+  private readonly lastUserInputBySession = new Map<string, { turnId: string | null; text: string; attachments?: Attachment[] }>();
+  private readonly retryInputBySession = new Map<string, { text: string; attachments?: Attachment[] }>();
+
   constructor(
-    private readonly store: HarnessMateStore,
+    private readonly store: FailoverStorePort,
     private readonly registry: HarnessRegistry,
     private readonly getUsageService: () => UsageService | undefined,
     opts?: { now?: () => number; storageId?: string },
   ) {
     this.storageId = opts?.storageId ?? FAILOVER_KV_PLUGIN_ID;
     this.now = opts?.now ?? (() => Date.now());
+  }
+
+  observeEvent(event: Pick<CanonicalEvent, 'sessionId' | 'type' | 'turnId' | 'payload'>): void {
+    if (event.type === 'message.user') {
+      const { text, attachments } = event.payload;
+      if (typeof text === 'string' && text.trim()) {
+        this.lastUserInputBySession.set(event.sessionId, {
+          turnId: event.turnId,
+          text,
+          attachments: Array.isArray(attachments) ? (attachments as Attachment[]) : undefined,
+        });
+      }
+    } else if (event.type === 'turn.completed') {
+      this.retryInputBySession.delete(event.sessionId);
+    } else if (event.type === 'turn.failed') {
+      const last = this.lastUserInputBySession.get(event.sessionId);
+      if (last && last.turnId === event.turnId) {
+        this.retryInputBySession.set(event.sessionId, { text: last.text, attachments: last.attachments });
+      }
+    }
   }
 
   getPolicy(): FailoverPolicy {
@@ -335,6 +363,9 @@ export class FailoverCoordinator {
    * Extracts the last failed user turn's input & attachments for 1-click failover replay.
    */
   retryInput(sessionId: string): { text: string; attachments?: Attachment[] } | undefined {
+    const cached = this.retryInputBySession.get(sessionId);
+    if (cached) return cached;
+    if (!this.store.iterateEvents) return undefined;
     let current: { text: string; attachments?: Attachment[] } | undefined;
     let retry: typeof current;
     let lastUserTurnId: string | null = null;

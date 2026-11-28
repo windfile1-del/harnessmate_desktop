@@ -738,30 +738,6 @@ export function createDefaultSessionDataPlugin(
                 sessionId: req.sessionId,
                 seq,
               });
-              // Transitional W1 best-effort FTS sync when search FTS table exists; W2 migrates FTS to search plugin.
-              if (
-                tx.tableExists('session_search_fts') &&
-                !isSecretTurnBlock(itemInput.blockType, payload) &&
-                (itemInput.textBody ?? '').trim()
-              ) {
-                try {
-                  tx.run('DELETE FROM session_search_fts WHERE item_id = ?', [itemInput.itemId]);
-                  tx.run(
-                    `INSERT INTO session_search_fts (session_id, item_id, turn_id, driver_id, title, body)
-                     VALUES (?, ?, ?, ?, ?, ?)`,
-                    [
-                      req.sessionId,
-                      itemInput.itemId,
-                      itemInput.turnId ?? '',
-                      itemInput.driverId,
-                      itemInput.title ?? '',
-                      itemInput.textBody,
-                    ],
-                  );
-                } catch {
-                  // FTS indexing best-effort inside commit
-                }
-              }
             }
 
             if (req.turnReceipt) {

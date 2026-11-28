@@ -9,12 +9,11 @@ import { requireKernelRuntime } from './_kernel-runtime.js';
 
 export function apply(ctx: HostPluginContext, config: Readonly<Record<string, unknown>>): void {
   const kernel = requireKernelRuntime(ctx, HARNESS_AGY_PLUGIN_ID);
-  const store = kernel.getStoreView();
   const profilesRootDir =
     kernel.paths.agyProfilesDir ?? path.join(os.homedir(), '.harnessmate-desktop', 'agy-profiles');
 
   const plugin = createAgyDriverPlugin({
-    store,
+    kernelDb: kernel.kernelDb,
     registry: kernel.registry,
     config: kernel.config,
     profilesRootDir,
@@ -37,7 +36,7 @@ export function apply(ctx: HostPluginContext, config: Readonly<Record<string, un
       auth: kernel.auth,
       getSessionManager: () => ctx.host?.get<SessionManager>('session.manager.internal'),
       pluginManager: kernel.pluginManager,
-      store,
+      store: kernel.kernelDb,
     });
     ctx.ws.registerUpgradeHandler(
       (url) => nativeWsGateway.canHandlePath(url.pathname),

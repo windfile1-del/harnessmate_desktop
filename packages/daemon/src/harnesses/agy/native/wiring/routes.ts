@@ -25,7 +25,7 @@ import { PluginApiError } from '@harnessmate/plugin-api';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { resolveAgyRuntimeProvider } from '../../../../core/agy-peer-router.js';
 import type { SessionManager } from '../../../../core/session-manager.js';
-import type { HarnessMateStore } from '../../../../db/sqlite.js';
+import type { KernelResourceOwnerStore } from '../../../../db/kernel-db.js';
 import type { PluginManager } from '../../../../plugins/plugin-manager.js';
 import type { HarnessRegistry } from '../../../registry.js';
 import { isLoopbackAddress } from '../../../../server/auth.js';
@@ -44,7 +44,7 @@ export interface NativeRoutesDeps {
   /** Optional direct registry for standalone unit tests; production daemon routes via `pluginManager`. */
   readonly nativeRegistry?: AgyNativeRuntimeRegistry;
   readonly pluginManager?: PluginManager;
-  readonly store?: HarnessMateStore;
+  readonly store?: KernelResourceOwnerStore;
 }
 
 function sendNativeError(

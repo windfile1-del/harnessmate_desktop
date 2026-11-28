@@ -8,7 +8,12 @@ import type {
   CheckpointRevertResult,
   SessionCheckpointRecord,
 } from '@harnessmate/protocol';
-import type { HarnessMateStore } from '../db/sqlite.js';
+import type { CheckpointRepository } from '../plugins/git-inspector/persistence.js';
+
+export type CheckpointStorePort = Pick<
+  CheckpointRepository,
+  'createCheckpointRecord' | 'listCheckpointRecords' | 'getCheckpointRecord' | 'deleteCheckpointRecords'
+>;
 import { sharedGitRepoCoordinator } from './git-repo-lock.js';
 import { inspectGitRepo, runGitFull } from './git-service.js';
 
@@ -210,7 +215,7 @@ export class CheckpointService {
   private readonly captureTimeoutMs: number;
 
   constructor(
-    private readonly store: HarnessMateStore,
+    private readonly store: CheckpointStorePort,
     opts?: CheckpointServiceOptions,
   ) {
     this.maxSingleFileBytes = opts?.maxSingleFileBytes ?? DEFAULT_MAX_SINGLE_UNTRACKED_BYTES;

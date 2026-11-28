@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type {
+  ApprovalRequest,
   AttentionItem,
   CanonicalEvent,
   DelegateSubagentRequest,
@@ -12,8 +13,29 @@ import type {
   SubagentDiffStat,
   SubagentRunRecord,
   SubagentStatus,
+  TurnBlockRecord,
 } from '@harnessmate/protocol';
-import type { HarnessMateStore } from '../db/sqlite.js';
+import type { OrchestratorRepository } from '../plugins/orchestrator-default/persistence.js';
+
+export interface OrchestratorStorePort
+  extends Pick<
+    OrchestratorRepository,
+    | 'createSubagentRun'
+    | 'getSubagentRun'
+    | 'getSubagentRunByChildSession'
+    | 'listSubagentRuns'
+    | 'updateSubagentRun'
+    | 'settleActiveSubagentRuns'
+    | 'hasRunningSubagents'
+  > {
+  getSession(id: string): Session | null;
+  getWorkspace(id: string): { id: string; rootPath: string; name: string } | null;
+  listPendingApprovals?(sessionId?: string): ApprovalRequest[];
+  getTurnItem(itemId: string): TurnBlockRecord | null;
+  upsertTurnItem(item: TurnBlockRecord): void;
+  listTurnItems(sessionId: string, opts?: { limit?: number; afterSeq?: number; blockTypes?: string[] }): TurnBlockRecord[];
+  getEventsAfter(sessionId: string, afterSeq?: number, limit?: number): CanonicalEvent[];
+}
 import { AgyAdapter } from '../harnesses/agy/agy-driver.js';
 import {
   evaluateAgyConsumerProvenance,
@@ -129,6 +151,7 @@ export interface OrchestratorHooks {
   resolveTargetAdapter?(targetInstanceId: string, parentSession: Session): import('../harnesses/types.js').HarnessAdapter | undefined;
   getSession?(sessionId: string): Promise<Session | null>;
   getWorkspace?(workspaceId: string): Promise<{ id: string; rootPath: string; name: string } | null>;
+  listPendingApprovals?(sessionId: string): ApprovalRequest[];
 }
 
 interface PendingWakeupEntry {
@@ -155,7 +178,7 @@ export class OrchestratorService {
   private readonly wakeupDeliveriesByParent = new Map<string, number>();
 
   constructor(
-    private readonly store: HarnessMateStore,
+    private readonly store: OrchestratorStorePort,
     private readonly registry: HarnessRegistry,
     config?: OrchestratorConfig,
   ) {
@@ -446,11 +469,18 @@ export class OrchestratorService {
 
   // ── Inspection, Follow-up & Stop Controls ────────────────────────────
 
+  private listPendingApprovalsForSession(sessionId: string): ApprovalRequest[] {
+    if (this.hooks?.listPendingApprovals) {
+      return this.hooks.listPendingApprovals(sessionId);
+    }
+    return this.store.listPendingApprovals?.(sessionId) ?? [];
+  }
+
   getBoard(parentSessionId: string): OrchestratorBoardResponse {
     const enabled = this.hooks?.isOrchestratorEnabled() ?? false;
     const runs = this.store.listSubagentRuns({ parentSessionId }).map((run) => ({
       ...run,
-      pendingApprovalCount: this.store.listPendingApprovals(run.childSessionId).length,
+      pendingApprovalCount: this.listPendingApprovalsForSession(run.childSessionId).length,
     }));
     const activeCount = runs.filter((r) => ACTIVE_SUBAGENT_STATUSES.includes(r.status)).length;
     const currentDepth = this.computeSessionDepth(parentSessionId);
@@ -521,20 +551,20 @@ export class OrchestratorService {
       })
       .map((run) => ({
         ...run,
-        pendingApprovalCount: this.store.listPendingApprovals(run.childSessionId).length,
+        pendingApprovalCount: this.listPendingApprovalsForSession(run.childSessionId).length,
       }));
   }
 
   getSubagentResult(subagentId: string): {
     subagent: SubagentRunRecord;
-    pendingApprovals: ReturnType<HarnessMateStore['listPendingApprovals']>;
+    pendingApprovals: ApprovalRequest[];
     recentOutput: string;
   } {
     const run = this.store.getSubagentRun(subagentId);
     if (!run) {
       throw new OrchestratorError('E_SUBAGENT_NOT_FOUND', `Subagent not found: ${subagentId}`);
     }
-    const pendingApprovals = this.store.listPendingApprovals(run.childSessionId);
+    const pendingApprovals = this.listPendingApprovalsForSession(run.childSessionId);
     const recentOutput = run.summary || this.extractLatestAssistantSummary(run.childSessionId) || '';
     return {
       subagent: {
@@ -855,7 +885,7 @@ export class OrchestratorService {
       this.hooks.emitCanonical(run.parentSessionId, 'subagent.updated', {
         subagent: {
           ...updated,
-          pendingApprovalCount: this.store.listPendingApprovals(childSessionId).length,
+          pendingApprovalCount: this.listPendingApprovalsForSession(childSessionId).length,
         },
         approvalId,
         toolName,
@@ -866,7 +896,7 @@ export class OrchestratorService {
   handleChildApprovalResolved(childSessionId: string): void {
     const run = this.store.getSubagentRunByChildSession(childSessionId);
     if (!run || run.status !== 'awaiting_approval') return;
-    const pending = this.store.listPendingApprovals(childSessionId);
+    const pending = this.listPendingApprovalsForSession(childSessionId);
     if (pending.length > 0) return;
     const updated = this.store.updateSubagentRun(run.subagentId, { status: 'running' });
     if (updated && this.hooks) {

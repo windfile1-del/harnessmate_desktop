@@ -10,13 +10,20 @@ import {
   SESSION_RUNTIME_DEFAULT_PLUGIN_ID,
   type SessionRuntimeDefaultController,
 } from '../session-runtime-default/index.js';
+import { RuntimeOutboxRepository } from '../session-runtime-default/persistence.js';
 import { requireKernelRuntime } from './_kernel-runtime.js';
 
 export function apply(ctx: HostPluginContext, config: Readonly<Record<string, unknown>>): void {
+  if (!ctx.db) {
+    throw new PluginApiError('E_SERVICE_UNAVAILABLE', `${SESSION_RUNTIME_DEFAULT_PLUGIN_ID} requires public ctx.db`);
+  }
   const kernel = requireKernelRuntime(ctx, SESSION_RUNTIME_DEFAULT_PLUGIN_ID);
   const store = kernel.getStoreView();
+  const outboxRepo = new RuntimeOutboxRepository(ctx.db);
+  outboxRepo.ensureMigrated();
+  outboxRepo.recoverCrashState();
   const commandOutputHub = new CommandOutputHub();
-  const outboxWorker = new EffectOutboxWorker(store);
+  const outboxWorker = new EffectOutboxWorker(outboxRepo);
   let sessionManager: SessionManager | undefined;
   let pendingController: SessionRuntimeDefaultController | null = null;
 

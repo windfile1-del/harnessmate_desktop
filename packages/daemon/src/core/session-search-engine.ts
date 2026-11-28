@@ -2,8 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { SessionSearchHit, SessionSearchResponse } from '@harnessmate/protocol';
-import type { HarnessMateStore } from '../db/sqlite.js';
+import type { Session, SessionSearchHit, SessionSearchResponse, TurnBlockRecord } from '@harnessmate/protocol';
+import type { SessionDataClient, SessionDataScopeOptions } from './session-data-client.js';
+
+export interface SessionSearchSourcePort {
+  listSessions(filter?: { workspaceId?: string }): Session[];
+  listTurnItems(sessionId: string, opts?: { limit?: number }): TurnBlockRecord[];
+}
 
 export const SESSION_SEARCH_CONTRACT = 'session.search.v1';
 export const SESSION_SEARCH_CONTRACT_VERSION = '1.0.0';
@@ -107,6 +112,7 @@ export interface SessionSearchReadModel {
   }): Promise<SessionSearchCommittedChangesPage> | SessionSearchCommittedChangesPage;
 
   getLatestCommittedSeq?(): Promise<number> | number;
+  getStreamIdentity?(): Promise<string | null> | string | null;
   subscribe?(listener: (latestSeq: number) => void): () => void;
 }
 
@@ -515,13 +521,11 @@ export class FixtureSessionSearchReadModel implements SessionSearchReadModel {
   }
 }
 
-type StoreWithCommittedFeed = HarnessMateStore & Partial<SessionSearchReadModel>;
+type StoreWithCommittedFeed = SessionSearchSourcePort & Partial<SessionSearchReadModel>;
 
 /**
- * Adapts `HarnessMateStore` to `SessionSearchReadModel`.
- * When B1-03 exposes `readSearchSnapshot` and `readCommittedChanges` on `HarnessMateStore`,
- * this adapter delegates directly to B1-03's committed change log; otherwise it derives a
- * consistent snapshot from `sessions` and `session_turn_items`.
+ * Adapts a narrow `SessionSearchSourcePort` to `SessionSearchReadModel`.
+ * Production search plugins should prefer `SessionDataClientSearchReadModel` over public `session.data.v1`.
  */
 export class StoreSessionSearchReadModel implements SessionSearchReadModel {
   private readonly snapshots = new Map<
@@ -529,7 +533,7 @@ export class StoreSessionSearchReadModel implements SessionSearchReadModel {
     { watermarkSeq: number; items: SearchableSessionItem[] }
   >();
 
-  constructor(private readonly store: HarnessMateStore) {}
+  constructor(private readonly store: SessionSearchSourcePort) {}
 
   private get nativeFeed(): StoreWithCommittedFeed {
     return this.store as StoreWithCommittedFeed;
@@ -669,6 +673,81 @@ export class StoreSessionSearchReadModel implements SessionSearchReadModel {
   }
 }
 
+/**
+ * Public `session.data.v1` read-model adapter backed by `SessionDataClient`.
+ * Works with any `session.data.v1` provider (default SQLite, external JSON, etc.)
+ * without touching default SQLite tables, and exposes stable `streamKey` identity.
+ */
+export class SessionDataClientSearchReadModel implements SessionSearchReadModel {
+  private lastStreamKey: string | null = null;
+
+  constructor(
+    private readonly dataClient: SessionDataClient,
+    private readonly scope?: SessionDataScopeOptions,
+  ) {}
+
+  getStreamIdentity(): string | null {
+    return this.lastStreamKey;
+  }
+
+  async readSearchSnapshot(opts?: {
+    snapshotId?: string;
+    cursor?: string | null;
+    limit?: number;
+    workspaceId?: string;
+  }): Promise<SessionSearchSnapshotPage> {
+    const res = await this.dataClient.readSearchSnapshot(
+      {
+        snapshotId: opts?.snapshotId,
+        cursor: opts?.cursor ?? undefined,
+        limit: opts?.limit,
+        workspaceId: opts?.workspaceId ?? this.scope?.workspaceId,
+      },
+      this.scope,
+    );
+    if (res.stream) {
+      this.lastStreamKey = `${res.stream.providerInstanceId}::${res.stream.streamId}`;
+    }
+    return {
+      snapshotId: res.snapshotId,
+      watermarkSeq: res.watermarkSeq,
+      items: res.items as unknown as SearchableSessionItem[],
+      nextCursor: res.nextCursor,
+    };
+  }
+
+  async readCommittedChanges(opts: {
+    afterSeq: number;
+    limit?: number;
+    workspaceId?: string;
+  }): Promise<SessionSearchCommittedChangesPage> {
+    const res = await this.dataClient.readCommittedChanges(
+      {
+        afterSeq: opts.afterSeq,
+        limit: opts.limit,
+        workspaceId: opts.workspaceId ?? this.scope?.workspaceId,
+      },
+      this.scope,
+    );
+    if (res.stream) {
+      this.lastStreamKey = `${res.stream.providerInstanceId}::${res.stream.streamId}`;
+    }
+    return {
+      changes: res.changes as unknown as SessionSearchChange[],
+      latestSeq: res.latestSeq,
+      hasMore: res.hasMore,
+    };
+  }
+
+  subscribe(listener: (latestSeq: number) => void): () => void {
+    return this.dataClient.subscribeChanges(({ instanceId, payload }) => {
+      if (this.scope?.explicitInstanceId && instanceId !== this.scope.explicitInstanceId) return;
+      const latestSeq = typeof payload.latestChangeSeq === 'number' ? payload.latestChangeSeq : 0;
+      listener(latestSeq);
+    });
+  }
+}
+
 export interface SessionSearchEngineOptions {
   instanceId: string;
   dbPath: string;
@@ -783,6 +862,9 @@ export class SessionSearchEngineInstance {
     const syncCols = db.prepare('PRAGMA table_info(search_sync_state)').all() as unknown as Array<{ name: string }>;
     if (!syncCols.some((c) => c.name === 'scoped_skips_json')) {
       db.exec("ALTER TABLE search_sync_state ADD COLUMN scoped_skips_json TEXT NOT NULL DEFAULT '[]';");
+    }
+    if (!syncCols.some((c) => c.name === 'stream_key')) {
+      db.exec("ALTER TABLE search_sync_state ADD COLUMN stream_key TEXT NOT NULL DEFAULT '';");
     }
     db.prepare(
       `INSERT OR IGNORE INTO search_sync_state (id, cursor_seq, scoped_skips_json, reindex_state, updated_at)
@@ -1069,6 +1151,39 @@ export class SessionSearchEngineInstance {
       return { appliedChanges: 0, cursorSeq: state.cursor_seq };
     }
     const db = this.ensureDb();
+    // Validate data-source stream identity so switching providers never mixes sequences.
+    const nextStreamKey = this.readModel.getStreamIdentity
+      ? await this.readModel.getStreamIdentity()
+      : null;
+    if (nextStreamKey) {
+      const storedRow = db.prepare('SELECT stream_key FROM search_sync_state WHERE id = 1').get() as
+        | { stream_key?: string }
+        | undefined;
+      const storedStreamKey = storedRow?.stream_key ?? '';
+      if (storedStreamKey && storedStreamKey !== nextStreamKey) {
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          db.prepare('DELETE FROM search_items').run();
+          db.prepare('DELETE FROM search_sessions_meta').run();
+          db.prepare('DELETE FROM search_fts').run();
+          db.prepare(
+            "UPDATE search_sync_state SET cursor_seq = 0, snapshot_id = NULL, snapshot_watermark = NULL, snapshot_cursor = NULL, scoped_skips_json = '[]', stream_key = ?, updated_at = ? WHERE id = 1",
+          ).run(nextStreamKey, Date.now());
+          db.exec('COMMIT');
+        } catch (err) {
+          db.exec('ROLLBACK');
+          throw err;
+        }
+        const job = await this.reindex({ mode: 'full' });
+        return { appliedChanges: job.indexedCount, cursorSeq: job.cursorSeq };
+      }
+      if (!storedStreamKey) {
+        db.prepare('UPDATE search_sync_state SET stream_key = ?, updated_at = ? WHERE id = 1').run(
+          nextStreamKey,
+          Date.now(),
+        );
+      }
+    }
     const startGen = this.generation;
     let totalApplied = 0;
 

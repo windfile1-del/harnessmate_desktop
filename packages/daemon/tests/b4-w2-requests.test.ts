@@ -7,6 +7,7 @@ import type { NormalizedAdapterEvent, AdapterSessionConfig } from '../src/harnes
 import { HarnessMateStore } from '../src/db/sqlite.js';
 import { DaemonEventBus } from '../src/core/event-bus.js';
 import { RequestBroker } from '../src/plugins/requests-default/index.js';
+import { ApprovalRepository } from '../src/plugins/requests-default/persistence.js';
 import type { PluginManager } from '../src/plugins/plugin-manager.js';
 import { createDaemon } from '../src/server/app.js';
 
@@ -170,7 +171,7 @@ it('installs and binds external public-SDK policy instances and request view thr
   await delay(); await daemon.pluginManager.togglePlugin('hm.plugin.requests-view-default',false);
   expect(broker.get(fact.requestId)?.status).toBe('pending');
   await daemon.pluginManager.togglePlugin('hm.plugin.approval-center',false); await delay();
-  expect(daemon.store.getApproval(fact.requestId)?.status).toBe('cancelled');
+  expect(new ApprovalRepository(daemon.kernelDb.createScopedSqlResource(() => {})).getApproval(fact.requestId)?.status).toBe('cancelled');
   expect(()=>daemon.sessionManager.getRequestBroker()).toThrow('未启用');
 
 });
