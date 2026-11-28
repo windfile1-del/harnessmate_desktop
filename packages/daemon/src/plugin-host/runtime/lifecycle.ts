@@ -746,7 +746,7 @@ export class PluginHost {
           });
         },
       },
-      ...(kernelDb ? { db: kernelDb.createScopedSqlResource(assertCurrent) } : {}),
+      ...(kernelDb ? { db: kernelDb.createScopedSqlResource(assertCurrent, effect) } : {}),
       ...(authRegistry
         ? {
             auth: {

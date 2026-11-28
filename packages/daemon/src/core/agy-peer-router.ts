@@ -9,7 +9,7 @@ import {
   type AgyWorkbenchServiceV1,
   type ServiceResolutionV1,
 } from '@harnessmate/plugin-api';
-import type { HarnessMateStore } from '../db/sqlite.js';
+import type { KernelResourceOwnerStore } from '../db/kernel-db.js';
 import type { PluginManager } from '../plugins/plugin-manager.js';
 
 export interface ResolvedAgyRuntimeProvider {
@@ -33,7 +33,7 @@ export interface ResolvedAgyWorkbenchProvider {
 }
 
 export function recordAgyRuntimeOwner(
-  store: HarnessMateStore,
+  store: KernelResourceOwnerStore,
   sessionId: string,
   providerInstanceId: string,
   workspaceId?: string | null,
@@ -48,7 +48,7 @@ export function recordAgyRuntimeOwner(
 }
 
 export function getRecordedAgyRuntimeOwner(
-  store: HarnessMateStore,
+  store: KernelResourceOwnerStore,
   sessionId: string,
 ): string | undefined {
   return store.getResourceOwner('session', sessionId, AGY_RUNTIME_CONTRACT)?.instanceId;
@@ -80,7 +80,7 @@ export function resolveAgyRuntimeProvider(
     workspaceId?: string;
     explicitInstanceId?: string | null;
     driverProviderInstanceId?: string | null;
-    store?: HarnessMateStore;
+    store?: KernelResourceOwnerStore;
     allowSingleCandidate?: boolean;
   } = {},
 ): ResolvedAgyRuntimeProvider {

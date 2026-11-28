@@ -4,20 +4,69 @@ import os from 'node:os';
 import path from 'node:path';
 import type {
   CanonicalEvent,
+  CanonicalEventType,
   HarnessKind,
   PortableSessionBundleV2,
   Session,
+  SessionTaskState,
   TurnBlockRecord,
   Workspace,
 } from '@harnessmate/protocol';
 import { PortableSessionBundleV2Schema } from '@harnessmate/protocol';
-import type { HarnessMateStore } from '../db/sqlite.js';
+import type {
+  HistoryImportMappingRecord,
+  HistoryImportReceiptRecord,
+} from '../plugins/session-data-default/repository.js';
 import type { HarnessRegistry } from '../harnesses/registry.js';
 import type {
   ReadCommittedChangesRequest,
   ReadSearchSnapshotRequest,
   SessionChangeFeedService,
 } from './session-change-feed.js';
+
+/** Narrow repository port required by HistoryImportAdapter (implemented directly by SessionDataRepository). */
+export interface HistoryImportRepository {
+  listWorkspaces(): Workspace[];
+  getWorkspace(id: string): Workspace | null;
+  getWorkspaceByPath(rootPath: string): Workspace | null;
+  createWorkspace(ws: Workspace, ownerInstanceId?: string): Workspace;
+  getSession(id: string): Session | null;
+  createSession(
+    session: Session,
+    opts?: { ownerInstanceId?: string; initializeLegacyTaskState?: boolean },
+  ): Session;
+  appendEvent(
+    sessionId: string,
+    type: CanonicalEventType,
+    payload: Record<string, unknown>,
+    turnId?: string | null,
+    createdAt?: number,
+  ): CanonicalEvent;
+  insertEventsBatchInTx(
+    sessionId: string,
+    events: Array<Omit<CanonicalEvent, 'sessionId' | 'seq'>>,
+    startingSeq?: number,
+  ): number;
+  upsertTurnItem(item: TurnBlockRecord): TurnBlockRecord;
+  getImportedSessionBySourceId(
+    sourceId: string,
+    nativeSessionId: string,
+    compatLegacySources?: readonly string[],
+  ): { session: Session; matchedVia: 'mapping' | 'legacy' } | null;
+  getHistoryImportReceipt(requestId: string): HistoryImportReceiptRecord | null;
+  recordHistoryImportReceipt(receipt: HistoryImportReceiptRecord): void;
+  upsertHistoryImportMapping(mapping: HistoryImportMappingRecord): void;
+  insertLegacyNativeImportIgnore(
+    source: string,
+    nativeSessionId: string,
+    sessionId: string,
+    sourcePath?: string | null,
+  ): void;
+  runImmediate?<T>(fn: (tx: unknown) => T): T;
+  runInImmediateTransaction?<T>(fn: (db: unknown) => T): T;
+  /** Optional transitional hook for bundle taskState until W2 migrates ledger writes. */
+  upsertTaskState?(state: SessionTaskState): SessionTaskState;
+}
 
 export interface HistoryRefDto {
   sourceInstanceId: string;
@@ -72,6 +121,7 @@ export interface HistoryImportCommitResult {
 export interface HistoryImportAdapterHooks {
   addWorkspace?: (rootPath: string, name?: string) => Promise<Workspace>;
   onSessionImported?: (session: Session, meta: Record<string, unknown>) => void;
+  ownerInstanceId?: string;
 }
 
 const DEFAULT_LEGACY_SOURCE_MAP: Readonly<Record<string, readonly string[]>> = {
@@ -179,11 +229,21 @@ function inferHarnessKindFromSourceId(sourceId: string): string {
  */
 export class HistoryImportAdapter {
   constructor(
-    private readonly store: HarnessMateStore,
-    private readonly registry: HarnessRegistry,
-    private readonly changeFeed: SessionChangeFeedService,
+    private readonly store: HistoryImportRepository,
+    private readonly registry?: HarnessRegistry,
+    private readonly changeFeed?: SessionChangeFeedService,
     private hooks?: HistoryImportAdapterHooks,
   ) {}
+
+  private runTx<T>(fn: () => T): T {
+    if (typeof this.store.runImmediate === 'function') {
+      return this.store.runImmediate(() => fn());
+    }
+    if (typeof this.store.runInImmediateTransaction === 'function') {
+      return this.store.runInImmediateTransaction(() => fn());
+    }
+    return fn();
+  }
 
   attachHooks(hooks: HistoryImportAdapterHooks): void {
     this.hooks = hooks;
@@ -352,7 +412,7 @@ export class HistoryImportAdapter {
     const inferredKind = normalizeHarnessKind(
       params.harnessKind ?? inferHarnessKindFromSourceId(params.ref.sourceId),
     );
-    const adapter = this.registry.get(inferredKind) ?? this.registry.listAdapters()[0];
+    const adapter = this.registry?.get(inferredKind) ?? this.registry?.listAdapters()[0];
     const harnessId = adapter?.id ?? inferredKind;
     const harnessKind = adapter?.kind ?? inferredKind;
 
@@ -371,7 +431,7 @@ export class HistoryImportAdapter {
       warnings.push(lockWarning);
     }
 
-    const txOutcome = this.store.runInImmediateTransaction<{
+    const txOutcome = this.runTx<{
       conflict?: boolean;
       result: HistoryImportCommitResult;
       createdSession?: Session;
@@ -578,7 +638,10 @@ export class HistoryImportAdapter {
       }
       flush();
 
-      const created = this.store.createSession({ ...sessionDraft, lastSeq: events.length });
+      const created = this.store.createSession(
+        { ...sessionDraft, lastSeq: events.length },
+        this.hooks?.ownerInstanceId ? { ownerInstanceId: this.hooks.ownerInstanceId } : undefined,
+      );
       this.store.insertEventsBatchInTx(created.id, events, 0);
 
       let seqCursor = 1;
@@ -706,7 +769,7 @@ export class HistoryImportAdapter {
     }
     const parsed = parsedCheck.data;
 
-    const txOutcome = this.store.runInImmediateTransaction<{
+    const txOutcome = this.runTx<{
       conflict?: boolean;
       result: HistoryImportCommitResult;
       createdSession?: Session;
@@ -761,42 +824,45 @@ export class HistoryImportAdapter {
       }
 
       const adapter =
-        this.registry.get(parsed.session.harnessId) ??
-        this.registry.get(parsed.session.harnessKind) ??
-        this.registry.listAdapters()[0];
+        this.registry?.get(parsed.session.harnessId) ??
+        this.registry?.get(parsed.session.harnessKind) ??
+        this.registry?.listAdapters()[0];
       const harnessId = adapter?.id ?? parsed.session.harnessId;
       const harnessKind = adapter?.kind ?? parsed.session.harnessKind;
       const now = Date.now();
       const newSessionId = `sess_${crypto.randomBytes(6).toString('hex')}`;
       const title = params.titleOverride?.trim() || parsed.session.title;
 
-      const created = this.store.createSession({
-        id: newSessionId,
-        workspaceId: workspace.id,
-        harnessId,
-        harnessKind,
-        nativeSessionId: null,
-        importMode: 'mirror',
-        importSource: 'json_bundle_v2',
-        participatingHarnesses: parsed.session.participatingHarnesses.length
-          ? parsed.session.participatingHarnesses
-          : [harnessId],
-        contextSyncMode: 'auto',
-        cwd: workspace.rootPath,
-        worktreeBranch: null,
-        title,
-        status: 'idle',
-        model: parsed.session.model ?? null,
-        actualModel: parsed.session.actualModel ?? null,
-        modelReroutedReason: null,
-        reasoningEffort: parsed.session.reasoningEffort ?? null,
-        permissionMode: parsed.session.permissionMode ?? 'manual',
-        lastSeq: 0,
-        usage: null,
-        pendingApprovalCount: 0,
-        createdAt: parsed.session.createdAt || now,
-        updatedAt: now,
-      });
+      const created = this.store.createSession(
+        {
+          id: newSessionId,
+          workspaceId: workspace.id,
+          harnessId,
+          harnessKind,
+          nativeSessionId: null,
+          importMode: 'mirror',
+          importSource: 'json_bundle_v2',
+          participatingHarnesses: parsed.session.participatingHarnesses.length
+            ? parsed.session.participatingHarnesses
+            : [harnessId],
+          contextSyncMode: 'auto',
+          cwd: workspace.rootPath,
+          worktreeBranch: null,
+          title,
+          status: 'idle',
+          model: parsed.session.model ?? null,
+          actualModel: parsed.session.actualModel ?? null,
+          modelReroutedReason: null,
+          reasoningEffort: parsed.session.reasoningEffort ?? null,
+          permissionMode: parsed.session.permissionMode ?? 'manual',
+          lastSeq: 0,
+          usage: null,
+          pendingApprovalCount: 0,
+          createdAt: parsed.session.createdAt || now,
+          updatedAt: now,
+        },
+        this.hooks?.ownerInstanceId ? { ownerInstanceId: this.hooks.ownerInstanceId } : undefined,
+      );
 
       const sortedEvents = [...parsed.events].sort((a, b) => a.seq - b.seq);
       for (const ev of sortedEvents) {
@@ -813,7 +879,7 @@ export class HistoryImportAdapter {
         });
       }
 
-      if (parsed.taskState) {
+      if (parsed.taskState && typeof this.store.upsertTaskState === 'function') {
         this.store.upsertTaskState({
           ...parsed.taskState,
           sessionId: created.id,
@@ -892,9 +958,9 @@ export class HistoryImportAdapter {
       commitBundleImport: (params: CommitBundleImportParams) =>
         this.commitBundleImport(params),
       readSearchSnapshot: (req: ReadSearchSnapshotRequest = {}) =>
-        this.changeFeed.readSearchSnapshot(req),
+        this.changeFeed!.readSearchSnapshot(req),
       readCommittedChanges: (req: ReadCommittedChangesRequest = {}) =>
-        this.changeFeed.readCommittedChanges(req),
+        this.changeFeed!.readCommittedChanges(req),
     };
   }
 }

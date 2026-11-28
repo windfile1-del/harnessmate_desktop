@@ -9,7 +9,7 @@ import {
   type SessionWorkspaceDto,
   serviceResolutionErrorCode,
 } from '@harnessmate/plugin-api';
-import type { HarnessMateStore } from '../db/sqlite.js';
+import type { KernelResourceOwnerStore } from '../db/kernel-db.js';
 import type { PluginManager } from '../plugins/plugin-manager.js';
 
 export interface ResolvedSessionDataProvider {
@@ -143,7 +143,7 @@ export function listActiveSessionRuntimeProviders(pluginManager: PluginManager):
 }
 
 export function recordResourceOwner(
-  store: HarnessMateStore,
+  store: KernelResourceOwnerStore,
   resourceType: 'workspace' | 'session',
   resourceId: string,
   instanceId: string,
@@ -159,7 +159,7 @@ export function recordResourceOwner(
 }
 
 export function removeResourceOwner(
-  store: HarnessMateStore,
+  store: KernelResourceOwnerStore,
   resourceType: 'workspace' | 'session',
   resourceId: string,
 ): void {

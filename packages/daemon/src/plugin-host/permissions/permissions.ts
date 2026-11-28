@@ -7,7 +7,7 @@ import {
   type PluginManifest,
 } from '@harnessmate/plugin-api';
 import type { InstalledPluginInfo, PluginPermission, SetPluginPermissionRequest } from '@harnessmate/protocol';
-import type { HarnessMateStore, StoredPluginPermission } from '../../db/sqlite.js';
+import type { KernelPermissionStore, StoredPluginPermission } from '../../db/kernel-db.js';
 
 export const GLOBAL_WORKSPACE_SCOPE = '__global__';
 
@@ -176,7 +176,7 @@ export interface PermissionChangeEvent {
 export class PluginPermissionService {
   private readonly changeListeners = new Set<(event: PermissionChangeEvent) => void>();
 
-  constructor(private readonly store: HarnessMateStore) {}
+  constructor(private readonly store: KernelPermissionStore) {}
 
   onChange(listener: (event: PermissionChangeEvent) => void): Disposer {
     this.changeListeners.add(listener);
@@ -271,8 +271,8 @@ export class PluginPermissionService {
 
   setPermission(plugin: InstalledPluginInfo, request: SetPluginPermissionRequest): PluginPermission[] {
     const workspaceExists =
-      Boolean(this.store.getWorkspace(request.workspaceId)) ||
-      Boolean(this.store.getResourceOwner('workspace', request.workspaceId, PEER_CONTRACTS.sessionData));
+      Boolean(this.store.getResourceOwner('workspace', request.workspaceId, PEER_CONTRACTS.sessionData)) ||
+      Boolean(this.store.getWorkspace?.(request.workspaceId));
     if (request.workspaceId !== GLOBAL_WORKSPACE_SCOPE && !workspaceExists) {
       throw new PluginApiError('E_INVALID_INPUT', '工作区不存在');
     }

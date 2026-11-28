@@ -1,6 +1,8 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import {
   PluginApiError,
+  type Disposer,
+  type PluginSqlCommitMetaV1,
   type PluginSqlMigrationSpecV1,
   type PluginSqlMigrationStatusV1,
   type PluginSqlResourceV1,
@@ -34,10 +36,93 @@ export interface ResourceOwnerRecord {
   updatedAt: number;
 }
 
+/** Narrow structural interface for kernel permission consumers (satisfied directly by KernelDatabase). */
+export interface KernelPermissionStore {
+  getPluginPermissions(workspaceId: string): StoredPluginPermission[];
+  getGlobalPluginPermissions(): StoredPluginPermission[];
+  setPluginPermission(
+    workspaceId: string,
+    pluginId: string,
+    digest: string,
+    capability: string,
+    granted: boolean,
+    opts?: { coverFuture?: boolean; declaredPermissions?: readonly string[] },
+  ): void;
+  setGlobalPluginPermission(
+    pluginId: string,
+    digest: string,
+    capability: string,
+    granted: boolean,
+    opts?: { coverFuture?: boolean; declaredPermissions?: readonly string[] },
+  ): void;
+  getResourceOwner(
+    resourceType: 'workspace' | 'session',
+    resourceId: string,
+    contract: string,
+  ): ResourceOwnerRecord | null;
+  /** Optional transitional lookup for standalone unit tests that seed workspaces without resource_owners. */
+  getWorkspace?(id: string): unknown;
+}
+
+/** Narrow structural interface for kernel plugin KV storage consumers (satisfied directly by KernelDatabase). */
+export interface KernelKvStore {
+  getPluginStorageValue(scope: string, pluginId: string, key: string): unknown;
+  setPluginStorageValue(scope: string, pluginId: string, key: string, value: unknown): void;
+  deletePluginStorageValue(scope: string, pluginId: string, key: string): void;
+  listPluginStorageKeys(scope: string, pluginId: string): string[];
+}
+
+/** Narrow structural interface for kernel resource ownership consumers (satisfied directly by KernelDatabase). */
+export interface KernelResourceOwnerStore {
+  upsertResourceOwner(input: Omit<ResourceOwnerRecord, 'updatedAt'> & { updatedAt?: number }): ResourceOwnerRecord;
+  getResourceOwner(
+    resourceType: 'workspace' | 'session',
+    resourceId: string,
+    contract: string,
+  ): ResourceOwnerRecord | null;
+  deleteResourceOwner(
+    resourceType: 'workspace' | 'session',
+    resourceId: string,
+    contract?: string,
+  ): void;
+  listResourceOwners(filter?: {
+    resourceType?: 'workspace' | 'session';
+    contract?: string;
+    instanceId?: string;
+    workspaceId?: string;
+  }): ResourceOwnerRecord[];
+}
+
+/** Narrow structural interface for kernel capability binding resolution (satisfied directly by KernelDatabase). */
+export interface KernelCapabilityBindingStore {
+  getCapabilityBinding(
+    scopeType: 'workspace' | 'session',
+    scopeId: string,
+    contract: string,
+  ): { instanceId: string; updatedAt: number } | null;
+  listCapabilityBindings?(
+    scopeType: 'workspace' | 'session',
+    scopeId: string,
+  ): Array<{ contract: string; instanceId: string; updatedAt: number }>;
+  setCapabilityBinding?(
+    scopeType: 'workspace' | 'session',
+    scopeId: string,
+    contract: string,
+    instanceId: string | null,
+  ): void;
+  getResourceOwner(
+    resourceType: 'workspace' | 'session',
+    resourceId: string,
+    contract: string,
+  ): ResourceOwnerRecord | null;
+  /** Optional transitional fallback for legacy sessions lacking resource_owners.workspaceId. */
+  getSession?(id: string): { workspaceId?: string } | null;
+}
+
 export interface SqlTransactionContext {
   exec(sql: string): void;
   prepare(sql: string): ReturnType<DatabaseSync['prepare']>;
-  markCommittedSeq(seq: number): void;
+  recordCommitMeta(meta: unknown): void;
 }
 
 export interface SqlTransactionAccess {
@@ -75,8 +160,8 @@ export class KernelDatabase {
   private readonly db: DatabaseSync;
   private closed = false;
   private txDepth = 0;
-  private pendingCommitSeq: number | null = null;
-  private readonly commitListeners = new Set<(latestSeq: number) => void>();
+  private pendingCommitTags: unknown[] = [];
+  private readonly commitListeners = new Set<(commit: PluginSqlCommitMetaV1) => void>();
 
   constructor(readonly dbPath: string) {
     this.db = new DatabaseSync(dbPath);
@@ -214,15 +299,16 @@ export class KernelDatabase {
     return rows.map((r) => ({ component: r.component, version: r.version, updatedAt: r.updated_at }));
   }
 
-  onSessionChangeCommitted(listener: (latestSeq: number) => void): () => void {
+  onCommit(listener: (commit: PluginSqlCommitMetaV1) => void): Disposer {
     this.commitListeners.add(listener);
     return () => {
       this.commitListeners.delete(listener);
     };
   }
 
-  markPendingCommitSeq(seq: number): void {
-    this.pendingCommitSeq = this.pendingCommitSeq === null ? seq : Math.max(this.pendingCommitSeq, seq);
+  recordCommitMeta(meta: unknown): void {
+    if (this.txDepth <= 0) return;
+    this.pendingCommitTags.push(meta);
   }
 
   runInImmediateTransaction<T>(fn: (db: DatabaseSync) => T): T {
@@ -235,12 +321,13 @@ export class KernelDatabase {
       const result = fn(this.db);
       this.db.exec('COMMIT');
       this.txDepth -= 1;
-      const committedSeq = this.pendingCommitSeq;
-      this.pendingCommitSeq = null;
-      if (committedSeq !== null) {
+      const tags = this.pendingCommitTags;
+      this.pendingCommitTags = [];
+      if (tags.length > 0) {
+        const commitMeta: PluginSqlCommitMetaV1 = { tags };
         for (const listener of [...this.commitListeners]) {
           try {
-            listener(committedSeq);
+            listener(commitMeta);
           } catch {
             // Isolate listener errors from committed DB mutations
           }
@@ -248,7 +335,7 @@ export class KernelDatabase {
       }
       return result;
     } catch (err) {
-      this.pendingCommitSeq = null;
+      this.pendingCommitTags = [];
       this.txDepth -= 1;
       try {
         this.db.exec('ROLLBACK');
@@ -288,8 +375,8 @@ export class KernelDatabase {
           fn({
             exec: (sql) => db.exec(sql),
             prepare: (sql) => db.prepare(sql),
-            markCommittedSeq: (seq) => {
-              this.markPendingCommitSeq(seq);
+            recordCommitMeta: (meta) => {
+              this.recordCommitMeta(meta);
             },
           }),
         ),
@@ -328,6 +415,10 @@ export class KernelDatabase {
       tableExists: (name: string) => {
         check();
         return tableExists(this.db, name);
+      },
+      recordCommitMeta: (meta: unknown) => {
+        check();
+        this.recordCommitMeta(meta);
       },
     };
   }
@@ -391,9 +482,13 @@ export class KernelDatabase {
 
   /**
    * Creates a revocable public `PluginSqlResourceV1` handle bound to a plugin
-   * instance + run generation. Once the instance stops, every call fails with `E_STALE_RUN`.
+   * instance + run generation. Once the instance stops, every call fails with `E_STALE_RUN`
+   * and any `onCommit` listeners registered through this handle are automatically revoked.
    */
-  createScopedSqlResource(assertActive: () => void): PluginSqlResourceV1 {
+  createScopedSqlResource(
+    assertActive: () => void,
+    registerEffect?: (activate: () => Disposer) => Disposer,
+  ): PluginSqlResourceV1 {
     return {
       runMigration: (spec) => this.runMigration(spec, assertActive),
       runImmediate: <T>(fn: (tx: PluginSqlTxV1) => T): T => {
@@ -407,6 +502,21 @@ export class KernelDatabase {
       tableExists: (tableName: string) => {
         assertActive();
         return tableExists(this.db, tableName);
+      },
+      onCommit: (listener: (commit: PluginSqlCommitMetaV1) => void): Disposer => {
+        assertActive();
+        const guarded = (commit: PluginSqlCommitMetaV1) => {
+          try {
+            assertActive();
+          } catch {
+            return;
+          }
+          listener(commit);
+        };
+        if (registerEffect) {
+          return registerEffect(() => this.onCommit(guarded));
+        }
+        return this.onCommit(guarded);
       },
     };
   }

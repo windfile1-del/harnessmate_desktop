@@ -6,7 +6,7 @@ import {
   type ServiceCandidate,
   type ServiceResolutionV1,
 } from '@harnessmate/plugin-api';
-import type { HarnessMateStore } from '../../db/sqlite.js';
+import type { KernelCapabilityBindingStore } from '../../db/kernel-db.js';
 import type { PluginHost } from '../runtime/lifecycle.js';
 import type { PluginComposition } from './profile.js';
 
@@ -22,7 +22,7 @@ export function resolveCapabilityBinding(params: {
   contract: string;
   sessionId?: string;
   workspaceId?: string;
-  store?: HarnessMateStore;
+  store?: KernelCapabilityBindingStore;
   composition: PluginComposition;
   isEntryInComposition: (instanceId: string) => boolean;
 }): ResolvedCapabilityBinding {
@@ -60,7 +60,7 @@ export interface ResolveServiceSelectionParams {
   options?: ResolveServiceSelectionOptions;
   host: PluginHost;
   composition: PluginComposition;
-  store?: HarnessMateStore;
+  store?: KernelCapabilityBindingStore;
   isInstanceActive: (instanceId: string) => boolean;
   isInstanceDisabled: (instanceId: string) => boolean;
 }
@@ -101,8 +101,8 @@ export function resolveServiceSelection(params: ResolveServiceSelectionParams): 
     ? store.getResourceOwner('session', sessionId, 'session.data.v1')
     : undefined;
   const effectiveWorkspaceId = explicitWorkspaceId
-    ?? (sessionId && store ? store.getSession(sessionId)?.workspaceId : undefined)
     ?? ownerWorkspaceRecord?.workspaceId
+    ?? (sessionId && store?.getSession ? store.getSession(sessionId)?.workspaceId : undefined)
     ?? undefined;
 
   let selected: { instanceId: string; source: Exclude<SelectionSource, 'none' | 'single'> } | undefined;

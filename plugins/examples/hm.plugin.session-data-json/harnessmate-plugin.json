@@ -1,0 +1,19 @@
+{
+  "id": "hm.plugin.session-data-json",
+  "name": "外部独立文件会话数据插件 (JSON Store)",
+  "version": "1.0.0",
+  "description": "使用独立 JSON 文件存储的外部会话数据提供者样本，不访问宿主 SQLite 或旧 view，支持通过 session.data.v1 与 hm.session-data.v1 绑定到独立工作区。",
+  "author": "HarnessMate Examples",
+  "category": "workflow",
+  "apiVersion": 4,
+  "engines": {
+    "pluginApi": "^4.0"
+  },
+  "main": "index.mjs",
+  "provides": [
+    "session.data.v1",
+    "hm.session-data.v1"
+  ],
+  "permissions": [],
+  "contributes": {}
+}

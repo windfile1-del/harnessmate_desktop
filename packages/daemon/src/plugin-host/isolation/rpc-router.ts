@@ -52,6 +52,7 @@ import {
 } from '@harnessmate/protocol';
 import type { ContextCompiler } from '../../core/context-compiler.js';
 import type { TaskLedgerService } from '../../core/task-ledger-service.js';
+import type { KernelDatabase } from '../../db/kernel-db.js';
 import type { HarnessMateStore } from '../../db/sqlite.js';
 import type { AdapterSessionConfig } from '../../harnesses/types.js';
 import { AGY_RUNTIME_CONTRACT, type AgyRuntimeServiceV1 } from '@harnessmate/plugin-api';
@@ -80,6 +81,7 @@ export interface PluginLogEntry {
 
 export interface PluginRouterDeps {
   requestHost?: (instanceId: string, runId: string, request: { method?: string; path: string; body?: unknown }) => Promise<unknown>;
+  kernelDb?: KernelDatabase;
   store: HarnessMateStore;
   host: PluginHost;
   permissions: PluginPermissionService;
@@ -1020,7 +1022,7 @@ export class IsolatedPluginRpcRouter {
           if (!createdRes.ok) throw new PluginApiError('E_SERVICE_UNAVAILABLE', createdRes.error.message);
           forkedSession = fromSessionRecordDto(createdRes.value.session);
           if (resolved.instanceId) {
-            this.deps.store.upsertResourceOwner({
+            (this.deps.kernelDb ?? this.deps.store.kernelDb).upsertResourceOwner({
               resourceType: 'session',
               resourceId: forkedSession.id,
               contract: 'session.data.v1',
@@ -1857,14 +1859,15 @@ export class IsolatedPluginRpcRouter {
   }
 
   private handleStorage(scope: string, pluginId: string, op: string, params: Record<string, unknown>) {
+    const kv = this.deps.kernelDb ?? this.deps.store.kernelDb;
     if (op === 'keys') {
-      return this.deps.store.listPluginStorageKeys(scope, pluginId);
+      return kv.listPluginStorageKeys(scope, pluginId);
     }
     const key = typeof params.key === 'string' && params.key.length > 0 && params.key.length <= 128 ? params.key : null;
     if (!key) throw new PluginApiError('E_INVALID_INPUT', '无效的存储键');
-    if (op === 'get') return this.deps.store.getPluginStorageValue(scope, pluginId, key);
+    if (op === 'get') return kv.getPluginStorageValue(scope, pluginId, key);
     if (op === 'delete') {
-      this.deps.store.deletePluginStorageValue(scope, pluginId, key);
+      kv.deletePluginStorageValue(scope, pluginId, key);
       return { ok: true };
     }
     if (op === 'set') {
@@ -1872,7 +1875,7 @@ export class IsolatedPluginRpcRouter {
       if (encoded === undefined || Buffer.byteLength(encoded, 'utf8') > MAX_STORAGE_BYTES) {
         throw new PluginApiError('E_LIMIT_EXCEEDED', '存储值超出 256 KiB 限制或不可序列化');
       }
-      this.deps.store.setPluginStorageValue(scope, pluginId, key, params.value);
+      kv.setPluginStorageValue(scope, pluginId, key, params.value);
       return { ok: true };
     }
     throw new PluginApiError('E_NOT_SUPPORTED', `不支持的存储操作 ${op}`);

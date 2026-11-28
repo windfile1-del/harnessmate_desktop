@@ -180,6 +180,23 @@ export function initializeSessionDataSchema(tx: PluginSqlTxV1): void {
       ON session_change_log(workspace_id, change_seq ASC);
     CREATE INDEX IF NOT EXISTS idx_session_change_log_session
       ON session_change_log(session_id, change_seq ASC);
+
+    CREATE TABLE IF NOT EXISTS session_turn_receipts (
+      session_id TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      request_hash TEXT NOT NULL DEFAULT '',
+      turn_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      status TEXT NOT NULL,
+      runtime_instance_id TEXT NOT NULL,
+      runtime_run_id TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (session_id, request_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_session_turn_receipts_status
+      ON session_turn_receipts(status, runtime_instance_id);
   `);
 
   const cols = new Set(tx.query<{ name: string }>('PRAGMA table_info(sessions)').map((c) => c.name));

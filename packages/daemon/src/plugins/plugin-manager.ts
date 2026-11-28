@@ -37,6 +37,7 @@ import {
   type PluginSlashCommand,
 } from '@harnessmate/protocol';
 import { DaemonEventBus } from '../core/event-bus.js';
+import type { KernelDatabase } from '../db/kernel-db.js';
 import type { HarnessMateStore } from '../db/sqlite.js';
 import type { HarnessRegistry } from '../harnesses/registry.js';
 import type { HarnessAdapter } from '../harnesses/types.js';
@@ -86,6 +87,8 @@ export interface PluginManagerOptions {
   getInstanceConfig?: (instanceId: string) => Record<string, unknown> | undefined;
   requestHost?: (request: { method?: string; path: string; body?: unknown }) => Promise<unknown>;
   safeMode?: boolean;
+  kernelDb?: KernelDatabase;
+  /** Transitional W1/W2 store view; W3 removes this in favor of kernelDb + public services. */
   store?: HarnessMateStore;
   authRegistry?: import('../server/auth.js').KernelAuthRegistry;
   permissions?: PluginPermissionService;
@@ -130,6 +133,7 @@ export class PluginManager {
   private bootstrapPromise: Promise<void> | null = null;
   private readonly dataDir: string;
   private readonly getInstanceConfig?: PluginManagerOptions['getInstanceConfig'];
+  private readonly kernelDb?: KernelDatabase;
   private readonly store?: HarnessMateStore;
   private readonly bundledPluginsDir?: string;
   readonly host = new PluginHost((error) => console.error('插件生命周期错误', error));
@@ -149,6 +153,7 @@ export class PluginManager {
     this.pluginsDir = fs.realpathSync(this.pluginsDir);
     this.dataDir = path.dirname(this.pluginsDir);
     this.store = options?.store;
+    this.kernelDb = options?.kernelDb ?? options?.store?.kernelDb;
     this.getInstanceConfig = options?.getInstanceConfig;
     this.bundledPluginsDir = resolveBundledPluginsDir(options?.bundledPluginsDir);
     const bundledIds = discoverBundledPluginIds(this.bundledPluginsDir);
@@ -161,32 +166,34 @@ export class PluginManager {
         this.appendHostLog(pluginId, 'error', `开发模式热重载失败: ${err instanceof Error ? err.message : String(err)}`);
       }).finally(() => options?.onDevReload?.());
     });
-    if (options?.store) {
-      this.permissions = options.permissions ?? new PluginPermissionService(options.store);
-      this.pluginSecrets = options.pluginSecrets ?? new PluginSecretStore();
+    if (this.kernelDb) {
+      this.permissions = options?.permissions ?? new PluginPermissionService(options?.store ?? this.kernelDb);
+      this.pluginSecrets = options?.pluginSecrets ?? new PluginSecretStore();
       this.host.setKernelResources({
-        kernelDb: options.store.kernelDb,
+        kernelDb: this.kernelDb,
         runtime: {
-          kernelDb: options.store.kernelDb,
-          getStoreView: () => options.store!,
+          kernelDb: this.kernelDb,
+          ...(options?.store ? { getStoreView: () => options.store! } : {}),
           registry: this.registry,
           pluginManager: this,
           eventBus: new DaemonEventBus(),
         },
       });
-      this.isolated = new IsolatedPluginManager({
-        dataDirectory: this.dataDir,
-        requestHost: options.requestHost,
-        authRegistry: options.authRegistry,
-        store: options.store,
-        host: this.host,
-        permissions: this.permissions,
-        pluginSecrets: this.pluginSecrets,
-        getPluginInfo: (id) => this.instances.get(id)?.info ?? this.plugins.get(id)?.info,
-        requestRestart: (instanceId) => this.restartIsolatedPlugin(instanceId),
-        crashPolicy: options.crashPolicy,
-        resolveServiceSelection: (contract, resolveOpts) => this.resolveServiceSelection(contract, resolveOpts),
-      });
+      if (options?.store) {
+        this.isolated = new IsolatedPluginManager({
+          dataDirectory: this.dataDir,
+          requestHost: options.requestHost,
+          authRegistry: options.authRegistry,
+          store: options.store,
+          host: this.host,
+          permissions: this.permissions,
+          pluginSecrets: this.pluginSecrets,
+          getPluginInfo: (id) => this.instances.get(id)?.info ?? this.plugins.get(id)?.info,
+          requestRestart: (instanceId) => this.restartIsolatedPlugin(instanceId),
+          crashPolicy: options.crashPolicy,
+          resolveServiceSelection: (contract, resolveOpts) => this.resolveServiceSelection(contract, resolveOpts),
+        });
+      }
     }
   }
 
@@ -308,7 +315,7 @@ export class PluginManager {
       contract,
       sessionId: scope?.sessionId,
       workspaceId: scope?.workspaceId,
-      store: this.store,
+      store: this.store ?? this.kernelDb,
       composition: this.safeComposition ?? this.composition,
       isEntryInComposition: (instanceId) => this.isEntryInComposition(instanceId),
     });
@@ -344,7 +351,7 @@ export class PluginManager {
       options,
       host: this.host,
       composition: this.safeComposition ?? this.composition,
-      store: this.store,
+      store: this.store ?? this.kernelDb,
       isInstanceActive: (instanceId) => this.isInstanceServiceActive(instanceId),
       isInstanceDisabled: (instanceId) => this.isInstanceKnownDisabled(instanceId),
     });
@@ -418,21 +425,55 @@ export class PluginManager {
 
   setWorkspaceBinding(workspaceId: string, contract: string, instanceId: string | null): Promise<void> {
     return this.serialize(async () => {
-      if (!this.store) throw new PluginApiError('E_NOT_SUPPORTED', '未启用持久化存储');
-      const existsInStore = Boolean(this.store.getWorkspace(workspaceId));
-      const existsInOwner = Boolean(this.store.getResourceOwner('workspace', workspaceId, 'session.data.v1'));
-      if (!existsInStore && !existsInOwner) throw new PluginApiError('E_INVALID_INPUT', '工作区不存在');
-      this.store.setCapabilityBinding('workspace', workspaceId, contract, instanceId);
+      if (!this.kernelDb) throw new PluginApiError('E_NOT_SUPPORTED', '未启用持久化存储');
+      const existsInOwner = Boolean(this.kernelDb.getResourceOwner('workspace', workspaceId, 'session.data.v1'));
+      let exists = existsInOwner || Boolean(this.store?.getWorkspace(workspaceId));
+      if (!exists) {
+        for (const prov of this.host.listServiceProviders('session.data.v1')) {
+          const svc = this.host.getServiceByInstance<{
+            getWorkspace?: (req: { workspaceId: string }) => Promise<{ ok: boolean; value?: { workspace?: unknown } }>;
+          }>(prov.instanceId, 'session.data.v1');
+          if (!svc?.getWorkspace) continue;
+          try {
+            const res = await svc.getWorkspace({ workspaceId });
+            if (res.ok && res.value?.workspace) {
+              exists = true;
+              break;
+            }
+          } catch {
+            // ignore provider lookup error
+          }
+        }
+      }
+      if (!exists) throw new PluginApiError('E_INVALID_INPUT', '工作区不存在');
+      this.kernelDb.setCapabilityBinding('workspace', workspaceId, contract, instanceId);
     });
   }
 
   setSessionBinding(sessionId: string, contract: string, instanceId: string | null): Promise<void> {
     return this.serialize(async () => {
-      if (!this.store) throw new PluginApiError('E_NOT_SUPPORTED', '未启用持久化存储');
-      const existsInStore = Boolean(this.store.getSession(sessionId));
-      const existsInOwner = Boolean(this.store.getResourceOwner('session', sessionId, 'session.data.v1'));
-      if (!existsInStore && !existsInOwner) throw new PluginApiError('E_INVALID_INPUT', '会话不存在');
-      this.store.setCapabilityBinding('session', sessionId, contract, instanceId);
+      if (!this.kernelDb) throw new PluginApiError('E_NOT_SUPPORTED', '未启用持久化存储');
+      const existsInOwner = Boolean(this.kernelDb.getResourceOwner('session', sessionId, 'session.data.v1'));
+      let exists = existsInOwner || Boolean(this.store?.getSession(sessionId));
+      if (!exists) {
+        for (const prov of this.host.listServiceProviders('session.data.v1')) {
+          const svc = this.host.getServiceByInstance<{
+            getSession?: (req: { sessionId: string }) => Promise<{ ok: boolean; value?: { session?: unknown } }>;
+          }>(prov.instanceId, 'session.data.v1');
+          if (!svc?.getSession) continue;
+          try {
+            const res = await svc.getSession({ sessionId });
+            if (res.ok && res.value?.session) {
+              exists = true;
+              break;
+            }
+          } catch {
+            // ignore provider lookup error
+          }
+        }
+      }
+      if (!exists) throw new PluginApiError('E_INVALID_INPUT', '会话不存在');
+      this.kernelDb.setCapabilityBinding('session', sessionId, contract, instanceId);
     });
   }
 

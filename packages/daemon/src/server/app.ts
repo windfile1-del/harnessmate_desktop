@@ -157,6 +157,7 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
         }
         return value;
       },
+      kernelDb,
       store: storeView,
       authRegistry,
       permissions: pluginPermissions,
@@ -382,7 +383,7 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
 
   const workspaceExists = async (workspaceId: string): Promise<boolean> => {
     if (workspaceId === GLOBAL_WORKSPACE_SCOPE) return true;
-    if (storeView.getResourceOwner('workspace', workspaceId, PEER_CONTRACTS.sessionData)) return true;
+    if (kernelDb.getResourceOwner('workspace', workspaceId, PEER_CONTRACTS.sessionData)) return true;
     if (storeView.getWorkspace(workspaceId)) return true;
     for (const prov of pluginManager.host.listServiceProviders(PEER_CONTRACTS.sessionData)) {
       const svc = pluginManager.host.getServiceByInstance<{
@@ -401,11 +402,12 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
   };
 
   const findSessionWorkspaceId = async (sessionId: string): Promise<{ exists: boolean; workspaceId?: string }> => {
+    const owner = kernelDb.getResourceOwner('session', sessionId, PEER_CONTRACTS.sessionData);
+    if (owner) {
+      return { exists: true, ...(owner.workspaceId ? { workspaceId: owner.workspaceId } : {}) };
+    }
     const local = storeView.getSession(sessionId);
     if (local) return { exists: true, workspaceId: local.workspaceId };
-    if (storeView.getResourceOwner('session', sessionId, PEER_CONTRACTS.sessionData)) {
-      return { exists: true };
-    }
     for (const prov of pluginManager.host.listServiceProviders(PEER_CONTRACTS.sessionData)) {
       const svc = pluginManager.host.getServiceByInstance<{
         getSession?: (req: { sessionId: string }) => Promise<{ ok: boolean; value?: { session?: { workspaceId?: string } | null } }>;

@@ -7,11 +7,30 @@ import {
   type SqlTransactionContext,
   type StoredPluginPermission,
 } from './kernel-db.js';
+import {
+  SessionDataRepository,
+  type CommittedChangeRawRow,
+  type HistoryImportMappingRecord,
+  type HistoryImportReceiptRecord,
+  type LocalHarnessUsageAggregate,
+  type LocalInstanceUsageAggregate,
+  type SessionChangeKind,
+  type SessionTurnReceiptRecord,
+  type SnapshotTurnItemRow,
+} from '../plugins/session-data-default/repository.js';
 import type { DatabaseSync } from 'node:sqlite';
 export {
   KernelDatabase,
   KERNEL_TABLES,
+  type CommittedChangeRawRow,
+  type HistoryImportMappingRecord,
+  type HistoryImportReceiptRecord,
+  type LocalHarnessUsageAggregate,
+  type LocalInstanceUsageAggregate,
   type ResourceOwnerRecord,
+  type SessionChangeKind,
+  type SessionTurnReceiptRecord,
+  type SnapshotTurnItemRow,
   type SqlTransactionAccess,
   type SqlTransactionContext,
   type StoredPluginPermission,
@@ -68,70 +87,6 @@ import {
   Workspace,
 } from '@harnessmate/protocol';
 
-export interface SessionTurnReceiptRecord {
-  sessionId: string;
-  requestId: string;
-  requestHash: string;
-  turnId: string;
-  runId: string;
-  status: 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown';
-  runtimeInstanceId: string;
-  runtimeRunId: string;
-  createdAt: number;
-  updatedAt: number;
-}
-
-interface WorkspaceRow {
-  id: string;
-  name: string;
-  root_path: string;
-  is_git_repo: number;
-  git_branch: string | null;
-  created_at: number;
-}
-
-interface SessionRow {
-  id: string;
-  workspace_id: string;
-  harness_id: string;
-  harness_kind: string;
-  native_session_id: string | null;
-  parent_session_id?: string | null;
-  forked_from_turn_seq?: number | null;
-  fork_mode?: string | null;
-  import_mode?: string | null;
-  import_source?: string | null;
-  participating_harnesses_json: string | null;
-  context_sync_mode: string | null;
-  cwd: string;
-  worktree_branch: string | null;
-  title: string;
-  status: string;
-  model: string | null;
-  actual_model: string | null;
-  model_rerouted_reason: string | null;
-  reasoning_effort: string | null;
-  permission_mode: string;
-  last_seq: number;
-  usage_json: string | null;
-  created_at: number;
-  updated_at: number;
-  pending_approval_count?: number;
-}
-
-interface BindingRow {
-  session_id: string;
-  harness_id: string;
-  harness_kind: string;
-  native_session_id: string | null;
-  last_model: string | null;
-  last_actual_model: string | null;
-  last_effort: string | null;
-  synced_up_to_seq: number;
-  driver_used: string | null;
-  updated_at: number;
-}
-
 interface TaskStateRow {
   session_id: string;
   objective: string;
@@ -148,16 +103,6 @@ interface TaskStateRow {
   ledger_file_path: string | null;
   updated_at: number;
 }
-
-interface EventRow {
-  session_id: string;
-  seq: number;
-  type: string;
-  turn_id: string | null;
-  payload_json: string;
-  created_at: number;
-}
-
 
 interface DeviceRow {
   id: string;
@@ -198,20 +143,6 @@ interface SubagentRunRow {
   finished_at: number | null;
 }
 
-export interface LocalHarnessUsageAggregate {
-  harnessId: string;
-  sessionCount: number;
-  inputTokens: number;
-  outputTokens: number;
-  cachedTokens: number;
-  costUsd: number;
-}
-
-export interface LocalInstanceUsageAggregate extends LocalHarnessUsageAggregate {
-  instanceId: string;
-  dailyBuckets: DailyTokenBucket[];
-}
-
 export interface NativeRuntimeSchemaStatus {
   component: typeof AGY_NATIVE_MIGRATION_COMPONENT;
   supportedVersion: number;
@@ -220,70 +151,11 @@ export interface NativeRuntimeSchemaStatus {
   newerThanReader: boolean;
 }
 
-export type SessionChangeKind = 'upsert_item' | 'upsert_session' | 'delete_session' | 'delete_item';
-
-export interface HistoryImportMappingRecord {
-  sourceId: string;
-  nativeSessionId: string;
-  sessionId: string;
-  legacySource?: string | null;
-  sourceInstanceId?: string | null;
-  sourcePath?: string | null;
-  harnessKind?: string | null;
-  createdAt: number;
-}
-
-export interface HistoryImportReceiptRecord {
-  requestId: string;
-  requestHash: string;
-  sessionId: string;
-  disposition: 'created' | 'reused';
-  partial: boolean;
-  warnings: string[];
-  createdAt: number;
-}
-
-export interface SnapshotTurnItemRow {
-  sessionId: string;
-  sessionTitle: string;
-  workspaceId: string;
-  itemId: string;
-  turnId: string;
-  turnSeq: number;
-  driverId: string;
-  blockType: string;
-  textBody: string;
-  createdAt: number;
-  updatedAt: number;
-}
-
-export interface CommittedChangeRawRow {
-  changeSeq: number;
-  kind: SessionChangeKind;
-  sessionId: string;
-  workspaceId: string;
-  itemId: string | null;
-  committedAt: number;
-  payloadJson: string | null;
-  turnId: string | null;
-  turnSeq: number | null;
-  driverId: string | null;
-  blockType: string | null;
-  textBody: string | null;
-  itemPayloadJson: string | null;
-  itemCreatedAt: number | null;
-  itemUpdatedAt: number | null;
-  sessionTitle: string | null;
-  harnessId: string | null;
-  harnessKind: string | null;
-  sessionStatus: string | null;
-  sessionUpdatedAt: number | null;
-}
-
 export class HarnessMateStoreView {
   readonly kernelDb: KernelDatabase;
   protected readonly db: DatabaseSync;
   private readonly ownsKernelDb: boolean;
+  private readonly sessionDataRepo: SessionDataRepository;
 
   constructor(dbPathOrKernel: string | KernelDatabase) {
     if (typeof dbPathOrKernel === 'string') {
@@ -294,6 +166,7 @@ export class HarnessMateStoreView {
       this.ownsKernelDb = false;
     }
     this.db = this.kernelDb.getDatabaseSync();
+    this.sessionDataRepo = new SessionDataRepository(this.kernelDb.createScopedSqlResource(() => {}));
   }
 
   static fromKernel(kernelDb: KernelDatabase): HarnessMateStoreView {
@@ -329,30 +202,7 @@ export class HarnessMateStoreView {
   }
 
   onSessionChangeCommitted(listener: (latestSeq: number) => void): () => void {
-    return this.kernelDb.onSessionChangeCommitted(listener);
-  }
-
-  private isSecretTurnBlock(blockType: string, payload?: Record<string, unknown>): boolean {
-    return blockType === 'secret_request' || (blockType === 'runtime_request' && payload?.kind === 'secret_request');
-  }
-
-  private appendSessionChangeInTx(
-    kind: SessionChangeKind,
-    sessionId: string,
-    workspaceId: string,
-    itemId: string | null = null,
-    payload?: Record<string, unknown>,
-    committedAt = Date.now(),
-  ): number {
-    const res = this.db
-      .prepare(
-        `INSERT INTO session_change_log (kind, session_id, workspace_id, item_id, payload_json, committed_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      )
-      .run(kind, sessionId, workspaceId, itemId, payload ? JSON.stringify(payload) : null, committedAt);
-    const seq = Number(res.lastInsertRowid);
-    this.kernelDb.markPendingCommitSeq(seq);
-    return seq;
+    return this.sessionDataRepo.onSessionChangeCommitted(listener);
   }
 
   runInImmediateTransaction<T>(fn: (db: DatabaseSync) => T): T {
@@ -373,1013 +223,97 @@ export class HarnessMateStoreView {
     }
   }
 
-  // ── Workspaces ───────────────────────────────────────────────────────
+  // ── Workspaces (W1 transitional delegation -> SessionDataRepository; W3 removes) ──
 
-  listWorkspaces(): Workspace[] {
-    const rows = this.db
-      .prepare('SELECT * FROM workspaces ORDER BY created_at DESC')
-      .all() as unknown as WorkspaceRow[];
-    return rows.map(mapWorkspace);
-  }
+  listWorkspaces = (...args: Parameters<SessionDataRepository['listWorkspaces']>) =>
+    this.sessionDataRepo.listWorkspaces(...args);
+  getWorkspace = (...args: Parameters<SessionDataRepository['getWorkspace']>) =>
+    this.sessionDataRepo.getWorkspace(...args);
+  getWorkspaceByPath = (...args: Parameters<SessionDataRepository['getWorkspaceByPath']>) =>
+    this.sessionDataRepo.getWorkspaceByPath(...args);
+  createWorkspace = (ws: Workspace) => this.sessionDataRepo.createWorkspace(ws);
+  updateWorkspaceGit = (...args: Parameters<SessionDataRepository['updateWorkspaceGit']>) =>
+    this.sessionDataRepo.updateWorkspaceGit(...args);
+  deleteWorkspace = (id: string) => this.sessionDataRepo.deleteWorkspace(id);
 
-  getWorkspace(id: string): Workspace | null {
-    const row = this.db
-      .prepare('SELECT * FROM workspaces WHERE id = ?')
-      .get(id) as unknown as WorkspaceRow | undefined;
-    return row ? mapWorkspace(row) : null;
-  }
+  // ── Sessions (W1 transitional delegation -> SessionDataRepository; W3 removes) ────
 
-  getWorkspaceByPath(rootPath: string): Workspace | null {
-    const row = this.db
-      .prepare('SELECT * FROM workspaces WHERE root_path = ?')
-      .get(rootPath) as unknown as WorkspaceRow | undefined;
-    return row ? mapWorkspace(row) : null;
-  }
-
-  createWorkspace(ws: Workspace): Workspace {
-    this.db
-      .prepare(
-        `INSERT INTO workspaces (id, name, root_path, is_git_repo, git_branch, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      )
-      .run(ws.id, ws.name, ws.rootPath, ws.isGitRepo ? 1 : 0, ws.gitBranch ?? null, ws.createdAt);
-    return ws;
-  }
-
-  updateWorkspaceGit(id: string, isGitRepo: boolean, gitBranch: string | null): void {
-    this.db
-      .prepare('UPDATE workspaces SET is_git_repo = ?, git_branch = ? WHERE id = ?')
-      .run(isGitRepo ? 1 : 0, gitBranch, id);
-  }
-
-  deleteWorkspace(id: string): boolean {
-    return this.runInImmediateTransaction(() => {
-      const sessions = this.db
-        .prepare('SELECT id FROM sessions WHERE workspace_id = ?')
-        .all(id) as unknown as Array<{ id: string }>;
-      const res = this.db.prepare('DELETE FROM workspaces WHERE id = ?').run(id);
-      const deleted = Number(res.changes) > 0;
-      if (deleted) {
-        const now = Date.now();
-        for (const s of sessions) {
-          this.appendSessionChangeInTx('delete_session', s.id, id, null, undefined, now);
-        }
-      }
-      return deleted;
-    });
-  }
-
-  // ── Sessions ─────────────────────────────────────────────────────────
-
-  listSessions(filter?: {
-    workspaceId?: string;
-    harnessId?: string;
-    includeArchived?: boolean;
-  }): Session[] {
-    const clauses: string[] = [];
-    const params: (string | number)[] = [];
-
-    if (filter?.workspaceId) {
-      clauses.push('s.workspace_id = ?');
-      params.push(filter.workspaceId);
-    }
-    if (filter?.harnessId) {
-      clauses.push(
-        '(s.harness_id = ? OR EXISTS (SELECT 1 FROM session_harness_bindings b WHERE b.session_id = s.id AND b.harness_id = ?))',
-      );
-      params.push(filter.harnessId, filter.harnessId);
-    }
-    if (!filter?.includeArchived) {
-      clauses.push("s.status != 'archived'");
-    }
-
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const pendingExpr = this.kernelDb.tableExists('approvals')
-      ? "(SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.id AND a.status = 'pending')"
-      : '0';
-    const rows = this.db
-      .prepare(
-        `SELECT s.*,
-                ${pendingExpr} AS pending_approval_count
-         FROM sessions s
-         ${where}
-         ORDER BY s.updated_at DESC`,
-      )
-      .all(...params) as unknown as SessionRow[];
-
-    const allBindings = this.db
-      .prepare('SELECT * FROM session_harness_bindings ORDER BY updated_at DESC')
-      .all() as unknown as BindingRow[];
-    const bindingsBySession = new Map<string, SessionHarnessBinding[]>();
-    for (const b of allBindings) {
-      const list = bindingsBySession.get(b.session_id) ?? [];
-      list.push(mapBinding(b));
-      bindingsBySession.set(b.session_id, list);
-    }
-
-    return rows.map((row) => mapSession(row, bindingsBySession.get(row.id) ?? []));
-  }
-
-  getSession(id: string): Session | null {
-    if (!this.kernelDb.tableExists('sessions')) return null;
-    const pendingExpr = this.kernelDb.tableExists('approvals')
-      ? "(SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.id AND a.status = 'pending')"
-      : '0';
-    const row = this.db
-      .prepare(
-        `SELECT s.*,
-                ${pendingExpr} AS pending_approval_count
-         FROM sessions s
-         WHERE s.id = ?`,
-      )
-      .get(id) as unknown as SessionRow | undefined;
-    return row ? mapSession(row, this.listSessionBindings(id)) : null;
-  }
-
-  createSession(session: Session): Session {
-    return this.runInImmediateTransaction(() => {
-      const participating =
-        session.participatingHarnesses && session.participatingHarnesses.length > 0
-          ? session.participatingHarnesses
-          : [session.harnessId];
-      this.db
-        .prepare(
-          `INSERT INTO sessions (
-            id, workspace_id, harness_id, harness_kind, native_session_id,
-            parent_session_id, forked_from_turn_seq, fork_mode, import_mode, import_source,
-            participating_harnesses_json, context_sync_mode,
-            cwd, worktree_branch,
-            title, status, model, actual_model, model_rerouted_reason, reasoning_effort, permission_mode,
-            last_seq, usage_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          session.id,
-          session.workspaceId,
-          session.harnessId,
-          session.harnessKind,
-          session.nativeSessionId,
-          session.parentSessionId ?? null,
-          session.forkedFromTurnSeq ?? null,
-          session.forkMode ?? null,
-          session.importMode ?? null,
-          session.importSource ?? null,
-          JSON.stringify(participating),
-          session.contextSyncMode ?? 'auto',
-          session.cwd,
-          session.worktreeBranch ?? null,
-          session.title,
-          session.status,
-          session.model,
-          session.actualModel ?? null,
-          session.modelReroutedReason ?? null,
-          session.reasoningEffort,
-          session.permissionMode,
-          session.lastSeq,
-          session.usage ? JSON.stringify(session.usage) : null,
-          session.createdAt,
-          session.updatedAt,
-        );
-
-      this.upsertSessionBinding({
-        sessionId: session.id,
-        harnessId: session.harnessId,
-        harnessKind: session.harnessKind,
-        nativeSessionId: session.nativeSessionId,
-        lastModel: session.model,
-        lastActualModel: session.actualModel ?? null,
-        lastEffort: session.reasoningEffort,
-        syncedUpToSeq: session.lastSeq,
-        driverUsed: null,
-        updatedAt: session.updatedAt,
-      });
-
-      this.upsertTaskState({
-        sessionId: session.id,
-        objective: '',
-        steps: [],
-        decisions: [],
-        touchedFiles: [],
-        verifications: [],
-        blockers: [],
-        pinnedFacts: [],
-        rollingSummary: '',
-        summarizedUpToSeq: 0,
-        version: 1,
-        ledgerFilePath: null,
-        updatedAt: session.updatedAt,
-      });
-
-      this.appendSessionChangeInTx('upsert_session', session.id, session.workspaceId, null, {
-        title: session.title,
-        status: session.status,
-        harnessId: session.harnessId,
-        harnessKind: session.harnessKind,
-      });
-
-      return this.getSession(session.id)!;
-    });
-  }
-
-  getImportedSession(
-    source: NonNullable<DiscoveredCliSession['source']>, nativeSessionId: string,
-  ): Session | null {
-    const row = this.db.prepare(
-      'SELECT session_id FROM native_history_imports WHERE source = ? AND native_session_id = ?',
-    ).get(source, nativeSessionId);
-    return typeof row?.session_id === 'string' ? this.getSession(row.session_id) : null;
-  }
-
-  getImportedSessionBySourceId(
-    sourceId: string,
-    nativeSessionId: string,
-    compatLegacySources: readonly string[] = [],
-  ): { session: Session; matchedVia: 'mapping' | 'legacy' } | null {
-    const mapped = this.db
-      .prepare('SELECT session_id FROM history_import_mappings WHERE source_id = ? AND native_session_id = ?')
-      .get(sourceId, nativeSessionId) as { session_id?: string } | undefined;
-    if (typeof mapped?.session_id === 'string') {
-      const session = this.getSession(mapped.session_id);
-      if (session) return { session, matchedVia: 'mapping' };
-    }
-    for (const legacySource of compatLegacySources) {
-      const legacy = this.db
-        .prepare('SELECT session_id FROM native_history_imports WHERE source = ? AND native_session_id = ?')
-        .get(legacySource, nativeSessionId) as { session_id?: string } | undefined;
-      if (typeof legacy?.session_id === 'string') {
-        const session = this.getSession(legacy.session_id);
-        if (session) return { session, matchedVia: 'legacy' };
-      }
-    }
-    return null;
-  }
-
-  getHistoryImportReceipt(requestId: string): HistoryImportReceiptRecord | null {
-    const row = this.db
-      .prepare('SELECT * FROM history_import_receipts WHERE request_id = ?')
-      .get(requestId) as
-      | {
-          request_id: string;
-          request_hash: string;
-          session_id: string;
-          disposition: string;
-          partial: number;
-          warnings_json: string;
-          created_at: number;
-        }
-      | undefined;
-    if (!row) return null;
-    return {
-      requestId: row.request_id,
-      requestHash: row.request_hash,
-      sessionId: row.session_id,
-      disposition: row.disposition === 'created' ? 'created' : 'reused',
-      partial: row.partial === 1,
-      warnings: safeJsonParse<string[]>(row.warnings_json, []),
-      createdAt: row.created_at,
-    };
-  }
-
-  recordHistoryImportReceipt(receipt: HistoryImportReceiptRecord): void {
-    this.db
-      .prepare(
-        `INSERT OR IGNORE INTO history_import_receipts (
-          request_id, request_hash, session_id, disposition, partial, warnings_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        receipt.requestId,
-        receipt.requestHash,
-        receipt.sessionId,
-        receipt.disposition,
-        receipt.partial ? 1 : 0,
-        JSON.stringify(receipt.warnings ?? []),
-        receipt.createdAt,
-      );
-  }
-
-  upsertHistoryImportMapping(mapping: HistoryImportMappingRecord): void {
-    this.db
-      .prepare(
-        `INSERT INTO history_import_mappings (
-          source_id, native_session_id, session_id, legacy_source, source_instance_id, source_path, harness_kind, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(source_id, native_session_id) DO NOTHING`,
-      )
-      .run(
-        mapping.sourceId,
-        mapping.nativeSessionId,
-        mapping.sessionId,
-        mapping.legacySource ?? null,
-        mapping.sourceInstanceId ?? null,
-        mapping.sourcePath ?? null,
-        mapping.harnessKind ?? null,
-        mapping.createdAt,
-      );
-  }
-
-  getNativeHistory(sessionId: string, nativeSessionId: string): {
-    source: DiscoveredCliSession['source']; sourcePath?: string;
-  } | undefined {
-    const row = this.db.prepare(
-      'SELECT source, source_path FROM native_history_imports WHERE session_id = ? AND native_session_id = ?',
-    ).get(sessionId, nativeSessionId);
-    if (row) {
-      return { source: row.source as DiscoveredCliSession['source'],
-        sourcePath: typeof row.source_path === 'string' ? row.source_path : undefined };
-    }
-    const mapped = this.db.prepare(
-      'SELECT legacy_source, source_id, source_path FROM history_import_mappings WHERE session_id = ? AND native_session_id = ?',
-    ).get(sessionId, nativeSessionId) as { legacy_source?: string | null; source_id?: string; source_path?: string | null } | undefined;
-    if (!mapped) return undefined;
-    return {
-      source: (mapped.legacy_source || mapped.source_id || 'custom') as DiscoveredCliSession['source'],
-      sourcePath: typeof mapped.source_path === 'string' ? mapped.source_path : undefined,
-    };
-  }
-
-  importSession(
+  listSessions = (...args: Parameters<SessionDataRepository['listSessions']>) =>
+    this.sessionDataRepo.listSessions(...args);
+  getSession = (...args: Parameters<SessionDataRepository['getSession']>) =>
+    this.sessionDataRepo.getSession(...args);
+  createSession = (session: Session) =>
+    this.sessionDataRepo.createSession(session, { initializeLegacyTaskState: true });
+  getImportedSession = (...args: Parameters<SessionDataRepository['getImportedSession']>) =>
+    this.sessionDataRepo.getImportedSession(...args);
+  getImportedSessionBySourceId = (...args: Parameters<SessionDataRepository['getImportedSessionBySourceId']>) =>
+    this.sessionDataRepo.getImportedSessionBySourceId(...args);
+  getHistoryImportReceipt = (...args: Parameters<SessionDataRepository['getHistoryImportReceipt']>) =>
+    this.sessionDataRepo.getHistoryImportReceipt(...args);
+  recordHistoryImportReceipt = (...args: Parameters<SessionDataRepository['recordHistoryImportReceipt']>) =>
+    this.sessionDataRepo.recordHistoryImportReceipt(...args);
+  upsertHistoryImportMapping = (...args: Parameters<SessionDataRepository['upsertHistoryImportMapping']>) =>
+    this.sessionDataRepo.upsertHistoryImportMapping(...args);
+  getNativeHistory = (...args: Parameters<SessionDataRepository['getNativeHistory']>) =>
+    this.sessionDataRepo.getNativeHistory(...args);
+  importSession = (
     session: Session,
     source: NonNullable<DiscoveredCliSession['source']>,
     sourcePath: string | undefined,
     events: Array<Omit<CanonicalEvent, 'sessionId' | 'seq'>>,
-  ): Session {
-    return this.runInImmediateTransaction(() => {
-      const existing = this.getImportedSession(source, session.nativeSessionId!);
-      if (existing) {
-        return existing;
-      }
-      const imported = this.createSession({ ...session, lastSeq: events.length });
-      const insert = this.db.prepare(`INSERT INTO session_events
-        (session_id, seq, type, turn_id, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)`);
-      for (const [index, event] of events.entries()) {
-        insert.run(session.id, index + 1, event.type, event.turnId, JSON.stringify(event.payload), event.createdAt);
-      }
-      this.db.prepare(`INSERT INTO native_history_imports (source, native_session_id, session_id, source_path)
-        VALUES (?, ?, ?, ?)`).run(source, session.nativeSessionId, session.id, sourcePath ?? null);
-      this.upsertHistoryImportMapping({
-        sourceId: source,
-        nativeSessionId: session.nativeSessionId!,
-        sessionId: session.id,
-        legacySource: source,
-        sourcePath: sourcePath ?? null,
-        harnessKind: session.harnessKind,
-        createdAt: session.createdAt,
-      });
-      return imported;
-    });
-  }
+  ) => this.sessionDataRepo.importSession(session, source, sourcePath, events, { initializeLegacyTaskState: true });
+  updateSession = (...args: Parameters<SessionDataRepository['updateSession']>) =>
+    this.sessionDataRepo.updateSession(...args);
+  deleteSession = (id: string) => this.sessionDataRepo.deleteSession(id, { cleanupLegacyFts: true });
+  updateSessionForkMeta = (...args: Parameters<SessionDataRepository['updateSessionForkMeta']>) =>
+    this.sessionDataRepo.updateSessionForkMeta(...args);
+  getUsageAggregatesByHarness = (...args: Parameters<SessionDataRepository['getUsageAggregatesByHarness']>) =>
+    this.sessionDataRepo.getUsageAggregatesByHarness(...args);
+  getUsageAggregatesByInstance = (...args: Parameters<SessionDataRepository['getUsageAggregatesByInstance']>) =>
+    this.sessionDataRepo.getUsageAggregatesByInstance(...args);
 
-  updateSession(
-    id: string,
-    patch: Partial<{
-      harnessId: string;
-      harnessKind: HarnessKind;
-      nativeSessionId: string | null;
-      participatingHarnesses: string[];
-      contextSyncMode: ContextSyncMode;
-      title: string;
-      status: SessionStatus;
-      model: string | null;
-      actualModel: string | null;
-      modelReroutedReason: string | null;
-      reasoningEffort: ReasoningEffort | null;
-      permissionMode: PermissionMode;
-      usage: TokenUsage | null;
-      updatedAt: number;
-    }>,
-  ): Session | null {
-    return this.runInImmediateTransaction(() => {
-      const sets: string[] = [];
-      const params: (string | number | null)[] = [];
+  // ── Canonical Events (W1 transitional delegation -> SessionDataRepository) ────────
 
-      if (patch.harnessId !== undefined) {
-        sets.push('harness_id = ?');
-        params.push(patch.harnessId);
-      }
-      if (patch.harnessKind !== undefined) {
-        sets.push('harness_kind = ?');
-        params.push(patch.harnessKind);
-      }
-      if (patch.nativeSessionId !== undefined) {
-        sets.push('native_session_id = ?');
-        params.push(patch.nativeSessionId);
-      }
-      if (patch.participatingHarnesses !== undefined) {
-        sets.push('participating_harnesses_json = ?');
-        params.push(JSON.stringify(patch.participatingHarnesses));
-      }
-      if (patch.contextSyncMode !== undefined) {
-        sets.push('context_sync_mode = ?');
-        params.push(patch.contextSyncMode);
-      }
-      if (patch.title !== undefined) {
-        sets.push('title = ?');
-        params.push(patch.title);
-      }
-      if (patch.status !== undefined) {
-        sets.push('status = ?');
-        params.push(patch.status);
-      }
-      if (patch.model !== undefined) {
-        sets.push('model = ?');
-        params.push(patch.model);
-      }
-      if (patch.actualModel !== undefined) {
-        sets.push('actual_model = ?');
-        params.push(patch.actualModel);
-      }
-      if (patch.modelReroutedReason !== undefined) {
-        sets.push('model_rerouted_reason = ?');
-        params.push(patch.modelReroutedReason);
-      }
-      if (patch.reasoningEffort !== undefined) {
-        sets.push('reasoning_effort = ?');
-        params.push(patch.reasoningEffort);
-      }
-      if (patch.permissionMode !== undefined) {
-        sets.push('permission_mode = ?');
-        params.push(patch.permissionMode);
-      }
-      if (patch.usage !== undefined) {
-        sets.push('usage_json = ?');
-        params.push(patch.usage ? JSON.stringify(patch.usage) : null);
-      }
+  appendEvent = (...args: Parameters<SessionDataRepository['appendEvent']>) =>
+    this.sessionDataRepo.appendEvent(...args);
+  insertEventsBatchInTx = (...args: Parameters<SessionDataRepository['insertEventsBatchInTx']>) =>
+    this.sessionDataRepo.insertEventsBatchInTx(...args);
+  insertLegacyNativeImportIgnore = (...args: Parameters<SessionDataRepository['insertLegacyNativeImportIgnore']>) =>
+    this.sessionDataRepo.insertLegacyNativeImportIgnore(...args);
+  getEventsAfter = (...args: Parameters<SessionDataRepository['getEventsAfter']>) =>
+    this.sessionDataRepo.getEventsAfter(...args);
+  getLastHandoffReceipt = (...args: Parameters<SessionDataRepository['getLastHandoffReceipt']>) =>
+    this.sessionDataRepo.getLastHandoffReceipt(...args);
+  getEventsInRange = (...args: Parameters<SessionDataRepository['getEventsInRange']>) =>
+    this.sessionDataRepo.getEventsInRange(...args);
+  getEventsBefore = (...args: Parameters<SessionDataRepository['getEventsBefore']>) =>
+    this.sessionDataRepo.getEventsBefore(...args);
+  hasEventsBefore = (...args: Parameters<SessionDataRepository['hasEventsBefore']>) =>
+    this.sessionDataRepo.hasEventsBefore(...args);
+  iterateEvents = (...args: Parameters<SessionDataRepository['iterateEvents']>) =>
+    this.sessionDataRepo.iterateEvents(...args);
+  readCommittedLedgerEvents = (...args: Parameters<SessionDataRepository['readCommittedLedgerEvents']>) =>
+    this.sessionDataRepo.readCommittedLedgerEvents(...args);
+  readPluginTurns = (...args: Parameters<SessionDataRepository['readPluginTurns']>) =>
+    this.sessionDataRepo.readPluginTurns(...args);
+  getPluginTurnToolEvents = (...args: Parameters<SessionDataRepository['getPluginTurnToolEvents']>) =>
+    this.sessionDataRepo.getPluginTurnToolEvents(...args);
 
-      const updatedAt = patch.updatedAt ?? Date.now();
-      sets.push('updated_at = ?');
-      params.push(updatedAt);
-      params.push(id);
+  // ── Kernel Permissions, KV & Bindings (W1 delegation -> KernelDatabase; W3 removes) ──
 
-      const res = this.db.prepare(`UPDATE sessions SET ${sets.join(', ')} WHERE id = ?`).run(...params);
-      const updated = this.getSession(id);
-      if (Number(res.changes) > 0 && updated) {
-        this.appendSessionChangeInTx(
-          'upsert_session',
-          updated.id,
-          updated.workspaceId,
-          null,
-          {
-            title: updated.title,
-            status: updated.status,
-            harnessId: updated.harnessId,
-            harnessKind: updated.harnessKind,
-          },
-          updatedAt,
-        );
-      }
-      return updated;
-    });
-  }
+  getPluginPermissions = (...args: Parameters<KernelDatabase['getPluginPermissions']>) =>
+    this.kernelDb.getPluginPermissions(...args);
+  getGlobalPluginPermissions = (...args: Parameters<KernelDatabase['getGlobalPluginPermissions']>) =>
+    this.kernelDb.getGlobalPluginPermissions(...args);
+  setPluginPermission = (...args: Parameters<KernelDatabase['setPluginPermission']>) =>
+    this.kernelDb.setPluginPermission(...args);
+  setGlobalPluginPermission = (...args: Parameters<KernelDatabase['setGlobalPluginPermission']>) =>
+    this.kernelDb.setGlobalPluginPermission(...args);
+  clearPluginPermissions = (...args: Parameters<KernelDatabase['clearPluginPermissions']>) =>
+    this.kernelDb.clearPluginPermissions(...args);
 
-  deleteSession(id: string): boolean {
-    return this.runInImmediateTransaction(() => {
-      const existing = this.db
-        .prepare('SELECT workspace_id FROM sessions WHERE id = ?')
-        .get(id) as { workspace_id?: string } | undefined;
-      try {
-        this.db.prepare('DELETE FROM session_search_fts WHERE session_id = ?').run(id);
-      } catch {
-        // ignore if FTS table is unavailable
-      }
-      const res = this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
-      const deleted = Number(res.changes) > 0;
-      if (deleted && existing?.workspace_id) {
-        this.appendSessionChangeInTx('delete_session', id, existing.workspace_id, null);
-      }
-      return deleted;
-    });
-  }
-
-  updateSessionForkMeta(
-    id: string,
-    meta: { parentSessionId?: string | null; forkedFromTurnSeq?: number | null; forkMode?: 'native' | 'portable' | null },
-  ): Session | null {
-    this.db
-      .prepare(
-        `UPDATE sessions
-         SET parent_session_id = ?, forked_from_turn_seq = ?, fork_mode = ?, updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(
-        meta.parentSessionId ?? null,
-        meta.forkedFromTurnSeq ?? null,
-        meta.forkMode ?? null,
-        Date.now(),
-        id,
-      );
-    return this.getSession(id);
-  }
-
-  getUsageAggregatesByHarness(): Map<string, LocalHarnessUsageAggregate> {
-    const rows = this.db
-      .prepare('SELECT harness_id, usage_json FROM sessions')
-      .all() as unknown as Array<{ harness_id: string; usage_json: string | null }>;
-
-    const map = new Map<string, LocalHarnessUsageAggregate>();
-    for (const row of rows) {
-      let agg = map.get(row.harness_id);
-      if (!agg) {
-        agg = {
-          harnessId: row.harness_id,
-          sessionCount: 0,
-          inputTokens: 0,
-          outputTokens: 0,
-          cachedTokens: 0,
-          costUsd: 0,
-        };
-        map.set(row.harness_id, agg);
-      }
-      agg.sessionCount += 1;
-      const usage = safeJsonParse<TokenUsage | null>(row.usage_json, null);
-      if (usage) {
-        agg.inputTokens += usage.inputTokens || 0;
-        agg.outputTokens += usage.outputTokens || 0;
-        agg.cachedTokens += usage.cachedTokens || 0;
-        agg.costUsd += usage.costUsd || 0;
-      }
-    }
-    return map;
-  }
-
-  /**
-   * Multi-instance usage aggregation backed primarily by `session_runs` (per `instance_id`),
-   * with 14-day daily token buckets and seamless merge of historical `sessions` rows that
-   * predate `session_runs`.
-   */
-  getUsageAggregatesByInstance(): Map<string, LocalInstanceUsageAggregate> {
-    const runRows = this.db
-      .prepare('SELECT session_id, instance_id, usage_json, started_at FROM session_runs')
-      .all() as unknown as Array<{
-      session_id: string;
-      instance_id: string;
-      usage_json: string | null;
-      started_at: number;
-    }>;
-
-    const map = new Map<
-      string,
-      LocalInstanceUsageAggregate & { _sessions: Set<string>; _daily: Map<string, number> }
-    >();
-    const sessionsCoveredByRuns = new Set<string>();
-
-    const ensure = (instanceId: string) => {
-      let agg = map.get(instanceId);
-      if (!agg) {
-        agg = {
-          instanceId,
-          harnessId: instanceId,
-          sessionCount: 0,
-          inputTokens: 0,
-          outputTokens: 0,
-          cachedTokens: 0,
-          costUsd: 0,
-          dailyBuckets: [],
-          _sessions: new Set<string>(),
-          _daily: new Map<string, number>(),
-        };
-        map.set(instanceId, agg);
-      }
-      return agg;
-    };
-
-    const cutoffMs = Date.now() - 14 * 86_400_000;
-    for (const row of runRows) {
-      const agg = ensure(row.instance_id);
-      agg._sessions.add(row.session_id);
-      sessionsCoveredByRuns.add(`${row.instance_id}::${row.session_id}`);
-      const usage = safeJsonParse<TokenUsage | null>(row.usage_json, null);
-      if (usage) {
-        agg.inputTokens += usage.inputTokens || 0;
-        agg.outputTokens += usage.outputTokens || 0;
-        agg.cachedTokens += usage.cachedTokens || usage.cacheReadTokens || 0;
-        agg.costUsd += usage.costUsd || 0;
-        if (row.started_at >= cutoffMs) {
-          const day = new Date(row.started_at).toISOString().slice(0, 10);
-          agg._daily.set(
-            day,
-            (agg._daily.get(day) ?? 0) + (usage.inputTokens || 0) + (usage.outputTokens || 0),
-          );
-        }
-      }
-    }
-
-    // Merge sessions without corresponding session_runs rows (legacy / imported sessions)
-    const sessionRows = this.db
-      .prepare('SELECT id, harness_id, usage_json, updated_at FROM sessions')
-      .all() as unknown as Array<{
-      id: string;
-      harness_id: string;
-      usage_json: string | null;
-      updated_at: number;
-    }>;
-
-    for (const row of sessionRows) {
-      const agg = ensure(row.harness_id);
-      agg._sessions.add(row.id);
-      if (sessionsCoveredByRuns.has(`${row.harness_id}::${row.id}`)) continue;
-      const usage = safeJsonParse<TokenUsage | null>(row.usage_json, null);
-      if (usage) {
-        agg.inputTokens += usage.inputTokens || 0;
-        agg.outputTokens += usage.outputTokens || 0;
-        agg.cachedTokens += usage.cachedTokens || usage.cacheReadTokens || 0;
-        agg.costUsd += usage.costUsd || 0;
-        if (row.updated_at >= cutoffMs) {
-          const day = new Date(row.updated_at).toISOString().slice(0, 10);
-          agg._daily.set(
-            day,
-            (agg._daily.get(day) ?? 0) + (usage.inputTokens || 0) + (usage.outputTokens || 0),
-          );
-        }
-      }
-    }
-
-    const result = new Map<string, LocalInstanceUsageAggregate>();
-    for (const [instanceId, agg] of map.entries()) {
-      const dailyBuckets: DailyTokenBucket[] = [...agg._daily.entries()]
-        .sort(([a], [b]) => a.localeCompare(b))
-        .slice(-14)
-        .map(([date, tokens]) => ({ date, tokens }));
-      result.set(instanceId, {
-        instanceId,
-        harnessId: instanceId,
-        sessionCount: agg._sessions.size,
-        inputTokens: agg.inputTokens,
-        outputTokens: agg.outputTokens,
-        cachedTokens: agg.cachedTokens,
-        costUsd: agg.costUsd,
-        dailyBuckets,
-      });
-    }
-    return result;
-  }
-
-  // ── Canonical Events ─────────────────────────────────────────────────
-
-  appendEvent(
-    sessionId: string,
-    type: CanonicalEventType,
-    payload: Record<string, unknown>,
-    turnId: string | null = null,
-    createdAt: number = Date.now(),
-  ): CanonicalEvent {
-    return this.runInImmediateTransaction(() => {
-      const row = this.db
-        .prepare('SELECT last_seq FROM sessions WHERE id = ?')
-        .get(sessionId) as unknown as { last_seq: number } | undefined;
-      if (!row) {
-        throw new Error(`Session not found: ${sessionId}`);
-      }
-      const nextSeq = row.last_seq + 1;
-      this.db
-        .prepare(
-          `INSERT INTO session_events (session_id, seq, type, turn_id, payload_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-        )
-        .run(sessionId, nextSeq, type, turnId, JSON.stringify(payload), createdAt);
-      this.db
-        .prepare('UPDATE sessions SET last_seq = ?, updated_at = ? WHERE id = ?')
-        .run(nextSeq, createdAt, sessionId);
-
-      return {
-        sessionId,
-        seq: nextSeq,
-        type,
-        turnId,
-        createdAt,
-        payload,
-      };
-    });
-  }
-
-  insertEventsBatchInTx(
-    sessionId: string,
-    events: Array<Omit<CanonicalEvent, 'sessionId' | 'seq'>>,
-    startingSeq = 0,
-  ): number {
-    const insert = this.db.prepare(
-      `INSERT INTO session_events (session_id, seq, type, turn_id, payload_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    );
-    let seq = startingSeq;
-    for (const ev of events) {
-      seq += 1;
-      insert.run(sessionId, seq, ev.type, ev.turnId ?? null, JSON.stringify(ev.payload), ev.createdAt);
-    }
-    this.db.prepare('UPDATE sessions SET last_seq = ? WHERE id = ?').run(seq, sessionId);
-    return seq;
-  }
-
-  insertLegacyNativeImportIgnore(
-    source: string,
-    nativeSessionId: string,
-    sessionId: string,
-    sourcePath?: string | null,
-  ): void {
-    this.db
-      .prepare(
-        `INSERT OR IGNORE INTO native_history_imports (source, native_session_id, session_id, source_path)
-         VALUES (?, ?, ?, ?)`,
-      )
-      .run(source, nativeSessionId, sessionId, sourcePath ?? null);
-  }
-
-  getEventsAfter(sessionId: string, afterSeq = 0, limit = 1000): CanonicalEvent[] {
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM session_events
-         WHERE session_id = ? AND seq > ?
-         ORDER BY seq ASC
-         LIMIT ?`,
-      )
-      .all(sessionId, afterSeq, limit) as unknown as EventRow[];
-
-    return rows.map((r) => ({
-      sessionId: r.session_id,
-      seq: r.seq,
-      type: r.type as CanonicalEventType,
-      turnId: r.turn_id,
-      createdAt: r.created_at,
-      payload: safeJsonParse<Record<string, unknown>>(r.payload_json, {}),
-    }));
-  }
-
-  getLastHandoffReceipt(sessionId: string, harnessId: string, nativeSessionId: string) {
-    const row = this.db.prepare(`SELECT receipt.payload_json FROM session_events AS receipt
-      WHERE receipt.session_id = ? AND receipt.type = 'handoff.snapshot_delivered'
-        AND json_extract(receipt.payload_json, '$.targetHarnessId') = ?
-        AND json_extract(receipt.payload_json, '$.nativeSessionId') = ?
-        AND NOT EXISTS (SELECT 1 FROM session_events AS terminal
-          WHERE terminal.session_id = receipt.session_id AND terminal.turn_id = receipt.turn_id
-            AND terminal.type IN ('turn.failed', 'turn.cancelled'))
-      ORDER BY receipt.seq DESC LIMIT 1`).get(sessionId, harnessId, nativeSessionId) as { payload_json: string } | undefined;
-    if (!row) return;
-    const payload = safeJsonParse<{ snapshotId?: string; sectionHashes?: Record<string, string> }>(row.payload_json, {});
-    if (payload.snapshotId && payload.sectionHashes) return { snapshotId: payload.snapshotId, sectionHashes: payload.sectionHashes };
-  }
-
-  getEventsInRange(
-    sessionId: string,
-    afterSeq = 0,
-    upToSeq = Number.MAX_SAFE_INTEGER,
-    limit = 4000,
-  ): CanonicalEvent[] {
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM session_events
-         WHERE session_id = ? AND seq > ? AND seq <= ?
-         ORDER BY seq ASC
-         LIMIT ?`,
-      )
-      .all(sessionId, afterSeq, upToSeq, limit) as unknown as EventRow[];
-
-    return rows.map((r) => ({
-      sessionId: r.session_id,
-      seq: r.seq,
-      type: r.type as CanonicalEventType,
-      turnId: r.turn_id,
-      createdAt: r.created_at,
-      payload: safeJsonParse<Record<string, unknown>>(r.payload_json, {}),
-    }));
-  }
-
-  getEventsBefore(
-    sessionId: string,
-    beforeSeq = Number.MAX_SAFE_INTEGER,
-    limit = 400,
-    afterSeq = 0,
-    minTurnEvents = 0,
-  ): CanonicalEvent[] {
-    let rows = this.db
-      .prepare(
-        `SELECT * FROM session_events
-         WHERE session_id = ? AND seq > ? AND seq < ?
-         ORDER BY seq DESC
-         LIMIT ?`,
-      )
-      .all(sessionId, afterSeq, beforeSeq, limit) as unknown as EventRow[];
-
-    if (minTurnEvents > 0 && rows.length >= limit) {
-      let turnEventCount = 0;
-      for (const r of rows) {
-        if (r.turn_id !== null) turnEventCount += 1;
-      }
-      if (turnEventCount < minTurnEvents) {
-        const anchorRows = this.db
-          .prepare(
-            `SELECT seq FROM session_events
-             WHERE session_id = ? AND seq > ? AND seq < ? AND turn_id IS NOT NULL
-             ORDER BY seq DESC
-             LIMIT ?`,
-          )
-          .all(sessionId, afterSeq, beforeSeq, minTurnEvents) as unknown as Array<{ seq: number }>;
-        const anchorSeq = anchorRows.length > 0 ? anchorRows[anchorRows.length - 1]!.seq : undefined;
-        const currentOldest = rows[rows.length - 1]!.seq;
-        if (anchorSeq !== undefined && anchorSeq < currentOldest) {
-          const maxSpan = Math.max(limit, 4000);
-          rows = this.db
-            .prepare(
-              `SELECT * FROM session_events
-               WHERE session_id = ? AND seq >= ? AND seq < ?
-               ORDER BY seq DESC
-               LIMIT ?`,
-            )
-            .all(sessionId, anchorSeq, beforeSeq, maxSpan) as unknown as EventRow[];
-        }
-      }
-    }
-
-    rows.reverse();
-    return rows.map((r) => ({
-      sessionId: r.session_id,
-      seq: r.seq,
-      type: r.type as CanonicalEventType,
-      turnId: r.turn_id,
-      createdAt: r.created_at,
-      payload: safeJsonParse<Record<string, unknown>>(r.payload_json, {}),
-    }));
-  }
-
-  hasEventsBefore(sessionId: string, beforeSeq: number, afterSeq = 0): boolean {
-    const row = this.db
-      .prepare(
-        `SELECT 1 AS hit FROM session_events
-         WHERE session_id = ? AND seq > ? AND seq < ?
-         LIMIT 1`,
-      )
-      .get(sessionId, afterSeq, beforeSeq) as { hit?: number } | undefined;
-    return Boolean(row?.hit);
-  }
-
-  *iterateEvents(sessionId: string, afterSeq = 0, upToSeq = Number.MAX_SAFE_INTEGER): Generator<CanonicalEvent> {
-    const pageSize = 1000;
-    while (afterSeq < upToSeq) {
-      const page = this.getEventsInRange(sessionId, afterSeq, upToSeq, pageSize);
-      yield* page;
-      if (page.length < pageSize) return;
-      afterSeq = page.at(-1)!.seq;
-    }
-  }
-
-  readCommittedLedgerEvents(
-    sessionId: string,
-    range: { afterSeq: number; throughSeq: number },
-    turnId?: string,
-  ): CanonicalEvent[] {
-    const filter = turnId === undefined
-      ? "type IN ('turn.completed', 'turn.failed', 'turn.cancelled', 'checkpoint.reverted', 'session.harness_switched')"
-      : 'turn_id = ?';
-    const args = [sessionId, range.afterSeq, range.throughSeq, ...(turnId === undefined ? [] : [turnId])];
-    const rows = this.db.prepare(
-      `SELECT * FROM session_events WHERE session_id = ? AND seq > ? AND seq <= ? AND ${filter} ORDER BY seq ASC`,
-    ).all(...args) as unknown as EventRow[];
-    return rows.map((row) => ({
-      sessionId,
-      seq: row.seq,
-      type: row.type as CanonicalEventType,
-      turnId: row.turn_id,
-      createdAt: row.created_at,
-      payload: safeJsonParse<Record<string, unknown>>(row.payload_json, {}),
-    }));
-  }
-
-  readPluginTurns(session: Session, projection: PluginProjection, query: PluginPanelQuery, pageSize: number) {
-    const scopeColumn = projection.scope === 'workspace' ? 's.workspace_id' : 's.id';
-    const scopeId = projection.scope === 'workspace' ? session.workspaceId : session.id;
-    const placeholders = projection.events.map(() => '?').join(', ');
-    const source = `WITH ranked AS (
-      SELECT e.seq, e.session_id AS sessionId, s.title AS sessionTitle, e.turn_id AS turnId,
-             json_extract(e.payload_json, '$.harnessId') AS harnessId,
-             COALESCE(json_extract(e.payload_json, '$.imported'), 0) AS imported,
-             e.type AS event, e.created_at AS timestamp,
-             ROW_NUMBER() OVER (PARTITION BY e.session_id, e.turn_id ORDER BY e.seq DESC) AS rank
-        FROM sessions s JOIN session_events e ON e.session_id = s.id
-       WHERE ${scopeColumn} = ? AND e.turn_id IS NOT NULL
-         AND e.type IN ('turn.completed', 'turn.failed', 'turn.cancelled')
-         AND COALESCE(json_extract(e.payload_json, '$.maintenance'), 0) != 1
-    ), matching AS (
-      SELECT * FROM ranked WHERE rank = 1 AND event IN (${placeholders})
-    )`;
-    const params = [scopeId, ...projection.events];
-    const counts = this.db.prepare(`${source}
-      SELECT event, harnessId, COUNT(*) AS count FROM matching GROUP BY event, harnessId
-    `).all(...params) as unknown as Array<Pick<PluginTurnRow, 'event' | 'harnessId'> & { count: number }>;
-    const total = counts.reduce((sum, row) => {
-      const included = (!query.event || row.event === query.event) && (!query.harnessId || row.harnessId === query.harnessId);
-      return sum + (included ? row.count : 0);
-    }, 0);
-    const rows = query.offset < total ? this.db.prepare(`${source}
-      SELECT seq, sessionId, sessionTitle, turnId, harnessId, imported, event, timestamp FROM matching
-      WHERE (? IS NULL OR event = ?) AND (? IS NULL OR harnessId = ?)
-      ORDER BY timestamp DESC, sessionId DESC, seq DESC LIMIT ? OFFSET ?
-    `).all(...params, query.event ?? null, query.event ?? null, query.harnessId ?? null, query.harnessId ?? null,
-      pageSize, query.offset) as unknown as Array<Omit<PluginTurnRow, 'imported'> & { imported: number }> : [];
-    return { counts, total, rows };
-  }
-
-  getPluginTurnToolEvents(sessionId: string, turnId: string, upToSeq: number): CanonicalEvent[] {
-    const rows = this.db.prepare(`SELECT * FROM session_events
-      WHERE session_id = ? AND turn_id = ? AND seq <= ? AND type IN ('tool.call.started', 'tool.call.completed')
-      ORDER BY seq
-    `).all(sessionId, turnId, upToSeq) as unknown as EventRow[];
-    return rows.map((row) => ({
-      sessionId, turnId, seq: row.seq, type: row.type as CanonicalEventType, createdAt: row.created_at,
-      payload: safeJsonParse<Record<string, unknown>>(row.payload_json, {}),
-    }));
-  }
-
-  getPluginPermissions(workspaceId: string): StoredPluginPermission[] {
-    const rows = this.db.prepare(
-      `SELECT plugin_id AS pluginId, digest, capability, cover_future AS coverFuture, declared_permissions_json AS declaredPermissionsJson
-       FROM plugin_permissions WHERE workspace_id = ?`,
-    ).all(workspaceId) as Array<{ pluginId: string; digest: string; capability: string; coverFuture?: number; declaredPermissionsJson?: string | null }>;
-    return rows.map((row) => ({
-      pluginId: row.pluginId,
-      digest: row.digest,
-      capability: row.capability,
-      coverFuture: Boolean(row.coverFuture),
-      declaredPermissions: safeJsonParse<string[]>(row.declaredPermissionsJson ?? null, []),
-    }));
-  }
-
-  getGlobalPluginPermissions(): StoredPluginPermission[] {
-    const rows = this.db.prepare(
-      `SELECT plugin_id AS pluginId, digest, capability, cover_future AS coverFuture, declared_permissions_json AS declaredPermissionsJson
-       FROM plugin_global_permissions`,
-    ).all() as Array<{ pluginId: string; digest: string; capability: string; coverFuture?: number; declaredPermissionsJson?: string | null }>;
-    return rows.map((row) => ({
-      pluginId: row.pluginId,
-      digest: row.digest,
-      capability: row.capability,
-      coverFuture: Boolean(row.coverFuture),
-      declaredPermissions: safeJsonParse<string[]>(row.declaredPermissionsJson ?? null, []),
-    }));
-  }
-
-  setPluginPermission(
-    workspaceId: string,
-    pluginId: string,
-    digest: string,
-    capability: string,
-    granted: boolean,
-    opts?: { coverFuture?: boolean; declaredPermissions?: readonly string[] },
-  ): void {
-    const coverFuture = opts?.coverFuture ? 1 : 0;
-    const declaredJson = opts?.declaredPermissions ? JSON.stringify([...new Set(opts.declaredPermissions)].sort()) : null;
-    if (granted) {
-      this.db.prepare(`INSERT INTO plugin_permissions (workspace_id, plugin_id, digest, capability, cover_future, declared_permissions_json)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT (workspace_id, plugin_id, capability) DO UPDATE SET
-          digest = excluded.digest,
-          cover_future = excluded.cover_future,
-          declared_permissions_json = excluded.declared_permissions_json`)
-        .run(workspaceId, pluginId, digest, capability, coverFuture, declaredJson);
-    } else {
-      this.db.prepare(`DELETE FROM plugin_permissions WHERE workspace_id = ? AND plugin_id = ? AND capability = ?`)
-        .run(workspaceId, pluginId, capability);
-    }
-  }
-
-  setGlobalPluginPermission(
-    pluginId: string,
-    digest: string,
-    capability: string,
-    granted: boolean,
-    opts?: { coverFuture?: boolean; declaredPermissions?: readonly string[] },
-  ): void {
-    const coverFuture = opts?.coverFuture ? 1 : 0;
-    const declaredJson = opts?.declaredPermissions ? JSON.stringify([...new Set(opts.declaredPermissions)].sort()) : null;
-    if (granted) {
-      this.db.prepare(`INSERT INTO plugin_global_permissions (plugin_id, digest, capability, cover_future, declared_permissions_json)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT (plugin_id, capability) DO UPDATE SET
-          digest = excluded.digest,
-          cover_future = excluded.cover_future,
-          declared_permissions_json = excluded.declared_permissions_json`)
-        .run(pluginId, digest, capability, coverFuture, declaredJson);
-    } else {
-      this.db.prepare(`DELETE FROM plugin_global_permissions WHERE plugin_id = ? AND capability = ?`)
-        .run(pluginId, capability);
-    }
-  }
-
-  clearPluginPermissions(pluginId: string): void {
-    this.db.prepare('DELETE FROM plugin_permissions WHERE plugin_id = ?').run(pluginId);
-    this.db.prepare('DELETE FROM plugin_global_permissions WHERE plugin_id = ?').run(pluginId);
-    this.db.prepare('DELETE FROM plugin_kv_storage WHERE plugin_id = ?').run(pluginId);
-  }
-
-  // ── Plugin Key-Value Storage ─────────────────────────────────────────
-
-  getLatestCompletedTurnSeq(sessionId: string): number {
-    const row = this.db.prepare(
-      `SELECT seq FROM session_events
-       WHERE session_id = ? AND turn_id IS NOT NULL AND type = 'turn.completed'
-         AND COALESCE(json_extract(payload_json, '$.maintenance'), 0) != 1
-       ORDER BY seq DESC LIMIT 1`,
-    ).get(sessionId) as { seq: number } | undefined;
-    return row?.seq ?? 0;
-  }
+  getLatestCompletedTurnSeq = (...args: Parameters<SessionDataRepository['getLatestCompletedTurnSeq']>) =>
+    this.sessionDataRepo.getLatestCompletedTurnSeq(...args);
 
   hasRunningSubagents(sessionId: string): boolean {
     try {
@@ -1391,191 +325,37 @@ export class HarnessMateStoreView {
     }
   }
 
-  listSessionIds(): string[] {
-    return (this.db.prepare('SELECT id FROM sessions').all() as Array<{ id: string }>).map(({ id }) => id);
-  }
+  listSessionIds = (...args: Parameters<SessionDataRepository['listSessionIds']>) =>
+    this.sessionDataRepo.listSessionIds(...args);
 
-  getPluginStorageValue(scope: string, pluginId: string, key: string): unknown {
-    const row = this.db.prepare(
-      'SELECT value_json FROM plugin_kv_storage WHERE scope = ? AND plugin_id = ? AND key = ?',
-    ).get(scope, pluginId, key) as { value_json: string } | undefined;
-    return row ? safeJsonParse<unknown>(row.value_json, undefined) : undefined;
-  }
+  getPluginStorageValue = (...args: Parameters<KernelDatabase['getPluginStorageValue']>) =>
+    this.kernelDb.getPluginStorageValue(...args);
+  setPluginStorageValue = (...args: Parameters<KernelDatabase['setPluginStorageValue']>) =>
+    this.kernelDb.setPluginStorageValue(...args);
+  deletePluginStorageValue = (...args: Parameters<KernelDatabase['deletePluginStorageValue']>) =>
+    this.kernelDb.deletePluginStorageValue(...args);
+  listPluginStorageKeys = (...args: Parameters<KernelDatabase['listPluginStorageKeys']>) =>
+    this.kernelDb.listPluginStorageKeys(...args);
 
-  setPluginStorageValue(scope: string, pluginId: string, key: string, value: unknown): void {
-    this.db.prepare(
-      `INSERT INTO plugin_kv_storage (scope, plugin_id, key, value_json, updated_at)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT (scope, plugin_id, key) DO UPDATE SET
-         value_json = excluded.value_json,
-         updated_at = excluded.updated_at`,
-    ).run(scope, pluginId, key, JSON.stringify(value), Date.now());
-  }
+  getCapabilityBinding = (...args: Parameters<KernelDatabase['getCapabilityBinding']>) =>
+    this.kernelDb.getCapabilityBinding(...args);
+  listCapabilityBindings = (...args: Parameters<KernelDatabase['listCapabilityBindings']>) =>
+    this.kernelDb.listCapabilityBindings(...args);
+  setCapabilityBinding = (...args: Parameters<KernelDatabase['setCapabilityBinding']>) =>
+    this.kernelDb.setCapabilityBinding(...args);
+  deleteCapabilityBindingsForScope = (...args: Parameters<KernelDatabase['deleteCapabilityBindingsForScope']>) =>
+    this.kernelDb.deleteCapabilityBindingsForScope(...args);
 
-  deletePluginStorageValue(scope: string, pluginId: string, key: string): void {
-    this.db.prepare('DELETE FROM plugin_kv_storage WHERE scope = ? AND plugin_id = ? AND key = ?')
-      .run(scope, pluginId, key);
-  }
+  // ── Session Harness Bindings (W1 transitional delegation -> SessionDataRepository) ──
 
-  listPluginStorageKeys(scope: string, pluginId: string): string[] {
-    const rows = this.db.prepare(
-      'SELECT key FROM plugin_kv_storage WHERE scope = ? AND plugin_id = ? ORDER BY key ASC',
-    ).all(scope, pluginId) as Array<{ key: string }>;
-    return rows.map(({ key }) => key);
-  }
-
-  // ── Scoped Capability Bindings (Workspace / Session) ─────────────────
-
-  getCapabilityBinding(
-    scopeType: 'workspace' | 'session',
-    scopeId: string,
-    contract: string,
-  ): { instanceId: string; updatedAt: number } | null {
-    const row = this.db.prepare(
-      'SELECT instance_id, updated_at FROM capability_bindings WHERE scope_type = ? AND scope_id = ? AND contract = ?',
-    ).get(scopeType, scopeId, contract) as { instance_id: string; updated_at: number } | undefined;
-    return row ? { instanceId: row.instance_id, updatedAt: row.updated_at } : null;
-  }
-
-  listCapabilityBindings(
-    scopeType: 'workspace' | 'session',
-    scopeId: string,
-  ): Array<{ contract: string; instanceId: string; updatedAt: number }> {
-    const rows = this.db.prepare(
-      'SELECT contract, instance_id, updated_at FROM capability_bindings WHERE scope_type = ? AND scope_id = ? ORDER BY contract ASC',
-    ).all(scopeType, scopeId) as Array<{ contract: string; instance_id: string; updated_at: number }>;
-    return rows.map((row) => ({
-      contract: row.contract,
-      instanceId: row.instance_id,
-      updatedAt: row.updated_at,
-    }));
-  }
-
-  setCapabilityBinding(
-    scopeType: 'workspace' | 'session',
-    scopeId: string,
-    contract: string,
-    instanceId: string | null,
-  ): void {
-    if (!instanceId) {
-      this.db.prepare(
-        'DELETE FROM capability_bindings WHERE scope_type = ? AND scope_id = ? AND contract = ?',
-      ).run(scopeType, scopeId, contract);
-      return;
-    }
-    this.db.prepare(
-      `INSERT INTO capability_bindings (scope_type, scope_id, contract, instance_id, updated_at)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT (scope_type, scope_id, contract) DO UPDATE SET
-         instance_id = excluded.instance_id,
-         updated_at = excluded.updated_at`,
-    ).run(scopeType, scopeId, contract, instanceId, Date.now());
-  }
-
-  deleteCapabilityBindingsForScope(scopeType: 'workspace' | 'session', scopeId: string): void {
-    this.db.prepare('DELETE FROM capability_bindings WHERE scope_type = ? AND scope_id = ?').run(scopeType, scopeId);
-  }
-
-  // ── Session Harness Bindings (Per-Harness Sync Watermarks) ───────────
-
-  listSessionBindings(sessionId: string): SessionHarnessBinding[] {
-    const rows = this.db
-      .prepare(
-        'SELECT * FROM session_harness_bindings WHERE session_id = ? ORDER BY updated_at DESC',
-      )
-      .all(sessionId) as unknown as BindingRow[];
-    return rows.map(mapBinding);
-  }
-
-  getSessionBinding(sessionId: string, harnessId: string): SessionHarnessBinding | null {
-    const row = this.db
-      .prepare(
-        'SELECT * FROM session_harness_bindings WHERE session_id = ? AND harness_id = ?',
-      )
-      .get(sessionId, harnessId) as unknown as BindingRow | undefined;
-    return row ? mapBinding(row) : null;
-  }
-
-  upsertSessionBinding(binding: SessionHarnessBinding): SessionHarnessBinding {
-    this.db
-      .prepare(
-        `INSERT INTO session_harness_bindings (
-          session_id, harness_id, harness_kind, native_session_id,
-          last_model, last_actual_model, last_effort, synced_up_to_seq, driver_used, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(session_id, harness_id) DO UPDATE SET
-          harness_kind = excluded.harness_kind,
-          native_session_id = COALESCE(excluded.native_session_id, session_harness_bindings.native_session_id),
-          last_model = CASE WHEN excluded.last_model IS NOT NULL THEN excluded.last_model ELSE session_harness_bindings.last_model END,
-          last_actual_model = CASE WHEN excluded.last_actual_model IS NOT NULL THEN excluded.last_actual_model ELSE session_harness_bindings.last_actual_model END,
-          last_effort = CASE WHEN excluded.last_effort IS NOT NULL THEN excluded.last_effort ELSE session_harness_bindings.last_effort END,
-          synced_up_to_seq = MAX(session_harness_bindings.synced_up_to_seq, excluded.synced_up_to_seq),
-          driver_used = COALESCE(excluded.driver_used, session_harness_bindings.driver_used),
-          updated_at = excluded.updated_at`,
-      )
-      .run(
-        binding.sessionId,
-        binding.harnessId,
-        binding.harnessKind,
-        binding.nativeSessionId ?? null,
-        binding.lastModel ?? null,
-        binding.lastActualModel ?? null,
-        binding.lastEffort ?? null,
-        binding.syncedUpToSeq ?? 0,
-        binding.driverUsed ?? null,
-        binding.updatedAt ?? Date.now(),
-      );
-    return this.getSessionBinding(binding.sessionId, binding.harnessId)!;
-  }
-
-  setSessionBindingExact(
-    sessionId: string,
-    harnessId: string,
-    patch: Partial<{
-      nativeSessionId: string | null;
-      lastModel: string | null;
-      lastActualModel: string | null;
-      lastEffort: ReasoningEffort | null;
-      syncedUpToSeq: number;
-      driverUsed: ContextInjectionDriver | null;
-    }>,
-  ): SessionHarnessBinding | null {
-    const sets: string[] = [];
-    const params: (string | number | null)[] = [];
-    if (patch.nativeSessionId !== undefined) {
-      sets.push('native_session_id = ?');
-      params.push(patch.nativeSessionId);
-    }
-    if (patch.lastModel !== undefined) {
-      sets.push('last_model = ?');
-      params.push(patch.lastModel);
-    }
-    if (patch.lastActualModel !== undefined) {
-      sets.push('last_actual_model = ?');
-      params.push(patch.lastActualModel);
-    }
-    if (patch.lastEffort !== undefined) {
-      sets.push('last_effort = ?');
-      params.push(patch.lastEffort);
-    }
-    if (patch.syncedUpToSeq !== undefined) {
-      sets.push('synced_up_to_seq = ?');
-      params.push(patch.syncedUpToSeq);
-    }
-    if (patch.driverUsed !== undefined) {
-      sets.push('driver_used = ?');
-      params.push(patch.driverUsed);
-    }
-    sets.push('updated_at = ?');
-    params.push(Date.now());
-    params.push(sessionId, harnessId);
-    this.db
-      .prepare(
-        `UPDATE session_harness_bindings SET ${sets.join(', ')} WHERE session_id = ? AND harness_id = ?`,
-      )
-      .run(...params);
-    return this.getSessionBinding(sessionId, harnessId);
-  }
+  listSessionBindings = (...args: Parameters<SessionDataRepository['listSessionBindings']>) =>
+    this.sessionDataRepo.listSessionBindings(...args);
+  getSessionBinding = (...args: Parameters<SessionDataRepository['getSessionBinding']>) =>
+    this.sessionDataRepo.getSessionBinding(...args);
+  upsertSessionBinding = (...args: Parameters<SessionDataRepository['upsertSessionBinding']>) =>
+    this.sessionDataRepo.upsertSessionBinding(...args);
+  setSessionBindingExact = (...args: Parameters<SessionDataRepository['setSessionBindingExact']>) =>
+    this.sessionDataRepo.setSessionBindingExact(...args);
 
   // ── Externalized Task State Ledger ───────────────────────────────────
 
@@ -1691,324 +471,30 @@ export class HarnessMateStoreView {
     return Number(res.changes) > 0;
   }
 
-  // ── Phase 0 V2 Materialized Turn Items, Runs, Outbox, Handoffs, Checkpoints & FTS5 ──
+  // ── Turn Items, Change Log & Session Runs (W1 transitional delegation -> SessionDataRepository) ──
 
-  upsertTurnItem(item: TurnBlockRecord): TurnBlockRecord {
-    return this.runInImmediateTransaction(() => {
-      this.db
-        .prepare(
-          `INSERT INTO session_turn_items (
-            item_id, session_id, turn_id, seq, instance_id, driver_id, block_type,
-            status, title, text_body, payload_json, output_omitted, omitted_bytes,
-            raw_ref_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(item_id) DO UPDATE SET
-            status = excluded.status,
-            title = CASE WHEN excluded.title != '' THEN excluded.title ELSE session_turn_items.title END,
-            text_body = excluded.text_body,
-            payload_json = excluded.payload_json,
-            output_omitted = excluded.output_omitted,
-            omitted_bytes = excluded.omitted_bytes,
-            raw_ref_json = COALESCE(excluded.raw_ref_json, session_turn_items.raw_ref_json),
-            updated_at = excluded.updated_at`,
-        )
-        .run(
-          item.itemId,
-          item.sessionId,
-          item.turnId ?? null,
-          item.seq,
-          item.instanceId,
-          item.driverId,
-          item.blockType,
-          item.status,
-          item.title ?? '',
-          item.textBody ?? '',
-          JSON.stringify(item.payload ?? {}),
-          item.outputOmitted ? 1 : 0,
-          item.omittedBytes ?? 0,
-          item.rawRef ? JSON.stringify(item.rawRef) : null,
-          item.createdAt,
-          item.updatedAt,
-        );
-      if (!this.isSecretTurnBlock(item.blockType, item.payload) && (item.textBody ?? '').trim()) {
-        const row = this.db
-          .prepare('SELECT workspace_id FROM sessions WHERE id = ?')
-          .get(item.sessionId) as { workspace_id?: string } | undefined;
-        if (row?.workspace_id) {
-          this.appendSessionChangeInTx(
-            'upsert_item',
-            item.sessionId,
-            row.workspace_id,
-            item.itemId,
-            undefined,
-            item.updatedAt,
-          );
-        }
-      }
-      return this.getTurnItem(item.itemId)!;
-    });
-  }
-
-  deleteTurnItem(sessionId: string, itemId: string): boolean {
-    return this.runInImmediateTransaction(() => {
-      const row = this.db
-        .prepare('SELECT workspace_id FROM sessions WHERE id = ?')
-        .get(sessionId) as { workspace_id?: string } | undefined;
-      const res = this.db
-        .prepare('DELETE FROM session_turn_items WHERE session_id = ? AND item_id = ?')
-        .run(sessionId, itemId);
-      const deleted = Number(res.changes) > 0;
-      if (deleted && row?.workspace_id) {
-        this.appendSessionChangeInTx('delete_item', sessionId, row.workspace_id, itemId);
-      }
-      return deleted;
-    });
-  }
-
-  getLatestSessionChangeSeq(): number {
-    const row = this.db
-      .prepare('SELECT COALESCE(MAX(change_seq), 0) AS latest_seq FROM session_change_log')
-      .get() as { latest_seq?: number } | undefined;
-    return typeof row?.latest_seq === 'number' ? row.latest_seq : 0;
-  }
-
-  listSnapshotTurnItems(workspaceId?: string): { watermarkSeq: number; items: SnapshotTurnItemRow[] } {
-    return this.runInReadTransaction(() => {
-      const watermarkSeq = this.getLatestSessionChangeSeq();
-      const sql = `SELECT ti.session_id, s.title AS session_title, s.workspace_id,
-                          ti.item_id, COALESCE(ti.turn_id, '') AS turn_id, ti.seq AS turn_seq,
-                          ti.driver_id, ti.block_type, ti.text_body, ti.payload_json,
-                          ti.created_at, ti.updated_at
-                   FROM session_turn_items ti
-                   JOIN sessions s ON s.id = ti.session_id
-                   WHERE ti.text_body != ''
-                     AND ti.block_type != 'secret_request'
-                     ${workspaceId ? 'AND s.workspace_id = ?' : ''}
-                   ORDER BY ti.session_id ASC, ti.seq ASC, ti.item_id ASC`;
-      const rows = (workspaceId
-        ? this.db.prepare(sql).all(workspaceId)
-        : this.db.prepare(sql).all()) as unknown as Array<{
-        session_id: string;
-        session_title: string;
-        workspace_id: string;
-        item_id: string;
-        turn_id: string;
-        turn_seq: number;
-        driver_id: string;
-        block_type: string;
-        text_body: string;
-        payload_json: string;
-        created_at: number;
-        updated_at: number;
-      }>;
-
-      const items: SnapshotTurnItemRow[] = [];
-      for (const row of rows) {
-        if (!row.text_body.trim()) continue;
-        const payload = safeJsonParse<Record<string, unknown>>(row.payload_json, {});
-        if (this.isSecretTurnBlock(row.block_type, payload)) continue;
-        items.push({
-          sessionId: row.session_id,
-          sessionTitle: row.session_title,
-          workspaceId: row.workspace_id,
-          itemId: row.item_id,
-          turnId: row.turn_id,
-          turnSeq: row.turn_seq,
-          driverId: row.driver_id,
-          blockType: row.block_type,
-          textBody: row.text_body,
-          createdAt: row.created_at,
-          updatedAt: row.updated_at,
-        });
-      }
-      return { watermarkSeq, items };
-    });
-  }
-
-  listCommittedSessionChanges(opts: {
-    afterSeq: number;
-    limit: number;
-    workspaceId?: string;
-  }): { latestSeq: number; rows: CommittedChangeRawRow[]; hasMore: boolean } {
-    return this.runInReadTransaction(() => {
-      const latestSeq = this.getLatestSessionChangeSeq();
-      const safeAfter = Math.max(0, Math.floor(opts.afterSeq));
-      const safeLimit = Math.min(1000, Math.max(1, Math.floor(opts.limit)));
-      const sql = `SELECT l.change_seq, l.kind, l.session_id, l.workspace_id, l.item_id, l.payload_json, l.committed_at,
-                          ti.turn_id, ti.seq AS turn_seq, ti.driver_id, ti.block_type, ti.text_body,
-                          ti.payload_json AS item_payload_json, ti.created_at AS item_created_at, ti.updated_at AS item_updated_at,
-                          s.title AS session_title, s.harness_id, s.harness_kind, s.status AS session_status, s.updated_at AS session_updated_at
-                   FROM session_change_log l
-                   LEFT JOIN session_turn_items ti ON ti.item_id = l.item_id
-                   LEFT JOIN sessions s ON s.id = l.session_id
-                   WHERE l.change_seq > ?
-                     ${opts.workspaceId ? 'AND l.workspace_id = ?' : ''}
-                   ORDER BY l.change_seq ASC
-                   LIMIT ?`;
-      const params: Array<string | number> = opts.workspaceId
-        ? [safeAfter, opts.workspaceId, safeLimit + 1]
-        : [safeAfter, safeLimit + 1];
-      const raw = this.db.prepare(sql).all(...params) as unknown as Array<{
-        change_seq: number;
-        kind: string;
-        session_id: string;
-        workspace_id: string;
-        item_id: string | null;
-        payload_json: string | null;
-        committed_at: number;
-        turn_id: string | null;
-        turn_seq: number | null;
-        driver_id: string | null;
-        block_type: string | null;
-        text_body: string | null;
-        item_payload_json: string | null;
-        item_created_at: number | null;
-        item_updated_at: number | null;
-        session_title: string | null;
-        harness_id: string | null;
-        harness_kind: string | null;
-        session_status: string | null;
-        session_updated_at: number | null;
-      }>;
-      const hasMore = raw.length > safeLimit;
-      const sliced = hasMore ? raw.slice(0, safeLimit) : raw;
-      return {
-        latestSeq,
-        hasMore,
-        rows: sliced.map((r) => ({
-          changeSeq: r.change_seq,
-          kind: r.kind as SessionChangeKind,
-          sessionId: r.session_id,
-          workspaceId: r.workspace_id,
-          itemId: r.item_id,
-          committedAt: r.committed_at,
-          payloadJson: r.payload_json,
-          turnId: r.turn_id,
-          turnSeq: r.turn_seq,
-          driverId: r.driver_id,
-          blockType: r.block_type,
-          textBody: r.text_body,
-          itemPayloadJson: r.item_payload_json,
-          itemCreatedAt: r.item_created_at,
-          itemUpdatedAt: r.item_updated_at,
-          sessionTitle: r.session_title,
-          harnessId: r.harness_id,
-          harnessKind: r.harness_kind,
-          sessionStatus: r.session_status,
-          sessionUpdatedAt: r.session_updated_at,
-        })),
-      };
-    });
-  }
-
-  getTurnItem(itemId: string): TurnBlockRecord | null {
-    const row = this.db
-      .prepare('SELECT * FROM session_turn_items WHERE item_id = ?')
-      .get(itemId) as unknown as TurnItemRow | undefined;
-    return row ? mapTurnItem(row) : null;
-  }
-
-  listTurnItems(
-    sessionId: string,
-    opts?: { afterSeq?: number; turnId?: string; blockTypes?: string[]; limit?: number },
-  ): TurnBlockRecord[] {
-    const clauses = ['session_id = ?'];
-    const params: (string | number)[] = [sessionId];
-    if (opts?.afterSeq !== undefined) {
-      clauses.push('seq > ?');
-      params.push(opts.afterSeq);
-    }
-    if (opts?.turnId) {
-      clauses.push('turn_id = ?');
-      params.push(opts.turnId);
-    }
-    if (opts?.blockTypes && opts.blockTypes.length > 0) {
-      clauses.push(`block_type IN (${opts.blockTypes.map(() => '?').join(', ')})`);
-      params.push(...opts.blockTypes);
-    }
-    const limit = Math.min(2000, Math.max(1, opts?.limit ?? 500));
-    params.push(limit);
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM session_turn_items
-         WHERE ${clauses.join(' AND ')}
-         ORDER BY seq ASC, created_at ASC
-         LIMIT ?`,
-      )
-      .all(...params) as unknown as TurnItemRow[];
-    return rows.map(mapTurnItem);
-  }
-
-  settleRunningTurnItems(sessionId?: string, status: TurnBlockStatus = 'interrupted'): number {
-    const now = Date.now();
-    const res = sessionId
-      ? this.db
-          .prepare(
-            `UPDATE session_turn_items
-             SET status = ?, updated_at = ?
-             WHERE session_id = ? AND status IN ('pending', 'running')`,
-          )
-          .run(status, now, sessionId)
-      : this.db
-          .prepare(
-            `UPDATE session_turn_items
-             SET status = ?, updated_at = ?
-             WHERE status IN ('pending', 'running')`,
-          )
-          .run(status, now);
-    return Number(res.changes);
-  }
-
-  startSessionRun(run: SessionRunRecord): SessionRunRecord {
-    this.db
-      .prepare(
-        `INSERT INTO session_runs (
-          run_id, session_id, turn_id, instance_id, driver_id, model,
-          status, failure_class, usage_json, started_at, ended_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        run.runId,
-        run.sessionId,
-        run.turnId,
-        run.instanceId,
-        run.driverId,
-        run.model ?? null,
-        run.status,
-        run.failureClass ?? null,
-        run.usage ? JSON.stringify(run.usage) : null,
-        run.startedAt,
-        run.endedAt ?? null,
-      );
-    return run;
-  }
-
-  finishSessionRun(
-    runId: string,
-    patch: { status: SessionRunStatus; failureClass?: string | null; usage?: TokenUsage | null; endedAt?: number },
-  ): void {
-    this.db
-      .prepare(
-        `UPDATE session_runs
-         SET status = ?, failure_class = COALESCE(?, failure_class),
-             usage_json = COALESCE(?, usage_json), ended_at = ?
-         WHERE run_id = ?`,
-      )
-      .run(
-        patch.status,
-        patch.failureClass ?? null,
-        patch.usage ? JSON.stringify(patch.usage) : null,
-        patch.endedAt ?? Date.now(),
-        runId,
-      );
-  }
-
-  listSessionRuns(sessionId: string, limit = 100): SessionRunRecord[] {
-    const rows = this.db
-      .prepare('SELECT * FROM session_runs WHERE session_id = ? ORDER BY started_at DESC LIMIT ?')
-      .all(sessionId, limit) as unknown as SessionRunRow[];
-    return rows.map(mapSessionRun);
-  }
+  upsertTurnItem = (...args: Parameters<SessionDataRepository['upsertTurnItem']>) =>
+    this.sessionDataRepo.upsertTurnItem(...args);
+  deleteTurnItem = (...args: Parameters<SessionDataRepository['deleteTurnItem']>) =>
+    this.sessionDataRepo.deleteTurnItem(...args);
+  getLatestSessionChangeSeq = (...args: Parameters<SessionDataRepository['getLatestSessionChangeSeq']>) =>
+    this.sessionDataRepo.getLatestSessionChangeSeq(...args);
+  listSnapshotTurnItems = (...args: Parameters<SessionDataRepository['listSnapshotTurnItems']>) =>
+    this.sessionDataRepo.listSnapshotTurnItems(...args);
+  listCommittedSessionChanges = (...args: Parameters<SessionDataRepository['listCommittedSessionChanges']>) =>
+    this.sessionDataRepo.listCommittedSessionChanges(...args);
+  getTurnItem = (...args: Parameters<SessionDataRepository['getTurnItem']>) =>
+    this.sessionDataRepo.getTurnItem(...args);
+  listTurnItems = (...args: Parameters<SessionDataRepository['listTurnItems']>) =>
+    this.sessionDataRepo.listTurnItems(...args);
+  settleRunningTurnItems = (...args: Parameters<SessionDataRepository['settleRunningTurnItems']>) =>
+    this.sessionDataRepo.settleRunningTurnItems(...args);
+  startSessionRun = (...args: Parameters<SessionDataRepository['startSessionRun']>) =>
+    this.sessionDataRepo.startSessionRun(...args);
+  finishSessionRun = (...args: Parameters<SessionDataRepository['finishSessionRun']>) =>
+    this.sessionDataRepo.finishSessionRun(...args);
+  listSessionRuns = (...args: Parameters<SessionDataRepository['listSessionRuns']>) =>
+    this.sessionDataRepo.listSessionRuns(...args);
 
   recordCommandReceipt(receipt: {
     receiptId: string;
@@ -2719,236 +1205,21 @@ export class HarnessMateStoreView {
     return this.kernelDb.getSqlTransactionAccess();
   }
 
-  upsertResourceOwner(input: Omit<ResourceOwnerRecord, 'updatedAt'> & { updatedAt?: number }): ResourceOwnerRecord {
-    const updatedAt = input.updatedAt ?? Date.now();
-    this.db
-      .prepare(
-        `INSERT INTO resource_owners (resource_type, resource_id, contract, instance_id, workspace_id, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(resource_type, resource_id, contract) DO UPDATE SET
-           instance_id = excluded.instance_id,
-           workspace_id = COALESCE(excluded.workspace_id, resource_owners.workspace_id),
-           updated_at = excluded.updated_at`,
-      )
-      .run(
-        input.resourceType,
-        input.resourceId,
-        input.contract,
-        input.instanceId,
-        input.workspaceId ?? null,
-        updatedAt,
-      );
-    return {
-      resourceType: input.resourceType,
-      resourceId: input.resourceId,
-      contract: input.contract,
-      instanceId: input.instanceId,
-      workspaceId: input.workspaceId ?? null,
-      updatedAt,
-    };
-  }
+  upsertResourceOwner = (...args: Parameters<KernelDatabase['upsertResourceOwner']>) =>
+    this.kernelDb.upsertResourceOwner(...args);
+  getResourceOwner = (...args: Parameters<KernelDatabase['getResourceOwner']>) =>
+    this.kernelDb.getResourceOwner(...args);
+  deleteResourceOwner = (...args: Parameters<KernelDatabase['deleteResourceOwner']>) =>
+    this.kernelDb.deleteResourceOwner(...args);
+  listResourceOwners = (...args: Parameters<KernelDatabase['listResourceOwners']>) =>
+    this.kernelDb.listResourceOwners(...args);
 
-  getResourceOwner(
-    resourceType: 'workspace' | 'session',
-    resourceId: string,
-    contract: string,
-  ): ResourceOwnerRecord | null {
-    const row = this.db
-      .prepare(
-        `SELECT resource_type, resource_id, contract, instance_id, workspace_id, updated_at
-         FROM resource_owners
-         WHERE resource_type = ? AND resource_id = ? AND contract = ?`,
-      )
-      .get(resourceType, resourceId, contract) as
-      | {
-          resource_type: string;
-          resource_id: string;
-          contract: string;
-          instance_id: string;
-          workspace_id: string | null;
-          updated_at: number;
-        }
-      | undefined;
-    if (!row) return null;
-    return {
-      resourceType: row.resource_type as 'workspace' | 'session',
-      resourceId: row.resource_id,
-      contract: row.contract,
-      instanceId: row.instance_id,
-      workspaceId: row.workspace_id,
-      updatedAt: row.updated_at,
-    };
-  }
-
-  deleteResourceOwner(
-    resourceType: 'workspace' | 'session',
-    resourceId: string,
-    contract?: string,
-  ): void {
-    if (contract) {
-      this.db
-        .prepare('DELETE FROM resource_owners WHERE resource_type = ? AND resource_id = ? AND contract = ?')
-        .run(resourceType, resourceId, contract);
-      return;
-    }
-    this.db
-      .prepare('DELETE FROM resource_owners WHERE resource_type = ? AND resource_id = ?')
-      .run(resourceType, resourceId);
-  }
-
-  listResourceOwners(filter?: {
-    resourceType?: 'workspace' | 'session';
-    contract?: string;
-    instanceId?: string;
-    workspaceId?: string;
-  }): ResourceOwnerRecord[] {
-    const clauses: string[] = [];
-    const args: Array<string> = [];
-    if (filter?.resourceType) {
-      clauses.push('resource_type = ?');
-      args.push(filter.resourceType);
-    }
-    if (filter?.contract) {
-      clauses.push('contract = ?');
-      args.push(filter.contract);
-    }
-    if (filter?.instanceId) {
-      clauses.push('instance_id = ?');
-      args.push(filter.instanceId);
-    }
-    if (filter?.workspaceId) {
-      clauses.push('workspace_id = ?');
-      args.push(filter.workspaceId);
-    }
-    const whereSql = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-    const rows = this.db
-      .prepare(
-        `SELECT resource_type, resource_id, contract, instance_id, workspace_id, updated_at
-         FROM resource_owners
-         ${whereSql}
-         ORDER BY updated_at ASC`,
-      )
-      .all(...args) as Array<{
-      resource_type: string;
-      resource_id: string;
-      contract: string;
-      instance_id: string;
-      workspace_id: string | null;
-      updated_at: number;
-    }>;
-    return rows.map((row) => ({
-      resourceType: row.resource_type as 'workspace' | 'session',
-      resourceId: row.resource_id,
-      contract: row.contract,
-      instanceId: row.instance_id,
-      workspaceId: row.workspace_id,
-      updatedAt: row.updated_at,
-    }));
-  }
-
-  getSessionTurnReceipt(sessionId: string, requestId: string): SessionTurnReceiptRecord | null {
-    const row = this.db
-      .prepare(
-        `SELECT session_id, request_id, request_hash, turn_id, run_id, status, runtime_instance_id, runtime_run_id, created_at, updated_at
-         FROM session_turn_receipts
-         WHERE session_id = ? AND request_id = ?`,
-      )
-      .get(sessionId, requestId) as
-      | {
-          session_id: string;
-          request_id: string;
-          request_hash: string;
-          turn_id: string;
-          run_id: string;
-          status: string;
-          runtime_instance_id: string;
-          runtime_run_id: string;
-          created_at: number;
-          updated_at: number;
-        }
-      | undefined;
-    if (!row) return null;
-    return {
-      sessionId: row.session_id,
-      requestId: row.request_id,
-      requestHash: row.request_hash,
-      turnId: row.turn_id,
-      runId: row.run_id,
-      status: row.status as SessionTurnReceiptRecord['status'],
-      runtimeInstanceId: row.runtime_instance_id,
-      runtimeRunId: row.runtime_run_id,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    };
-  }
-
-  upsertSessionTurnReceipt(input: Omit<SessionTurnReceiptRecord, 'createdAt' | 'updatedAt'> & {
-    createdAt?: number;
-    updatedAt?: number;
-  }): SessionTurnReceiptRecord {
-    const now = Date.now();
-    const createdAt = input.createdAt ?? now;
-    const updatedAt = input.updatedAt ?? now;
-    this.db
-      .prepare(
-        `INSERT INTO session_turn_receipts (
-           session_id, request_id, request_hash, turn_id, run_id, status, runtime_instance_id, runtime_run_id, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(session_id, request_id) DO UPDATE SET
-           request_hash = excluded.request_hash,
-           turn_id = excluded.turn_id,
-           run_id = excluded.run_id,
-           status = excluded.status,
-           runtime_instance_id = excluded.runtime_instance_id,
-           runtime_run_id = excluded.runtime_run_id,
-           updated_at = excluded.updated_at`,
-      )
-      .run(
-        input.sessionId,
-        input.requestId,
-        input.requestHash,
-        input.turnId,
-        input.runId,
-        input.status,
-        input.runtimeInstanceId,
-        input.runtimeRunId,
-        createdAt,
-        updatedAt,
-      );
-    return {
-      ...input,
-      createdAt,
-      updatedAt,
-    };
-  }
-
-  updateSessionTurnReceiptStatus(
-    sessionId: string,
-    requestId: string,
-    patch: {
-      turnId?: string;
-      runId?: string;
-      status: SessionTurnReceiptRecord['status'];
-    },
-  ): void {
-    this.db
-      .prepare(
-        `UPDATE session_turn_receipts
-         SET turn_id = COALESCE(?, turn_id),
-             run_id = COALESCE(?, run_id),
-             status = ?,
-             updated_at = ?
-         WHERE session_id = ? AND request_id = ?`,
-      )
-      .run(
-        patch.turnId ?? null,
-        patch.runId ?? null,
-        patch.status,
-        Date.now(),
-        sessionId,
-        requestId,
-      );
-  }
+  getSessionTurnReceipt = (...args: Parameters<SessionDataRepository['getSessionTurnReceipt']>) =>
+    this.sessionDataRepo.getSessionTurnReceipt(...args);
+  upsertSessionTurnReceipt = (...args: Parameters<SessionDataRepository['upsertSessionTurnReceipt']>) =>
+    this.sessionDataRepo.upsertSessionTurnReceipt(...args);
+  updateSessionTurnReceiptStatus = (...args: Parameters<SessionDataRepository['updateSessionTurnReceiptStatus']>) =>
+    this.sessionDataRepo.updateSessionTurnReceiptStatus(...args);
 }
 
 export function escapeFts5Query(raw: string): string {
@@ -3063,73 +1334,6 @@ function safeJsonParse<T>(raw: string | null, fallback: T): T {
   }
 }
 
-function mapWorkspace(row: WorkspaceRow): Workspace {
-  return {
-    id: row.id,
-    name: row.name,
-    rootPath: row.root_path,
-    isGitRepo: row.is_git_repo === 1,
-    gitBranch: row.git_branch,
-    createdAt: row.created_at,
-  };
-}
-
-function mapSession(row: SessionRow, bindings?: SessionHarnessBinding[]): Session {
-  const parsedParticipating = safeJsonParse<string[]>(row.participating_harnesses_json, []);
-  const participatingSet = new Set<string>(parsedParticipating);
-  if (row.harness_id) participatingSet.add(row.harness_id);
-  if (bindings) {
-    for (const b of bindings) {
-      if (b.harnessId) participatingSet.add(b.harnessId);
-    }
-  }
-
-  return {
-    id: row.id,
-    workspaceId: row.workspace_id,
-    harnessId: row.harness_id,
-    harnessKind: row.harness_kind as HarnessKind,
-    nativeSessionId: row.native_session_id,
-    ...(row.parent_session_id ? { parentSessionId: row.parent_session_id } : {}),
-    ...(row.forked_from_turn_seq != null ? { forkedFromTurnSeq: row.forked_from_turn_seq } : {}),
-    ...(row.fork_mode ? { forkMode: row.fork_mode as 'native' | 'portable' } : {}),
-    ...(row.import_mode ? { importMode: row.import_mode as 'mirror' | 'attach' } : {}),
-    ...(row.import_source ? { importSource: row.import_source } : {}),
-    participatingHarnesses: Array.from(participatingSet),
-    contextSyncMode: (row.context_sync_mode as ContextSyncMode) || 'auto',
-    bindings,
-    cwd: row.cwd,
-    worktreeBranch: row.worktree_branch,
-    title: row.title,
-    status: row.status as SessionStatus,
-    model: row.model,
-    actualModel: row.actual_model ?? null,
-    modelReroutedReason: row.model_rerouted_reason ?? null,
-    reasoningEffort: row.reasoning_effort as ReasoningEffort | null,
-    permissionMode: row.permission_mode as PermissionMode,
-    lastSeq: row.last_seq,
-    usage: safeJsonParse<TokenUsage | null>(row.usage_json, null),
-    pendingApprovalCount: row.pending_approval_count ?? 0,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-}
-
-function mapBinding(row: BindingRow): SessionHarnessBinding {
-  return {
-    sessionId: row.session_id,
-    harnessId: row.harness_id,
-    harnessKind: row.harness_kind as HarnessKind,
-    nativeSessionId: row.native_session_id,
-    lastModel: row.last_model,
-    lastActualModel: row.last_actual_model,
-    lastEffort: row.last_effort as ReasoningEffort | null,
-    syncedUpToSeq: row.synced_up_to_seq ?? 0,
-    driverUsed: (row.driver_used as ContextInjectionDriver | null) ?? null,
-    updatedAt: row.updated_at,
-  };
-}
-
 function mapTaskState(row: TaskStateRow): SessionTaskState {
   const failedAttempts = safeJsonParse<TaskFailedAttempt[]>(row.failed_attempts_json ?? null, []);
   return {
@@ -3179,20 +1383,6 @@ interface TurnItemRow {
   raw_ref_json: string | null;
   created_at: number;
   updated_at: number;
-}
-
-interface SessionRunRow {
-  run_id: string;
-  session_id: string;
-  turn_id: string;
-  instance_id: string;
-  driver_id: string;
-  model: string | null;
-  status: string;
-  failure_class: string | null;
-  usage_json: string | null;
-  started_at: number;
-  ended_at: number | null;
 }
 
 interface EffectOutboxRow {
@@ -3260,22 +1450,6 @@ function mapTurnItem(row: TurnItemRow): TurnBlockRecord {
     rawRef: safeJsonParse<TurnBlockRecord['rawRef']>(row.raw_ref_json, null),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
-  };
-}
-
-function mapSessionRun(row: SessionRunRow): SessionRunRecord {
-  return {
-    runId: row.run_id,
-    sessionId: row.session_id,
-    turnId: row.turn_id,
-    instanceId: row.instance_id,
-    driverId: row.driver_id,
-    model: row.model,
-    status: row.status as SessionRunStatus,
-    failureClass: row.failure_class,
-    usage: safeJsonParse<TokenUsage | null>(row.usage_json, null),
-    startedAt: row.started_at,
-    endedAt: row.ended_at,
   };
 }
 

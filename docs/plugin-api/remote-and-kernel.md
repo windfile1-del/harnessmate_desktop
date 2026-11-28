@@ -36,7 +36,7 @@ Remote pairing, paired device management, token verification, and remote session
 3. **Filtered Service Subscriptions (`subscribe_service`)**:
    - Clients can pass `filter: { sessionId }` on `subscribe_service` frames so the kernel `WsGateway` filters `session.data.v1` broadcasts server-side per connection and performs a leading-edge priority flush for the first assistant delta of a turn.
 
-## 2. Per-Domain SQL Ownership (`ctx.db`)
+## 2. Per-Domain SQL Ownership & Generic Commit Hook (`ctx.db`, Batch 5 W3 + Batch 6 W1)
 
 The kernel initializes **only** 6 kernel tables in `KernelDatabase` (`packages/daemon/src/db/kernel-db.ts`):
 
@@ -47,10 +47,17 @@ The kernel initializes **only** 6 kernel tables in `KernelDatabase` (`packages/d
 - `plugin_permissions`
 - `plugin_global_permissions`
 
-Domain plugins that require relational tables register idempotent transactional migrations during `apply(ctx)` using `ctx.db.runMigration(...)` (backed by `component_schema_migrations`).
+Domain plugins that require relational tables register idempotent transactional migrations during `apply(ctx)` using `ctx.db.runMigration(...)` (backed by `component_schema_migrations`) and own their own repository class constructed directly over public `ctx.db` (e.g., `SessionDataRepository(ctx.db)` in `packages/daemon/src/plugins/session-data-default/repository.ts`, `RemoteDeviceRepository(ctx.db)` in `packages/daemon/src/plugins/remote-mobile/persistence.ts`).
 
 - Migration failures roll back the transaction cleanly; half-migrated schemas are never committed.
 - Disabling a domain plugin stops its routes, services, tasks, and auth providers while preserving all existing SQLite tables and rows (including session IDs, sequences, native bindings, watermarks, and settled approvals).
+- **Generic Outermost Commit Hook (`PluginSqlTxV1.recordCommitMeta` + `PluginSqlResourceV1.onCommit`)**:
+  - Inside `ctx.db.runImmediate((tx) => ...)`, plugins may attach opaque metadata via `tx.recordCommitMeta?.(tag)`.
+  - `ctx.db.onCommit?.(({ tags }) => ...)` fires **strictly after the outermost `BEGIN IMMEDIATE` transaction commits** — nested `runImmediate` calls never trigger premature notifications, rollbacks discard all pending tags, listener exceptions never roll back committed data, and listeners are automatically revoked when the owning plugin run generation stops.
+  - The kernel never inspects tag payloads or tracks domain-specific cursors/sequences. Session change streams (`session_change_log`, `streamIdentity`, `changeSeq`, watermarks) are owned exclusively by the session-data plugin.
+- **Cross-Plugin Consumer Boundary**:
+  - Repositories are internal to their owning plugin. Cross-plugin consumers call public async contracts (`session.data.v1` / `hm.session-data.v1`) via `SessionDataClient` (`packages/daemon/src/core/session-data-client.ts`) or `ctx.services.call(...)`, never passing `DatabaseSync` handles, prepared statements, or long-lived transactions across IPC.
+  - External providers (such as `plugins/examples/hm.plugin.session-data-json/` backed by an independent JSON file) implement the exact same `session.data.v1` contract without touching host SQLite; bound workspaces never fall back to the default database when their bound provider is disabled.
 
 ## 3. Disableable Legacy Compatibility (`hm.plugin.legacy-compat`)
 

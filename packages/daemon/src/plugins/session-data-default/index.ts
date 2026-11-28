@@ -2,10 +2,12 @@ import { randomUUID } from 'node:crypto';
 import {
   LEGACY_SESSION_DATA_CONTRACT,
   LEGACY_SESSION_DATA_CONTRACT_VERSION,
+  PluginApiError,
   SESSION_DATA_CONTRACT,
   SESSION_DATA_CONTRACT_VERSION,
   type LegacySessionDataCompatServiceV1,
   type PluginManifest,
+  type PluginSqlResourceV1,
   type ServiceMethodResult,
   type SessionCanonicalEventDto,
   type SessionDataChannelEvent,
@@ -16,14 +18,12 @@ import {
   type SessionHarnessBindingDto,
   type SessionRecordDto,
   type SessionRunRecordDto,
-  type SessionTurnReceiptDto,
   type SessionUsageAggregateDto,
   type SessionWorkspaceDto,
 } from '@harnessmate/plugin-api';
 import type {
   CanonicalEventType,
   ContextInjectionDriver,
-  DiscoveredCliSession,
   PermissionMode,
   ReasoningEffort,
   Session,
@@ -32,11 +32,11 @@ import type {
   TurnBlockStatus,
   Workspace,
 } from '@harnessmate/protocol';
-import type { HistoryImportAdapter } from '../../core/history-import-adapter.js';
-import type { SessionChangeFeedService } from '../../core/session-change-feed.js';
-import type { HarnessMateStore, SqlTransactionContext } from '../../db/sqlite.js';
+import { HistoryImportAdapter } from '../../core/history-import-adapter.js';
+import { SessionChangeFeedService } from '../../core/session-change-feed.js';
+import type { KernelDatabase } from '../../db/kernel-db.js';
 import type { HostPlugin } from '../../plugin-host/runtime/lifecycle.js';
-import { sessionDataMigration } from './persistence.js';
+import { isSecretTurnBlock, SessionDataRepository } from './repository.js';
 
 export const SESSION_DATA_DEFAULT_PLUGIN_ID = 'hm.plugin.session-data-default';
 
@@ -60,19 +60,6 @@ function peerErr<T = never>(
   message: string,
 ): ServiceMethodResult<T> {
   return { ok: false, error: { code, message } };
-}
-
-function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-function isSecretBlock(blockType: string, payload?: Record<string, unknown>): boolean {
-  return blockType === 'secret_request' || (blockType === 'runtime_request' && payload?.kind === 'secret_request');
 }
 
 function toSessionDto(session: Session): SessionRecordDto {
@@ -122,29 +109,48 @@ function toWorkspaceDto(ws: Workspace): SessionWorkspaceDto {
 }
 
 export interface DefaultSessionDataDeps {
-  store: HarnessMateStore;
-  historyImportAdapter: HistoryImportAdapter;
-  changeFeed: SessionChangeFeedService;
+  /** Plugin-owned repository constructed over public `ctx.db` or plugin's own SQL connection. */
+  repo?: SessionDataRepository;
+  /** Optional standalone unit-test compat input when `ctx.db` is not injected. */
+  store?: { kernelDb: KernelDatabase };
+  historyImportAdapter?: HistoryImportAdapter;
+  changeFeed?: SessionChangeFeedService;
 }
 
 export function createDefaultSessionDataPlugin(
-  deps: DefaultSessionDataDeps,
+  deps: DefaultSessionDataDeps = {},
 ): Omit<HostPlugin, 'id' | 'enabled' | 'revision'> {
   return {
     provides: [SESSION_DATA_CONTRACT, LEGACY_SESSION_DATA_CONTRACT],
     apply(ctx) {
-      if (ctx.db) ctx.db.runMigration(sessionDataMigration);
-      else deps.store.kernelDb.runMigration(sessionDataMigration);
+      let active = true;
+      let writable = true;
+
+      const resolveSqlResource = (): PluginSqlResourceV1 => {
+        if (ctx.db) return ctx.db;
+        if (deps.store?.kernelDb) {
+          return deps.store.kernelDb.createScopedSqlResource(() => {
+            if (!active) {
+              throw new PluginApiError('E_STALE_RUN', '默认会话数据插件已停用');
+            }
+          });
+        }
+        throw new PluginApiError('E_SERVICE_UNAVAILABLE', '默认会话数据插件缺少公开数据库句柄 ctx.db');
+      };
+
+      const repo = deps.repo ?? new SessionDataRepository(resolveSqlResource());
+      repo.ensureMigrated();
+
+      const changeFeed = deps.changeFeed ?? new SessionChangeFeedService(repo);
+      const historyImportAdapter = deps.historyImportAdapter ?? new HistoryImportAdapter(repo, undefined, changeFeed);
+
       const instanceId = ctx.instanceId ?? SESSION_DATA_DEFAULT_PLUGIN_ID;
-      const runId = randomUUID();
-      const txAccess = deps.store.getSqlTransactionAccess();
+      const runId = ctx.runId ?? randomUUID();
       const streamIdentity: SessionDataStreamIdentity = {
         providerInstanceId: instanceId,
         streamId: 'sqlite-main',
         runId,
       };
-      let active = true;
-      let writable = true;
 
       const streamRef = (): SessionDataStreamIdentity => ({
         providerInstanceId: instanceId,
@@ -175,43 +181,6 @@ export function createDefaultSessionDataPlugin(
         }
       };
 
-      const recordChangeInTx = (
-        tx: SqlTransactionContext,
-        kind: 'upsert_item' | 'upsert_session' | 'delete_session' | 'delete_item',
-        sessionId: string,
-        workspaceId: string,
-        itemId: string | null = null,
-        payload?: Record<string, unknown>,
-        committedAt = Date.now(),
-      ): number => {
-        const res = tx
-          .prepare(
-            `INSERT INTO session_change_log (kind, session_id, workspace_id, item_id, payload_json, committed_at)
-             VALUES (?, ?, ?, ?, ?, ?)`,
-          )
-          .run(kind, sessionId, workspaceId, itemId, payload ? JSON.stringify(payload) : null, committedAt);
-        const seq = Number(res.lastInsertRowid);
-        tx.markCommittedSeq(seq);
-        return seq;
-      };
-
-      const upsertOwnerInTx = (
-        tx: SqlTransactionContext,
-        resourceType: 'workspace' | 'session',
-        resourceId: string,
-        workspaceId: string | null,
-        updatedAt = Date.now(),
-      ) => {
-        tx.prepare(
-          `INSERT INTO resource_owners (resource_type, resource_id, contract, instance_id, workspace_id, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT(resource_type, resource_id, contract) DO UPDATE SET
-             instance_id = excluded.instance_id,
-             workspace_id = COALESCE(excluded.workspace_id, resource_owners.workspace_id),
-             updated_at = excluded.updated_at`,
-        ).run(resourceType, resourceId, SESSION_DATA_CONTRACT, instanceId, workspaceId, updatedAt);
-      };
-
       const upsertBindingWithResets = (b: {
         sessionId: string;
         harnessId: string;
@@ -224,7 +193,7 @@ export function createDefaultSessionDataPlugin(
         driverUsed?: string | null;
         updatedAt?: number;
       }) => {
-        const saved = deps.store.upsertSessionBinding({
+        const saved = repo.upsertSessionBinding({
           sessionId: b.sessionId,
           harnessId: b.harnessId,
           harnessKind: b.harnessKind,
@@ -245,34 +214,15 @@ export function createDefaultSessionDataPlugin(
         if (b.syncedUpToSeq === 0) exactPatch.syncedUpToSeq = 0;
         if (b.driverUsed === null) exactPatch.driverUsed = null;
         if (Object.keys(exactPatch).length > 0) {
-          return deps.store.setSessionBindingExact(b.sessionId, b.harnessId, exactPatch) ?? saved;
+          return repo.setSessionBindingExact(b.sessionId, b.harnessId, exactPatch) ?? saved;
         }
         return saved;
       };
 
       // Backfill ownership index on plugin activation without overwriting external owners
-      txAccess.runImmediate((tx) => {
-        const now = Date.now();
-        const wsRows = tx.prepare('SELECT id FROM workspaces').all() as Array<{ id: string }>;
-        for (const ws of wsRows) {
-          tx.prepare(
-            `INSERT OR IGNORE INTO resource_owners (resource_type, resource_id, contract, instance_id, workspace_id, updated_at)
-             VALUES ('workspace', ?, ?, ?, ?, ?)`,
-          ).run(ws.id, SESSION_DATA_CONTRACT, instanceId, ws.id, now);
-        }
-        const sessRows = tx.prepare('SELECT id, workspace_id FROM sessions').all() as Array<{
-          id: string;
-          workspace_id: string;
-        }>;
-        for (const sess of sessRows) {
-          tx.prepare(
-            `INSERT OR IGNORE INTO resource_owners (resource_type, resource_id, contract, instance_id, workspace_id, updated_at)
-             VALUES ('session', ?, ?, ?, ?, ?)`,
-          ).run(sess.id, SESSION_DATA_CONTRACT, instanceId, sess.workspace_id, now);
-        }
-      });
+      repo.backfillResourceOwners(instanceId, SESSION_DATA_CONTRACT);
 
-      const readLatestChangeSeq = (): number => deps.store.getLatestSessionChangeSeq();
+      const readLatestChangeSeq = (): number => repo.getLatestSessionChangeSeq();
 
       const dataService: SessionDataServiceV1 = {
         async getStreamInfo() {
@@ -289,7 +239,7 @@ export function createDefaultSessionDataPlugin(
           const disabled = assertActive();
           if (disabled) return disabled;
           return peerOk({
-            workspaces: deps.store.listWorkspaces().map(toWorkspaceDto),
+            workspaces: repo.listWorkspaces().map(toWorkspaceDto),
             stream: streamRef(),
           });
         },
@@ -297,24 +247,24 @@ export function createDefaultSessionDataPlugin(
         async getWorkspace(req) {
           const disabled = assertActive();
           if (disabled) return disabled;
-          const ws = deps.store.getWorkspace(req.workspaceId);
+          const ws = repo.getWorkspace(req.workspaceId);
           return peerOk({ workspace: ws ? toWorkspaceDto(ws) : null });
         },
 
         async getWorkspaceByPath(req) {
           const disabled = assertActive();
           if (disabled) return disabled;
-          const ws = deps.store.getWorkspaceByPath(req.rootPath);
+          const ws = repo.getWorkspaceByPath(req.rootPath);
           return peerOk({ workspace: ws ? toWorkspaceDto(ws) : null });
         },
 
         async createWorkspace(req) {
           const denied = assertWritable();
           if (denied) return denied;
-          const outcome = txAccess.runImmediate((tx) => {
-            const existing = deps.store.getWorkspaceByPath(req.rootPath);
+          const outcome = repo.runImmediate((tx) => {
+            const existing = repo.getWorkspaceByPath(req.rootPath);
             if (existing) {
-              upsertOwnerInTx(tx, 'workspace', existing.id, existing.id);
+              repo.upsertResourceOwnerInTx(tx, 'workspace', existing.id, instanceId, existing.id);
               return { workspace: toWorkspaceDto(existing), created: false };
             }
             const now = req.createdAt ?? Date.now();
@@ -326,8 +276,7 @@ export function createDefaultSessionDataPlugin(
               gitBranch: req.gitBranch ?? null,
               createdAt: now,
             };
-            deps.store.createWorkspace(ws);
-            upsertOwnerInTx(tx, 'workspace', ws.id, ws.id, now);
+            repo.createWorkspace(ws, instanceId);
             return { workspace: toWorkspaceDto(ws), created: true };
           });
           if (outcome.created) {
@@ -344,8 +293,8 @@ export function createDefaultSessionDataPlugin(
         async updateWorkspaceGit(req) {
           const denied = assertWritable();
           if (denied) return denied;
-          deps.store.updateWorkspaceGit(req.workspaceId, req.isGitRepo, req.gitBranch);
-          const updated = deps.store.getWorkspace(req.workspaceId);
+          repo.updateWorkspaceGit(req.workspaceId, req.isGitRepo, req.gitBranch);
+          const updated = repo.getWorkspace(req.workspaceId);
           if (updated) {
             publishChannel({
               kind: 'workspace_changed',
@@ -360,21 +309,7 @@ export function createDefaultSessionDataPlugin(
         async deleteWorkspace(req) {
           const denied = assertWritable();
           if (denied) return denied;
-          const deleted = txAccess.runImmediate((tx) => {
-            const sessions = tx
-              .prepare('SELECT id FROM sessions WHERE workspace_id = ?')
-              .all(req.workspaceId) as Array<{ id: string }>;
-            const didDelete = deps.store.deleteWorkspace(req.workspaceId);
-            if (didDelete) {
-              tx.prepare('DELETE FROM resource_owners WHERE resource_type = ? AND resource_id = ? AND contract = ?')
-                .run('workspace', req.workspaceId, SESSION_DATA_CONTRACT);
-              for (const s of sessions) {
-                tx.prepare('DELETE FROM resource_owners WHERE resource_type = ? AND resource_id = ? AND contract = ?')
-                  .run('session', s.id, SESSION_DATA_CONTRACT);
-              }
-            }
-            return didDelete;
-          });
+          const deleted = repo.deleteWorkspace(req.workspaceId, SESSION_DATA_CONTRACT);
           if (deleted) {
             publishChannel({
               kind: 'workspace_changed',
@@ -390,7 +325,7 @@ export function createDefaultSessionDataPlugin(
           const disabled = assertActive();
           if (disabled) return disabled;
           return peerOk({
-            sessions: deps.store.listSessions(req).map(toSessionDto),
+            sessions: repo.listSessions(req).map(toSessionDto),
             stream: streamRef(),
           });
         },
@@ -398,7 +333,7 @@ export function createDefaultSessionDataPlugin(
         async getSession(req) {
           const disabled = assertActive();
           if (disabled) return disabled;
-          const session = deps.store.getSession(req.sessionId);
+          const session = repo.getSession(req.sessionId);
           return peerOk({ session: session ? toSessionDto(session) : null });
         },
 
@@ -435,11 +370,9 @@ export function createDefaultSessionDataPlugin(
             createdAt: s.createdAt ?? now,
             updatedAt: s.updatedAt ?? now,
           };
-          const created = txAccess.runImmediate((tx) => {
-            const out = deps.store.createSession(sessionInput);
-            upsertOwnerInTx(tx, 'session', out.id, out.workspaceId, out.updatedAt);
-            upsertOwnerInTx(tx, 'workspace', out.workspaceId, out.workspaceId, out.updatedAt);
-            return out;
+          const created = repo.createSession(sessionInput, {
+            ownerInstanceId: instanceId,
+            initializeLegacyTaskState: true,
           });
           const latestSeq = readLatestChangeSeq();
           publishChannel({
@@ -458,7 +391,7 @@ export function createDefaultSessionDataPlugin(
         async updateSession(req) {
           const denied = assertWritable();
           if (denied) return denied;
-          const updated = deps.store.updateSession(req.sessionId, {
+          const updated = repo.updateSession(req.sessionId, {
             ...(req.patch.title !== undefined ? { title: req.patch.title } : {}),
             ...(req.patch.harnessId !== undefined ? { harnessId: req.patch.harnessId } : {}),
             ...(req.patch.harnessKind !== undefined ? { harnessKind: req.patch.harnessKind } : {}),
@@ -480,6 +413,8 @@ export function createDefaultSessionDataPlugin(
               ? { permissionMode: req.patch.permissionMode as PermissionMode }
               : {}),
             ...(req.patch.usage !== undefined ? { usage: req.patch.usage } : {}),
+            ...(req.patch.worktreeBranch !== undefined ? { worktreeBranch: req.patch.worktreeBranch } : {}),
+            ...(req.patch.cwd !== undefined ? { cwd: req.patch.cwd } : {}),
           });
           if (updated) {
             publishChannel({
@@ -496,14 +431,10 @@ export function createDefaultSessionDataPlugin(
         async deleteSession(req) {
           const denied = assertWritable();
           if (denied) return denied;
-          const existing = deps.store.getSession(req.sessionId);
-          const deleted = txAccess.runImmediate((tx) => {
-            const didDelete = deps.store.deleteSession(req.sessionId);
-            if (didDelete) {
-              tx.prepare('DELETE FROM resource_owners WHERE resource_type = ? AND resource_id = ? AND contract = ?')
-                .run('session', req.sessionId, SESSION_DATA_CONTRACT);
-            }
-            return didDelete;
+          const existing = repo.getSession(req.sessionId);
+          const deleted = repo.deleteSession(req.sessionId, {
+            cleanupOwnerContract: SESSION_DATA_CONTRACT,
+            cleanupLegacyFts: true,
           });
           if (deleted) {
             publishChannel({
@@ -540,12 +471,12 @@ export function createDefaultSessionDataPlugin(
             const minTurnEvents = typeof req.minTurnEvents === 'number' && Number.isFinite(req.minTurnEvents)
               ? Math.min(1000, Math.max(0, Math.floor(req.minTurnEvents)))
               : 0;
-            const raw = deps.store.getEventsBefore(req.sessionId, exclusiveUpper, limit, afterSeq, minTurnEvents);
+            const raw = repo.getEventsBefore(req.sessionId, exclusiveUpper, limit, afterSeq, minTurnEvents);
             const sliced = req.turnId ? raw.filter((e) => e.turnId === req.turnId) : raw;
             const lastSeq = sliced.length > 0 ? sliced[sliced.length - 1]!.seq : afterSeq;
             const earliestSeq = sliced.length > 0 ? sliced[0]!.seq : null;
             const hasEarlier = earliestSeq !== null
-              ? deps.store.hasEventsBefore(req.sessionId, earliestSeq, afterSeq)
+              ? repo.hasEventsBefore(req.sessionId, earliestSeq, afterSeq)
               : false;
             return peerOk({
               sessionId: req.sessionId,
@@ -567,8 +498,8 @@ export function createDefaultSessionDataPlugin(
           }
 
           const raw = throughSeq !== undefined
-            ? deps.store.getEventsInRange(req.sessionId, afterSeq, throughSeq, limit + 1)
-            : deps.store.getEventsAfter(req.sessionId, afterSeq, limit + 1);
+            ? repo.getEventsInRange(req.sessionId, afterSeq, throughSeq, limit + 1)
+            : repo.getEventsAfter(req.sessionId, afterSeq, limit + 1);
           const filtered = req.turnId ? raw.filter((e) => e.turnId === req.turnId) : raw;
           const hasMore = filtered.length > limit;
           const sliced = hasMore ? filtered.slice(0, limit) : filtered;
@@ -596,9 +527,9 @@ export function createDefaultSessionDataPlugin(
         async appendEvent(req) {
           const denied = assertWritable();
           if (denied) return denied;
-          const session = deps.store.getSession(req.sessionId);
+          const session = repo.getSession(req.sessionId);
           if (!session) return peerErr('not_found', `会话不存在: ${req.sessionId}`);
-          const ev = deps.store.appendEvent(
+          const ev = repo.appendEvent(
             req.sessionId,
             req.type as CanonicalEventType,
             req.payload ?? {},
@@ -633,7 +564,7 @@ export function createDefaultSessionDataPlugin(
           const limit = typeof req.limit === 'number' && Number.isFinite(req.limit)
             ? Math.min(2000, Math.max(1, Math.floor(req.limit)))
             : 50;
-          const raw = deps.store.listTurnItems(req.sessionId, {
+          const raw = repo.listTurnItems(req.sessionId, {
             afterSeq: req.afterSeq,
             turnId: req.turnId,
             blockTypes: req.blockTypes,
@@ -652,7 +583,7 @@ export function createDefaultSessionDataPlugin(
         async getTurnItem(req) {
           const disabled = assertActive();
           if (disabled) return disabled;
-          const item = deps.store.getTurnItem(req.itemId);
+          const item = repo.getTurnItem(req.itemId);
           if (!item) return peerOk(null);
           if (item.sessionId !== req.sessionId) {
             return peerErr('permission_denied', '无权读取其他会话的 TurnItem');
@@ -678,14 +609,14 @@ export function createDefaultSessionDataPlugin(
         async upsertTurnItem(req) {
           const denied = assertWritable();
           if (denied) return denied;
-          const saved = deps.store.upsertTurnItem(req.item as TurnBlockRecord);
+          const saved = repo.upsertTurnItem(req.item as TurnBlockRecord);
           return peerOk({ item: saved });
         },
 
         async settleRunningTurnItems(req) {
           const denied = assertWritable();
           if (denied) return denied;
-          const settledCount = deps.store.settleRunningTurnItems(
+          const settledCount = repo.settleRunningTurnItems(
             req.sessionId,
             req.status as TurnBlockStatus,
           );
@@ -695,15 +626,15 @@ export function createDefaultSessionDataPlugin(
         async commitBatch(req: SessionDataCommitBatchRequest) {
           const denied = assertWritable();
           if (denied) return denied;
-          const existingSession = deps.store.getSession(req.sessionId);
+          const existingSession = repo.getSession(req.sessionId);
           if (!existingSession) {
             return peerErr('not_found', `会话不存在: ${req.sessionId}`);
           }
 
-          const batchResult = txAccess.runImmediate((tx) => {
+          const batchResult = repo.runImmediate((tx) => {
             const now = Date.now();
             if (req.sessionPatch && Object.keys(req.sessionPatch).length > 0) {
-              deps.store.updateSession(req.sessionId, {
+              repo.updateSession(req.sessionId, {
                 ...(req.sessionPatch.title !== undefined ? { title: req.sessionPatch.title } : {}),
                 ...(req.sessionPatch.harnessId !== undefined ? { harnessId: req.sessionPatch.harnessId } : {}),
                 ...(req.sessionPatch.harnessKind !== undefined ? { harnessKind: req.sessionPatch.harnessKind } : {}),
@@ -731,27 +662,16 @@ export function createDefaultSessionDataPlugin(
                   ? { permissionMode: req.sessionPatch.permissionMode as PermissionMode }
                   : {}),
                 ...(req.sessionPatch.usage !== undefined ? { usage: req.sessionPatch.usage } : {}),
+                ...(req.sessionPatch.worktreeBranch !== undefined
+                  ? { worktreeBranch: req.sessionPatch.worktreeBranch }
+                  : {}),
+                ...(req.sessionPatch.cwd !== undefined ? { cwd: req.sessionPatch.cwd } : {}),
                 updatedAt: now,
               });
-              if (req.sessionPatch.worktreeBranch !== undefined || req.sessionPatch.cwd !== undefined) {
-                const sets: string[] = [];
-                const vals: Array<string | null | number> = [];
-                if (req.sessionPatch.worktreeBranch !== undefined) {
-                  sets.push('worktree_branch = ?');
-                  vals.push(req.sessionPatch.worktreeBranch);
-                }
-                if (req.sessionPatch.cwd !== undefined) {
-                  sets.push('cwd = ?');
-                  vals.push(req.sessionPatch.cwd);
-                }
-                sets.push('updated_at = ?', );
-                vals.push(now, req.sessionId);
-                tx.prepare(`UPDATE sessions SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
-              }
             }
 
             if (req.runStart) {
-              deps.store.startSessionRun({
+              repo.startSessionRun({
                 runId: req.runStart.runId,
                 sessionId: req.runStart.sessionId,
                 turnId: req.runStart.turnId,
@@ -767,7 +687,7 @@ export function createDefaultSessionDataPlugin(
             }
 
             if (req.runFinish) {
-              deps.store.finishSessionRun(req.runFinish.runId, {
+              repo.finishSessionRun(req.runFinish.runId, {
                 status: req.runFinish.status as SessionRunStatus,
                 failureClass: req.runFinish.failureClass ?? null,
                 usage: req.runFinish.usage ?? null,
@@ -780,7 +700,7 @@ export function createDefaultSessionDataPlugin(
             }
 
             if (req.settleRunningItemsStatus) {
-              deps.store.settleRunningTurnItems(
+              repo.settleRunningTurnItems(
                 req.sessionId,
                 req.settleRunningItemsStatus as TurnBlockStatus,
               );
@@ -788,7 +708,7 @@ export function createDefaultSessionDataPlugin(
 
             const committedEvents: SessionCanonicalEventDto[] = [];
             for (const evInput of req.events ?? []) {
-              const appended = deps.store.appendEvent(
+              const appended = repo.appendEvent(
                 req.sessionId,
                 evInput.type as CanonicalEventType,
                 evInput.payload ?? {},
@@ -805,7 +725,7 @@ export function createDefaultSessionDataPlugin(
               });
             }
 
-            const latestSession = deps.store.getSession(req.sessionId)!;
+            const latestSession = repo.getSession(req.sessionId)!;
             const fallbackSeq = committedEvents.length > 0
               ? committedEvents[committedEvents.length - 1]!.seq
               : latestSession.lastSeq;
@@ -813,24 +733,30 @@ export function createDefaultSessionDataPlugin(
             for (const itemInput of req.turnItems ?? []) {
               const payload = itemInput.payload ?? {};
               const seq = typeof itemInput.seq === 'number' ? itemInput.seq : fallbackSeq;
-              deps.store.upsertTurnItem({
+              repo.upsertTurnItem({
                 ...(itemInput as Omit<TurnBlockRecord, 'sessionId' | 'seq'>),
                 sessionId: req.sessionId,
                 seq,
               });
-              if (!isSecretBlock(itemInput.blockType, payload) && (itemInput.textBody ?? '').trim()) {
+              // Transitional W1 best-effort FTS sync when search FTS table exists; W2 migrates FTS to search plugin.
+              if (
+                tx.tableExists('session_search_fts') &&
+                !isSecretTurnBlock(itemInput.blockType, payload) &&
+                (itemInput.textBody ?? '').trim()
+              ) {
                 try {
-                  tx.prepare('DELETE FROM session_search_fts WHERE item_id = ?').run(itemInput.itemId);
-                  tx.prepare(
+                  tx.run('DELETE FROM session_search_fts WHERE item_id = ?', [itemInput.itemId]);
+                  tx.run(
                     `INSERT INTO session_search_fts (session_id, item_id, turn_id, driver_id, title, body)
                      VALUES (?, ?, ?, ?, ?, ?)`,
-                  ).run(
-                    req.sessionId,
-                    itemInput.itemId,
-                    itemInput.turnId ?? '',
-                    itemInput.driverId,
-                    itemInput.title ?? '',
-                    itemInput.textBody,
+                    [
+                      req.sessionId,
+                      itemInput.itemId,
+                      itemInput.turnId ?? '',
+                      itemInput.driverId,
+                      itemInput.title ?? '',
+                      itemInput.textBody,
+                    ],
                   );
                 } catch {
                   // FTS indexing best-effort inside commit
@@ -839,7 +765,7 @@ export function createDefaultSessionDataPlugin(
             }
 
             if (req.turnReceipt) {
-              deps.store.upsertSessionTurnReceipt({
+              repo.upsertSessionTurnReceipt({
                 sessionId: req.turnReceipt.sessionId,
                 requestId: req.turnReceipt.requestId,
                 requestHash: req.turnReceipt.requestHash,
@@ -853,7 +779,7 @@ export function createDefaultSessionDataPlugin(
               });
             }
 
-            const changeSeq = recordChangeInTx(
+            const changeSeq = repo.appendSessionChangeInTx(
               tx,
               'upsert_session',
               latestSession.id,
@@ -908,7 +834,7 @@ export function createDefaultSessionDataPlugin(
         async listSessionRuns(req) {
           const disabled = assertActive();
           if (disabled) return disabled;
-          const runs = deps.store.listSessionRuns(req.sessionId, req.limit ?? 100);
+          const runs = repo.listSessionRuns(req.sessionId, req.limit ?? 100);
           return peerOk({
             runs: runs.map((r): SessionRunRecordDto => ({
               runId: r.runId,
@@ -929,7 +855,7 @@ export function createDefaultSessionDataPlugin(
         async startSessionRun(req) {
           const denied = assertWritable();
           if (denied) return denied;
-          const saved = deps.store.startSessionRun({
+          const saved = repo.startSessionRun({
             runId: req.run.runId,
             sessionId: req.run.sessionId,
             turnId: req.run.turnId,
@@ -953,7 +879,7 @@ export function createDefaultSessionDataPlugin(
         async finishSessionRun(req) {
           const denied = assertWritable();
           if (denied) return denied;
-          deps.store.finishSessionRun(req.runId, {
+          repo.finishSessionRun(req.runId, {
             status: req.status as SessionRunStatus,
             failureClass: req.failureClass ?? null,
             usage: req.usage ?? null,
@@ -965,32 +891,32 @@ export function createDefaultSessionDataPlugin(
         async getTurnReceipt(req) {
           const disabled = assertActive();
           if (disabled) return disabled;
-          const existing = deps.store.getSessionTurnReceipt(req.sessionId, req.requestId);
+          const existing = repo.getSessionTurnReceipt(req.sessionId, req.requestId);
           return peerOk({ receipt: existing });
         },
 
         async recordTurnReceipt(req) {
           const denied = assertWritable();
           if (denied) return denied;
-          const existing = deps.store.getSessionTurnReceipt(req.receipt.sessionId, req.receipt.requestId);
+          const existing = repo.getSessionTurnReceipt(req.receipt.sessionId, req.receipt.requestId);
           if (existing && existing.requestHash && req.receipt.requestHash && existing.requestHash !== req.receipt.requestHash) {
             return peerOk({ receipt: existing, conflict: true });
           }
-          const saved = deps.store.upsertSessionTurnReceipt(req.receipt);
+          const saved = repo.upsertSessionTurnReceipt(req.receipt);
           return peerOk({ receipt: saved, conflict: false });
         },
 
         async getHarnessBinding(req) {
           const disabled = assertActive();
           if (disabled) return disabled;
-          const binding = deps.store.getSessionBinding(req.sessionId, req.harnessId);
+          const binding = repo.getSessionBinding(req.sessionId, req.harnessId);
           return peerOk({ binding });
         },
 
         async listHarnessBindings(req) {
           const disabled = assertActive();
           if (disabled) return disabled;
-          const bindings = deps.store.listSessionBindings(req.sessionId);
+          const bindings = repo.listSessionBindings(req.sessionId);
           return peerOk({ bindings });
         },
 
@@ -1004,7 +930,7 @@ export function createDefaultSessionDataPlugin(
         async readSearchSnapshot(req) {
           const disabled = assertActive();
           if (disabled) return disabled;
-          const snap = deps.changeFeed.readSearchSnapshot(req);
+          const snap = changeFeed.readSearchSnapshot(req);
           return peerOk({
             snapshotId: snap.snapshotId,
             stream: streamRef(),
@@ -1022,7 +948,7 @@ export function createDefaultSessionDataPlugin(
         async readCommittedChanges(req) {
           const disabled = assertActive();
           if (disabled) return disabled;
-          const res = deps.changeFeed.readCommittedChanges(req);
+          const res = changeFeed.readCommittedChanges(req);
           return peerOk({
             stream: streamRef(),
             changes: res.changes,
@@ -1039,7 +965,7 @@ export function createDefaultSessionDataPlugin(
         async getUsageAggregatesByInstance() {
           const disabled = assertActive();
           if (disabled) return disabled;
-          const map = deps.store.getUsageAggregatesByInstance();
+          const map = repo.getUsageAggregatesByInstance();
           const aggregates: SessionUsageAggregateDto[] = [...map.values()].map((agg) => ({
             harnessId: agg.harnessId,
             instanceId: agg.instanceId,
@@ -1062,31 +988,31 @@ export function createDefaultSessionDataPlugin(
         async getLatestCompletedTurnSeq(req) {
           const disabled = assertActive();
           if (disabled) return disabled;
-          return peerOk({ seq: deps.store.getLatestCompletedTurnSeq(req.sessionId) });
+          return peerOk({ seq: repo.getLatestCompletedTurnSeq(req.sessionId) });
         },
 
         async lookupNativeMapping(req) {
           const disabled = assertActive();
           if (disabled) return disabled;
-          return peerOk(deps.historyImportAdapter.lookupNativeMapping(req));
+          return peerOk(historyImportAdapter.lookupNativeMapping(req));
         },
 
         async lookupReceipt(req) {
           const disabled = assertActive();
           if (disabled) return disabled;
-          return peerOk(deps.historyImportAdapter.lookupReceipt(req));
+          return peerOk(historyImportAdapter.lookupReceipt(req));
         },
 
         async resolveTargetWorkspace(req) {
           const disabled = assertActive();
           if (disabled) return disabled;
-          return peerOk(deps.historyImportAdapter.resolveTargetWorkspace(req));
+          return peerOk(historyImportAdapter.resolveTargetWorkspace(req));
         },
 
         async commitNativeImport(req) {
           const denied = assertWritable();
           if (denied) return denied;
-          const res = await deps.historyImportAdapter.commitNativeImport({
+          const res = await historyImportAdapter.commitNativeImport({
             requestId: req.requestId,
             requestHash: req.requestHash,
             ref: req.ref,
@@ -1106,11 +1032,11 @@ export function createDefaultSessionDataPlugin(
             truncatedReason: req.truncatedReason,
           });
           if (res.ok) {
-            const imported = deps.store.getSession(res.value.sessionId);
+            const imported = repo.getSession(res.value.sessionId);
             if (imported) {
-              txAccess.runImmediate((tx) => {
-                upsertOwnerInTx(tx, 'session', imported.id, imported.workspaceId);
-                upsertOwnerInTx(tx, 'workspace', imported.workspaceId, imported.workspaceId);
+              repo.runImmediate((tx) => {
+                repo.upsertResourceOwnerInTx(tx, 'session', imported.id, instanceId, imported.workspaceId);
+                repo.upsertResourceOwnerInTx(tx, 'workspace', imported.workspaceId, instanceId, imported.workspaceId);
               });
               publishChannel({
                 kind: 'session_changed',
@@ -1127,7 +1053,7 @@ export function createDefaultSessionDataPlugin(
         async commitBundleImport(req) {
           const denied = assertWritable();
           if (denied) return denied;
-          const res = await deps.historyImportAdapter.commitBundleImport({
+          const res = await historyImportAdapter.commitBundleImport({
             requestId: req.requestId,
             requestHash: req.requestHash,
             bundle: req.bundle as unknown as Parameters<HistoryImportAdapter['commitBundleImport']>[0]['bundle'],
@@ -1135,11 +1061,11 @@ export function createDefaultSessionDataPlugin(
             titleOverride: req.titleOverride,
           });
           if (res.ok) {
-            const imported = deps.store.getSession(res.value.sessionId);
+            const imported = repo.getSession(res.value.sessionId);
             if (imported) {
-              txAccess.runImmediate((tx) => {
-                upsertOwnerInTx(tx, 'session', imported.id, imported.workspaceId);
-                upsertOwnerInTx(tx, 'workspace', imported.workspaceId, imported.workspaceId);
+              repo.runImmediate((tx) => {
+                repo.upsertResourceOwnerInTx(tx, 'session', imported.id, instanceId, imported.workspaceId);
+                repo.upsertResourceOwnerInTx(tx, 'workspace', imported.workspaceId, instanceId, imported.workspaceId);
               });
               publishChannel({
                 kind: 'session_changed',
@@ -1156,43 +1082,14 @@ export function createDefaultSessionDataPlugin(
         async recoverCrashState() {
           const denied = assertWritable();
           if (denied) return denied;
-          const out = txAccess.runImmediate((tx) => {
-            const now = Date.now();
-            const runningSess = tx
-              .prepare("SELECT id, workspace_id FROM sessions WHERE status IN ('running', 'awaiting_approval')")
-              .all() as Array<{ id: string; workspace_id: string }>;
-            const settledItems = deps.store.settleRunningTurnItems(undefined, 'interrupted');
-            const runsRes = tx
-              .prepare("UPDATE session_runs SET status = 'interrupted', failure_class = 'process_exit', ended_at = ? WHERE status = 'running'")
-              .run(now);
-            const recoveredRuns = Number(runsRes.changes);
-            tx.prepare("UPDATE session_turn_receipts SET status = 'unknown', updated_at = ? WHERE status = 'running'")
-              .run(now);
-            for (const row of runningSess) {
-              const sess = deps.store.getSession(row.id);
-              const hasRunningRun = tx
-                .prepare("SELECT 1 AS hit FROM session_runs WHERE session_id = ? AND status = 'running' LIMIT 1")
-                .get(row.id) as { hit?: number } | undefined;
-              // Sessions left in awaiting_approval with no active run (e.g., legacy expired approvals)
-              // reconcile to idle via RequestBroker rather than being forced into error state.
-              if (sess?.status === 'awaiting_approval' && !hasRunningRun?.hit) {
-                continue;
-              }
-              deps.store.updateSession(row.id, { status: 'error' });
-            }
-            if (runningSess.length > 0 || recoveredRuns > 0 || settledItems > 0) {
-              const latestSeq = readLatestChangeSeq();
-              tx.markCommittedSeq(latestSeq);
-            }
-            return { recoveredRuns, recoveredItems: settledItems, touchedSessions: runningSess };
-          });
+          const out = repo.recoverCrashState();
           for (const row of out.touchedSessions) {
             publishChannel({
               kind: 'session_changed',
               stream: streamRef(),
               changeSeq: readLatestChangeSeq(),
               sessionId: row.id,
-              workspaceId: row.workspace_id,
+              workspaceId: row.workspaceId,
             });
           }
           return peerOk({
@@ -1206,22 +1103,22 @@ export function createDefaultSessionDataPlugin(
         lookupNativeMapping: (params) => {
           const disabled = assertActive();
           if (disabled && !disabled.ok) throw new Error(disabled.error.message);
-          return deps.historyImportAdapter.lookupNativeMapping(params);
+          return historyImportAdapter.lookupNativeMapping(params);
         },
         lookupReceipt: (params) => {
           const disabled = assertActive();
           if (disabled && !disabled.ok) throw new Error(disabled.error.message);
-          return deps.historyImportAdapter.lookupReceipt(params);
+          return historyImportAdapter.lookupReceipt(params);
         },
         resolveTargetWorkspace: (params) => {
           const disabled = assertActive();
           if (disabled && !disabled.ok) throw new Error(disabled.error.message);
-          return deps.historyImportAdapter.resolveTargetWorkspace(params);
+          return historyImportAdapter.resolveTargetWorkspace(params);
         },
         listWorkspaces: () => {
           const disabled = assertActive();
           if (disabled && !disabled.ok) throw new Error(disabled.error.message);
-          return deps.store.listWorkspaces().map(toWorkspaceDto);
+          return repo.listWorkspaces().map(toWorkspaceDto);
         },
         commitNativeImport: async (params) => {
           const res = await dataService.commitNativeImport(
@@ -1238,7 +1135,7 @@ export function createDefaultSessionDataPlugin(
         readSearchSnapshot: (req = {}) => {
           const disabled = assertActive();
           if (disabled && !disabled.ok) throw new Error(disabled.error.message);
-          const snap = deps.changeFeed.readSearchSnapshot(req);
+          const snap = changeFeed.readSearchSnapshot(req);
           return {
             snapshotId: snap.snapshotId,
             stream: streamIdentity,
@@ -1255,7 +1152,7 @@ export function createDefaultSessionDataPlugin(
         readCommittedChanges: (req = {}) => {
           const disabled = assertActive();
           if (disabled && !disabled.ok) throw new Error(disabled.error.message);
-          const res = deps.changeFeed.readCommittedChanges(req);
+          const res = changeFeed.readCommittedChanges(req);
           return {
             stream: streamIdentity,
             changes: res.changes,

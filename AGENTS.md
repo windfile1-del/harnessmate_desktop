@@ -62,3 +62,13 @@ This repository uses a minimal-kernel, peer-plugin architecture. All product UI 
 5. **Cross-Bundle Safety & Performance Budgets**:
    - Because bundled plugins compile into independent ESM entries (`runtime/index.mjs`), cross-plugin singletons (`perfDiagnostics`, `handoffRedactionMap`, AGY `provenance.ts` proof set) must be `globalThis`-backed using `Symbol.for(...)`, and cross-bundle error classes (`PluginApiError`, `AgyConsumerProvenanceError`, `OrchestratorError`) must guard `static [Symbol.hasInstance]` with `if (this !== Class) return Function.prototype[Symbol.hasInstance].call(this, instance)` so subclasses (`PluginRevisionConflictError`) are never falsely matched.
    - Performance verification uses `scripts/b5-w3/run-formal-perf.mjs` and `scripts/b5-w3/summarize.mjs` (all 9 `comparableMetrics` participate in the ≤10% vs B2 verdict, preserving B2/B3/B4 raw evidence). SDK reference: `docs/plugin-api/remote-and-kernel.md`.
+
+## Domain Repository Ownership & Generic Commit Hooks (Batch 6 W1+)
+
+1. **Kernel Storage Narrow Interfaces (`packages/daemon/src/db/kernel-db.ts`)**:
+   - Kernel consumers (`PluginPermissionService`, `bindings.ts`, `PluginManager`, peer routers, isolated KV storage) depend on `KernelDatabase` or its narrow structural interfaces (`KernelPermissionStore`, `KernelKvStore`, `KernelCapabilityBindingStore`, `KernelResourceOwnerStore`), NOT `HarnessMateStore`.
+   - `KernelDatabase` provides ONLY domain-agnostic transaction commit notifications via `PluginSqlTxV1.recordCommitMeta(meta)` and `PluginSqlResourceV1.onCommit(({ tags }) => ...)`. Never re-add session-specific fields (`onSessionChangeCommitted`, `markPendingCommitSeq`) to `KernelDatabase`.
+2. **Owned Session-Data Repository (`packages/daemon/src/plugins/session-data-default/repository.ts`)**:
+   - `hm.plugin.session-data-default` constructs `SessionDataRepository(ctx.db)` directly over public `ctx.db` (zero `kernel.getStoreView()` dependency) and owns all SQL for workspaces, sessions, canonical events, turn items, imports/dedup/receipts, harness resume bindings, change log, and `session.data.v1` runs/turn receipts.
+   - `sqlite-view.ts` MUST NEVER retain a second copy of session-data or kernel SQL; its transitional W1/W2 methods strictly delegate to `SessionDataRepository` / `KernelDatabase` and are tracked in `docs/plugin-decoupling-batch-6/method-ownership.md` for W2/W3 removal.
+   - Cross-plugin consumers should use `SessionDataClient` (`packages/daemon/src/core/session-data-client.ts`) or `session.data.v1` public service calls, never falling back to default SQLite when a bound provider is disabled. External independent-storage sample: `plugins/examples/hm.plugin.session-data-json/`.

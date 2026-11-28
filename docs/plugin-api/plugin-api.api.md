@@ -4446,12 +4446,21 @@ export interface PluginSqlStatementResultV1 {
     changes: number;
     lastInsertRowid: number | bigint;
 }
+export interface PluginSqlCommitMetaV1 {
+    readonly tags: readonly unknown[];
+}
 export interface PluginSqlTxV1 {
     exec(sql: string): void;
     query<T = Record<string, unknown>>(sql: string, params?: readonly unknown[]): T[];
     get<T = Record<string, unknown>>(sql: string, params?: readonly unknown[]): T | undefined;
     run(sql: string, params?: readonly unknown[]): PluginSqlStatementResultV1;
     tableExists(tableName: string): boolean;
+    /**
+     * Attaches opaque commit metadata to the enclosing outermost write transaction.
+     * Delivered to `onCommit` listeners strictly AFTER the outermost transaction commits,
+     * and discarded automatically if the transaction rolls back.
+     */
+    recordCommitMeta?(meta: unknown): void;
 }
 export interface PluginSqlMigrationSpecV1 {
     component: string;
@@ -4471,6 +4480,12 @@ export interface PluginSqlResourceV1 {
     runImmediate<T>(fn: (tx: PluginSqlTxV1) => T): T;
     runRead<T>(fn: (tx: PluginSqlTxV1) => T): T;
     tableExists(tableName: string): boolean;
+    /**
+     * Subscribes to outermost write transaction commits that recorded commit metadata.
+     * Automatically revoked when the owning plugin generation stops; listener exceptions
+     * are isolated and never roll back committed data.
+     */
+    onCommit?(listener: (commit: PluginSqlCommitMetaV1) => void): Disposer;
 }
 export interface RemoteAccessServiceV1 {
     getStatus(): Promise<ServiceMethodResult<RemoteAccessStatusDto>>;

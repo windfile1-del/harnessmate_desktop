@@ -10,11 +10,22 @@ import {
 } from '@harnessmate/plugin-api';
 import type {
   CommittedChangeRawRow,
-  HarnessMateStore,
   SessionChangeKind,
   SnapshotTurnItemRow,
-} from '../db/sqlite.js';
+} from '../plugins/session-data-default/repository.js';
 import type { PluginHost } from '../plugin-host/runtime/lifecycle.js';
+
+/** Narrow read-only + commit-subscription source owned by the session-data repository. */
+export interface SessionChangeFeedSource {
+  onSessionChangeCommitted(listener: (latestSeq: number) => void): () => void;
+  getLatestSessionChangeSeq(): number;
+  listSnapshotTurnItems(workspaceId?: string): { watermarkSeq: number; items: SnapshotTurnItemRow[] };
+  listCommittedSessionChanges(opts: {
+    afterSeq: number;
+    limit: number;
+    workspaceId?: string;
+  }): { latestSeq: number; rows: CommittedChangeRawRow[]; hasMore: boolean };
+}
 
 export type SearchSnapshotItem = SnapshotTurnItemRow;
 
@@ -163,7 +174,7 @@ export class SessionChangeFeedService {
   private readonly channelListeners = new Set<(latestSeq: number, event?: SessionDataChannelEvent) => void>();
   private hostChannelUnsub?: () => void;
 
-  constructor(private readonly store: HarnessMateStore) {}
+  constructor(private readonly store: SessionChangeFeedSource) {}
 
   attachPluginHost(host: PluginHost): () => void {
     this.hostChannelUnsub?.();

@@ -4,7 +4,7 @@ import {
   harnessDriverCategoryContract,
   type ServiceResolutionV1,
 } from '@harnessmate/plugin-api';
-import type { HarnessMateStore } from '../db/sqlite.js';
+import type { KernelResourceOwnerStore } from '../db/kernel-db.js';
 import type { HarnessRegistry, RegisteredDriverEntry } from '../harnesses/registry.js';
 import type { HarnessAdapter } from '../harnesses/types.js';
 import type { PluginManager } from '../plugins/plugin-manager.js';
@@ -23,7 +23,7 @@ export interface ResolvedDriverSelection {
 const KNOWN_CATEGORY_ALIASES = new Set(['codex', 'claude', 'acp', 'agy']);
 
 export function recordDriverOwner(
-  store: HarnessMateStore,
+  store: KernelResourceOwnerStore,
   sessionId: string,
   providerInstanceId: string,
   workspaceId?: string | null,
@@ -38,7 +38,7 @@ export function recordDriverOwner(
 }
 
 export function getRecordedDriverOwner(
-  store: HarnessMateStore,
+  store: KernelResourceOwnerStore,
   sessionId: string,
 ): string | undefined {
   return store.getResourceOwner('session', sessionId, HARNESS_DRIVER_CONTRACT)?.instanceId;
@@ -86,7 +86,7 @@ export function resolveDriverForScope(
     driverProviderInstanceId?: string | null;
     sessionId?: string;
     workspaceId?: string;
-    store?: HarnessMateStore;
+    store?: KernelResourceOwnerStore & { getSession?(id: string): { harnessId: string } | null };
   },
 ): ResolvedDriverSelection {
   const harnessId = opts.harnessId.trim();
@@ -126,7 +126,7 @@ export function resolveDriverForScope(
     );
     if (pluginManager.isInstanceKnownDisabled(recordedProvider)) {
       // Only fail if the session is still using that provider's harnessId or category
-      const existingSession = opts.store && opts.sessionId ? opts.store.getSession(opts.sessionId) : null;
+      const existingSession = opts.store?.getSession && opts.sessionId ? opts.store.getSession(opts.sessionId) : null;
       if (!existingSession || existingSession.harnessId === harnessId) {
         throw new PluginApiError('E_PLUGIN_DISABLED', `会话绑定的驱动插件 (${recordedProvider}) 已停用`);
       }
