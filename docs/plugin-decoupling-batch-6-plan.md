@@ -21,13 +21,13 @@
 | 实际基准工作树名字 | **`b5_w3_kernel_decoupling`** |
 | 实际完整路径 | `D:/AppDataCache/.gemini/antigravity/worktrees/harnessmate_desktop/b5_w3_kernel_decoupling` |
 | 本轮规划文档分支 | `codex/b6-plan`，复用干净基准工作树，不移动第五批候选分支 |
-| 三包共同创建点 | 包含本方案的文档提交；交付消息锁定完整 SHA，业务源码仍为 `091fe3f2` |
+| 三包共同创建点 | `c36d6bebeb855348a03b91e9f2e244f8f9d09581`，已包含本方案，业务源码仍为 `091fe3f2` |
 | 不采用的起点 | 脏 main、旧 `3b20`/`8ef6`、第五批规划工作树 `fix_b3_a8_performance` 的旧源码 |
 | B5 回退包 | `D:/HarnessMate/b5-tmp/w3/HarnessMate-Desktop-B5-portable.exe`，85,974,524 bytes，SHA-256 `8023142f1ce686294138c2d78b3f9968c014107cebf54c8c2d0926627f54741a` |
 
 仍按三个完整任务实施，正式开发串行：**B6-W1 → B6-W2 → B6-W3**。后一个任务合入前一个任务的完整固定交付 SHA，再正式开发。首个契约/适配提交只算包内检查点，不另派共同基线，不另设第四个集成会话。
 
-本轮不创建开发工作树、不派 worker、不开发业务、不合并 main。后续启动提示词以本方案和实际交付 SHA 为依据，避免产生多套相互冲突的提示词。
+本轮不创建开发工作树、不派 worker、不开发业务、不合并 main。已提供[唯一一套三个任务启动提示词](plugin-decoupling-batch-6-prompts.md)，按 W1→W2→W3 执行；提示词文档提交不改变上述共同创建点。
 
 ## 3. 已确认的剩余接线
 
