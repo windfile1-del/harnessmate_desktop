@@ -121,7 +121,7 @@ export function HarnessCenterModal({ onClose, bridge }: { onClose: () => void; b
               <input
                 value={customId}
                 onChange={(e) => setCustomId(e.target.value)}
-                placeholder="ID (如 opencode)"
+                placeholder="ID (如 my-acp-cli)"
                 className="font-mono-code rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] focus:outline-none"
                 style={{
                   backgroundColor: 'var(--bg-surface)',
@@ -131,7 +131,7 @@ export function HarnessCenterModal({ onClose, bridge }: { onClose: () => void; b
               <input
                 value={customName}
                 onChange={(e) => setCustomName(e.target.value)}
-                placeholder="显示名 (如 OpenCode CLI)"
+                placeholder="显示名 (如 My ACP CLI)"
                 className="rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] focus:outline-none"
                 style={{
                   backgroundColor: 'var(--bg-surface)',
@@ -143,7 +143,7 @@ export function HarnessCenterModal({ onClose, bridge }: { onClose: () => void; b
               <input
                 value={customCmd}
                 onChange={(e) => setCustomCmd(e.target.value)}
-                placeholder="可执行命令 (如 opencode)"
+                placeholder="可执行命令 (如 my-acp-cli)"
                 className="font-mono-code rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] focus:outline-none"
                 style={{
                   backgroundColor: 'var(--bg-surface)',

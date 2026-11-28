@@ -87,6 +87,7 @@ it('replays a resolution for legacy expired approvals on startup', async () => {
   }
   const recovered = createDaemon({ dataDir, port: 0, hostOverride: '127.0.0.1' });
   daemons.push(recovered);
+  await recovered.pluginManager.ensureBootstrapped();
   expect(recovered.sessionManager.getSession(sessionId)?.status).toBe('idle');
   expect(recovered.sessionManager.listPendingApprovals(sessionId)).toHaveLength(0);
   const events = recovered.sessionManager.getSessionEvents(sessionId);

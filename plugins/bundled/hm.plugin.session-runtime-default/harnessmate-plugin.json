@@ -1,0 +1,17 @@
+{
+  "id": "hm.plugin.session-runtime-default",
+  "name": "默认会话运行时插件",
+  "version": "1.0.0",
+  "description": "协调会话轮次执行、驱动切换、中断、恢复与命令输出流（session.runtime.v1）。",
+  "author": "HarnessMate Core",
+  "category": "workflow",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "session.runtime.v1",
+    "session.manager.internal",
+    "session.command-output-hub.internal",
+    "session.outbox.internal"
+  ],
+  "contributes": {}
+}

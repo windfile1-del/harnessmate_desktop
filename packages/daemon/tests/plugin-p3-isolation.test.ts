@@ -667,8 +667,14 @@ it('enforces V4 permissions, handoff/approval/tool hooks, coverFuture upgrades, 
       headers: { authorization: `Bearer ${mcpConn!.token}` },
       payload: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: tools[0].name, arguments: { a: 19, b: 23 } } },
     }).then(response => response);
-    await waitFor(() => requests.list(session.id).some(fact => fact.approval.toolName === tools[0].name));
-    const toolRequest = requests.list(session.id).find(fact => fact.approval.toolName === tools[0].name)!;
+    await waitFor(() =>
+      requests.list(session.id).some(
+        (fact) => fact.approval.toolName === tools[0].name || fact.approval.summary === tools[0].name,
+      ),
+    );
+    const toolRequest = requests.list(session.id).find(
+      (fact) => fact.approval.toolName === tools[0].name || fact.approval.summary === tools[0].name,
+    )!;
     await requests.resolve({ requestId: toolRequest.requestId, actor: 'desktop', decision: 'allow_once' });
     const callRes = await callPending;
     expect(callRes.json().result.content).toEqual([{ type: 'text', text: '42' }]);

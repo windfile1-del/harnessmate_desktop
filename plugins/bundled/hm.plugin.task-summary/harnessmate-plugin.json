@@ -1,0 +1,14 @@
+{
+  "id": "hm.plugin.task-summary",
+  "name": "会话任务摘要",
+  "description": "从已提交的会话记录提炼任务摘要。",
+  "version": "1.0.0",
+  "author": "HarnessMate Core",
+  "category": "workflow",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "session.summary.v1"
+  ],
+  "contributes": {}
+}

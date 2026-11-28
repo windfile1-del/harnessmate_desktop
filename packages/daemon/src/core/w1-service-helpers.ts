@@ -35,7 +35,7 @@ import type {
 } from '@harnessmate/protocol';
 import type { PluginManager } from '../plugins/plugin-manager.js';
 import type { HarnessMateStore } from '../db/sqlite.js';
-import type { GitService } from '../plugin-host/builtin/services.js';
+import type { GitService } from '../plugins/git-inspector/git-service-facade.js';
 import type { CheckpointDiffResult, CheckpointRevertHooks, CheckpointService } from './checkpoint-service.js';
 import type { ProjectInstructionInfo, readWorkspaceFilePreview } from './attachment-service.js';
 import {

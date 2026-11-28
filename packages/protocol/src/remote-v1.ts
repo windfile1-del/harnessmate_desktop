@@ -450,6 +450,9 @@ export const WsClientFrameSchema = z.discriminatedUnion('op', [
     contract: z.string().min(1),
     instanceId: z.string().min(1),
     runId: z.string().optional(),
+    filter: z.object({
+      sessionId: z.string().min(1).optional(),
+    }).optional(),
   }),
   z.object({ op: z.literal('unsubscribe_service'), subscriptionId: z.string() }),
   z.object({

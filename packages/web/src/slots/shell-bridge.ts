@@ -37,21 +37,13 @@ export const layoutShellFields = [
 ] as const;
 
 /**
- * Transitional domain fields still read by B4/W2/W3 surfaces until their respective
- * batches complete full frontend state migration.
+ * Transitional domain fields — emptied in B5-W3 now that all domains own their own state.
  */
-export const legacyDomainShellFields = [
-  'accountUsage',
-  'failoverPolicy',
-  'agyNativeWorkbenchEnabled',
-  'agyAuthStates',
-  'nativeRuntimeBySession',
-] as const;
+export const legacyDomainShellFields = [] as const;
 
 export const shellFields = [
   ...kernelShellFields,
   ...layoutShellFields,
-  ...legacyDomainShellFields,
 ] as const;
 
 export interface LegacyShellAdapterMeta {
@@ -62,74 +54,11 @@ export interface LegacyShellAdapterMeta {
 }
 
 /**
- * Explicit registry of transitional shell actions remaining for W2/W3 migration.
- * Navigation, panel opening, and layout toggles are routed through the public
- * NavigationBus and UiContributionRegistry instead of private app-store mutations.
+ * All transitional W2/W3 shell adapters have been removed in B5-W3.
+ * Navigation, panel opening, and layout toggles route exclusively through
+ * NavigationBus and UiContributionRegistry.
  */
-export const LEGACY_SHELL_BRIDGE_ADAPTERS: readonly LegacyShellAdapterMeta[] = [
-  {
-    action: 'refreshAll',
-    callers: ['hm.plugin.chat-default', 'hm.plugin.requests-view-default'],
-    owner: 'W3',
-    removeWhen: 'W3 completes domain service refresh events and removes centralized refreshAll.',
-  },
-  {
-    action: 'focusCheckpointDiff',
-    callers: ['hm.plugin.chat-default'],
-    owner: 'W3',
-    removeWhen: 'W3 moves Git checkpoint diff navigation to git.checkpoint.v1 + ui.navigate.',
-  },
-  {
-    action: 'openSubagentMergeReview',
-    callers: ['hm.plugin.chat-default'],
-    owner: 'W3',
-    removeWhen: 'W3 moves orchestrator merge-back modal to session.orchestration.v1 + ui.navigate.',
-  },
-  {
-    action: 'setNativeWorkbenchRoute',
-    callers: ['hm.plugin.agy-workbench-default'],
-    owner: 'W3',
-    removeWhen: 'AGY workbench owns route state locally and notifies layout via public navigation/presentation.',
-  },
-  {
-    action: 'hydrateNativeRuntime',
-    callers: ['hm.plugin.agy-workbench-default'],
-    owner: 'W3',
-    removeWhen: 'AGY workbench subscribes directly to agy.runtime.v1 without shell relay.',
-  },
-  {
-    action: 'submitNativeCommand',
-    callers: ['hm.plugin.agy-workbench-default'],
-    owner: 'W3',
-    removeWhen: 'AGY workbench invokes agy.runtime.v1 directly.',
-  },
-  {
-    action: 'dispatchNativeControl',
-    callers: ['hm.plugin.agy-workbench-default'],
-    owner: 'W3',
-    removeWhen: 'AGY workbench invokes agy.runtime.v1 directly.',
-  },
-  {
-    action: 'loadNativeTimeline',
-    callers: ['hm.plugin.agy-workbench-default'],
-    owner: 'W3',
-    removeWhen: 'AGY workbench invokes agy.runtime.v1 directly.',
-  },
-  {
-    action: 'loadNativeWorkflowResource',
-    callers: ['hm.plugin.agy-workbench-default'],
-    owner: 'W3',
-    removeWhen: 'AGY workbench invokes agy.runtime.v1 directly.',
-  },
-  {
-    action: 'setNativeAgentMode',
-    callers: ['hm.plugin.agy-workbench-default'],
-    owner: 'W3',
-    removeWhen: 'AGY workbench invokes agy.runtime.v1 directly.',
-  },
-];
-
-const legacyAdapterNames = new Set(LEGACY_SHELL_BRIDGE_ADAPTERS.map((entry) => entry.action));
+export const LEGACY_SHELL_BRIDGE_ADAPTERS: readonly LegacyShellAdapterMeta[] = [];
 
 export function shellSnapshot(): Record<string, unknown> {
   const kernel = useKernelStore.getState();
@@ -268,16 +197,7 @@ export function invokeShell(name: string, args: unknown[]) {
       );
     }
     default: {
-      if (!legacyAdapterNames.has(name)) {
-        throw new Error(`此操作不属于公开界面能力: ${name}`);
-      }
-      const delegated = layoutBridge.invokeLegacyAction(name, args);
-      if (!delegated.handled) {
-        throw Object.assign(new Error(`当前活动布局未提供兼容操作: ${name}`), {
-          code: 'E_SERVICE_UNAVAILABLE',
-        });
-      }
-      return delegated.result;
+      throw new Error(`此操作不属于公开界面能力: ${name}`);
     }
   }
 }

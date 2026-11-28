@@ -27,9 +27,41 @@ if (!fs.existsSync(daemonEntry)) {
   throw new Error(`Missing daemon build at ${daemonEntry}. Run pnpm build first.`);
 }
 
-await esbuild.build({
+const FORBIDDEN_DAEMON_KERNEL_MODULES = [
+  '/plugin-host/builtin/services.',
+  '/core/session-manager.',
+  '/core/terminal-workspace-service.',
+  '/core/orchestrator-service.',
+  '/core/context-compression-service.',
+  '/plugins/remote-mobile/',
+  '/plugins/requests-default/',
+  '/plugins/session-data-default/',
+  '/plugins/session-runtime-default/',
+  '/plugins/session-handoff-default/',
+  '/plugins/session-collaboration-default/',
+  '/plugins/orchestrator-default/',
+  '/plugins/context-compression-default/',
+  '/plugins/harness-agy-default/',
+  '/plugins/harness-codex-default/',
+  '/plugins/harness-claude-default/',
+  '/plugins/harness-acp-default/',
+  '/plugins/legacy-compat/',
+  '/plugins/developer-tools/',
+  '/plugins/bundled-entries/',
+  '/server/routes/session-assistance-compat.',
+  '/server/routes/harness-integration-compat.',
+  '/server/routes/git-worktrees-compat.',
+  '/server/routes/checkpoints-compat.',
+  '/server/routes/terminal-compat.',
+  '/server/routes/files-attachments-rules-compat.',
+  '/server/routes/history-import-compat.',
+  '/server/routes/session-search-compat.',
+];
+
+const daemonBuild = await esbuild.build({
   entryPoints: [daemonEntry],
   bundle: true,
+  metafile: true,
   platform: 'node',
   target: 'node22',
   format: 'cjs',
@@ -39,6 +71,37 @@ await esbuild.build({
   minify: false,
   logLevel: 'info',
 });
+
+const daemonInputs = Object.keys(daemonBuild.metafile?.inputs ?? {}).map((p) => p.replaceAll('\\', '/'));
+const violations = [];
+for (const input of daemonInputs) {
+  for (const forbidden of FORBIDDEN_DAEMON_KERNEL_MODULES) {
+    if (input.includes(forbidden)) {
+      violations.push({ input, forbidden });
+    }
+  }
+}
+if (violations.length > 0) {
+  throw new Error(
+    `Daemon kernel bundle (daemon.cjs) statically pulled forbidden business module(s):\n${violations
+      .map((v) => `  - ${v.input} (matched ${v.forbidden})`)
+      .join('\n')}`,
+  );
+}
+fs.writeFileSync(
+  path.join(daemonOutDir, 'daemon-kernel-metafile.json'),
+  JSON.stringify(
+    {
+      generatedAt: new Date().toISOString(),
+      inputCount: daemonInputs.length,
+      forbiddenPatternsChecked: FORBIDDEN_DAEMON_KERNEL_MODULES.length,
+      violations: [],
+      inputs: daemonInputs,
+    },
+    null,
+    2,
+  ),
+);
 
 // 1b. Stage AI Plugin Builder v2 runtime assets & distribution bundle alongside daemon.cjs
 const builderContextSrc = path.join(repoDesktopRoot, 'docs/plugin-api/ai-builder-context.md');

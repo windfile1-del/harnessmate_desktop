@@ -1,0 +1,53 @@
+import { PEER_CONTRACTS, type GitWorkspaceServiceV1 } from '@harnessmate/plugin-api';
+import type { GitStatusSummary } from '@harnessmate/protocol';
+import type { HostPluginContext } from '../../plugin-host/runtime/lifecycle.js';
+import { readSessionLedger } from '../../server/routes/session-assistance-compat.js';
+import type { GitService } from '../git-inspector/git-service-facade.js';
+import { createSessionHandoffPlugin, SESSION_HANDOFF_DEFAULT_PLUGIN_ID } from '../session-handoff-default/index.js';
+import { requireKernelRuntime } from './_kernel-runtime.js';
+
+async function lookupOptionalGitStatusFromCtx(
+  ctx: { get<T>(name: string): T | undefined },
+  cwd: string,
+): Promise<GitStatusSummary | undefined> {
+  try {
+    const peer = ctx.get<GitWorkspaceServiceV1>(PEER_CONTRACTS.gitWorkspace);
+    if (peer && typeof peer.getStatus === 'function') {
+      const res = await peer.getStatus({ workspaceId: '', cwd });
+      if (res && typeof res === 'object' && 'ok' in res && res.ok && res.value.available && res.value.status) {
+        return res.value.status as unknown as GitStatusSummary;
+      }
+      return undefined;
+    }
+  } catch {
+    // optional git peer unavailable
+  }
+  try {
+    return await ctx.get<GitService>('git')?.status(cwd);
+  } catch {
+    return undefined;
+  }
+}
+
+export function apply(ctx: HostPluginContext, config: Readonly<Record<string, unknown>>): void {
+  const kernel = requireKernelRuntime(ctx, SESSION_HANDOFF_DEFAULT_PLUGIN_ID);
+  const store = kernel.getStoreView();
+  const plugin = createSessionHandoffPlugin({
+    store,
+    registry: kernel.registry,
+    assistance: {
+      plugins: () => kernel.pluginManager,
+      changes: ctx.host?.get('session.change-feed.internal') as never,
+      events: kernel.eventBus,
+      readLedger: (session) => readSessionLedger(kernel.pluginManager, store, session.id),
+      ledgerUpdated: () => {},
+      inboxUpdated: () => {},
+      report: kernel.report,
+    },
+    events: () => kernel.pluginManager.host.events,
+    lookupGitStatus: (pluginCtx, cwd) => lookupOptionalGitStatusFromCtx(pluginCtx, cwd),
+    collectIsolatedSections: async (event) => (await kernel.pluginManager.isolated?.collectHandoffSections(event)) ?? [],
+    getPluginManager: () => kernel.pluginManager,
+  });
+  plugin.apply(ctx, config);
+}

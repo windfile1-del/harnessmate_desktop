@@ -26,5 +26,7 @@
         "ui": "ui/panel.html"
       }
     ]
-  }
+  },
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process"
 }

@@ -79,6 +79,7 @@ async function createNp11TestEnv(opts?: {
   });
   activeDaemons.push(daemon);
   await daemon.app.ready();
+  await daemon.pluginManager.ensureBootstrapped();
 
   const ws = daemon.store.createWorkspace({
     id: 'ws_np11',

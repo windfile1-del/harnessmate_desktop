@@ -1,0 +1,21 @@
+{
+  "id": "hm.plugin.session-explorer",
+  "name": "会话检索、导入与分叉中心",
+  "version": "1.0.0",
+  "description": "提供会话 Fork / merge_back、Side Chat 与脱敏 JSON Bundle v2 导入导出。",
+  "author": "HarnessMate Core",
+  "category": "workflow",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "session.collaboration.v1",
+    "session-search"
+  ],
+  "contributes": {
+    "uiSlots": [
+      "sidebar_tool",
+      "inspector_tab",
+      "modal"
+    ]
+  }
+}

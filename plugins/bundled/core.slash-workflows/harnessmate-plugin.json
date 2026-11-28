@@ -1,0 +1,45 @@
+{
+  "id": "core.slash-workflows",
+  "name": "内置工程 Slash 工作流插件",
+  "version": "1.0.0",
+  "description": "提供 /review、/test、/fix、/refactor、/explain 等结构化斜杠指令模板。",
+  "author": "HarnessMate Core",
+  "category": "workflow",
+  "contributes": {
+    "slashCommands": [
+      {
+        "command": "review",
+        "description": "审查当前工作区改动与潜在风险",
+        "argumentHint": "[关注范围或文件]",
+        "template": "请对当前工作区最新的代码改动执行严格的代码审查，重点关注正确性、边界条件、安全隐患与性能问题。给出按优先级排序的修改建议。\n\n补充说明：{{args}}"
+      },
+      {
+        "command": "test",
+        "description": "运行测试套件并定位失败原因",
+        "argumentHint": "[测试命令或模块]",
+        "template": "请定位并运行当前项目相关的自动化测试，如遇失败请分析根因并给出最小化修复方案。\n\n目标范围：{{args}}"
+      },
+      {
+        "command": "fix",
+        "description": "诊断并修复指定 Bug 或报错",
+        "argumentHint": "<报错信息或问题描述>",
+        "template": "请复现并排查以下问题，说明根因后执行干净的修复并验证回归：\n\n{{args}}"
+      },
+      {
+        "command": "refactor",
+        "description": "重构模块结构以提升清晰度与可维护性",
+        "argumentHint": "<目标文件或模块>",
+        "template": "请先分析目标代码的职责边界与耦合点，提出重构方案并在保持行为不变的前提下完成重构与验证：\n\n{{args}}"
+      },
+      {
+        "command": "explain",
+        "description": "梳理代码架构与调用链路",
+        "argumentHint": "<文件、符号或流程>",
+        "template": "请清晰拆解以下模块或流程的架构设计、核心数据结构与关键执行路径：\n\n{{args}}"
+      }
+    ],
+    "hooks": [
+      "before_turn"
+    ]
+  }
+}

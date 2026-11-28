@@ -1,0 +1,19 @@
+{
+  "id": "core.auto-failover",
+  "name": "限额/异常一键接力插件",
+  "version": "1.0.0",
+  "description": "当当前引擎遇到限额耗尽、超时或异常中断时，支持在同一会话内一键切换至备用引擎无缝续跑。",
+  "author": "HarnessMate Core",
+  "category": "workflow",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "failover",
+    "session.failover.v1"
+  ],
+  "contributes": {
+    "uiSlots": [
+      "composer_action"
+    ]
+  }
+}

@@ -19,14 +19,15 @@ import {
 } from '../../../../plugins/harness-agy-default/index.js';
 import {
   isLocalBrowserRequest,
-  type RemoteAuthService,
+  type KernelAuthRegistry,
 } from '../../../../server/auth.js';
 import { encodeNativeCursor } from './persistence.js';
 import type { AgyNativeRuntimeRegistry } from './registry.js';
 
 export interface NativeWsFeedGatewayDeps {
-  readonly auth: RemoteAuthService;
-  readonly sessionManager: SessionManager;
+  readonly auth: Pick<KernelAuthRegistry, 'authenticate'>;
+  readonly sessionManager?: SessionManager;
+  readonly getSessionManager?: () => SessionManager | undefined;
   readonly nativeRegistry?: AgyNativeRuntimeRegistry;
   readonly pluginManager?: PluginManager;
   readonly store?: HarnessMateStore;
@@ -95,69 +96,75 @@ export class NativeWsFeedGateway {
     const authHeader = request.headers.authorization;
     const headerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
     const queryToken = url.searchParams.get('token') ?? undefined;
-    const principal = this.deps.auth.authenticate(
-      request.socket.remoteAddress,
-      headerToken ?? queryToken,
-    );
 
-    if (!principal) {
-      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-      socket.destroy();
-      return true;
-    }
-    if (principal.kind === 'local' && !isLocalBrowserRequest(request.headers)) {
-      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-      socket.destroy();
-      return true;
-    }
-
-    const session = this.deps.sessionManager.getSession(sessionId);
-    if (!session) {
-      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
-      socket.destroy();
-      return true;
-    }
-    if (session.harnessKind !== 'agy') {
-      socket.write('HTTP/1.1 422 Unprocessable Entity\r\n\r\n');
-      socket.destroy();
-      return true;
-    }
-
-    let resolvedRegistry = this.deps.nativeRegistry;
-    if (!resolvedRegistry && this.deps.pluginManager) {
-      try {
-        const provider = resolveAgyRuntimeProvider(this.deps.pluginManager, {
-          sessionId: session.id,
-          workspaceId: session.workspaceId,
-          store: this.deps.store,
-          allowSingleCandidate: true,
-        });
-        const internal = this.deps.pluginManager.host.getServiceByInstance<AgyRuntimeInternalHandle>(
-          provider.instanceId,
-          AGY_RUNTIME_INTERNAL_SERVICE,
-        );
-        resolvedRegistry = internal?.nativeRegistry;
-      } catch (err) {
-        if (err instanceof PluginApiError && err.code === 'E_PLUGIN_DISABLED') {
-          socket.write('HTTP/1.1 409 Conflict\r\n\r\n');
+    void Promise.resolve(
+      this.deps.auth.authenticate(request.socket.remoteAddress, headerToken ?? queryToken),
+    )
+      .then((principal) => {
+        if (!principal) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
           socket.destroy();
-          return true;
+          return;
         }
-        socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
-        socket.destroy();
-        return true;
-      }
-    }
-    if (!resolvedRegistry) {
-      socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
-      socket.destroy();
-      return true;
-    }
+        if (principal.kind === 'local' && !isLocalBrowserRequest(request.headers)) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.destroy();
+          return;
+        }
 
-    const activeRegistry = resolvedRegistry;
-    this.wss.handleUpgrade(request, socket, head, (ws) => {
-      this.handleConnection(ws, session.id, session.harnessId, activeRegistry);
-    });
+        const sm = this.deps.sessionManager ?? this.deps.getSessionManager?.();
+        const session = sm?.getSession(sessionId);
+        if (!session) {
+          socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        if (session.harnessKind !== 'agy') {
+          socket.write('HTTP/1.1 422 Unprocessable Entity\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+
+        let resolvedRegistry = this.deps.nativeRegistry;
+        if (!resolvedRegistry && this.deps.pluginManager) {
+          try {
+            const provider = resolveAgyRuntimeProvider(this.deps.pluginManager, {
+              sessionId: session.id,
+              workspaceId: session.workspaceId,
+              store: this.deps.store,
+              allowSingleCandidate: true,
+            });
+            const internal = this.deps.pluginManager.host.getServiceByInstance<AgyRuntimeInternalHandle>(
+              provider.instanceId,
+              AGY_RUNTIME_INTERNAL_SERVICE,
+            );
+            resolvedRegistry = internal?.nativeRegistry;
+          } catch (err) {
+            if (err instanceof PluginApiError && err.code === 'E_PLUGIN_DISABLED') {
+              socket.write('HTTP/1.1 409 Conflict\r\n\r\n');
+              socket.destroy();
+              return;
+            }
+            socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+        }
+        if (!resolvedRegistry) {
+          socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+
+        const activeRegistry = resolvedRegistry;
+        this.wss.handleUpgrade(request, socket, head, (ws) => {
+          this.handleConnection(ws, session.id, session.harnessId, activeRegistry);
+        });
+      })
+      .catch(() => {
+        socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
+        socket.destroy();
+      });
     return true;
   }
 

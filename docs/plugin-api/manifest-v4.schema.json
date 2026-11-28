@@ -61,6 +61,13 @@
         "main": {
           "type": "string"
         },
+        "executionMode": {
+          "type": "string",
+          "enum": [
+            "isolated",
+            "in-process"
+          ]
+        },
         "inject": {
           "type": "array",
           "items": {
@@ -105,7 +112,8 @@
                   "session.orchestration.v1",
                   "agy.runtime.v1",
                   "agy.accounts.v1",
-                  "agy.workbench.v1"
+                  "agy.workbench.v1",
+                  "remote.access.v1"
                 ]
               },
               {

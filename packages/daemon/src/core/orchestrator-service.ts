@@ -20,7 +20,7 @@ import {
   mintAgyDispatchProvenance,
 } from '../harnesses/agy/native/wiring/provenance.js';
 import type { HarnessRegistry } from '../harnesses/registry.js';
-import type { GitService } from '../plugin-host/builtin/services.js';
+import type { GitService } from '../plugins/git-inspector/git-service-facade.js';
 import type { TaskLedgerService } from './task-ledger-service.js';
 
 export const ORCHESTRATOR_PLUGIN_ID = 'hm.plugin.multi-harness-orchestrator';
@@ -30,6 +30,18 @@ export const DEFAULT_MAX_CONCURRENT = 4;
 export const DEFAULT_SUBAGENT_TIMEOUT_MS = 15 * 60 * 1000;
 
 export class OrchestratorError extends Error {
+  static [Symbol.hasInstance](instance: unknown): boolean {
+    if (this !== OrchestratorError) {
+      return Function.prototype[Symbol.hasInstance].call(this, instance);
+    }
+    if (Function.prototype[Symbol.hasInstance].call(this, instance)) return true;
+    return (
+      instance instanceof Error &&
+      instance.name === 'OrchestratorError' &&
+      typeof (instance as { code?: unknown }).code === 'string'
+    );
+  }
+
   constructor(
     readonly code: string,
     message: string,

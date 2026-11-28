@@ -1,0 +1,319 @@
+import type { RemoteAccessStatusDto } from '@harnessmate/plugin-api';
+import { Check, Copy, QrCode, RefreshCw, Shield, Smartphone, Wifi } from 'lucide-react';
+import { QRCodeSVG } from 'qrcode.react';
+import { useCallback, useEffect, useState } from 'react';
+import type { TrustedModulePageBridge } from '../../slots/TrustedPluginModuleHost';
+
+function formatRelative(ts: number): string {
+  const diff = Math.max(0, Date.now() - ts);
+  const mins = Math.floor(diff / 60_000);
+  if (mins < 1) return '刚刚';
+  if (mins < 60) return `${mins} 分钟前`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs} 小时前`;
+  return `${Math.floor(hrs / 24)} 天前`;
+}
+
+export function RemoteMobilePage({ bridge }: { bridge: TrustedModulePageBridge }) {
+  const [status, setStatus] = useState<RemoteAccessStatusDto | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const callRemote = useCallback(
+    async <T,>(method: string, args: unknown[] = []): Promise<T> => {
+      const res = (await bridge.services.call('remote.access.v1', method, args, {
+        instanceId: bridge.instanceId,
+      })) as { value?: { ok?: boolean; value?: T; error?: { message?: string } } };
+      const wrapped = res?.value;
+      if (!wrapped?.ok) {
+        throw new Error(wrapped?.error?.message ?? '远程访问服务不可用');
+      }
+      return wrapped.value as T;
+    },
+    [bridge],
+  );
+
+  const refreshStatus = useCallback(async () => {
+    setLoading(true);
+    try {
+      const data = await callRemote<RemoteAccessStatusDto>('getStatus', []);
+      setStatus(data);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [callRemote]);
+
+  useEffect(() => {
+    void refreshStatus();
+  }, [refreshStatus]);
+
+  const handleToggleLan = async () => {
+    if (!status) return;
+    try {
+      const next = await callRemote<RemoteAccessStatusDto>('updateConfig', [{ lanEnabled: !status.lanEnabled }]);
+      setStatus(next);
+      setError(null);
+      void bridge.toast(
+        next.lanEnabled ? '已开启局域网远程访问' : '已关闭局域网远程访问',
+        next.restartRequired ? '请重启桌面端 Daemon 以应用网络监听地址变更。' : undefined,
+        'info',
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      void bridge.toast('更新远程配置失败', msg, 'error');
+    }
+  };
+
+  const handleCreatePairing = async () => {
+    try {
+      const next = await callRemote<RemoteAccessStatusDto>('createPairing', [{}]);
+      setStatus(next);
+      setError(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      void bridge.toast('生成配对码失败', msg, 'error');
+    }
+  };
+
+  const handleRevokeDevice = async (deviceId: string) => {
+    try {
+      await callRemote<{ revoked: boolean }>('revokeDevice', [{ deviceId }]);
+      await refreshStatus();
+      void bridge.toast('已吊销该移动设备的远程访问凭证', undefined, 'info');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      void bridge.toast('吊销设备失败', msg, 'error');
+    }
+  };
+
+  const copyText = (key: string, value: string) => {
+    void navigator.clipboard?.writeText(value);
+    setCopiedKey(key);
+    window.setTimeout(() => setCopiedKey(null), 1500);
+  };
+
+  const activeDevices = (status?.pairedDevices ?? []).filter((d) => !d.revokedAt);
+
+  return (
+    <div
+      data-testid="remote-mobile-plugin-page"
+      className="mx-auto flex h-full w-full max-w-[760px] flex-col gap-4 overflow-y-auto p-6"
+    >
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h2 className="text-[17px] font-semibold tracking-tight text-[var(--text-primary)]">
+            移动端 HarnessMate 远程联动
+          </h2>
+          <p className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+            HM-Remote v1 · 由独立插件 {bridge.instanceId} 提供 · 局域网显式授权 + Tailscale 直连 · 绝不向远程暴露本地全权令牌
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void refreshStatus()}
+          disabled={loading}
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+          style={{ border: '1px solid var(--border-hairline)' }}
+        >
+          <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
+          刷新
+        </button>
+      </div>
+
+      {error && (
+        <div
+          role="alert"
+          className="rounded-xl px-3.5 py-2.5 text-[12px] text-[var(--accent-rose)]"
+          style={{
+            backgroundColor: 'var(--accent-rose-soft)',
+            border: '1px solid color-mix(in srgb, var(--accent-rose) 35%, transparent)',
+          }}
+        >
+          {error}
+        </div>
+      )}
+
+      <div
+        className="flex items-center justify-between gap-4 rounded-xl p-4"
+        style={{
+          backgroundColor: 'var(--bg-elevated)',
+          border: '1px solid var(--border-hairline)',
+        }}
+      >
+        <div className="flex items-start gap-2.5">
+          <Wifi
+            size={16}
+            className="mt-0.5 shrink-0"
+            style={{
+              color: status?.lanEnabled ? 'var(--accent-emerald)' : 'var(--text-muted)',
+            }}
+          />
+          <div>
+            <div className="text-[13px] font-medium text-[var(--text-primary)]">
+              开启局域网 / Tailscale 远程访问
+            </div>
+            <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
+              默认仅监听 127.0.0.1；开启后外部设备仍须通过一次性配对码换取设备 Token 才可访问。停用本插件将立即撤销所有远程设备连接。
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => void handleToggleLan()}
+          className="relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors"
+          style={{
+            backgroundColor: status?.lanEnabled ? 'var(--accent-emerald)' : 'var(--border-strong)',
+          }}
+        >
+          <span
+            className="absolute top-0.5 left-0.5 h-5 w-5 rounded-full bg-white transition-transform"
+            style={{
+              transform: status?.lanEnabled ? 'translateX(20px)' : 'translateX(0)',
+            }}
+          />
+        </button>
+      </div>
+
+      {status && (
+        <div
+          className="space-y-2 rounded-xl p-4 text-[12px]"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            border: '1px solid var(--border-hairline)',
+          }}
+        >
+          <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
+            <span>桌面节点地址（端口 {status.port}）</span>
+            <span className="font-mono-code">{status.desktopName}</span>
+          </div>
+          {[
+            ...status.tailscaleAddresses.map((ip) => ({ label: 'Tailscale', url: `http://${ip}:${status.port}` })),
+            ...status.lanAddresses.map((ip) => ({ label: '局域网', url: `http://${ip}:${status.port}` })),
+          ].map((ep) => (
+            <div
+              key={ep.url}
+              className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5"
+              style={{ backgroundColor: 'var(--bg-surface)' }}
+            >
+              <div className="flex items-center gap-2 font-mono-code text-[12px]">
+                <span
+                  className="rounded px-1.5 py-0.5 text-[10px] text-[var(--accent-indigo)]"
+                  style={{ backgroundColor: 'var(--accent-indigo-soft)' }}
+                >
+                  {ep.label}
+                </span>
+                <span className="text-[var(--text-primary)]">{ep.url}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => copyText(ep.url, ep.url)}
+                className="cursor-pointer text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                {copiedKey === ep.url ? (
+                  <Check size={13} className="text-[var(--accent-emerald)]" />
+                ) : (
+                  <Copy size={13} />
+                )}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div
+        className="rounded-2xl p-4"
+        style={{
+          backgroundColor: 'var(--bg-elevated)',
+          border: '1px solid var(--border-hairline)',
+        }}
+      >
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--text-primary)]">
+            <QrCode size={15} className="text-[var(--accent-star)]" />
+            <span>配对新移动设备</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleCreatePairing()}
+            className="cursor-pointer rounded-xl px-3 py-1.5 text-[12px] font-medium text-white"
+            style={{ backgroundColor: 'var(--accent-indigo)' }}
+          >
+            {status?.activePairing ? '刷新配对码' : '生成配对二维码'}
+          </button>
+        </div>
+
+        {status?.activePairing && (
+          <div className="mt-4 flex flex-col items-center gap-4 sm:flex-row">
+            <div className="rounded-xl bg-white p-3">
+              <QRCodeSVG value={status.activePairing.qrUri} size={136} />
+            </div>
+            <div className="flex-1 space-y-2 text-center sm:text-left">
+              <div className="text-[11.5px] text-[var(--text-muted)]">6 位一次性配对短码（5 分钟有效）</div>
+              <div className="font-mono-code text-[28px] font-bold tracking-[0.22em] text-[var(--accent-star)]">
+                {status.activePairing.code}
+              </div>
+              <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                在移动端 HarnessMate「远程桌面」中扫描二维码或输入上方地址与配对码，即可远程接管桌面会话与工具审批。
+              </p>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div>
+        <div className="mb-2 flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+          <Shield size={13} />
+          <span>已配对设备（{activeDevices.length}）</span>
+        </div>
+        {activeDevices.length === 0 ? (
+          <div
+            className="rounded-xl p-3.5 text-center text-[12px] text-[var(--text-muted)]"
+            style={{
+              backgroundColor: 'var(--bg-elevated)',
+              border: '1px solid var(--border-hairline)',
+            }}
+          >
+            尚未配对任何移动设备
+          </div>
+        ) : (
+          <div className="space-y-1.5">
+            {activeDevices.map((d) => (
+              <div
+                key={d.id}
+                className="flex items-center justify-between rounded-xl px-3.5 py-2.5"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  border: '1px solid var(--border-hairline)',
+                }}
+              >
+                <div className="flex items-center gap-2.5">
+                  <Smartphone size={14} className="text-[var(--accent-emerald)]" />
+                  <div>
+                    <div className="text-[12.5px] font-medium text-[var(--text-primary)]">{d.deviceName}</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      {d.platform} · 最近活跃 {d.lastSeenAt ? formatRelative(d.lastSeenAt) : '从未'}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleRevokeDevice(d.id)}
+                  className="cursor-pointer rounded-lg px-2.5 py-1 text-[11.5px] text-[var(--accent-rose)] hover:bg-[var(--accent-rose-soft)]"
+                >
+                  吊销
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

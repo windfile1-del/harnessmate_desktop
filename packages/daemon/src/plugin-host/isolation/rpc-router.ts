@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { GitService } from '../../plugins/git-inspector/git-service-facade.js';
 import {
   PEER_CONTRACTS,
   PluginApiError,
@@ -54,7 +55,7 @@ import type { TaskLedgerService } from '../../core/task-ledger-service.js';
 import type { HarnessMateStore } from '../../db/sqlite.js';
 import type { AdapterSessionConfig } from '../../harnesses/types.js';
 import { AGY_RUNTIME_CONTRACT, type AgyRuntimeServiceV1 } from '@harnessmate/plugin-api';
-import { handoffRedactionMap, type GitService } from '../builtin/services.js';
+import { handoffRedactionMap } from '../../core/handoff-redaction-map.js';
 import { GLOBAL_WORKSPACE_SCOPE, type PluginPermissionService } from '../permissions/permissions.js';
 import type { PluginHost } from '../runtime/lifecycle.js';
 import { toPluginEvent } from '../runtime/map-event.js';
@@ -119,7 +120,8 @@ export interface PluginRouterDeps {
   onNotify?: (pluginId: string, input: { title: string; body?: string; level?: 'info' | 'warn' | 'error' }) => void;
   onClipboardWrite?: (pluginId: string, text: string) => void;
   runNativeCommand?: (sessionId: string, command: string, args?: string) => Promise<{ output?: string; notice?: string }>;
-  onDynamicUnregister?: (pluginId: string, runId: string, kind: 'service' | 'command' | 'tool' | 'section' | 'slot' | 'route', name: string) => void;
+  onDynamicUnregister?: (pluginId: string, runId: string, kind: 'service' | 'command' | 'tool' | 'section' | 'slot' | 'route' | 'auth', name: string) => void;
+  onAuthRevokePrincipal?: (pluginId: string, runId: string, principalId: string, reason?: string) => void;
   resolveServiceSelection?: (contract: string, options: ResolveServiceSelectionOptions) => ServiceResolutionV1;
 }
 
@@ -1782,6 +1784,20 @@ export class IsolatedPluginRpcRouter {
         if (text.length > 256 * 1024) throw new PluginApiError('E_LIMIT_EXCEEDED', '剪贴板内容超出大小限制');
         this.clipboardWrites.push({ pluginId: meta.pluginId, text, timestamp: Date.now() });
         this.deps.onClipboardWrite?.(meta.pluginId, text);
+        return { ok: true };
+      }
+
+      case 'auth.unregisterProvider': {
+        this.deps.onDynamicUnregister?.(meta.pluginId, meta.runId, 'auth', 'provider');
+        return { ok: true };
+      }
+
+      case 'auth.revokePrincipal': {
+        const principalId = typeof params.principalId === 'string' ? params.principalId.trim() : '';
+        const reason = typeof params.reason === 'string' ? params.reason : undefined;
+        if (principalId) {
+          this.deps.onAuthRevokePrincipal?.(meta.pluginId, meta.runId, principalId, reason);
+        }
         return { ok: true };
       }
 

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import {
   FILE_PREVIEW_PERMISSION,
   FilePreviewResultSchema,
@@ -15,6 +16,7 @@ import {
   type FilePreviewRequest,
   type FilePreviewResult,
   type PluginEventV4,
+  type PluginRouteAuthMode,
   type PluginRouteRequest,
   type PluginRouteResponse,
   type ResolveServiceSelectionOptions,
@@ -33,8 +35,8 @@ import {
   type PluginManifest,
   type PluginMcpPreset,
   type PluginSlashCommand,
-  type ScaffoldPluginRequest,
 } from '@harnessmate/protocol';
+import { DaemonEventBus } from '../core/event-bus.js';
 import type { HarnessMateStore } from '../db/sqlite.js';
 import type { HarnessRegistry } from '../harnesses/registry.js';
 import type { HarnessAdapter } from '../harnesses/types.js';
@@ -42,15 +44,15 @@ import { MANIFEST_FILE, manifestPluginPackage, readPluginPackage, readRevisionPo
   writeRevisionPointer, type PluginPackage } from './plugin-package.js';
 import { PluginRuntime } from './plugin-runtime.js';
 import { normalizePluginManifest } from '../plugin-host/manifest/normalize.js';
-import { PluginHost, type HostPlugin } from '../plugin-host/runtime/lifecycle.js';
+import { PluginHost, type HostPlugin, type HostPluginContext } from '../plugin-host/runtime/lifecycle.js';
 import { toPluginEvent } from '../plugin-host/runtime/map-event.js';
-import { PluginComposition, type CompositionEntry, type CompositionLayerEntry } from '../plugin-host/composition/profile.js';
+import { PluginComposition, type CompositionLayerEntry } from '../plugin-host/composition/profile.js';
 import {
   resolveCapabilityBinding,
   resolveServiceSelection as resolveServiceSelectionImpl,
   type ResolvedCapabilityBinding,
 } from '../plugin-host/composition/bindings.js';
-import { BUILTIN_PLUGINS, BUNDLED_PLUGIN_IDS, BUNDLED_TRUSTED_LOCAL_IDS } from '../plugin-host/builtin/manifests.js';
+import { BUNDLED_TRUSTED_LOCAL_IDS, discoverBundledPluginIds } from '../plugin-host/builtin/manifests.js';
 import { IsolatedPluginManager } from '../plugin-host/isolation/isolated-manager.js';
 import type { CrashPolicy } from '../plugin-host/isolation/isolated-process.js';
 import { PluginSecretStore } from '../plugin-host/isolation/plugin-secrets.js';
@@ -85,6 +87,7 @@ export interface PluginManagerOptions {
   requestHost?: (request: { method?: string; path: string; body?: unknown }) => Promise<unknown>;
   safeMode?: boolean;
   store?: HarnessMateStore;
+  authRegistry?: import('../server/auth.js').KernelAuthRegistry;
   permissions?: PluginPermissionService;
   pluginSecrets?: PluginSecretStore;
   crashPolicy?: CrashPolicy;
@@ -122,6 +125,7 @@ export class PluginManager {
   private readonly restartGeneration = new Map<string, number>();
   private readonly permissionRevision = new Map<string, number>();
   private readonly hostLogs = new Map<string, PluginLogEntryDto[]>();
+  private readonly loadedInProcessEntries = new Set<string>();
   private hasLoadedRegistryFlag = false;
   private bootstrapPromise: Promise<void> | null = null;
   private readonly dataDir: string;
@@ -139,7 +143,6 @@ export class PluginManager {
     private readonly pluginsDir: string,
     private readonly registry: HarnessRegistry,
     private readonly getDisabledIds: () => string[],
-    private readonly firstParty: ReadonlyMap<string, Omit<HostPlugin, 'id' | 'enabled' | 'revision'>> = new Map(),
     options?: PluginManagerOptions,
   ) {
     fs.mkdirSync(this.pluginsDir, { recursive: true });
@@ -148,9 +151,9 @@ export class PluginManager {
     this.store = options?.store;
     this.getInstanceConfig = options?.getInstanceConfig;
     this.bundledPluginsDir = resolveBundledPluginsDir(options?.bundledPluginsDir);
-    const builtins = [...BUILTIN_PLUGINS.map(({ id }) => id), ...BUNDLED_PLUGIN_IDS];
-    this.composition = new PluginComposition(this.dataDir, builtins);
-    if (options?.safeMode) this.safeComposition = new PluginComposition(this.dataDir, builtins);
+    const bundledIds = discoverBundledPluginIds(this.bundledPluginsDir);
+    this.composition = new PluginComposition(this.dataDir, bundledIds);
+    if (options?.safeMode) this.safeComposition = new PluginComposition(this.dataDir, bundledIds);
     this.registryService = new PluginRegistryService(this.dataDir);
     this.devWatcher = new PluginDevWatcher(this.dataDir, (pluginId, filename) => {
       this.appendHostLog(pluginId, 'info', `检测到源码变更${filename ? ` (${filename})` : ''}，正在热重载…`);
@@ -161,9 +164,20 @@ export class PluginManager {
     if (options?.store) {
       this.permissions = options.permissions ?? new PluginPermissionService(options.store);
       this.pluginSecrets = options.pluginSecrets ?? new PluginSecretStore();
+      this.host.setKernelResources({
+        kernelDb: options.store.kernelDb,
+        runtime: {
+          kernelDb: options.store.kernelDb,
+          getStoreView: () => options.store!,
+          registry: this.registry,
+          pluginManager: this,
+          eventBus: new DaemonEventBus(),
+        },
+      });
       this.isolated = new IsolatedPluginManager({
         dataDirectory: this.dataDir,
         requestHost: options.requestHost,
+        authRegistry: options.authRegistry,
         store: options.store,
         host: this.host,
         permissions: this.permissions,
@@ -174,6 +188,16 @@ export class PluginManager {
         resolveServiceSelection: (contract, resolveOpts) => this.resolveServiceSelection(contract, resolveOpts),
       });
     }
+  }
+
+  getLoadedInProcessEntries(): string[] {
+    return [...this.loadedInProcessEntries].sort();
+  }
+
+  getRouteAuthMode(instanceId: string, reqPath: string): PluginRouteAuthMode | undefined {
+    const hostMode = this.host.getRouteAuthMode(instanceId, reqPath);
+    if (hostMode) return hostMode;
+    return this.isolated?.getRouteAuthMode(instanceId, reqPath);
   }
 
   appendHostLog(
@@ -295,7 +319,8 @@ export class PluginManager {
     const inst = this.instances.get(instanceId);
     if (!inst) return true;
     if (!inst.info.enabled || inst.runtime?.failed) return false;
-    if (inst.info.main && this.isolated && !this.isolated.getActive(instanceId)?.process.alive) {
+    const isInProcess = inst.info.executionMode === 'in-process' && (inst.info.sourceKind === 'bundled' || Boolean(inst.info.devTrustedLocal));
+    if (inst.info.main && !isInProcess && this.isolated && !this.isolated.getActive(instanceId)?.process.alive) {
       return false;
     }
     return true;
@@ -703,50 +728,6 @@ export class PluginManager {
     return this.hasLoadedRegistryFlag;
   }
 
-  /**
-   * Synchronously reconciles enabled first-party built-in plugins in the active composition
-   * so in-process peer plugins (such as `core.harness.agy`) are live immediately after
-   * `createDaemon()` returns without restarting on the subsequent async `reloadAll()`.
-   */
-  bootstrapFirstPartySync(): void {
-    if (this.hasLoadedRegistryFlag || this.isEmptyComposition()) return;
-    const disabled = new Set(this.getDisabledIds());
-    const builtinMap = new Map(BUILTIN_PLUGINS.map((m) => [m.id, m]));
-    const composition = this.safeComposition?.resolve([]) ?? this.composition.resolve([]);
-    this.host.setDefaultBindings(composition.bindings ?? {});
-    const definitions: HostPlugin[] = [];
-    for (const entry of composition.entries) {
-      const manifest = builtinMap.get(entry.name) ?? builtinMap.get(entry.id);
-      if (!manifest) continue;
-      const core = this.firstParty.get(manifest.id);
-      if (!core) continue;
-      const enabled = !entry.disabled && !disabled.has(manifest.id) && !disabled.has(entry.id);
-      const revision = JSON.stringify([
-        undefined,
-        false,
-        { ...this.getInstanceConfig?.(entry.id), ...entry.config },
-        entry.bindings,
-        manifest.inject,
-        manifest.provides,
-        this.restartGeneration.get(entry.id) ?? this.restartGeneration.get(manifest.id) ?? 0,
-        this.permissionRevision.get(manifest.id) ?? 0,
-      ]);
-      definitions.push({
-        id: entry.id,
-        pluginId: manifest.id,
-        enabled,
-        revision,
-        inject: core.inject ?? manifest.inject,
-        provides: core.provides,
-        dependencies: manifest.dependencies ? Object.values(manifest.dependencies) : undefined,
-        bindings: entry.bindings,
-        apply: core.apply,
-        config: { ...this.getInstanceConfig?.(entry.id), ...entry.config },
-      });
-    }
-    this.host.reconcile(definitions);
-  }
-
   ensureBootstrapped(): Promise<void> {
     if (this.hasLoadedRegistryFlag) return Promise.resolve();
     if (!this.bootstrapPromise) {
@@ -776,42 +757,26 @@ export class PluginManager {
       this.compositionError = error instanceof Error ? error.message : String(error);
     }
 
-    for (const manifest of BUILTIN_PLUGINS) {
-      const enabled = this.desiredEnabled(manifest.id, true);
-      next.set(manifest.id, {
-        info: {
-          ...manifest,
-          builtin: true,
-          sourceKind: 'kernel',
-          instanceId: manifest.id,
-          enabled,
-          sourcePath: null,
-          hasRuntimeHook: Boolean(manifest.contributes.hooks?.length),
-          loadError: null,
-        },
-      });
-    }
-
     if (this.bundledPluginsDir && fs.existsSync(this.bundledPluginsDir)) {
-      const bundledDirs = fs.readdirSync(this.bundledPluginsDir, { withFileTypes: true });
+      const bundledDirs = fs
+        .readdirSync(this.bundledPluginsDir, { withFileTypes: true })
+        .sort((a, b) => a.name.localeCompare(b.name));
       for (const entry of bundledDirs) {
         if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
         const dir = path.join(this.bundledPluginsDir, entry.name);
         if (!fs.existsSync(path.join(dir, MANIFEST_FILE))) continue;
         try {
           const pack = readPluginPackage(dir);
-          const kernel = next.get(pack.manifest.id);
-          if (kernel && (pack.manifest.main || !this.firstParty.has(pack.manifest.id))) continue;
           const enabled = this.desiredEnabled(pack.manifest.id, true);
           next.set(pack.manifest.id, {
             info: {
               ...pack.manifest,
               builtin: true,
-              sourceKind: kernel ? 'kernel' : 'bundled',
+              sourceKind: 'bundled',
               instanceId: pack.manifest.id,
               enabled,
               sourcePath: null,
-              hasRuntimeHook: false,
+              hasRuntimeHook: Boolean(pack.manifest.contributes.hooks?.length),
               loadError: null,
               packageDigest: pack.digest,
             },
@@ -924,9 +889,14 @@ export class PluginManager {
       const enabled = this.safeComposition
         ? (info.builtin && !entry.disabled)
         : !entry.disabled;
-      const core = this.firstParty.get(info.id);
       const trustedLocal = Boolean(
         info.devTrustedLocal || (info.sourceKind === 'bundled' && BUNDLED_TRUSTED_LOCAL_IDS.has(info.id)),
+      );
+      const isInProcessPackage = Boolean(
+        info.main &&
+        packageRoot &&
+        info.executionMode === 'in-process' &&
+        (info.sourceKind === 'bundled' || info.devTrustedLocal),
       );
       const revision = JSON.stringify([
         digest,
@@ -951,7 +921,39 @@ export class PluginManager {
       if (entry.id === info.id || !nextInstances.has(info.id)) {
         next.set(info.id, instRecord);
       }
-      if (info.main && packageRoot && digest && this.isolated) {
+      if (isInProcessPackage && info.main && packageRoot) {
+        const entryFile = path.resolve(packageRoot, info.main.replace(/\\/g, '/'));
+        definitions.push({
+          id: entry.id,
+          pluginId: info.id,
+          enabled,
+          revision,
+          inject: info.inject,
+          provides: info.provides,
+          dependencies: info.dependencies ? Object.values(info.dependencies) : undefined,
+          bindings: entry.bindings,
+          config: { ...this.getInstanceConfig?.(entry.id), ...entry.config },
+          apply: async (ctx: HostPluginContext, cfg: Readonly<Record<string, unknown>>) => {
+            this.loadedInProcessEntries.add(entryFile);
+            const mod = (await import(pathToFileURL(entryFile).href)) as {
+              apply?: (c: HostPluginContext, config: Readonly<Record<string, unknown>>) => void | Promise<void>;
+              default?: { apply?: (c: HostPluginContext, config: Readonly<Record<string, unknown>>) => void | Promise<void> } | ((c: HostPluginContext, config: Readonly<Record<string, unknown>>) => void | Promise<void>);
+            };
+            const fn =
+              typeof mod.apply === 'function'
+                ? mod.apply
+                : typeof mod.default === 'function'
+                  ? mod.default
+                  : typeof mod.default?.apply === 'function'
+                    ? mod.default.apply
+                    : null;
+            if (!fn) {
+              throw new PluginApiError('E_INVALID_INPUT', `插件 ${info.id} 入口缺少 apply 导出`);
+            }
+            await fn(ctx, cfg);
+          },
+        });
+      } else if (info.main && packageRoot && digest && this.isolated) {
         definitions.push(this.isolated.createHostPlugin({
           info: instRecord.info,
           instanceId: entry.id,
@@ -971,11 +973,11 @@ export class PluginManager {
           enabled,
           revision,
           error: info.loadError && !packageRoot && !info.builtin ? info.loadError : undefined,
-          inject: core?.inject ?? info.inject,
-          provides: core?.provides,
+          inject: info.inject,
+          provides: info.provides,
           dependencies: info.dependencies ? Object.values(info.dependencies) : undefined,
           bindings: entry.bindings,
-          apply: core?.apply ?? (() => {}),
+          apply: () => {},
           config: { ...this.getInstanceConfig?.(entry.id), ...entry.config },
         });
       }
@@ -1181,16 +1183,16 @@ export class PluginManager {
     const providedContracts = this.host.listServiceProviders()
       .filter((p) => p.instanceId === instanceId)
       .map(({ contract, version, metadata }) => ({ contract, version, ...(metadata ? { metadata } : {}) }));
-    const isKernel = info.sourceKind === 'kernel' || (info.builtin && !info.main && !info.entry);
+    const isInProcessBundled = Boolean(info.executionMode === 'in-process' && info.sourceKind === 'bundled');
     const isTrustedLocal = Boolean(
-      info.devTrustedLocal || (info.sourceKind === 'bundled' && BUNDLED_TRUSTED_LOCAL_IDS.has(info.id)),
+      isInProcessBundled || info.devTrustedLocal || (info.sourceKind === 'bundled' && BUNDLED_TRUSTED_LOCAL_IDS.has(info.id)),
     );
-    const runtimeMode = isKernel ? 'kernel' : isTrustedLocal ? 'trusted-local' :
+    const runtimeMode = isTrustedLocal ? 'trusted-local' :
       (info.main || info.entry) ? 'isolated' : 'declarative';
     return {
       ...info,
       instanceId,
-      sourceKind: info.sourceKind ?? (info.devMode ? 'dev' : info.builtin ? 'kernel' : 'installed'),
+      sourceKind: info.sourceKind ?? (info.devMode ? 'dev' : info.builtin ? 'bundled' : 'installed'),
       runtimeState: runtime?.failed ? 'FAILED' : status?.state,
       missingServices: status?.missingServices,
       loadError: status?.error ?? info.loadError,

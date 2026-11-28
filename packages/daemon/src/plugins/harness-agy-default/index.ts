@@ -74,6 +74,7 @@ import { sanitizeInstanceEnv, type HarnessRegistry } from '../../harnesses/regis
 import type { AdapterSessionHandle, HarnessAdapter } from '../../harnesses/types.js';
 import type { HostPlugin } from '../../plugin-host/runtime/lifecycle.js';
 import type { PluginManager } from '../plugin-manager.js';
+import { agyNativeMigration } from './persistence.js';
 
 export const HARNESS_AGY_PLUGIN_ID = 'core.harness.agy';
 export const HARNESS_AGY_DEFAULT_INSTANCE_ID = 'harness-agy';
@@ -271,6 +272,8 @@ export function createAgyDriverPlugin(
       AGY_RUNTIME_INTERNAL_SERVICE,
     ],
     apply(ctx, settings) {
+      if (ctx.db) ctx.db.runMigration(agyNativeMigration);
+      else params.store.kernelDb.runMigration(agyNativeMigration);
       ctx.host?.setRegistryBridge(params.registry);
       const providerInstanceId = ctx.instanceId ?? HARNESS_AGY_DEFAULT_INSTANCE_ID;
       const isPrimaryInstance =

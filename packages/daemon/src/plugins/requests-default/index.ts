@@ -48,11 +48,19 @@ export class RequestBroker {
     // Idempotent adoption retains legacy IDs and all terminal records. Never resend recovered requests.
     if (!(this.db.prepare('PRAGMA table_info(request_facts)').all() as { name: string }[]).some(c => c.name === 'presentation_json')) this.db.exec('ALTER TABLE request_facts ADD COLUMN presentation_json TEXT');
     if (!(this.db.prepare('PRAGMA table_info(request_facts)').all() as { name: string }[]).some(c => c.name === 'decision_receipt_json')) this.db.exec('ALTER TABLE request_facts ADD COLUMN decision_receipt_json TEXT');
-    this.db.prepare(`INSERT OR IGNORE INTO request_facts
-      (request_id, owner, workspace_id, origin_json, version, idempotency_key, deadline, delivery)
-      SELECT a.id, ?, s.workspace_id, json_object('providerInstanceId', COALESCE(a.instance_id,s.harness_id),
-      'driverGeneration','legacy-disconnected','nativeRequestId',a.native_request_id,'turnId',NULL),
-      1, 'legacy:' || a.id, a.created_at + 120000, 'unavailable' FROM approvals a JOIN sessions s ON s.id=a.session_id`).run(instanceId);
+    const hasSessionsTable = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions'").get(),
+    );
+    const hasSessionEventsTable = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_events'").get(),
+    );
+    if (hasSessionsTable) {
+      this.db.prepare(`INSERT OR IGNORE INTO request_facts
+        (request_id, owner, workspace_id, origin_json, version, idempotency_key, deadline, delivery)
+        SELECT a.id, ?, s.workspace_id, json_object('providerInstanceId', COALESCE(a.instance_id,s.harness_id),
+        'driverGeneration','legacy-disconnected','nativeRequestId',a.native_request_id,'turnId',NULL),
+        1, 'legacy:' || a.id, a.created_at + 120000, 'unavailable' FROM approvals a JOIN sessions s ON s.id=a.session_id`).run(instanceId);
+    }
     this.db.prepare("UPDATE request_facts SET delivery='unknown' WHERE owner=? AND delivery='sending'").run(instanceId);
     this.db.prepare("UPDATE request_delivery_attempts SET state='unknown' WHERE state='sending' AND request_id IN (SELECT request_id FROM request_facts WHERE owner=?)").run(instanceId);
     this.db.prepare("UPDATE request_facts SET delivery='unavailable' WHERE owner=? AND delivery='pending' AND request_id IN (SELECT id FROM approvals WHERE status<>'pending')").run(instanceId);
@@ -60,24 +68,28 @@ export class RequestBroker {
       if (fact.status === 'pending') this.terminate(fact.requestId, fact.deadlineAtMs <= Date.now() ? 'expired' : 'cancelled', 'restart_connection_lost', false);
     }
     // Replay missing approval.resolved events for legacy pre-expired approvals adopted on startup
-    const missingResolved = this.db.prepare(
-      `SELECT a.id FROM approvals a
-       WHERE a.status = 'expired'
-         AND NOT EXISTS (
-           SELECT 1 FROM session_events e
-           WHERE e.session_id = a.session_id
-             AND e.type = 'approval.resolved'
-             AND json_extract(e.payload_json, '$.approvalId') = a.id
-         )`,
-    ).all() as Array<{ id: string }>;
-    for (const row of missingResolved) {
-      const a = deps.store.getApproval(row.id);
-      if (a) {
-        this.event(a, 'approval.resolved');
-        this.committedEvents.splice(0);
+    if (hasSessionEventsTable) {
+      const missingResolved = this.db.prepare(
+        `SELECT a.id FROM approvals a
+         WHERE a.status = 'expired'
+           AND NOT EXISTS (
+             SELECT 1 FROM session_events e
+             WHERE e.session_id = a.session_id
+               AND e.type = 'approval.resolved'
+               AND json_extract(e.payload_json, '$.approvalId') = a.id
+           )`,
+      ).all() as Array<{ id: string }>;
+      for (const row of missingResolved) {
+        const a = deps.store.getApproval(row.id);
+        if (a) {
+          this.event(a, 'approval.resolved');
+          this.committedEvents.splice(0);
+        }
       }
     }
-    for (const session of deps.store.listSessions({ includeArchived: true })) this.project(session.id);
+    if (hasSessionsTable) {
+      for (const session of deps.store.listSessions({ includeArchived: true })) this.project(session.id);
+    }
     const pm = deps.getPluginManager();
     this.unsubscribePolicy = pm.host?.onServicesChanged(() => {
       if (!this.active) return;

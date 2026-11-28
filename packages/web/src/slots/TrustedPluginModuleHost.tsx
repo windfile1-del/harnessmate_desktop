@@ -96,7 +96,7 @@ export interface TrustedModulePageBridge {
       options?: Record<string, unknown>,
     ): Promise<T>;
     subscribe(
-      options: { contract: string; instanceId?: string; runId?: string; signal?: AbortSignal },
+      options: { contract: string; instanceId?: string; runId?: string; filter?: { sessionId?: string }; signal?: AbortSignal },
       listener: (batch: ServiceBatch) => void,
     ): Promise<() => void>;
   };
@@ -541,8 +541,12 @@ export function TrustedPluginModuleHost({
               : rpcAbort.signal;
             signal.addEventListener('abort', onAbort, { once: true });
             frontendPerfDiagnostics.adjustPluginSubscription(1);
+            const filter =
+              options.filter && typeof options.filter === 'object'
+                ? (options.filter as { sessionId?: string })
+                : undefined;
             const rawRelease = connection.subscribeService(
-              { contract, instanceId: targetInstanceId, runId: options.runId },
+              { contract, instanceId: targetInstanceId, runId: options.runId, ...(filter ? { filter } : {}) },
               (batch) => {
                 if (disposed || released || rpcAbort.signal.aborted) return;
                 listener(batch);

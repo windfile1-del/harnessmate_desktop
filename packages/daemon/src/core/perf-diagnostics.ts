@@ -224,4 +224,7 @@ export class PerfDiagnosticsCollector {
   }
 }
 
-export const perfDiagnostics = new PerfDiagnosticsCollector();
+const GLOBAL_PERF_KEY = '__HM_PERF_DIAGNOSTICS__';
+const g = globalThis as unknown as Record<string, PerfDiagnosticsCollector | undefined>;
+export const perfDiagnostics: PerfDiagnosticsCollector =
+  g[GLOBAL_PERF_KEY] ?? (g[GLOBAL_PERF_KEY] = new PerfDiagnosticsCollector());

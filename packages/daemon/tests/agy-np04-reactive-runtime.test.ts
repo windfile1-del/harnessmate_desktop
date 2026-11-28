@@ -1304,6 +1304,7 @@ rl.on('line', (line) => {
       webDistDir: null,
     });
     activeDaemons.push(daemon);
+    await daemon.pluginManager.ensureBootstrapped();
 
     const adapter = new ScriptAgyAdapter({
       profile: {

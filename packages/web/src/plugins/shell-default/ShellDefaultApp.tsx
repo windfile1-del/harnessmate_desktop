@@ -207,6 +207,7 @@ export function ShellDefaultApp({ bridge }: { bridge?: TrustedModulePageBridge }
     useAppStore.setState({
       openModal: (modal, presetHarnessId) => {
         if (modal === 'plugins' || modal === 'harnesses') { void openContractPage('management.view.v1', undefined, { managementTab: modal === 'harnesses' ? 'harnesses' : 'plugins' }, request => bridge.navigate(request)); return; }
+        if (modal === 'remote_pairing') { void openContractPage('remote.access.v1', undefined, {}, request => bridge.navigate(request)); return; }
         useAppStore.setState({ activeModal: modal, newSessionPresetHarnessId: presetHarnessId ?? null });
       },
         theme: snap.theme,
@@ -383,16 +384,6 @@ export function ShellDefaultApp({ bridge }: { bridge?: TrustedModulePageBridge }
     disposers.push(
       bridge.application.registerToastHandler((toast) => {
         useAppStore.getState().pushToast(toast);
-      }),
-    );
-
-    disposers.push(
-      bridge.application.registerLegacyActionDelegate((name, args) => {
-        const action = useAppStore.getState()[name as keyof AppState];
-        if (typeof action !== 'function') {
-          throw Object.assign(new Error(`布局未实现操作: ${name}`), { code: 'E_NOT_SUPPORTED' });
-        }
-        return (action as (...a: unknown[]) => unknown)(...args);
       }),
     );
 

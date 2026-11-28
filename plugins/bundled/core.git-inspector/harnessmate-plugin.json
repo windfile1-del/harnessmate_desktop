@@ -1,0 +1,25 @@
+{
+  "id": "core.git-inspector",
+  "name": "Git Diff 与 Worktree 隔离插件",
+  "version": "1.0.0",
+  "description": "实时监控仓库变更、查看彩色 Unified Diff，并支持为并行会话创建隔离 Git Worktree。",
+  "author": "HarnessMate Core",
+  "category": "ui",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "git.workspace.v1",
+    "git.checkpoint.v1",
+    "git",
+    "checkpoints"
+  ],
+  "permissions": [
+    "workspace:git:read",
+    "workspace:git:write"
+  ],
+  "contributes": {
+    "uiSlots": [
+      "inspector_tab"
+    ]
+  }
+}

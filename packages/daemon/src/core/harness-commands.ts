@@ -8,6 +8,8 @@ import type { HarnessRegistry } from '../harnesses/registry.js';
 import type { HarnessAdapter, NativeSkill } from '../harnesses/types.js';
 import type { UsageService } from './usage-service.js';
 
+export type NativeCommandsService = { list: typeof listHarnessCommands; tools: HarnessCommandTools };
+
 export function listHarnessCommands(
   kind: HarnessKind,
   agyDesktop: boolean,

@@ -12,7 +12,7 @@ import type {
 } from '@harnessmate/protocol';
 import type { HarnessMateStore } from '../db/sqlite.js';
 import { DEFAULT_STRIP_ENV_KEYS, killProcessTree } from '../harnesses/process.js';
-import type { GitService } from '../plugin-host/builtin/services.js';
+import type { GitService } from '../plugins/git-inspector/git-service-facade.js';
 
 const execFileAsync = promisify(execFile);
 

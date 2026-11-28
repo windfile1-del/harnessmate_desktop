@@ -15,6 +15,7 @@ export type PluginErrorCode = typeof pluginErrorCodes[number];
 export declare class PluginApiError extends Error {
     readonly code: PluginErrorCode;
     constructor(code: PluginErrorCode, message: string);
+    static [Symbol.hasInstance](instance: unknown): boolean;
 }
 export type Disposer = () => void;
 export interface PublicSession {
@@ -1424,6 +1425,8 @@ export interface PluginRouteRequest {
     query: Record<string, string>;
     headers: Record<string, string>;
     body?: unknown;
+    principal?: import('./remote-contracts.js').AuthPrincipalV1;
+    remoteAddress?: string;
 }
 export interface PluginRouteResponse {
     status?: number;
@@ -1462,8 +1465,10 @@ export interface IsolatedPluginContextV5 extends IsolatedPluginContext {
         subscribe?(contract: string, listener: (event: ServiceChannelEvent) => void): Disposer;
     };
     readonly routes: {
-        register(pathPrefix: string, handler: (req: PluginRouteRequest) => Promise<PluginRouteResponse> | PluginRouteResponse): Disposer;
+        register(pathPrefix: string, handler: (req: PluginRouteRequest) => Promise<PluginRouteResponse> | PluginRouteResponse, opts?: import('./remote-contracts.js').PluginRouteRegisterOptions): Disposer;
     };
+    readonly auth?: import('./remote-contracts.js').PluginAuthContextV1;
+    readonly db?: import('./remote-contracts.js').PluginSqlResourceV1;
     readonly harnesses: {
         registerDriver(driver: PluginHarnessDriverRegistration): Disposer;
         listInstances(): Promise<ReadonlyArray<PublicHarnessInstanceInfo>>;
@@ -1725,7 +1730,7 @@ import type { PluginRuntimeSlotDescriptor } from './slots.js';
 export declare const PLUGIN_RPC_PROTOCOL_VERSION = 1;
 export declare const HOST_FEATURES_V5: readonly ["harness.driver.v2", "runtime.spawnCli", "handoff.protocol.v2", "sessions.items.read", "sessions.fork", "ui.slots.v5"];
 export type HostFeatureV5 = typeof HOST_FEATURES_V5[number];
-export declare const HOST_SUPPORTED_FEATURES: readonly ["rpc.v1", "isolation.process", "services.third-party", "permissions.v4", "handoff.compose", "handoff.shouldOffer", "approvals.annotate", "tools.model", "commands.v4", "storage.kv", "fs.workspace", "net.fetch", "ui.slots", "harness.driver.v2", "runtime.spawnCli", "handoff.protocol.v2", "sessions.items.read", "sessions.fork", "ui.slots.v5", "ui.workspace.pages", "runtime.trustedLocal", "runtime.requestHost", "peer.assembly.v1", "desktop.view.v1", "plugin.routes.v1", "approval.policy.v1", "ui.filePreview.v1"];
+export declare const HOST_SUPPORTED_FEATURES: readonly ["rpc.v1", "isolation.process", "services.third-party", "permissions.v4", "handoff.compose", "handoff.shouldOffer", "approvals.annotate", "tools.model", "commands.v4", "storage.kv", "fs.workspace", "net.fetch", "ui.slots", "harness.driver.v2", "runtime.spawnCli", "handoff.protocol.v2", "sessions.items.read", "sessions.fork", "ui.slots.v5", "ui.workspace.pages", "runtime.trustedLocal", "runtime.requestHost", "peer.assembly.v1", "desktop.view.v1", "plugin.routes.v1", "approval.policy.v1", "auth.provider.v1", "sql.shared.v1", "remote.access.v1", "ui.filePreview.v1"];
 export type HostSupportedFeature = typeof HOST_SUPPORTED_FEATURES[number];
 export interface PluginHandshakeRequest {
     trustedLocal?: boolean;
@@ -1755,6 +1760,10 @@ export interface PluginHandshakeResponse {
         metadata?: Record<string, unknown>;
     }>;
     routes?: readonly string[];
+    routeMeta?: Record<string, {
+        auth?: 'local' | 'authenticated' | 'public';
+    }>;
+    hasAuthProvider?: boolean;
     commands?: readonly string[];
     tools?: Array<{
         name: string;
@@ -4369,5 +4378,160 @@ export interface RuntimeRequestsServiceV1 {
     getMode(input: {
         sessionId: string;
     }): Promise<ServiceMethodResult<RequestModeReceiptDto | null>>;
+}
+
+import type { Disposer, ServiceMethodResult } from './context.js';
+export declare const REMOTE_ACCESS_CONTRACT = "remote.access.v1";
+export declare const REMOTE_ACCESS_CONTRACT_VERSION = "1.0.0";
+export type RemoteDevicePlatform = 'android' | 'ios' | 'web';
+export interface RemoteDeviceDto {
+    id: string;
+    deviceName: string;
+    platform: RemoteDevicePlatform;
+    createdAt: number;
+    lastSeenAt: number | null;
+    revokedAt: number | null;
+}
+export interface RemotePairingCodeDto {
+    code: string;
+    expiresAt: number;
+    qrUri: string;
+}
+export interface RemoteAccessStatusDto {
+    protocolVersion: string;
+    desktopId: string;
+    desktopName: string;
+    port: number;
+    lanEnabled: boolean;
+    lanAddresses: string[];
+    tailscaleAddresses: string[];
+    activePairing: RemotePairingCodeDto | null;
+    pairedDevices: RemoteDeviceDto[];
+    restartRequired?: boolean;
+}
+export interface RemotePairExchangeResultDto {
+    protocolVersion: string;
+    desktopId: string;
+    desktopName: string;
+    device: RemoteDeviceDto;
+    token: string;
+}
+export interface AuthPrincipalV1 {
+    kind: 'local' | 'device';
+    principalId?: string;
+    ownerInstanceId?: string;
+    device?: RemoteDeviceDto | Record<string, unknown>;
+}
+export interface AuthProviderContextV1 {
+    remoteAddress?: string;
+}
+export interface AuthProviderV1 {
+    authenticate(token: string, ctx?: AuthProviderContextV1): Promise<AuthPrincipalV1 | null> | AuthPrincipalV1 | null;
+}
+export type PluginRouteAuthMode = 'local' | 'authenticated' | 'public';
+export interface PluginRouteRegisterOptions {
+    /**
+     * Authorization mode for this route:
+     * - `'local'` (default): local desktop / loopback principal only.
+     * - `'authenticated'`: any valid principal (`local` or registered `device`).
+     * - `'public'`: unauthenticated route (e.g. one-time pairing code exchange).
+     */
+    auth?: PluginRouteAuthMode;
+}
+export interface PluginAuthContextV1 {
+    registerProvider(provider: AuthProviderV1): Disposer;
+    revokePrincipal(principalId: string, reason?: string): void;
+}
+export interface PluginSqlStatementResultV1 {
+    changes: number;
+    lastInsertRowid: number | bigint;
+}
+export interface PluginSqlTxV1 {
+    exec(sql: string): void;
+    query<T = Record<string, unknown>>(sql: string, params?: readonly unknown[]): T[];
+    get<T = Record<string, unknown>>(sql: string, params?: readonly unknown[]): T | undefined;
+    run(sql: string, params?: readonly unknown[]): PluginSqlStatementResultV1;
+    tableExists(tableName: string): boolean;
+}
+export interface PluginSqlMigrationSpecV1 {
+    component: string;
+    targetVersion: number;
+    up(tx: PluginSqlTxV1, fromVersion: number): void;
+}
+export interface PluginSqlMigrationStatusV1 {
+    component: string;
+    supportedVersion: number;
+    storedVersion: number;
+    compatible: boolean;
+    newerThanReader: boolean;
+    applied: boolean;
+}
+export interface PluginSqlResourceV1 {
+    runMigration(spec: PluginSqlMigrationSpecV1): PluginSqlMigrationStatusV1;
+    runImmediate<T>(fn: (tx: PluginSqlTxV1) => T): T;
+    runRead<T>(fn: (tx: PluginSqlTxV1) => T): T;
+    tableExists(tableName: string): boolean;
+}
+export interface RemoteAccessServiceV1 {
+    getStatus(): Promise<ServiceMethodResult<RemoteAccessStatusDto>>;
+    updateConfig(input: {
+        lanEnabled: boolean;
+    }): Promise<ServiceMethodResult<RemoteAccessStatusDto>>;
+    createPairing(input?: {
+        ttlMs?: number;
+    }): Promise<ServiceMethodResult<RemoteAccessStatusDto>>;
+    exchangePairing(input: {
+        pairingCode: string;
+        deviceName: string;
+        platform: RemoteDevicePlatform;
+    }): Promise<ServiceMethodResult<RemotePairExchangeResultDto>>;
+    listDevices(): Promise<ServiceMethodResult<{
+        devices: RemoteDeviceDto[];
+    }>>;
+    revokeDevice(input: {
+        deviceId: string;
+    }): Promise<ServiceMethodResult<{
+        revoked: boolean;
+    }>>;
+    authenticateToken(input: {
+        token: string;
+        remoteAddress?: string;
+    }): Promise<ServiceMethodResult<{
+        principal: AuthPrincipalV1 | null;
+    }>>;
+}
+
+/** Public UI/tool ownership contracts. Management uses the existing /api/v1/plugins HTTP API. */
+export declare const MANAGEMENT_VIEW_CONTRACT = "management.view.v1";
+export declare const DEVELOPER_TOOLS_CONTRACT = "developer.tools.v1";
+export interface DeveloperTaskV1 {
+    taskId: string;
+    instanceId: string;
+    runId: string;
+    kind: 'generate' | 'author';
+    status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+    closePolicy: 'cancel' | 'background';
+    createdAt: number;
+    updatedAt: number;
+    result?: Record<string, unknown>;
+    error?: string;
+}
+export interface PluginSettingsDescriptorV1 {
+    instanceId: string;
+    pluginId: string;
+    version: string;
+    schemaVersion: number;
+    settings: Record<string, {
+        type: 'string' | 'number' | 'boolean' | 'object' | 'array';
+        default?: unknown;
+        description?: string;
+        volatile?: boolean;
+    }>;
+    config: Record<string, unknown>;
+    views: Array<{
+        slot: string;
+        id: string;
+        title: string;
+    }>;
 }
 ```

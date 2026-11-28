@@ -190,6 +190,13 @@ export function createDefaultShellNavigationHandler(): NavigationHandler {
         return { requestId: req.requestId, status: 'accepted', placement: 'drawer' };
       }
       if (VALID_DEFAULT_INSPECTOR_TABS.has(tab)) {
+        if (tab === 'git' && ctx.checkpointDiff && typeof ctx.checkpointDiff === 'object') {
+          const d = ctx.checkpointDiff as { sessionId?: string; fromCheckpointId?: string; toCheckpointId?: string };
+          if (typeof d.sessionId === 'string' && typeof d.fromCheckpointId === 'string') {
+            state.focusCheckpointDiff(d.sessionId, d.fromCheckpointId, d.toCheckpointId);
+            return { requestId: req.requestId, status: 'accepted', placement: 'drawer' };
+          }
+        }
         state.setInspectorTab(tab);
         state.setInspectorOpen(true);
         return { requestId: req.requestId, status: 'accepted', placement: 'drawer' };
@@ -205,6 +212,11 @@ export function createDefaultShellNavigationHandler(): NavigationHandler {
     if (kind === 'modal') {
       const modal = (ctx.modal !== undefined ? ctx.modal : req.target.pageId || null) as ActiveModal;
       if (modal === 'plugins' || modal === 'harnesses') return { requestId: req.requestId, status: 'unavailable', code: 'E_NOT_SUPPORTED', message: '请导航到 management.view.v1 页面' };
+      if (modal === 'remote_pairing') return { requestId: req.requestId, status: 'unavailable', code: 'E_NOT_SUPPORTED', message: '请导航到 remote.access.v1 页面' };
+      if (modal === 'subagent_merge_back' && ctx.subagent && typeof ctx.subagent === 'object') {
+        await state.openSubagentMergeReview(ctx.subagent as Parameters<typeof state.openSubagentMergeReview>[0]);
+        return { requestId: req.requestId, status: 'accepted', placement: 'modal' };
+      }
       const preset = typeof ctx.presetHarnessId === 'string' ? ctx.presetHarnessId : null;
       state.openModal(modal, preset);
       return { requestId: req.requestId, status: 'accepted', placement: 'modal' };

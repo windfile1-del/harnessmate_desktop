@@ -38,3 +38,27 @@ This repository uses a minimal-kernel, peer-plugin architecture. All product UI 
 - Trusted-local `runtime.requestHost` is generic same-process HTTP, scoped to current instance/run; it never carries private stores or credentials to plugins. Keep existing first-source trust and runtime identity checks. Do not create new per-business permission gates for arbitrary public service names.
 - Developer tasks belong to instance/run, persist bounded diagnostics/results, and use idempotent task IDs. Page close cancels by default (explicit background mode survives page close); explicit cancellation and plugin disable always stop work. Re-enable/restart marks interrupted work cancelled rather than resuming it. Never append the SDK brief to normal conversation/system prompts.
 - Build backend and both UI modules with `pnpm build`; this emits package assets, not a desktop installer. W3 owns final EXE packaging. W2 examples and public API walkthrough: `docs/plugin-api/management-development.md`. Scoped UI evidence runner: `node scripts/b5-w2-ui-smoke.mjs D:/HarnessMate/b5-tmp/w2/ui-smoke` (set TEMP/TMP to D first).
+
+## Minimal Kernel, Remote Decoupling & Per-Domain Persistence (Batch 5 W3)
+
+1. **Minimal Backend Kernel (`packages/daemon/src/server/app.ts`, `auth.ts`, `ws.ts`, `kernel-http-router.ts`, `db/kernel-db.ts`)**:
+   - The backend kernel initializes ONLY `KernelDatabase` (6 kernel tables: `capability_bindings`, `component_schema_migrations`, `plugin_global_permissions`, `plugin_kv_storage`, `plugin_permissions`, `resource_owners`), `KernelAuthRegistry`, `KernelHttpRouter`, `WsGateway`, and `PluginManager`.
+   - NEVER re-introduce `plugin-host/builtin/services.ts`, `PluginManager.firstParty`, `bootstrapFirstPartySync()`, or static domain factory imports into `app.ts` / `daemon.cjs`. All bundled plugins are ordinary packages under `plugins/bundled/<id>/harnessmate-plugin.json` whose compiled entries (`runtime/index.mjs`, built by `scripts/build-bundled-plugins.mjs`) load dynamically ONLY when enabled in composition.
+   - This invariant is enforced at build/staging time by `FORBIDDEN_DAEMON_KERNEL_MODULES` in `packages/electron/scripts/stage-bundle.mjs` (emitting `daemon-kernel-metafile.json` with `violations: []`) and at runtime via `GET /api/v1/diagnostics/kernel`.
+
+2. **Per-Domain SQL Ownership (`KernelDatabase` + `ctx.db.runMigration`)**:
+   - Fresh empty composition (`profile.json: { bundles: [] }`) MUST create ONLY the 6 kernel tables, load 0 in-process plugin entries, spawn 0 isolated instances, and register 0 domain HTTP routes or auth providers.
+   - Each domain plugin owns its own DDL/migrations in `packages/daemon/src/plugins/<domain>/persistence.ts` and runs them inside `apply(ctx)` via `ctx.db.runMigration(...)`. Existing DB domain tables, IDs, sequences, native bindings, watermarks, and settled approvals MUST be preserved untouched when empty composition runs or when plugins are disabled.
+   - Production kernel code imports query-only `HarnessMateStoreView` (`packages/daemon/src/db/sqlite-view.ts`, zero domain DDL imports). `packages/daemon/src/db/sqlite.ts` (`HarnessMateStore`) is strictly a standalone unit-test compat wrapper.
+
+3. **Remote Decoupling (`core.remote-mobile` & `remote.access.v1`)**:
+   - Pairing codes, paired devices, device revocation, remote config/status, remote UI (`packages/web/src/plugins/remote-mobile`, verified free of `stores/app-store.ts` via `vite.remote.config.ts`), and legacy remote routes belong to `core.remote-mobile` (replaceable via `remote.access.v1`, e.g. `plugins/examples/hm.plugin.remote-lite`).
+   - `KernelAuthRegistry` MUST NEVER allow loopback auto-auth to mask an explicitly supplied invalid or revoked `Authorization: Bearer <token>` (or WS `?token=`). Revoking a device immediately closes active WS sessions (`4001`); unloading the auth provider closes its WS sessions (`4002`). Never leak `config.localToken` to remote endpoints or pages.
+
+4. **Disableable Legacy Compat (`hm.plugin.legacy-compat`) & Retired Shell Bridge Adapters**:
+   - All B1–B4 legacy `/api/v1/*` domain routes and legacy WS frames (`subscribe`, `subscribe_attention`, `subscribe_command_output`, `subscribe_terminal`, etc.) live in the ordinary disableable plugin `hm.plugin.legacy-compat`. Disabling it cleanly revokes legacy routes (404) and WS frame handlers.
+   - `LEGACY_SHELL_BRIDGE_ADAPTERS` and `legacyDomainShellFields` in `packages/web/src/slots/shell-bridge.ts` are completely retired (`[]`); do not re-add legacy host adapters.
+
+5. **Cross-Bundle Safety & Performance Budgets**:
+   - Because bundled plugins compile into independent ESM entries (`runtime/index.mjs`), cross-plugin singletons (`perfDiagnostics`, `handoffRedactionMap`, AGY `provenance.ts` proof set) must be `globalThis`-backed using `Symbol.for(...)`, and cross-bundle error classes (`PluginApiError`, `AgyConsumerProvenanceError`, `OrchestratorError`) must guard `static [Symbol.hasInstance]` with `if (this !== Class) return Function.prototype[Symbol.hasInstance].call(this, instance)` so subclasses (`PluginRevisionConflictError`) are never falsely matched.
+   - Performance verification uses `scripts/b5-w3/run-formal-perf.mjs` and `scripts/b5-w3/summarize.mjs` (all 9 `comparableMetrics` participate in the ≤10% vs B2 verdict, preserving B2/B3/B4 raw evidence). SDK reference: `docs/plugin-api/remote-and-kernel.md`.

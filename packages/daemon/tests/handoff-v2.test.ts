@@ -923,7 +923,6 @@ describe('Handoff Protocol v2 & Task Ledger Enhancements', () => {
         path.join(dir, 'plugins'),
         new HarnessRegistry(),
         () => [],
-        new Map(),
         { store },
       );
       let mcpPort = 0;

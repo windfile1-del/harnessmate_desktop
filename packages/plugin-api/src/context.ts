@@ -47,6 +47,16 @@ export class PluginApiError extends Error {
     super(message);
     this.name = 'PluginApiError';
   }
+
+  static [Symbol.hasInstance](instance: unknown): boolean {
+    if (this !== PluginApiError) {
+      return Function.prototype[Symbol.hasInstance].call(this, instance);
+    }
+    if (Function.prototype[Symbol.hasInstance].call(this, instance)) return true;
+    if (!instance || typeof instance !== 'object') return false;
+    const candidate = instance as { name?: unknown; code?: unknown };
+    return candidate.name === 'PluginApiError' && typeof candidate.code === 'string';
+  }
 }
 
 export type Disposer = () => void;
@@ -1237,6 +1247,8 @@ export interface PluginRouteRequest {
   query: Record<string, string>;
   headers: Record<string, string>;
   body?: unknown;
+  principal?: import('./remote-contracts.js').AuthPrincipalV1;
+  remoteAddress?: string;
 }
 
 export interface PluginRouteResponse {
@@ -1282,8 +1294,11 @@ export interface IsolatedPluginContextV5 extends IsolatedPluginContext {
     register(
       pathPrefix: string,
       handler: (req: PluginRouteRequest) => Promise<PluginRouteResponse> | PluginRouteResponse,
+      opts?: import('./remote-contracts.js').PluginRouteRegisterOptions,
     ): Disposer;
   };
+  readonly auth?: import('./remote-contracts.js').PluginAuthContextV1;
+  readonly db?: import('./remote-contracts.js').PluginSqlResourceV1;
   readonly harnesses: {
     registerDriver(driver: PluginHarnessDriverRegistration): Disposer;
     listInstances(): Promise<ReadonlyArray<PublicHarnessInstanceInfo>>;

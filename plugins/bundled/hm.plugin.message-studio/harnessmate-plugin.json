@@ -43,5 +43,7 @@
         "key": "studio:timeline"
       }
     ]
-  }
+  },
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process"
 }

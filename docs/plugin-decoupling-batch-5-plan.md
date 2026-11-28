@@ -213,11 +213,11 @@
 | 项目 | 当前状态 | 完成依据 |
 | --- | --- | --- |
 | 第五批详细方案与唯一三份提示词 | 方案已编写；提示词随规划分支交付 | 文档提交，不代表业务完成 |
-| B5-W1 布局/导航/恢复 | 完整交付已合入 W2 | `c29d82be92057a56d58bed35de533fca8d2a9f30`；[W1 报告](plugin-decoupling-batch-5/reports/W1.md) |
-| B5-W2 管理/设置/开发工具 | 完整分包交付，可供 W3 合入 | `codex/b5-w2-management`；[W2 报告](plugin-decoupling-batch-5/reports/W2.md)，A3/A4/A8 分包范围证据 |
-| B5-W3 远程/内核/最终交付 | 等待完整 W2 | W3 与 integration 报告、最终候选/EXE、A5–A12 |
-| B4-PERF-01 首段代理预算 | 未满足，交 W3 接续 | 同口径新候选三次数据与完整判定 |
-| 真实联网 CLI/OAuth 多账号 | 历史未验证，保留边界 | 真实账号证据；不以离线结果替代 |
-| main 合并 | 未执行 | 不在本轮规划范围 |
+| B5-W1 布局/导航/恢复 | 完整交付已合入 W2/W3 | `c29d82be92057a56d58bed35de533fca8d2a9f30`；[W1 报告](plugin-decoupling-batch-5/reports/W1.md) |
+| B5-W2 管理/设置/开发工具 | 完整交付已合入 W3 | `8561bb569fc94d8708d8d6c21656422623225194`；[W2 报告](plugin-decoupling-batch-5/reports/W2.md) |
+| B5-W3 远程/内核/最终交付 | 已完成开发、根检查、性能验证、EXE 打包与 B4 回退验证 | [W3 报告](plugin-decoupling-batch-5/reports/W3.md)、[集成报告](plugin-decoupling-batch-5/reports/integration.md)，覆盖 B5-A1–A12 |
+| B4-PERF-01 首段代理预算 | 已关闭并满足全部原性能预算 | 新候选 `--disable-gpu` 三次实测首段代理中位数 53ms（≤158.4ms），9 项可比指标均优于 B2；[performance-summary.json](plugin-decoupling-batch-5/reports/evidence/performance-summary.json) |
+| 真实联网 CLI/OAuth 多账号与物理手机远程 | 历史未验证，保留未验证边界 | 仅完成离线/协议/本机实测；真实云端 CLI/OAuth 与物理手机未测，不以 mock 替代 |
+| main 合并 | 未执行 | 不在本轮范围；推送 `codex/b5-w3-kernel` 与同一完整候选 `codex/b5-integration` |
 
 完成本批后，评价依据是“新增业务只改插件与组合，停用后宿主没有隐式业务实现，空组合能独立恢复”。目录移动、接口包一层、来源改名都不单独构成完成。

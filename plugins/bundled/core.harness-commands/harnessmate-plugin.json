@@ -1,0 +1,18 @@
+{
+  "id": "core.harness-commands",
+  "name": "原生 Harness 命令",
+  "version": "1.0.0",
+  "description": "在对话中调用当前 CLI 的模型、额度、计划、上下文、目标、插件与技能命令。",
+  "author": "HarnessMate Core",
+  "category": "tool",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "native-commands"
+  ],
+  "contributes": {
+    "uiSlots": [
+      "composer_action"
+    ]
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "id": "core.harness.codex",
+  "name": "Codex CLI 引擎插件",
+  "version": "1.0.0",
+  "description": "接入本机 Codex CLI (app-server JSON-RPC 2.0)，支持动态模型、账号限额与交互审批。",
+  "author": "HarnessMate Core",
+  "category": "harness",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "harness.driver.v1",
+    "harness.driver.codex.v1",
+    "harness.codex"
+  ],
+  "contributes": {
+    "settingsVersion": 1,
+    "settings": {
+      "binaryPath": {
+        "type": "string",
+        "description": "CLI 路径"
+      },
+      "instances": {
+        "type": "array",
+        "description": "账号、模型和实例"
+      },
+      "defaultServiceTier": {
+        "type": "string",
+        "description": "默认服务等级"
+      }
+    },
+    "uiSlots": [
+      "modal"
+    ]
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "id": "hm.plugin.legacy-compat",
+  "name": "历史 REST/WS 兼容适配插件",
+  "version": "1.0.0",
+  "description": "提供可停用的 B1–B4 旧 /api/v1/* 业务转发路由与旧 WebSocket 帧适配（不内置业务兜底）。",
+  "author": "HarnessMate Core",
+  "category": "workflow",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "legacy.compat.v1"
+  ],
+  "contributes": {}
+}

@@ -60,6 +60,8 @@ const slotHandlers = new Map();
 const providedServices = new Map();
 const providedServiceMeta = new Map();
 const routeHandlers = new Map();
+const routeMeta = new Map();
+const authProviders = new Set();
 const sections = new Map();
 const composeListeners = new Set();
 const offerListeners = new Set();
@@ -228,7 +230,7 @@ function buildContext(handshake) {
       }),
     },
     routes: {
-      register(pathPrefix, handler) {
+      register(pathPrefix, handler, opts) {
         return registerEffect(() => {
           const raw = String(pathPrefix || '').trim();
           const normalized = raw.startsWith('/') ? raw : '/' + raw;
@@ -241,11 +243,37 @@ function buildContext(handshake) {
           if (routeHandlers.has(normalized)) {
             throw new PluginApiError('E_CONFLICT', '路由 ' + normalized + ' 已注册');
           }
+          const authMode = opts && (opts.auth === 'public' || opts.auth === 'authenticated' || opts.auth === 'local')
+            ? opts.auth
+            : 'local';
           routeHandlers.set(normalized, handler);
+          routeMeta.set(normalized, { auth: authMode });
           return () => {
             routeHandlers.delete(normalized);
+            routeMeta.delete(normalized);
             rpcNotify('routes.unregister', { path: normalized });
           };
+        });
+      },
+    },
+    auth: {
+      registerProvider(provider) {
+        return registerEffect(() => {
+          if (!provider || typeof provider.authenticate !== 'function') {
+            throw new PluginApiError('E_INVALID_INPUT', '认证提供方缺少 authenticate 方法');
+          }
+          authProviders.add(provider);
+          return () => {
+            authProviders.delete(provider);
+            if (authProviders.size === 0) rpcNotify('auth.unregisterProvider', {});
+          };
+        });
+      },
+      revokePrincipal(principalId, reason) {
+        assertActive();
+        rpcNotify('auth.revokePrincipal', {
+          principalId: String(principalId || ''),
+          ...(typeof reason === 'string' ? { reason } : {}),
         });
       },
     },
@@ -750,6 +778,8 @@ async function handleMessage(message) {
         serviceMethods,
         serviceMeta,
         routes: [...routeHandlers.keys()],
+        routeMeta: Object.fromEntries(routeMeta.entries()),
+        hasAuthProvider: authProviders.size > 0,
         commands: [...commandHandlers.keys()],
         tools: [...toolHandlers.values()].map(({ meta }) => meta),
         slots: [...slotHandlers.values()].map(({ meta }) => meta),
@@ -824,8 +854,22 @@ async function handleMessage(message) {
           query: params.query || {},
           headers: params.headers || {},
           body: params.body,
+          ...(params.principal ? { principal: params.principal } : {}),
+          ...(typeof params.remoteAddress === 'string' ? { remoteAddress: params.remoteAddress } : {}),
         });
       }
+    } else if (method === 'host.auth.authenticate') {
+      let matched = null;
+      for (const provider of [...authProviders]) {
+        const res = await provider.authenticate(String(params.token || ''), {
+          remoteAddress: typeof params.remoteAddress === 'string' ? params.remoteAddress : undefined,
+        });
+        if (res && typeof res === 'object') {
+          matched = res;
+          break;
+        }
+      }
+      result = { principal: matched };
     } else if (method === 'host.handoff.compose') {
       const collected = [];
       for (const listener of [...composeListeners]) {

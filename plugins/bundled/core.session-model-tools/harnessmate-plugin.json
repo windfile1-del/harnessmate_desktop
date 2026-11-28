@@ -1,0 +1,14 @@
+{
+  "id": "core.session-model-tools",
+  "name": "会话模型工具",
+  "version": "1.0.0",
+  "description": "按会话为驱动提供已授权的插件模型工具与本地 MCP 端点。",
+  "author": "HarnessMate Core",
+  "category": "mcp",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "session.model-tools.v1"
+  ],
+  "contributes": {}
+}

@@ -1,96 +1,121 @@
 import crypto from 'node:crypto';
-import type { PairedDevice } from '@harnessmate/protocol';
-import type { HarnessMateStore } from '../db/sqlite.js';
+import type { AuthPrincipalV1, AuthProviderV1, Disposer } from '@harnessmate/plugin-api';
 
-export interface ActivePairingCode {
-  code: string;
-  expiresAt: number;
+export type AuthPrincipal = AuthPrincipalV1;
+
+export interface AuthRevocationEvent {
+  principalId?: string;
+  ownerInstanceId?: string;
+  reason: string;
 }
 
-export interface AuthPrincipal {
-  kind: 'local' | 'device';
-  device?: PairedDevice;
+interface RegisteredAuthProvider {
+  ownerInstanceId: string;
+  runId: string;
+  provider: AuthProviderV1;
 }
 
-export class RemoteAuthService {
-  private activePairing: ActivePairingCode | null = null;
+/**
+ * Minimal kernel authentication & principal registry.
+ *
+ * - Owns ONLY local loopback + localToken authentication and revocable plugin auth providers.
+ * - Pairing codes, paired_devices persistence, QR URIs, and remote device management
+ *   are owned by peer remote plugins (e.g. `core.remote-mobile`, `hm.plugin.remote-lite`).
+ * - Security invariant: when an explicit Bearer token is presented (even from loopback),
+ *   invalid/revoked tokens are NEVER masked by loopback auto-local authorization.
+ */
+export class KernelAuthRegistry {
+  private readonly providers: RegisteredAuthProvider[] = [];
+  private readonly revokeListeners = new Set<(event: AuthRevocationEvent) => void>();
 
-  constructor(
-    private readonly store: HarnessMateStore,
-    private readonly localToken: string,
-  ) {}
+  constructor(private readonly localToken: string) {}
 
-  generatePairingCode(ttlMs = 5 * 60_000): ActivePairingCode {
-    const code = String(crypto.randomInt(100_000, 999_999));
-    this.activePairing = {
-      code,
-      expiresAt: Date.now() + ttlMs,
+  registerProvider(ownerInstanceId: string, runId: string, provider: AuthProviderV1): Disposer {
+    const entry: RegisteredAuthProvider = { ownerInstanceId, runId, provider };
+    this.providers.push(entry);
+    let disposed = false;
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      const idx = this.providers.indexOf(entry);
+      if (idx >= 0) this.providers.splice(idx, 1);
+      this.emitRevocation({ ownerInstanceId, reason: 'Auth provider disabled or unloaded' });
     };
-    return this.activePairing;
   }
 
-  getActivePairing(): ActivePairingCode | null {
-    if (!this.activePairing) return null;
-    if (Date.now() > this.activePairing.expiresAt) {
-      this.activePairing = null;
-      return null;
+  revokePrincipal(principalId: string, reason = 'Principal revoked'): void {
+    this.emitRevocation({ principalId, reason });
+  }
+
+  revokeOwner(ownerInstanceId: string, reason = 'Auth provider disabled'): void {
+    this.emitRevocation({ ownerInstanceId, reason });
+  }
+
+  onRevoke(listener: (event: AuthRevocationEvent) => void): Disposer {
+    this.revokeListeners.add(listener);
+    return () => {
+      this.revokeListeners.delete(listener);
+    };
+  }
+
+  listProviderOwners(): string[] {
+    return [...new Set(this.providers.map((p) => p.ownerInstanceId))];
+  }
+
+  listProviders(): Array<{ ownerInstanceId: string; runId: string }> {
+    return this.providers.map((p) => ({ ownerInstanceId: p.ownerInstanceId, runId: p.runId }));
+  }
+
+  private emitRevocation(event: AuthRevocationEvent): void {
+    for (const listener of [...this.revokeListeners]) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate revocation listener errors
+      }
     }
-    return this.activePairing;
   }
 
-  exchangePairingCode(
-    code: string,
-    deviceName: string,
-    platform: 'android' | 'ios' | 'web',
-  ): { device: PairedDevice; token: string } {
-    const active = this.getActivePairing();
-    if (!active || active.code !== code.trim()) {
-      throw new Error('Invalid or expired pairing code');
-    }
-
-    // One-time code consumed immediately upon exchange
-    this.activePairing = null;
-
-    const rawToken = `hmd_${crypto.randomBytes(24).toString('base64url')}`;
-    const tokenHash = hashToken(rawToken);
-    const device = this.store.createPairedDevice({
-      id: `dev_${crypto.randomBytes(6).toString('hex')}`,
-      deviceName: deviceName.trim(),
-      platform,
-      tokenHash,
-      createdAt: Date.now(),
-    });
-
-    return { device, token: rawToken };
-  }
-
-  listDevices(): PairedDevice[] {
-    return this.store.listPairedDevices();
-  }
-
-  revokeDevice(deviceId: string): boolean {
-    return this.store.revokePairedDevice(deviceId);
-  }
-
-  authenticate(remoteAddress: string | undefined, bearerToken: string | undefined): AuthPrincipal | null {
+  async authenticate(
+    remoteAddress: string | undefined,
+    bearerToken: string | undefined,
+  ): Promise<AuthPrincipalV1 | null> {
     const isLoopback = isLoopbackAddress(remoteAddress);
 
-    if (bearerToken) {
-      if (timingSafeEquals(bearerToken, this.localToken)) {
-        return { kind: 'local' };
+    if (bearerToken && bearerToken.trim().length > 0) {
+      const token = bearerToken.trim();
+      if (timingSafeEquals(token, this.localToken)) {
+        return { kind: 'local', principalId: 'local' };
       }
-      const device = this.store.findActiveDeviceByTokenHash(hashToken(bearerToken));
-      if (device) {
-        return { kind: 'device', device };
+      for (const entry of [...this.providers]) {
+        try {
+          const result = await entry.provider.authenticate(token, { remoteAddress });
+          if (result) {
+            const devId =
+              typeof result.principalId === 'string' && result.principalId
+                ? result.principalId
+                : typeof (result.device as { id?: unknown } | undefined)?.id === 'string'
+                  ? String((result.device as { id: string }).id)
+                  : undefined;
+            return {
+              ...result,
+              kind: result.kind === 'local' ? 'device' : result.kind,
+              principalId: devId,
+              ownerInstanceId: entry.ownerInstanceId,
+            };
+          }
+        } catch {
+          // Ignore individual provider errors and continue checking other providers
+        }
       }
-      if (!isLoopback) {
-        return null;
-      }
+      // Explicit bearer token was rejected by localToken and all active auth providers.
+      // NEVER silently fall through to loopback auto-local auth.
+      return null;
     }
 
-    // Loopback requests from local Desktop UI / Electron are permitted without remote device pairing
+    // Loopback requests from local Desktop UI / Electron without an explicit Bearer header
     if (isLoopback) {
-      return { kind: 'local' };
+      return { kind: 'local', principalId: 'local' };
     }
 
     return null;
@@ -130,7 +155,7 @@ export function isLoopbackAddress(addr: string | undefined): boolean {
   );
 }
 
-function timingSafeEquals(a: string, b: string): boolean {
+export function timingSafeEquals(a: string, b: string): boolean {
   const bufA = Buffer.from(a);
   const bufB = Buffer.from(b);
   if (bufA.length !== bufB.length) return false;

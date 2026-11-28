@@ -119,6 +119,7 @@ describe('B5-W1: Kernel Boundary & Static Ownership Guard (B5-A8)', () => {
     'components/CommandPalette',
     'components/TriageInbox',
     'plugins/shell-default',
+    'plugins/remote-mobile',
   ];
 
   it('guarantees kernel & recovery files never import app-store, ModalHost, Sidebar, or chat', () => {
@@ -130,14 +131,8 @@ describe('B5-W1: Kernel Boundary & Static Ownership Guard (B5-A8)', () => {
     }
   });
 
-  it('documents every remaining W2/W3 transitional shell-bridge adapter with callers, owner, and removal condition', () => {
-    expect(LEGACY_SHELL_BRIDGE_ADAPTERS.length).toBeGreaterThan(0);
-    for (const adapter of LEGACY_SHELL_BRIDGE_ADAPTERS) {
-      expect(adapter.action).toBeTruthy();
-      expect(adapter.callers.length).toBeGreaterThan(0);
-      expect(['W2', 'W3']).toContain(adapter.owner);
-      expect(adapter.removeWhen.length).toBeGreaterThan(10);
-    }
+  it('confirms all W2/W3 transitional shell-bridge adapters have been retired', () => {
+    expect(LEGACY_SHELL_BRIDGE_ADAPTERS).toEqual([]);
   });
 });
 

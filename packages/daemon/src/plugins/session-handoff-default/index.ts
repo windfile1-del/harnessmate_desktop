@@ -31,10 +31,11 @@ import type { SessionAssistanceDependencies } from '../../plugin-host/builtin/se
 import type { PluginEvents } from '../../plugin-host/runtime/events.js';
 import type { HostPlugin } from '../../plugin-host/runtime/lifecycle.js';
 import type { PluginManager } from '../plugin-manager.js';
+import { sessionHandoffMigration } from './persistence.js';
 
+import { handoffRedactionMap } from '../../core/handoff-redaction-map.js';
+export { handoffRedactionMap };
 export const SESSION_HANDOFF_DEFAULT_PLUGIN_ID = 'core.context-bridge';
-
-export const handoffRedactionMap = new WeakMap<object, { categories: string[]; redactedCount: number }>();
 
 export const handoffConfigSchema = z.object({
   budgetTokens: z.number().int().min(2_000).max(48_000).default(12_000),
@@ -127,6 +128,8 @@ export function createSessionHandoffPlugin(params: {
   return {
     provides: [SESSION_HANDOFF_CONTRACT, 'handoff'],
     apply(ctx, settings) {
+      if (ctx.db) ctx.db.runMigration(sessionHandoffMigration);
+      else params.store.kernelDb.runMigration(sessionHandoffMigration);
       ctx.host?.setRegistryBridge(params.registry);
       const instanceId = ctx.instanceId ?? 'handoff';
       const runId = `handoff-run-${++runSeq}`;

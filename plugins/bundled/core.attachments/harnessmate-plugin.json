@@ -1,0 +1,22 @@
+{
+  "id": "core.attachments",
+  "name": "图片与文件上下文插件",
+  "version": "1.0.0",
+  "description": "支持粘贴截图、拖拽图片与 @文件 引用，自动适配各 CLI 的多模态输入协议。",
+  "author": "HarnessMate Core",
+  "category": "tool",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "session.attachments.v1",
+    "attachments"
+  ],
+  "permissions": [
+    "fs:workspace:write"
+  ],
+  "contributes": {
+    "uiSlots": [
+      "composer_action"
+    ]
+  }
+}

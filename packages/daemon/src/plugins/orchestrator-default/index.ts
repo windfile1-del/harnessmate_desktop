@@ -34,7 +34,8 @@ import type { TaskLedgerService } from '../../core/task-ledger-service.js';
 import { resolveOptionalGitWorkspaceProvider, unwrapPeerServiceResult } from '../../core/w1-service-helpers.js';
 import type { HarnessMateStore } from '../../db/sqlite.js';
 import type { HarnessRegistry } from '../../harnesses/registry.js';
-import { gitService as defaultGitService, type GitService } from '../../plugin-host/builtin/services.js';
+import { gitService as defaultGitService, type GitService } from '../git-inspector/git-service-facade.js';
+import { orchestratorMigration } from './persistence.js';
 import { sessionPluginEvent } from '../../plugin-host/runtime/events.js';
 import type { HostPlugin } from '../../plugin-host/runtime/lifecycle.js';
 import type { PluginManager } from '../plugin-manager.js';
@@ -132,6 +133,8 @@ export function createOrchestratorPlugin(params: {
     provides: [SESSION_ORCHESTRATION_CONTRACT, 'orchestrator'],
     inject: ['git'],
     apply(ctx, settings) {
+      if (ctx.db) ctx.db.runMigration(orchestratorMigration);
+      else params.store.kernelDb.runMigration(orchestratorMigration);
       let active = true;
       const cfg = (settings ?? {}) as {
         maxDepth?: number;

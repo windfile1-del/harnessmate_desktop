@@ -1,20 +1,12 @@
 import type { PermissionMode, ReasoningEffort } from '@harnessmate/protocol';
 import {
-  Check,
-  Copy,
   FolderOpen,
   GitBranch,
   History,
   Plus,
-  QrCode,
   RefreshCw,
-  Shield,
-  Smartphone,
-  Trash2,
-  Wifi,
   X,
 } from 'lucide-react';
-import { QRCodeSVG } from 'qrcode.react';
 import { useEffect, useState, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { formatRelativeTime, PERMISSION_MODE_LABELS } from '../lib/harness-meta';
@@ -69,7 +61,6 @@ export function ModalHost() {
       >
         {activeModal === 'new_session' && <NewSessionModal onClose={() => openModal(null)} />}
         {activeModal === 'add_workspace' && <AddWorkspaceModal onClose={() => openModal(null)} />}
-        {activeModal === 'remote_pairing' && <RemotePairingModal onClose={() => openModal(null)} />}
         {(activeModal === 'mcp' || activeModal === 'usage') && (
           <HarnessIntegrationModal key={activeModal} kind={activeModal} onClose={() => openModal(null)} />
         )}
@@ -633,222 +624,6 @@ function AddWorkspaceModal({ onClose }: { onClose: () => void }) {
           >
             确认添加
           </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function RemotePairingModal({ onClose }: { onClose: () => void }) {
-  const {
-    remoteStatus,
-    refreshRemoteStatus,
-    toggleLanAccess,
-    generatePairingCode,
-    revokeDevice,
-  } = useAppStore();
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-
-  useEffect(() => {
-    void refreshRemoteStatus();
-  }, [refreshRemoteStatus]);
-
-  const copyText = (key: string, value: string) => {
-    void navigator.clipboard.writeText(value);
-    setCopiedKey(key);
-    window.setTimeout(() => setCopiedKey(null), 1500);
-  };
-
-  const activeDevices = (remoteStatus?.pairedDevices ?? []).filter((d) => !d.revokedAt);
-
-  return (
-    <div>
-      <ModalHeader
-        title="移动端 HarnessMate 远程联动"
-        subtitle="HM-Remote v1 · 局域网显式授权 + Tailscale 直连 · 跨端实时会话与权限审批"
-        onClose={onClose}
-      />
-
-      <div className="max-h-[520px] space-y-4 overflow-y-auto p-5">
-        <div
-          className="flex items-center justify-between gap-4 rounded-xl p-3.5"
-          style={{
-            backgroundColor: 'var(--bg-elevated)',
-            border: '1px solid var(--border-hairline)',
-          }}
-        >
-          <div className="flex items-start gap-2.5">
-            <Wifi
-              size={16}
-              className="mt-0.5 shrink-0"
-              style={{
-                color: remoteStatus?.lanEnabled ? 'var(--accent-emerald)' : 'var(--text-muted)',
-              }}
-            />
-            <div>
-              <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                开启局域网 / Tailscale 远程访问
-              </div>
-              <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
-                默认仅监听 127.0.0.1；开启后外部设备仍须通过一次性配对码换取设备 Token 才可访问。
-              </p>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => void toggleLanAccess(!remoteStatus?.lanEnabled)}
-            className="relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors"
-            style={{
-              backgroundColor: remoteStatus?.lanEnabled
-                ? 'var(--accent-emerald)'
-                : 'var(--border-strong)',
-            }}
-          >
-            <span
-              className="absolute top-0.5 left-0.5 h-5 w-5 rounded-full bg-white transition-transform"
-              style={{
-                transform: remoteStatus?.lanEnabled ? 'translateX(20px)' : 'translateX(0)',
-              }}
-            />
-          </button>
-        </div>
-
-        {remoteStatus && (
-          <div
-            className="space-y-2 rounded-xl p-3.5 text-[12px]"
-            style={{
-              backgroundColor: 'var(--bg-elevated)',
-              border: '1px solid var(--border-hairline)',
-            }}
-          >
-            <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
-              <span>桌面节点地址（端口 {remoteStatus.port}）</span>
-              <span className="font-mono-code">{remoteStatus.desktopName}</span>
-            </div>
-
-            {[
-              ...remoteStatus.tailscaleAddresses.map((ip) => ({ label: 'Tailscale', url: `http://${ip}:${remoteStatus.port}` })),
-              ...remoteStatus.lanAddresses.map((ip) => ({ label: '局域网', url: `http://${ip}:${remoteStatus.port}` })),
-            ].map((ep) => (
-              <div
-                key={ep.url}
-                className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5"
-                style={{ backgroundColor: 'var(--bg-surface)' }}
-              >
-                <div className="flex items-center gap-2 font-mono-code text-[12px]">
-                  <span
-                    className="rounded px-1.5 py-0.5 text-[10px] text-[var(--accent-indigo)]"
-                    style={{ backgroundColor: 'var(--accent-indigo-soft)' }}
-                  >
-                    {ep.label}
-                  </span>
-                  <span className="text-[var(--text-primary)]">{ep.url}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => copyText(ep.url, ep.url)}
-                  className="cursor-pointer text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                >
-                  {copiedKey === ep.url ? (
-                    <Check size={13} className="text-[var(--accent-emerald)]" />
-                  ) : (
-                    <Copy size={13} />
-                  )}
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-
-        <div
-          className="rounded-2xl p-4"
-          style={{
-            backgroundColor: 'var(--bg-elevated)',
-            border: '1px solid var(--border-hairline)',
-          }}
-        >
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--text-primary)]">
-              <QrCode size={15} className="text-[var(--accent-star)]" />
-              <span>配对新移动设备</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => void generatePairingCode()}
-              className="cursor-pointer rounded-xl px-3 py-1.5 text-[12px] font-medium text-white"
-              style={{ backgroundColor: 'var(--accent-indigo)' }}
-            >
-              {remoteStatus?.activePairing ? '刷新配对码' : '生成配对二维码'}
-            </button>
-          </div>
-
-          {remoteStatus?.activePairing && (
-            <div className="mt-4 flex flex-col items-center gap-4 sm:flex-row">
-              <div className="rounded-xl bg-white p-3">
-                <QRCodeSVG value={remoteStatus.activePairing.qrUri} size={136} />
-              </div>
-              <div className="flex-1 space-y-2 text-center sm:text-left">
-                <div className="text-[11.5px] text-[var(--text-muted)]">6 位一次性配对短码（5 分钟有效）</div>
-                <div className="font-mono-code text-[28px] font-bold tracking-[0.22em] text-[var(--accent-star)]">
-                  {remoteStatus.activePairing.code}
-                </div>
-                <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-                  在移动端 HarnessMate「远程桌面」中扫描二维码或输入上方地址与配对码，即可远程接管桌面会话与工具审批。
-                </p>
-              </div>
-            </div>
-          )}
-        </div>
-
-        <div>
-          <div className="mb-2 flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
-            <Shield size={13} />
-            <span>已配对设备（{activeDevices.length}）</span>
-          </div>
-          {activeDevices.length === 0 ? (
-            <div
-              className="rounded-xl p-3.5 text-center text-[12px] text-[var(--text-muted)]"
-              style={{
-                backgroundColor: 'var(--bg-elevated)',
-                border: '1px solid var(--border-hairline)',
-              }}
-            >
-              尚未配对任何移动设备
-            </div>
-          ) : (
-            <div className="space-y-1.5">
-              {activeDevices.map((d) => (
-                <div
-                  key={d.id}
-                  className="flex items-center justify-between rounded-xl px-3.5 py-2.5"
-                  style={{
-                    backgroundColor: 'var(--bg-elevated)',
-                    border: '1px solid var(--border-hairline)',
-                  }}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <Smartphone size={14} className="text-[var(--accent-emerald)]" />
-                    <div>
-                      <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                        {d.deviceName}
-                      </div>
-                      <div className="text-[11px] text-[var(--text-muted)]">
-                        {d.platform} · 最近活跃 {d.lastSeenAt ? formatRelativeTime(d.lastSeenAt) : '从未'}
-                      </div>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void revokeDevice(d.id)}
-                    className="cursor-pointer rounded-lg px-2.5 py-1 text-[11.5px] text-[var(--accent-rose)] hover:bg-[var(--accent-rose-soft)]"
-                  >
-                    吊销
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
         </div>
       </div>
     </div>

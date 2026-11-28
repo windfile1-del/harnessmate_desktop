@@ -1,0 +1,36 @@
+{
+  "id": "core.harness.agy",
+  "name": "Antigravity CLI (ACP) 引擎插件",
+  "version": "1.0.0",
+  "description": "接入本机 agy CLI 原生 ACP 协议，提供 AGY 驱动、多账号认证、原生运行时与工作流观测。",
+  "author": "HarnessMate Core",
+  "category": "harness",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "harness.driver.v1",
+    "harness.driver.agy.v1",
+    "agy.runtime.v1",
+    "agy.accounts.v1",
+    "harness.agy",
+    "agy.runtime.internal"
+  ],
+  "contributes": {
+    "settingsVersion": 1,
+    "settings": {
+      "profiles": {
+        "type": "array",
+        "description": "账号配置"
+      },
+      "instances": {
+        "type": "array"
+      },
+      "binaryPath": {
+        "type": "string"
+      }
+    },
+    "uiSlots": [
+      "modal"
+    ]
+  }
+}

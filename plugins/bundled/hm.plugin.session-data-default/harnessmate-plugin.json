@@ -1,0 +1,17 @@
+{
+  "id": "hm.plugin.session-data-default",
+  "name": "默认会话数据插件",
+  "version": "1.0.0",
+  "description": "提供默认 SQLite 会话、工作区、事件流、运行记录与历史导入数据存储实现（session.data.v1）。",
+  "author": "HarnessMate Core",
+  "category": "workflow",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "session.data.v1",
+    "hm.session-data.v1",
+    "session.change-feed.internal",
+    "history.import-adapter.internal"
+  ],
+  "contributes": {}
+}

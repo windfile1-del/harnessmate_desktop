@@ -45,7 +45,6 @@ export function Sidebar() {
     sessions,
     plugins,
     triageBySession,
-    remoteStatus,
     selectedWorkspaceId,
     searchQuery,
     selectedSessionId,
@@ -71,7 +70,6 @@ export function Sidebar() {
     sessions: state.sessions,
     plugins: state.plugins,
     triageBySession: state.triageBySession,
-    remoteStatus: state.remoteStatus,
     selectedWorkspaceId: state.selectedWorkspaceId,
     searchQuery: state.searchQuery,
     selectedSessionId: state.selectedSessionId,
@@ -113,7 +111,6 @@ export function Sidebar() {
 
   const readyCount = harnesses.filter((h) => h.health === 'ready').length;
   const enabledPluginsCount = plugins.filter((p) => p.enabled).length;
-  const activeDevicesCount = (remoteStatus?.pairedDevices ?? []).filter((d) => !d.revokedAt).length;
   const triageEnabled = isTriageEnabled(plugins);
   const [triageFilter, setTriageFilter] = useState<TriageFilter>('all');
   const [showDeferred, setShowDeferred] = useState(false);
@@ -582,25 +579,16 @@ export function Sidebar() {
           />
         )}
 
-        {isPluginEnabled('core.remote-mobile') && (
+        {hasHarnessProvider('remote.access.v1') && (
           <DockTile
             icon={
               <Smartphone
                 size={13.5}
-                style={{
-                  color: remoteStatus?.lanEnabled ? 'var(--accent-emerald)' : 'var(--accent-star)',
-                }}
+                style={{ color: 'var(--accent-star)' }}
               />
             }
             title="手机联动"
-            subtitle={
-              remoteStatus?.lanEnabled
-                ? activeDevicesCount > 0
-                  ? `${activeDevicesCount} 台已配对`
-                  : '局域网已开'
-                : '仅本机'
-            }
-            highlight={Boolean(remoteStatus?.lanEnabled)}
+            subtitle="配对与设备"
             onClick={() => openModal('remote_pairing')}
           />
         )}

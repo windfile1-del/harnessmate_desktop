@@ -49,7 +49,6 @@ const producers = {
   'approval.annotate': 'plugins/requests-default/index.ts',
 };
 const mapper = read(`${daemon}/plugin-host/runtime/map-event.ts`);
-const builtin = read(`${daemon}/plugin-host/builtin/services.ts`);
 const handoffPluginSource = read(`${daemon}/plugins/session-handoff-default/index.ts`);
 const pluginIndexSources = fs.existsSync(path.join(root, daemon, 'plugins'))
   ? fs.readdirSync(path.join(root, daemon, 'plugins'), { withFileTypes: true })
@@ -60,6 +59,23 @@ const pluginIndexSources = fs.existsSync(path.join(root, daemon, 'plugins'))
         source: read(`${daemon}/plugins/${entry.name}/index.ts`),
       }))
   : [];
+const bundledEntrySources = fs.existsSync(path.join(root, daemon, 'plugins/bundled-entries'))
+  ? fs.readdirSync(path.join(root, daemon, 'plugins/bundled-entries'))
+      .filter((file) => file.endsWith('.ts') && !file.startsWith('_'))
+      .sort()
+      .map((file) => ({
+        file: `plugins/bundled-entries/${file}`,
+        source: read(`${daemon}/plugins/bundled-entries/${file}`),
+      }))
+  : [];
+const bundledManifestProvides = fs.existsSync(path.join(root, 'plugins/bundled'))
+  ? fs.readdirSync(path.join(root, 'plugins/bundled'), { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && fs.existsSync(path.join(root, 'plugins/bundled', entry.name, 'harnessmate-plugin.json')))
+      .flatMap((entry) => {
+        const m = JSON.parse(read(`plugins/bundled/${entry.name}/harnessmate-plugin.json`));
+        return Array.isArray(m.provides) ? m.provides : [];
+      })
+  : [];
 const builtinSources = [
   ...fs.readdirSync(path.join(root, daemon, 'plugin-host/builtin'))
     .filter((file) => file.endsWith('.ts'))
@@ -67,6 +83,7 @@ const builtinSources = [
     .map((file) => 'plugin-host/builtin/' + file)
     .map((file) => ({ file, source: read(`${daemon}/${file}`) })),
   ...pluginIndexSources,
+  ...bundledEntrySources,
 ];
 const eventRows = Object.entries(pluginEventContracts).map(([name, { mode, permission }]) => {
   const producer = producers[name] ?? (mapper.includes(`'${name}'`) ? 'plugin-host/runtime/map-event.ts' : null);
@@ -78,7 +95,7 @@ output.set('events.md', heading('公共事件') +
 
 const serviceNames = [...new Set([
   ...PEER_CONTRACT_NAMES,
-  ...[...builtin.matchAll(/adapterPlugin\('([^']+)'/g)].map(([, id]) => `harness.${id}`),
+  ...bundledManifestProvides,
   ...builtinSources.flatMap(({ source }) => {
     const constants = new Map([...source.matchAll(/(?:export )?const (\w+) = '([^']+)';/g)]
       .map(([, identifier, value]) => [identifier, value]));
@@ -99,7 +116,7 @@ output.set('slots.md', heading('公共 UI 插槽') +
   '第一方与内核级插件可直接注册 React 组件；第三方插件在 `contributes.slots` 或 `ctx.slots.register()` 中声明包内 HTML 入口，由宿主在 `sandbox="allow-scripts"` 沙箱 iframe 中渲染。包含全部 V4 与 V5 插槽契约。\n\n' +
   '| 插槽 | 基数 | 作用域 | 说明 |\n| --- | --- | --- | --- |\n' + slotRows.join('\n') + '\n');
 
-const surface = ['context', 'events', 'rpc', 'slots', 'application-contracts', 'browser-preview', 'desktop-view', 'file-preview', 'session-contracts', 'driver-contracts', 'collaboration-contracts', 'chat-contracts', 'agy-contracts', 'request-contracts'].map((name) => read(`packages/plugin-api/dist/${name}.d.ts`)
+const surface = ['context', 'events', 'rpc', 'slots', 'application-contracts', 'browser-preview', 'desktop-view', 'file-preview', 'session-contracts', 'driver-contracts', 'collaboration-contracts', 'chat-contracts', 'agy-contracts', 'request-contracts', 'remote-contracts', 'management-contracts'].map((name) => read(`packages/plugin-api/dist/${name}.d.ts`)
   .split('\n').filter((line) => !line.startsWith('//# sourceMappingURL')).join('\n').trim()).join('\n\n');
 output.set('plugin-api.api.md', heading('插件 API 报告') +
   '清单与声明式贡献点见同目录 JSON Schema。公共错误码见类型声明。\n\n' +
@@ -170,7 +187,7 @@ const aiBuilderContext = [
   `- High-risk permissions requiring explicit review: \`harness:driver:register\`, \`process:spawn:*\`, \`secrets:read:*\`, \`fs:workspace:write\`, \`workspace:git:write\`, \`process:pty:workspace\`, \`handoff:redact\`.`,
   ``,
   `## 6. Five Mandatory Security Redlines`,
-  `1. **No Core Hijacking**: Never use \`core.*\`/\`broken.*\` plugin IDs, and never override reserved security services (\`auth\`, \`permissions\`, \`remote\`, \`mcpHub\`, \`session-kernel\`). Peer \`codex\`/\`claude\`/\`acp\` drivers are open via \`harness:driver:register\` and \`harness.driver.<id>.v1\`.`,
+  `1. **No Core Hijacking**: Never use \`core.*\`/\`broken.*\` plugin IDs, and never override reserved security services (\`auth\`, \`permissions\`, \`mcpHub\`, \`session-kernel\`). Peer \`codex\`/\`claude\`/\`acp\` drivers are open via \`harness:driver:register\` and \`harness.driver.<id>.v1\`; remote access is open via \`remote.access.v1\` and \`ctx.auth\`.`,
   `2. **No Dangerous Runtime APIs**: Never import/call \`child_process\`, \`node:child_process\`, \`worker_threads\`, \`vm\`, \`eval(\`, \`new Function\`, \`process.binding\`, or unbounded \`fs.rmSync\`. Spawn CLIs exclusively via \`ctx.runtime.spawnCli\`.`,
   `3. **No Unauthorized Approval or System Prompt Injection**: Plugins may only attach risk annotations via \`ctx.approvals.onAnnotate\`; selected approval.policy.v1 instances may decide tool requests through runtime.requests.v1; question and secret inputs remain user supplied.`,
   `4. **Minimal Network & Permission Scope**: Every external URL referenced in code MUST match a declared \`net:<host>\` permission; avoid unused high-risk permissions.`,

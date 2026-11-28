@@ -1,0 +1,31 @@
+{
+  "id": "core.remote-mobile",
+  "name": "HM-Remote 移动端联动插件",
+  "version": "1.0.0",
+  "description": "为 Android 端 HarnessMate 提供扫码配对、设备认证与撤销、局域网/Tailscale 远程访问与旧协议兼容。",
+  "author": "HarnessMate Core",
+  "category": "remote",
+  "apiVersion": 4,
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "remote.access.v1",
+    "remote.internal"
+  ],
+  "contributes": {
+    "uiSlots": [
+      "sidebar_tool",
+      "modal"
+    ],
+    "slots": [
+      {
+        "slot": "workspace.pages",
+        "id": "remote-mobile",
+        "title": "远程访问与配对",
+        "ui": "ui/index.html",
+        "module": "ui/module.mjs",
+        "height": 620
+      }
+    ]
+  }
+}

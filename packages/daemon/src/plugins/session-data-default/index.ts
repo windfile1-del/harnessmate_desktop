@@ -36,6 +36,7 @@ import type { HistoryImportAdapter } from '../../core/history-import-adapter.js'
 import type { SessionChangeFeedService } from '../../core/session-change-feed.js';
 import type { HarnessMateStore, SqlTransactionContext } from '../../db/sqlite.js';
 import type { HostPlugin } from '../../plugin-host/runtime/lifecycle.js';
+import { sessionDataMigration } from './persistence.js';
 
 export const SESSION_DATA_DEFAULT_PLUGIN_ID = 'hm.plugin.session-data-default';
 
@@ -132,6 +133,8 @@ export function createDefaultSessionDataPlugin(
   return {
     provides: [SESSION_DATA_CONTRACT, LEGACY_SESSION_DATA_CONTRACT],
     apply(ctx) {
+      if (ctx.db) ctx.db.runMigration(sessionDataMigration);
+      else deps.store.kernelDb.runMigration(sessionDataMigration);
       const instanceId = ctx.instanceId ?? SESSION_DATA_DEFAULT_PLUGIN_ID;
       const runId = randomUUID();
       const txAccess = deps.store.getSqlTransactionAccess();

@@ -362,6 +362,7 @@ rl.on('line', (line) => {
       webDistDir: null,
     });
     activeDaemons.push(daemon);
+    await daemon.pluginManager.ensureBootstrapped();
 
     const scriptAdapter = new ScriptAgyAdapter({
       profile: {
@@ -540,6 +541,7 @@ describe('AGY REST/WS contracts: R2 concurrent idempotency & control/approval lo
       webDistDir: null,
     });
     activeDaemons.push(daemon);
+    await daemon.pluginManager.ensureBootstrapped();
     const { port } = await daemon.start();
 
     const ws = daemon.store.createWorkspace({

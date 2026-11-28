@@ -1,0 +1,22 @@
+{
+  "id": "core.workspace-rules",
+  "name": "工作区规则与 Skills 发现插件",
+  "version": "1.0.0",
+  "description": "自动扫描工作区 AGENTS.md / CLAUDE.md / GEMINI.md 与 .agents/skills 目录，并在右侧抽屉展示与直达跳转。",
+  "author": "HarnessMate Core",
+  "category": "tool",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "workspace.rules.v1",
+    "rules"
+  ],
+  "permissions": [
+    "fs:workspace:read"
+  ],
+  "contributes": {
+    "uiSlots": [
+      "inspector_tab"
+    ]
+  }
+}

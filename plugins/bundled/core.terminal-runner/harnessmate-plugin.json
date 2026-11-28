@@ -1,0 +1,25 @@
+{
+  "id": "core.terminal-runner",
+  "name": "工作区终端与文件浏览器插件",
+  "version": "1.0.0",
+  "description": "在右侧检视抽屉提供工作区文件预览、一键 @引用 与快捷终端命令执行器。",
+  "author": "HarnessMate Core",
+  "category": "tool",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "workspace.files.v1",
+    "terminal.runner.v1",
+    "files",
+    "terminal"
+  ],
+  "permissions": [
+    "fs:workspace:read",
+    "process:pty:workspace"
+  ],
+  "contributes": {
+    "uiSlots": [
+      "inspector_tab"
+    ]
+  }
+}

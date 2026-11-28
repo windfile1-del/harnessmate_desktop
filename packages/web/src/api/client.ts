@@ -1778,7 +1778,10 @@ export class DaemonWsClient {
     }
   }
 
-  subscribeService(params: { contract: string; instanceId: string; runId?: string }, listener: (batch: ServiceBatch) => void): () => void {
+  subscribeService(
+    params: { contract: string; instanceId: string; runId?: string; filter?: { sessionId?: string } },
+    listener: (batch: ServiceBatch) => void,
+  ): () => void {
     const subscriptionId = crypto.randomUUID();
     const frame = { op: 'subscribe_service' as const, subscriptionId, ...params };
     this.serviceSubscriptions.set(subscriptionId, { frame, listener });

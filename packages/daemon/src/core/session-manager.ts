@@ -108,7 +108,8 @@ import {
   type AgyRuntimeInternalHandle,
 } from '../plugins/harness-agy-default/index.js';
 import { resolveOptionalAgyRuntimeProvider } from './agy-peer-router.js';
-import type { GitService, NativeCommandsService } from '../plugin-host/builtin/services.js';
+import type { GitService } from '../plugins/git-inspector/git-service-facade.js';
+import type { NativeCommandsService } from './harness-commands.js';
 import { sessionPluginEvent } from '../plugin-host/runtime/events.js';
 import { dispatchTurn } from './outbound-gate.js';
 import {

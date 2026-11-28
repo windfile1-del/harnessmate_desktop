@@ -402,8 +402,141 @@ clearLastRevert: (sessionId) =>
         lastRevertBySession: { ...state.lastRevertBySession, [sessionId]: null },
       }))
  };
- const shellNames = ['setSidebarCollapsed','setInspectorOpen','setInspectorTab','openPluginPanel','selectSession','openSessionSearch','openSessionSearchPage','openHistoryImportPage','setNativeWorkbenchRoute','hydrateNativeRuntime','submitNativeCommand','dispatchNativeControl','loadNativeTimeline','loadNativeWorkflowResource','setNativeAgentMode','refreshAll','focusCheckpointDiff','openSubagentMergeReview'];
+ const shellNames = ['setSidebarCollapsed','setInspectorOpen','setInspectorTab','openPluginPanel','selectSession','openSessionSearch','openSessionSearchPage','openHistoryImportPage'];
  const shell = Object.fromEntries(shellNames.map(name=>[name,(...args: unknown[])=>getActiveBridge().call('shell.invoke',{name,args})]));
+ const createEmptyNativeSlice = () => ({
+   projection: null,
+   capabilities: [],
+   syncState: { phase: 'idle' as const, resyncCount: 0, droppedStaleEvents: 0, lastError: null, lastSyncedAt: null },
+   route: { ...DEFAULT_WORKBENCH_ROUTE },
+   selectedModeId: 'normal',
+   commandSubmission: null,
+ });
+ const migratedDomainActions: Partial<AppState> = {
+   refreshAll: async () => {
+     try {
+       const [hRes, wRes, sRes] = await Promise.all([
+         daemonApi.listHarnesses(false),
+         daemonApi.listWorkspaces(),
+         daemonApi.listSessions(),
+       ]);
+       set({ harnesses: hRes.harnesses, workspaces: wRes.workspaces, sessions: sRes.sessions });
+     } catch {
+       // ignore
+     }
+   },
+   focusCheckpointDiff: (sessionId, fromCheckpointId, toCheckpointId) => {
+     void getActiveBridge().call('ui.navigate', {
+       target: { kind: 'panel', pageId: 'git' },
+       context: { tab: 'git', checkpointDiff: { sessionId, fromCheckpointId, toCheckpointId } },
+       placement: 'side',
+     });
+   },
+   openSubagentMergeReview: async (subagent) => {
+     await getActiveBridge().call('ui.navigate', {
+       target: { kind: 'modal', pageId: 'subagent_merge_back' },
+       context: { modal: 'subagent_merge_back', subagent },
+       placement: 'modal',
+     });
+   },
+   setNativeWorkbenchRoute: (sessionId, patch) => {
+     set((cur) => {
+       const prev = cur.nativeRuntimeBySession[sessionId] ?? createEmptyNativeSlice();
+       return {
+         nativeRuntimeBySession: {
+           ...cur.nativeRuntimeBySession,
+           [sessionId]: { ...prev, route: { ...prev.route, ...patch } },
+         },
+       };
+     });
+   },
+   setNativeAgentMode: (sessionId, modeId) => {
+     set((cur) => {
+       const prev = cur.nativeRuntimeBySession[sessionId] ?? createEmptyNativeSlice();
+       return {
+         nativeRuntimeBySession: {
+           ...cur.nativeRuntimeBySession,
+           [sessionId]: { ...prev, selectedModeId: modeId },
+         },
+       };
+     });
+   },
+   hydrateNativeRuntime: async (sessionId) => {
+     try {
+       const [snapRes, capRes] = await Promise.all([
+         defaultNativeTransport.getSnapshot(sessionId),
+         defaultNativeTransport.getCapabilities(sessionId),
+       ]);
+       set((cur) => {
+         const prev = cur.nativeRuntimeBySession[sessionId] ?? createEmptyNativeSlice();
+         return {
+           nativeRuntimeBySession: {
+             ...cur.nativeRuntimeBySession,
+             [sessionId]: {
+               ...prev,
+               projection: snapRes.projection,
+               capabilities: capRes.descriptors,
+               syncState: {
+                 phase: 'live',
+                 resyncCount: prev.syncState.resyncCount,
+                 droppedStaleEvents: prev.syncState.droppedStaleEvents,
+                 lastError: null,
+                 lastSyncedAt: Date.now(),
+               },
+             },
+           },
+         };
+       });
+     } catch {
+       // ignore when native runtime unavailable
+     }
+   },
+   submitNativeCommand: async (sessionId, req) => {
+     const slice = get().nativeRuntimeBySession[sessionId];
+     const binding = req.expectedBinding ?? slice?.projection?.binding;
+     if (!binding) return false;
+     const body: NativeCommandSubmitRequest = {
+       bindingGeneration: binding.generation,
+       catalogRevision: req.expectedCapabilitiesRevision ?? slice?.projection?.capabilitiesRevision ?? 0,
+       idempotencyKey: req.idempotencyKey ?? createNativeIdempotencyKey('cmd', `${req.capabilityId}_${req.actionKey}`),
+       capabilityId: req.capabilityId,
+       actionKey: req.actionKey,
+       args: req.args,
+     };
+     try {
+       await defaultNativeTransport.submitCommand(sessionId, body);
+       await get().hydrateNativeRuntime(sessionId);
+       return true;
+     } catch (err) {
+       get().pushToast({ kind: 'error', title: 'AGY 原生命令失败', body: err instanceof NativeClientError ? err.message : String(err) });
+       return false;
+     }
+   },
+   dispatchNativeControl: async (sessionId, req) => {
+     const slice = get().nativeRuntimeBySession[sessionId];
+     const binding = req.expectedBinding ?? slice?.projection?.binding;
+     if (!binding) return;
+     const body: NativeControlRequest = {
+       generation: binding.generation,
+       idempotencyKey: req.idempotencyKey ?? createNativeIdempotencyKey('ctrl', `${req.target.type}_${req.action}`),
+       target: req.target,
+       action: req.action,
+       expectedRevision: req.expectedRevision,
+     };
+     try {
+       await defaultNativeTransport.dispatchControl(sessionId, body);
+       await get().hydrateNativeRuntime(sessionId);
+     } catch (err) {
+       get().pushToast({ kind: 'error', title: 'AGY 原生控制失败', body: err instanceof NativeClientError ? err.message : String(err) });
+     }
+   },
+   loadNativeTimeline: (sessionId, scope, pageToken, signal) =>
+     scope.kind === 'activity'
+       ? defaultNativeTransport.getActivityTimeline(sessionId, scope.id as ActivityId, { pageToken }, signal)
+       : defaultNativeTransport.getAgentTimeline(sessionId, scope.id as NativeAgentId, { pageToken }, signal),
+   loadNativeWorkflowResource: (sessionId, workflowId, resource, pageToken, signal) =>
+     defaultNativeTransport.getWorkflowResource(sessionId, workflowId, resource, { pageToken }, signal),
+ };
  return {
 theme: 'dark',
 connected: false,
@@ -420,7 +553,6 @@ workspaces: [],
 sessions: [],
 triageBySession: {},
 discoveredSessions: [],
-remoteStatus: null,
 plugins: [],
 emptyComposition: false,
 sessionBindingsBySession: {},
@@ -476,12 +608,13 @@ inspectorFile: null,
 inspectorFileError: null,
 historyMetaBySession: {},
 loadEarlierHistory: (sessionId: string) => triggerLoadEarlierHistory(sessionId),
- ...shell, ...actions,
+  ...shell, ...migratedDomainActions, ...actions,
  openInspectorFile: (sessionId: string,path: string,line?: number)=>{ void getActiveBridge().navigateToFile({sessionId,path,line}); return {opened:true}; },
  navigateToFile: (request: NavigateToFileRequest)=>{ void getActiveBridge().navigateToFile(request); return {opened:true}; },
  pushToast: (notice: Omit<ToastNotice,'id'>)=>{ void getActiveBridge().call('ui.toast',notice); },
  openModal: (modal, presetHarnessId) => { const bridge = getActiveBridge();
    if (modal === 'plugins' || modal === 'harnesses') { void openContractPage('management.view.v1', undefined, { managementTab: modal === 'harnesses' ? 'harnesses' : 'plugins' }, req => bridge.call('ui.navigate', req as unknown as Record<string, unknown>)); return; }
+  if (modal === 'remote_pairing') { void openContractPage('remote.access.v1', undefined, {}, req => bridge.call('ui.navigate', req as unknown as Record<string, unknown>)); return; }
    void bridge.call('ui.navigate', { target: { kind: 'modal', pageId: modal ?? '' }, context: { modal, presetHarnessId }, placement: 'modal' });
  },
  sendTurn: async (sessionId,text,attachments,options)=>{

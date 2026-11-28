@@ -136,9 +136,6 @@ async function setupImportHarness(opts?: {
   const changeFeed = new SessionChangeFeedService(store);
   const importAdapter = new HistoryImportAdapter(store, registry, changeFeed);
 
-  const firstParty = new Map();
-  firstParty.set(HISTORY_SESSION_DATA_PLUGIN_ID, createHistorySessionDataHostPlugin(importAdapter));
-
   const pluginManager = new PluginManager(
     pluginsDir,
     registry,
@@ -149,7 +146,6 @@ async function setupImportHarness(opts?: {
       'hm.plugin.history-source-agy-desktop',
       'hm.plugin.session-search-fts',
     ],
-    firstParty,
     {
       store,
       bundledPluginsDir: bundledFallback,

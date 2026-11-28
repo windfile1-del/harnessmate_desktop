@@ -723,6 +723,7 @@ describe('NP-06 Shared Wiring Integration: Duplicate Idempotency Key, Stop Contr
       webDistDir: null,
     });
     activeDaemons.push(daemon);
+    await daemon.pluginManager.ensureBootstrapped();
 
     const ws = daemon.store.createWorkspace({
       id: 'ws_np06',

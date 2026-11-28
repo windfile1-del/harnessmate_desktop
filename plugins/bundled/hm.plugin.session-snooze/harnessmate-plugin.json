@@ -1,0 +1,14 @@
+{
+  "id": "hm.plugin.session-snooze",
+  "name": "会话延后提醒",
+  "description": "检查会话待办的延后时间并重新标记到期事项。",
+  "version": "1.0.0",
+  "author": "HarnessMate Core",
+  "category": "workflow",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "session.snooze.v1"
+  ],
+  "contributes": {}
+}

@@ -12,6 +12,7 @@ const FORBIDDEN_HOST_MODULES = [
   '/plugins/shell-default/',
   '/plugins/management/',
   '/plugins/developer-tools/',
+  '/plugins/remote-mobile/',
 ];
 
 export default defineConfig({

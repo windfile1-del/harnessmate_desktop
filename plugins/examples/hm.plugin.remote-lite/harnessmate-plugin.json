@@ -1,0 +1,28 @@
+{
+  "id": "hm.plugin.remote-lite",
+  "name": "Remote Lite (External Example)",
+  "version": "1.0.0",
+  "description": "External peer remote access plugin using only public auth, route, storage, and service contracts.",
+  "author": "HarnessMate Examples",
+  "category": "remote",
+  "apiVersion": 4,
+  "engines": {
+    "pluginApi": "^4.0.0"
+  },
+  "main": "index.mjs",
+  "provides": ["remote.access.v1"],
+  "permissions": ["storage:plugin", "session:read"],
+  "contributes": {
+    "slots": [
+      {
+        "id": "remote-lite",
+        "slot": "workspace.pages",
+        "title": "Remote Lite",
+        "ui": "ui/index.html",
+        "module": "ui/module.mjs",
+        "mountMode": "trusted-module",
+        "order": 95
+      }
+    ]
+  }
+}

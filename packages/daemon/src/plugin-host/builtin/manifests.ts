@@ -1,28 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { PluginManifest } from '@harnessmate/plugin-api';
-import { TRIAGE_INBOX_PLUGIN_ID } from '@harnessmate/protocol';
-import { SESSION_DATA_DEFAULT_MANIFEST } from '../../plugins/session-data-default/index.js';
-import { SESSION_RUNTIME_DEFAULT_MANIFEST } from '../../plugins/session-runtime-default/index.js';
-
-export const BUNDLED_PLUGIN_IDS = [
-  'hm.plugin.management-default',
-  'hm.plugin.developer-tools',
-  'hm.plugin.shell-default',
-  'hm.plugin.chat-default',
-  'hm.plugin.agy-workbench-default',
-  'hm.plugin.requests-view-default',
-  'hm.plugin.message-studio',
-  'hm.plugin.browser-desktop',
-  'hm.plugin.browser-headless',
-  'hm.plugin.file-preview-text',
-  'hm.plugin.file-preview-markdown',
-  'hm.plugin.approval-policy-default',
-  'hm.plugin.history-source-codex',
-  'hm.plugin.history-source-claude',
-  'hm.plugin.history-source-agy-cli',
-  'hm.plugin.history-source-agy-desktop',
-  'hm.plugin.history-import',
-  'hm.plugin.session-search-fts',
-] as const;
 
 export const BUNDLED_TRUSTED_LOCAL_IDS = new Set<string>([
   'hm.plugin.developer-tools',
@@ -33,311 +11,30 @@ export const BUNDLED_TRUSTED_LOCAL_IDS = new Set<string>([
   'hm.plugin.history-source-agy-desktop',
 ]);
 
-export const BUILTIN_PLUGINS: PluginManifest[] = [
-  {
-    id: 'core.harness.codex',
-    name: 'Codex CLI 引擎插件',
-    version: '1.0.0',
-    description: '接入本机 Codex CLI (app-server JSON-RPC 2.0)，支持动态模型、账号限额与交互审批。',
-    author: 'HarnessMate Core',
-    category: 'harness',
-    provides: ['harness.driver.v1', 'harness.driver.codex.v1', 'harness.codex'],
-    contributes: { settingsVersion: 1, settings: {"binaryPath":{"type":"string","description":"CLI 路径"},"instances":{"type":"array","description":"账号、模型和实例"},"defaultServiceTier":{"type":"string","description":"默认服务等级"}}, uiSlots: ['modal'] },
-  },
-  {
-    id: 'core.harness.agy',
-    name: 'Antigravity CLI (ACP) 引擎插件',
-    version: '1.0.0',
-    description: '接入本机 agy CLI 原生 ACP 协议，提供 AGY 驱动、多账号认证、原生运行时与工作流观测。',
-    author: 'HarnessMate Core',
-    category: 'harness',
-    provides: [
-      'harness.driver.v1',
-      'harness.driver.agy.v1',
-      'agy.runtime.v1',
-      'agy.accounts.v1',
-      'harness.agy',
-    ],
-    contributes: { settingsVersion: 1, settings: {"profiles":{"type":"array","description":"账号配置"},"instances":{"type":"array"},"binaryPath":{"type":"string"}}, uiSlots: ['modal'] },
-  },
-  {
-    id: 'core.harness.claude',
-    name: 'Claude Code CLI 引擎插件',
-    version: '1.0.0',
-    description: '接入本机 Claude Code (stream-json 双向控制流)，自动读取 settings.json 模型目录。',
-    author: 'HarnessMate Core',
-    category: 'harness',
-    provides: ['harness.driver.v1', 'harness.driver.claude.v1', 'harness.claude'],
-    contributes: { settingsVersion: 1, settings: {"binaryPath":{"type":"string"},"instances":{"type":"array"}}, uiSlots: ['modal'] },
-  },
-  {
-    id: 'core.harness.acp',
-    name: '自定义 ACP 引擎',
-    version: '1.0.0',
-    description: '管理通过官方 ACP 协议接入的额外 CLI。',
-    category: 'harness',
-    provides: ['harness.driver.v1', 'harness.driver.acp.v1', 'harness.acp'],
-    contributes: { settingsVersion: 1, settings: {"customHarnesses":{"type":"array"},"harnessId":{"type":"string"},"command":{"type":"string"},"args":{"type":"array"},"env":{"type":"object"}},},
-  },
-  {
-    id: 'core.attachments',
-    name: '图片与文件上下文插件',
-    version: '1.0.0',
-    description: '支持粘贴截图、拖拽图片与 @文件 引用，自动适配各 CLI 的多模态输入协议。',
-    author: 'HarnessMate Core',
-    category: 'tool',
-    provides: ['session.attachments.v1', 'attachments'],
-    permissions: ['fs:workspace:write'],
-    contributes: { uiSlots: ['composer_action'] },
-  },
-  {
-    id: 'core.mcp-hub',
-    name: '跨 CLI MCP 统一管理中心',
-    version: '1.0.0',
-    description: '统一查看、安装、启停与跨端同步 Codex / AGY / Claude 的 MCP 服务器。',
-    author: 'HarnessMate Core',
-    category: 'mcp',
-    contributes: { uiSlots: ['sidebar_tool', 'modal'] },
-  },
-  {
-    id: 'core.session-model-tools',
-    name: '会话模型工具',
-    version: '1.0.0',
-    description: '按会话为驱动提供已授权的插件模型工具。',
-    author: 'HarnessMate Core',
-    category: 'mcp',
-    contributes: {},
-  },
-  {
-    id: 'core.account-usage',
-    name: '多账号与配额用量看板',
-    version: '1.0.0',
-    description: '实时聚合各 CLI 登录账号、5h/7d 速率限额、每日 Token 趋势与会话成本账本。',
-    author: 'HarnessMate Core',
-    category: 'telemetry',
-    contributes: { uiSlots: ['sidebar_tool', 'modal'] },
-  },
-  {
-    id: 'core.git-inspector',
-    name: 'Git Diff 与 Worktree 隔离插件',
-    version: '1.0.0',
-    description: '实时监控仓库变更、查看彩色 Unified Diff，并支持为并行会话创建隔离 Git Worktree。',
-    author: 'HarnessMate Core',
-    category: 'ui',
-    provides: ['git.workspace.v1', 'git.checkpoint.v1', 'git', 'checkpoints'],
-    permissions: ['workspace:git:read', 'workspace:git:write'],
-    contributes: { uiSlots: ['inspector_tab'] },
-  },
-  {
-    id: 'core.terminal-runner',
-    name: '工作区终端与文件浏览器插件',
-    version: '1.0.0',
-    description: '在右侧检视抽屉提供工作区文件预览、一键 @引用 与快捷终端命令执行器。',
-    author: 'HarnessMate Core',
-    category: 'tool',
-    provides: ['workspace.files.v1', 'terminal.runner.v1', 'files', 'terminal'],
-    permissions: ['fs:workspace:read', 'process:pty:workspace'],
-    contributes: { uiSlots: ['inspector_tab'] },
-  },
-  {
-    id: 'core.workspace-rules',
-    name: '工作区规则与 Skills 发现插件',
-    version: '1.0.0',
-    description: '自动扫描工作区 AGENTS.md / CLAUDE.md / GEMINI.md 与 .agents/skills 目录，并在右侧抽屉展示与直达跳转。',
-    author: 'HarnessMate Core',
-    category: 'tool',
-    provides: ['workspace.rules.v1', 'rules'],
-    permissions: ['fs:workspace:read'],
-    contributes: { uiSlots: ['inspector_tab'] },
-  },
-  {
-    id: 'core.harness-commands',
-    name: '原生 Harness 命令',
-    version: '1.0.0',
-    description: '在对话中调用当前 CLI 的模型、额度、计划、上下文、目标、插件与技能命令。',
-    author: 'HarnessMate Core',
-    category: 'tool',
-    contributes: { uiSlots: ['composer_action'] },
-  },
-  {
-    id: 'core.slash-workflows',
-    name: '内置工程 Slash 工作流插件',
-    version: '1.0.0',
-    description: '提供 /review、/test、/fix、/refactor、/explain 等结构化斜杠指令模板。',
-    author: 'HarnessMate Core',
-    category: 'workflow',
-    contributes: {
-      slashCommands: [
-        {
-          command: 'review',
-          description: '审查当前工作区改动与潜在风险',
-          argumentHint: '[关注范围或文件]',
-          template:
-            '请对当前工作区最新的代码改动执行严格的代码审查，重点关注正确性、边界条件、安全隐患与性能问题。给出按优先级排序的修改建议。\n\n补充说明：{{args}}',
-        },
-        {
-          command: 'test',
-          description: '运行测试套件并定位失败原因',
-          argumentHint: '[测试命令或模块]',
-          template:
-            '请定位并运行当前项目相关的自动化测试，如遇失败请分析根因并给出最小化修复方案。\n\n目标范围：{{args}}',
-        },
-        {
-          command: 'fix',
-          description: '诊断并修复指定 Bug 或报错',
-          argumentHint: '<报错信息或问题描述>',
-          template:
-            '请复现并排查以下问题，说明根因后执行干净的修复并验证回归：\n\n{{args}}',
-        },
-        {
-          command: 'refactor',
-          description: '重构模块结构以提升清晰度与可维护性',
-          argumentHint: '<目标文件或模块>',
-          template:
-            '请先分析目标代码的职责边界与耦合点，提出重构方案并在保持行为不变的前提下完成重构与验证：\n\n{{args}}',
-        },
-        {
-          command: 'explain',
-          description: '梳理代码架构与调用链路',
-          argumentHint: '<文件、符号或流程>',
-          template:
-            '请清晰拆解以下模块或流程的架构设计、核心数据结构与关键执行路径：\n\n{{args}}',
-        },
-      ],
-      hooks: ['before_turn'],
-    },
-  },
-  {
-    id: 'core.remote-mobile',
-    name: 'HM-Remote 移动端联动插件',
-    version: '1.0.0',
-    description: '为 Android 端 HarnessMate 提供扫码配对、局域网/Tailscale 远程会话与跨端审批。',
-    author: 'HarnessMate Core',
-    category: 'remote',
-    contributes: { uiSlots: ['sidebar_tool', 'modal'] },
-  },
-  {
-    id: 'core.context-bridge',
-    name: '跨引擎上下文桥接插件',
-    version: '1.0.0',
-    description: '基于水位线增量同步与协议原生注入（Codex inject_items / AGY embeddedContext / Claude sysfile），实现单会话内多引擎无缝切换。',
-    author: 'HarnessMate Core',
-    category: 'workflow',
-    provides: ['session.handoff.v1', 'handoff'],
-    optional: ['compressor'],
-    contributes: { uiSlots: ['composer_action', 'inspector_tab'], hooks: ['before_turn'] },
-  },
-  {
-    id: 'core.task-ledger',
-    name: '结构化任务状态账本插件',
-    version: '1.0.0',
-    description: '自动沉淀任务目标、步骤清单、修改文件、验证结果与钉选铁律，并同步写入工作区 .harnessmate/task-ledger.md。',
-    author: 'HarnessMate Core',
-    category: 'workflow',
-    contributes: { uiSlots: ['inspector_tab'], hooks: ['after_turn'] },
-  },
-  {
-    id: 'hm.plugin.task-summary',
-    name: '会话任务摘要',
-    description: '从已提交的会话记录提炼任务摘要。',
-    version: '1.0.0',
-    category: 'workflow',
-    provides: ['session.summary.v1'],
-    contributes: {},
-  },
-  {
-    id: 'hm.plugin.session-snooze',
-    name: '会话延后提醒',
-    description: '检查会话待办的延后时间并重新标记到期事项。',
-    version: '1.0.0',
-    category: 'workflow',
-    provides: ['session.snooze.v1'],
-    contributes: {},
-  },
-  {
-    id: 'hm.plugin.desktop-notifications',
-    name: '桌面会话通知',
-    description: '为待审批事项和到期提醒启用桌面通知。',
-    version: '1.0.0',
-    category: 'ui',
-    provides: ['session.notifications.v1'],
-    contributes: {},
-  },
-  {
-    id: 'core.auto-failover',
-    name: '限额/异常一键接力插件',
-    version: '1.0.0',
-    description: '当当前引擎遇到限额耗尽、超时或异常中断时，支持在同一会话内一键切换至备用引擎无缝续跑。',
-    author: 'HarnessMate Core',
-    category: 'workflow',
-    contributes: { uiSlots: ['composer_action'] },
-  },
-  SESSION_DATA_DEFAULT_MANIFEST,
-  SESSION_RUNTIME_DEFAULT_MANIFEST,
-  {
-    id: 'hm.plugin.session-explorer',
-    name: '会话检索、导入与分叉中心',
-    version: '1.0.0',
-    description: '提供会话 Fork / merge_back、Side Chat 与脱敏 JSON Bundle v2 导入导出。',
-    author: 'HarnessMate Core',
-    category: 'workflow',
-    provides: ['session.collaboration.v1', 'session-search'],
-    contributes: { uiSlots: ['sidebar_tool', 'inspector_tab', 'modal'] },
-  },
-  {
-    id: 'hm.plugin.approval-center',
-    name: '安全审批、提问与凭据中心',
-    version: '1.0.0',
-    description: '聚合全局跨会话待审批请求、输入框锚定确认条、高危命令静态风险规则引擎、结构化提问卡与零落盘 secret_request 私密凭据通道。',
-    author: 'HarnessMate Core',
-    category: 'workflow',
-    provides: ['runtime.requests.v1', 'runtime.requests.internal', 'approval-center'],
-    contributes: {},
-  },
-  {
-    id: 'hm.plugin.multi-harness-orchestrator',
-    name: '多引擎并行编排中心',
-    version: '1.0.0',
-    description: '承接场景 D 多引擎并行协作：支持 MCP 子任务委托、强制 Git Worktree 物理隔离、权限不提权天花板、批次聚合唤醒与无副作用冲突预检人工合回（官方可选插件）。',
-    author: 'HarnessMate Core',
-    category: 'workflow',
-    provides: ['session.orchestration.v1', 'orchestrator'],
-    inject: ['git'],
-    optional: ['ledger'],
-    permissions: ['session:orchestrate', 'workspace:git:write', 'tools:model'],
-    contributes: { uiSlots: ['inspector_tab', 'modal'] },
-  },
-  {
-    id: 'hm.plugin.context-compression',
-    name: 'AI 上下文压缩与符号索引',
-    version: '1.0.0',
-    description: '提供纯本地零费用多语言符号轮廓索引、分块增量摘要缓存（可选外置引擎，含 8s 超时与预算熔断）及防幻觉路径校验（官方可选插件）。',
-    author: 'HarnessMate Core',
-    category: 'workflow',
-    provides: ['session.compression.v1', 'compressor'],
-    permissions: ['session:read', 'fs:workspace:read', 'context:compressor'],
-    contributes: { uiSlots: ['inspector_tab'] },
-  },
-  {
-    id: 'hm.plugin.terminal-workspace',
-    name: '集成交互终端与上下文胶囊',
-    version: '1.0.0',
-    description: '按工作区/Worktree 隔离的持久多 Tab 终端抽屉、后台开发服务监控与 ANSI 清洗上下文胶囊（支持 node-pty 动态探测与零原生依赖 Pipe 降级）（官方可选插件）。',
-    author: 'HarnessMate Core',
-    category: 'tool',
-    provides: ['terminal.workspace.v1', 'terminal-workspace'],
-    permissions: ['process:pty:workspace'],
-    contributes: { uiSlots: ['inspector_tab', 'composer_action'] },
-  },
-  {
-    id: TRIAGE_INBOX_PLUGIN_ID,
-    name: '会话待办与命令面板',
-    version: '1.0.0',
-    description: '分拣待审批、未读与运行会话，支持置顶、延后提醒和全局命令检索（官方可选插件）。',
-    author: 'HarnessMate Core',
-    category: 'ui',
-    provides: ['triage-inbox'],
-    permissions: ['session:read', 'storage:plugin'],
-    contributes: { uiSlots: ['sidebar_tool', 'modal'] },
-  },
-];
+/**
+ * Discovers bundled plugin IDs dynamically from `plugins/bundled/<dir>/harnessmate-plugin.json`.
+ * Reads ONLY JSON manifests — never imports or executes any plugin JavaScript module.
+ */
+export function discoverBundledPluginIds(bundledPluginsDir?: string): string[] {
+  if (!bundledPluginsDir || !fs.existsSync(bundledPluginsDir)) return [];
+  const ids: string[] = [];
+  for (const entry of fs.readdirSync(bundledPluginsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+    const manifestPath = path.join(bundledPluginsDir, entry.name, 'harnessmate-plugin.json');
+    if (!fs.existsSync(manifestPath)) continue;
+    try {
+      const raw = JSON.parse(fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, '')) as { id?: unknown };
+      if (typeof raw.id === 'string' && raw.id.trim()) {
+        ids.push(raw.id.trim());
+      }
+    } catch {
+      // Invalid bundled manifest is surfaced during PluginManager.loadRegistry()
+    }
+  }
+  return ids;
+}
+
+/**
+ * @deprecated Removed static built-in plugin list in B5-W3. Kept empty only for type compatibility.
+ */
+export const BUILTIN_PLUGINS: PluginManifest[] = [];

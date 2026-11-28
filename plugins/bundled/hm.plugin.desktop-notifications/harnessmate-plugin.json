@@ -1,0 +1,14 @@
+{
+  "id": "hm.plugin.desktop-notifications",
+  "name": "桌面会话通知",
+  "description": "为待审批事项和到期提醒启用桌面通知。",
+  "version": "1.0.0",
+  "author": "HarnessMate Core",
+  "category": "ui",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "session.notifications.v1"
+  ],
+  "contributes": {}
+}

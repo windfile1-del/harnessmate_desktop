@@ -5,8 +5,11 @@ import type { AgyAuthMethod, AgyProfileConfig } from '@harnessmate/protocol';
  * AGY instance originated from a direct user action (or AGY's own native internal session)
  * rather than an automated external orchestrator, auto-failover loop, or plugin.
  */
-const PROVENANCE_SEAL = Symbol('hm.agy.dispatch.provenance.seal');
-const validProofs = new WeakSet<AgyDispatchProvenance>();
+const PROVENANCE_SEAL = Symbol.for('hm.agy.dispatch.provenance.seal');
+const PROVENANCE_PROOFS_KEY = Symbol.for('hm.agy.dispatch.provenance.validProofs');
+const validProofs: WeakSet<AgyDispatchProvenance> =
+  ((globalThis as Record<symbol, unknown>)[PROVENANCE_PROOFS_KEY] as WeakSet<AgyDispatchProvenance> | undefined) ??
+  (((globalThis as Record<symbol, unknown>)[PROVENANCE_PROOFS_KEY] = new WeakSet<AgyDispatchProvenance>()) as WeakSet<AgyDispatchProvenance>);
 
 export type AgyDispatchChannel =
   | 'human_direct'
@@ -42,6 +45,18 @@ export interface AgyConsumerProvenanceDecision {
 export class AgyConsumerProvenanceError extends Error {
   readonly code = 'CONSUMER_PROVENANCE_BLOCKED' as const;
   readonly channel: AgyDispatchChannel | 'unverified_forged';
+
+  static [Symbol.hasInstance](instance: unknown): boolean {
+    if (this !== AgyConsumerProvenanceError) {
+      return Function.prototype[Symbol.hasInstance].call(this, instance);
+    }
+    if (Function.prototype[Symbol.hasInstance].call(this, instance)) return true;
+    return (
+      instance instanceof Error &&
+      instance.name === 'AgyConsumerProvenanceError' &&
+      (instance as { code?: unknown }).code === 'CONSUMER_PROVENANCE_BLOCKED'
+    );
+  }
 
   constructor(message: string, channel: AgyDispatchChannel | 'unverified_forged') {
     super(message);

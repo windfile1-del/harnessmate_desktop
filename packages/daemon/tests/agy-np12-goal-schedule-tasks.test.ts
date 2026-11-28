@@ -64,6 +64,7 @@ async function createNp12DaemonEnv() {
   });
   activeDaemons.push(daemon);
   await daemon.app.ready();
+  await daemon.pluginManager.ensureBootstrapped();
 
   const ws = daemon.store.createWorkspace({
     id: 'ws_np12',

@@ -1,0 +1,43 @@
+import { PEER_CONTRACTS, type SessionDataServiceV1 } from '@harnessmate/plugin-api';
+import { UsageService } from '../../core/usage-service.js';
+import {
+  modelCatalogContract,
+  usageContract,
+  type ModelCatalog,
+  type UsageContract,
+} from '../../plugin-host/builtin/harness-integration.js';
+import { registerUsagePage } from '../../plugin-host/builtin/harness-pages.js';
+import type { HostPluginContext } from '../../plugin-host/runtime/lifecycle.js';
+import { requireKernelRuntime } from './_kernel-runtime.js';
+
+export function apply(ctx: HostPluginContext): void {
+  const kernel = requireKernelRuntime(ctx, 'core.account-usage');
+  const store = kernel.getStoreView();
+  const usage = new UsageService(store, kernel.registry, {
+    getSessionDataServices: () => {
+      const pm = kernel.pluginManager;
+      return pm.host
+        .listServiceProviders(PEER_CONTRACTS.sessionData)
+        .filter((p) => !pm.isInstanceKnownDisabled(p.instanceId))
+        .map((p) => pm.host.getServiceByInstance<SessionDataServiceV1>(p.instanceId, PEER_CONTRACTS.sessionData))
+        .filter((svc): svc is SessionDataServiceV1 => Boolean(svc));
+    },
+  });
+  registerUsagePage(ctx, usage, () => kernel.pluginManager);
+  ctx.provide('usage', usage);
+  ctx.provide(usageContract, {
+    listAccounts: usage.collectAccountUsage.bind(usage),
+    collectInstanceUsage: usage.collectInstanceUsage.bind(usage),
+    invalidateCache: usage.invalidateCache.bind(usage),
+    getKnownBillingTier: usage.getKnownBillingTier.bind(usage),
+  } satisfies UsageContract);
+  ctx.provide(modelCatalogContract, {
+    async listModels({ harnessInstanceId, refresh }) {
+      const info = await kernel.registry.probeInstance(harnessInstanceId, refresh);
+      if (!info) return null;
+      const { models, defaultModelId, health, healthMessage } = info;
+      return { models, defaultModelId, health, healthMessage };
+    },
+  } satisfies ModelCatalog);
+  ctx.effect(() => () => usage.dispose());
+}

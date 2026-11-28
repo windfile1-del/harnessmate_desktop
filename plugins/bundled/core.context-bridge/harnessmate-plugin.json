@@ -1,0 +1,26 @@
+{
+  "id": "core.context-bridge",
+  "name": "跨引擎上下文桥接插件",
+  "version": "1.0.0",
+  "description": "基于水位线增量同步与协议原生注入（Codex inject_items / AGY embeddedContext / Claude sysfile），实现单会话内多引擎无缝切换。",
+  "author": "HarnessMate Core",
+  "category": "workflow",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "session.handoff.v1",
+    "handoff"
+  ],
+  "optional": [
+    "compressor"
+  ],
+  "contributes": {
+    "uiSlots": [
+      "composer_action",
+      "inspector_tab"
+    ],
+    "hooks": [
+      "before_turn"
+    ]
+  }
+}

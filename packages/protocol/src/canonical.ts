@@ -632,7 +632,7 @@ export type WorkspaceFileEntry = z.infer<typeof WorkspaceFileEntrySchema>;
 // ── Modular Plugin System Schemas ──────────────────────────────────────
 
 export const GeneratedPluginManifestSchema = PluginManifestSchema
-  .omit({ entry: true, main: true, provides: true, permissions: true, activationEvents: true, contributes: true }).extend({
+  .omit({ entry: true, main: true, executionMode: true, provides: true, permissions: true, activationEvents: true, contributes: true }).extend({
     contributes: PluginContributesSchema.pick({ slashCommands: true, panels: true, projections: true, dataPanels: true,
       programs: true, actions: true }).strict(),
   }).strict();

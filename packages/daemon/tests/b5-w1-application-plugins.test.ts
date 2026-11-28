@@ -18,7 +18,7 @@ function makeTempEnv(tag: string) {
   const dbPath = path.join(dir, 'harnessmate.sqlite');
   const store = new HarnessMateStore(dbPath);
   const registry = new HarnessRegistry();
-  const manager = new PluginManager(pluginsDir, registry, () => [], new Map(), {
+  const manager = new PluginManager(pluginsDir, registry, () => [], {
     store,
     bundledPluginsDir: BUNDLED_DIR,
   });

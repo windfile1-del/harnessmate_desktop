@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>HM-Remote 移动端联动</title>
+  <style>
+    body { margin: 0; font-family: system-ui, sans-serif; background: #0f1117; color: #e6eaf2; padding: 16px; }
+    .card { border: 1px solid #2b3245; border-radius: 12px; padding: 14px; background: #161a24; }
+    button { background: #4f6ef7; color: #fff; border: 0; border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h3>HM-Remote 移动端联动</h3>
+    <p id="status">正在加载远程状态…</p>
+    <button id="pair-btn" type="button">生成配对码</button>
+    <pre id="out"></pre>
+  </div>
+  <script>
+    const statusEl = document.getElementById('status');
+    const outEl = document.getElementById('out');
+    async function refresh() {
+      try {
+        const res = await window.harnessMate.services.call('remote.access.v1', 'getStatus', []);
+        const val = res && res.value && res.value.value;
+        statusEl.textContent = val ? ('节点: ' + val.desktopName + ' · 端口 ' + val.port + ' · 已配对 ' + val.pairedDevices.length + ' 台') : '未就绪';
+        outEl.textContent = JSON.stringify(val, null, 2);
+      } catch (e) { statusEl.textContent = String(e); }
+    }
+    document.getElementById('pair-btn').addEventListener('click', async () => {
+      await window.harnessMate.services.call('remote.access.v1', 'createPairing', [{}]);
+      await refresh();
+    });
+    if (window.harnessMate) refresh();
+  </script>
+</body>
+</html>

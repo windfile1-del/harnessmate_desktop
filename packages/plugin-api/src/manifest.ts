@@ -45,6 +45,7 @@ export const PEER_CONTRACTS = {
   agyRuntime: 'agy.runtime.v1',
   agyAccounts: 'agy.accounts.v1',
   agyWorkbench: 'agy.workbench.v1',
+  remoteAccess: 'remote.access.v1',
 } as const;
 export const PEER_CONTRACT_NAMES = [
   'application.view.v1',
@@ -85,6 +86,7 @@ export const PEER_CONTRACT_NAMES = [
   'agy.runtime.v1',
   'agy.accounts.v1',
   'agy.workbench.v1',
+  'remote.access.v1',
 ] as const;
 export type PeerContractName = typeof PEER_CONTRACT_NAMES[number];
 
@@ -110,7 +112,7 @@ export type BuiltinPublicServiceName = typeof BUILTIN_PUBLIC_SERVICES[number];
 
 export function isReservedServiceName(name: string): boolean {
   return name === 'harness' || (name.startsWith('harness.') && !isPeerContractName(name))
-    || name === 'mcpHub' || name === 'remote' || name === 'native-commands' || name === 'failover';
+    || name === 'mcpHub' || name === 'native-commands' || name === 'failover';
 }
 
 export function isBuiltinPublicService(name: string): name is BuiltinPublicServiceName {
@@ -290,6 +292,7 @@ export const PluginManifestSchema = z.object({
   apiVersion: z.number().int().positive().optional(),
   engines: z.object({ pluginApi: z.string().trim().min(1).max(80) }).optional(),
   main: z.string().optional(),
+  executionMode: z.enum(['isolated', 'in-process']).optional(),
   inject: services.optional(),
   optional: services.optional(),
   provides: services.optional(),

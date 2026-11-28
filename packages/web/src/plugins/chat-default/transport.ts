@@ -330,8 +330,12 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
       let overflowed = false;
       const pending = new Map<number, CanonicalEvent>();
 
+      let lastFrameCommitAt = 0;
+      const seenAssistantTurns = new Set<string>();
+
       const commitReadyEvents = (ready: CanonicalEvent[]) => {
         if (!ready.length || !current()) return;
+        lastFrameCommitAt = Date.now();
         store.setState((state) => {
           // Structural sharing: copy only the <=256-item tail chunk (O(1) per frame, zero O(N^2) full-array copy)
           const nextChunks = appendToChunks(state.eventChunksBySession?.[id], ready);
@@ -344,7 +348,24 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
           } else {
             nextFlat = ready.slice();
           }
+          // Apply session.model_confirmed in-place to avoid an HTTP getSession() + full sessions re-render right before first delta
+          let nextSessions = state.sessions;
+          for (const ev of ready) {
+            if (ev.type === 'session.model_confirmed') {
+              const actualModel = typeof ev.payload?.actualModel === 'string' ? ev.payload.actualModel : null;
+              const reroutedReason =
+                typeof ev.payload?.modelReroutedReason === 'string' ? ev.payload.modelReroutedReason : null;
+              if (actualModel !== null) {
+                nextSessions = nextSessions.map((item) =>
+                  item.id === id
+                    ? { ...item, actualModel, ...(reroutedReason !== null ? { modelReroutedReason: reroutedReason } : {}) }
+                    : item,
+                );
+              }
+            }
+          }
           return {
+            ...(nextSessions !== state.sessions ? { sessions: nextSessions } : {}),
             eventChunksBySession: {
               ...state.eventChunksBySession,
               [id]: nextChunks,
@@ -360,7 +381,6 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
             event.type === 'turn.failed' ||
             event.type === 'turn.cancelled' ||
             event.type === 'session.status' ||
-            event.type === 'session.model_confirmed' ||
             event.type === 'session.harness_switched',
         );
         if (needsSessionRefresh) {
@@ -423,13 +443,28 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
           pending.delete(cursor);
         }
         if (!ready.length || !current()) return;
-        if (immediate) {
+        let hasFirstAssistantDelta = false;
+        for (const ev of ready) {
+          if (ev.type === 'message.assistant.delta') {
+            const turnKey = ev.turnId ?? '__default__';
+            if (!seenAssistantTurns.has(turnKey)) {
+              if (seenAssistantTurns.size >= 512) seenAssistantTurns.clear();
+              seenAssistantTurns.add(turnKey);
+              hasFirstAssistantDelta = true;
+            }
+          }
+        }
+        const now = Date.now();
+        // Leading-edge immediate commit when idle or on the very first assistant delta of a turn
+        // so first-segment visibility doesn't wait an extra 16-24ms RAF cycle.
+        const leadingEdge = !frameBuffer.length && (hasFirstAssistantDelta || now - lastFrameCommitAt >= 16);
+        if (immediate || leadingEdge) {
           flushFrameBuffer();
           frontendPerfDiagnostics.recordPluginQueue(pending.size, 0, ready.length);
           commitReadyEvents(ready);
           return;
         }
-        if (!frameBuffer.length) frameBufferEnqueuedAt = Date.now();
+        if (!frameBuffer.length) frameBufferEnqueuedAt = now;
         frameBuffer.push(...ready);
         frontendPerfDiagnostics.recordPluginQueue(frameBuffer.length + pending.size);
         scheduleFrameFlush();
@@ -657,7 +692,7 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
         if (current()) store.getState().pushToast({ kind: 'error', title: '聊天同步失败', body: String(error) });
       };
       const release = await activeBridge.services.subscribe(
-        { contract: 'session.data.v1', instanceId: provider },
+        { contract: 'session.data.v1', instanceId: provider, filter: { sessionId: id } },
         consume,
       );
       if (!current()) {

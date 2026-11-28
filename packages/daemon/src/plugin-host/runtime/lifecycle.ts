@@ -2,10 +2,15 @@ import semver from 'semver';
 import {
   HOST_SUPPORTED_FEATURES,
   PLUGIN_API_VERSION, PLUGIN_EVENT_VERSION, PluginApiError,
-  type Disposer, type PluginContext, type PluginRouteRequest, type PluginRouteResponse, type PluginState,
-  type ServiceChannelEvent,
+  type Disposer, type PluginAuthContextV1, type PluginContext, type PluginRouteAuthMode,
+  type PluginRouteRegisterOptions, type PluginRouteRequest, type PluginRouteResponse,
+  type PluginSqlResourceV1, type PluginState, type ServiceChannelEvent,
 } from '@harnessmate/plugin-api';
 import type { HarnessRegistry } from '../../harnesses/registry.js';
+import type { KernelDatabase } from '../../db/kernel-db.js';
+import type { KernelAuthRegistry } from '../../server/auth.js';
+import type { KernelHttpRouteHandler, KernelHttpRouteOptions, KernelHttpRouter } from '../../server/kernel-http-router.js';
+import type { WsConnectionHook, WsGateway, WsPluginFrameHandler, WsUpgradeHandler, WsUpgradeMatcher } from '../../server/ws.js';
 import { PluginEvents } from './events.js';
 
 export interface HandoffRedactionRequest {
@@ -43,17 +48,44 @@ export type HostPluginRouteHandler = (
   req: PluginRouteRequest,
 ) => Promise<PluginRouteResponse> | PluginRouteResponse;
 
+export interface HostKernelResources {
+  kernelDb?: KernelDatabase;
+  authRegistry?: KernelAuthRegistry;
+  httpRouter?: KernelHttpRouter;
+  wsGateway?: WsGateway;
+  /** Generic host runtime container (config, paths, registry, pluginManager, eventBus) — zero domain factories. */
+  runtime?: Record<string, unknown>;
+}
+
 export interface HostPluginContext extends PluginContext {
   readonly host?: PluginHost;
   readonly instanceId?: string;
+  readonly runId?: string;
   provide(name: string, value: object, opts?: ServiceProvideOptions): Disposer;
   readonly services?: {
     publish(contract: string, payload: Record<string, unknown>): ServiceChannelEvent;
     subscribe(contract: string, listener: (event: ServiceChannelEvent) => void): Disposer;
   };
   readonly routes?: {
-    register(pathPrefix: string, handler: HostPluginRouteHandler): Disposer;
+    register(pathPrefix: string, handler: HostPluginRouteHandler, opts?: PluginRouteRegisterOptions): Disposer;
   };
+  readonly db?: PluginSqlResourceV1;
+  readonly auth?: PluginAuthContextV1;
+  readonly http?: {
+    registerRoute(
+      method: string,
+      pattern: string,
+      handler: KernelHttpRouteHandler,
+      opts?: KernelHttpRouteOptions,
+    ): Disposer;
+  };
+  readonly ws?: {
+    registerFrameHandler(ops: readonly string[], handler: WsPluginFrameHandler): Disposer;
+    registerUpgradeHandler(matcher: WsUpgradeMatcher, handler: WsUpgradeHandler): Disposer;
+    registerConnectionHook(hook: WsConnectionHook): Disposer;
+    broadcastLocal(frame: Record<string, unknown>): void;
+  };
+  readonly kernel?: Record<string, unknown>;
 }
 
 export interface HostPluginDependency {
@@ -98,17 +130,26 @@ interface ServiceRecord extends ServiceProviderInfo {
 export class PluginHost {
   private readonly instances = new Map<string, Instance>();
   private readonly servicesByContract = new Map<string, Map<string, ServiceRecord>>();
-  private readonly hostRoutes = new Map<string, Array<{ prefix: string; handler: HostPluginRouteHandler }>>();
+  private readonly hostRoutes = new Map<string, Array<{ prefix: string; auth: PluginRouteAuthMode; handler: HostPluginRouteHandler }>>();
   private readonly serviceListeners = new Set<(services: string[]) => void>();
   private readonly serviceChannelListeners = new Map<string, Set<(event: ServiceChannelEvent) => void>>();
   private serviceChannelSeq = 0;
   private defaultBindings: Record<string, string> = {};
   private registryBridge?: HarnessRegistry;
   private handoffRedactor?: HandoffRedactorFn;
+  private kernelResources: HostKernelResources = {};
   readonly events: PluginEvents;
 
   constructor(private readonly report: (error: unknown) => void = () => {}) {
     this.events = new PluginEvents(report);
+  }
+
+  setKernelResources(resources: HostKernelResources): void {
+    this.kernelResources = { ...this.kernelResources, ...resources };
+  }
+
+  getKernelResources(): HostKernelResources {
+    return this.kernelResources;
   }
 
   setRegistryBridge(registry: HarnessRegistry): void {
@@ -363,6 +404,24 @@ export class PluginHost {
   hasRoutes(instanceId: string): boolean {
     const entries = this.hostRoutes.get(instanceId);
     return Boolean(entries && entries.length > 0);
+  }
+
+  getRouteAuthMode(instanceId: string, rawPath: string): PluginRouteAuthMode | undefined {
+    const entries = this.hostRoutes.get(instanceId) ?? [];
+    const reqPath = typeof rawPath === 'string' && rawPath.trim() ? rawPath : '/';
+    let matchedPrefix = '';
+    let matchedAuth: PluginRouteAuthMode | undefined;
+    for (const item of entries) {
+      const prefix = item.prefix;
+      if (
+        (reqPath === prefix || reqPath.startsWith(prefix === '/' ? '/' : `${prefix}/`) || prefix === '/') &&
+        prefix.length >= matchedPrefix.length
+      ) {
+        matchedPrefix = prefix;
+        matchedAuth = item.auth;
+      }
+    }
+    return matchedAuth;
   }
 
   async dispatchRoute(instanceId: string, req: PluginRouteRequest): Promise<PluginRouteResponse> {
@@ -630,9 +689,15 @@ export class PluginHost {
       instance.effects.add(undo);
       return undo;
     };
+    const runIdStr = `${instanceId}:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 10)}`;
+    const kernelDb = this.kernelResources.kernelDb;
+    const authRegistry = this.kernelResources.authRegistry;
+    const httpRouter = this.kernelResources.httpRouter;
+    const wsGateway = this.kernelResources.wsGateway;
     return {
       host: this,
       instanceId,
+      runId: runIdStr,
       api: {
         version: PLUGIN_API_VERSION,
         has: (name) => {
@@ -660,14 +725,15 @@ export class PluginHost {
         subscribe: (contract, listener) => effect(() => this.subscribeServiceChannel(contract, listener)),
       },
       routes: {
-        register: (pathPrefix, handler) => {
+        register: (pathPrefix, handler, opts) => {
           assertCurrent();
           const raw = String(pathPrefix ?? '').trim();
           const normalized = raw.startsWith('/') ? raw : `/${raw}`;
           const prefix = normalized === '/' ? '/' : normalized.replace(/\/+$/, '');
+          const authMode: PluginRouteAuthMode = opts?.auth ?? 'local';
           return effect(() => {
             const list = this.hostRoutes.get(instanceId) ?? [];
-            const entry = { prefix, handler };
+            const entry = { prefix, auth: authMode, handler };
             list.push(entry);
             this.hostRoutes.set(instanceId, list);
             return () => {
@@ -680,6 +746,44 @@ export class PluginHost {
           });
         },
       },
+      ...(kernelDb ? { db: kernelDb.createScopedSqlResource(assertCurrent) } : {}),
+      ...(authRegistry
+        ? {
+            auth: {
+              registerProvider: (provider) =>
+                effect(() => authRegistry.registerProvider(instanceId, runIdStr, provider)),
+              revokePrincipal: (principalId, reason) => {
+                assertCurrent();
+                authRegistry.revokePrincipal(principalId, reason);
+              },
+            },
+          }
+        : {}),
+      ...(httpRouter
+        ? {
+            http: {
+              registerRoute: (method, pattern, handler, opts) =>
+                effect(() => httpRouter.register(instanceId, method, pattern, handler, opts)),
+            },
+          }
+        : {}),
+      ...(wsGateway
+        ? {
+            ws: {
+              registerFrameHandler: (ops, handler) =>
+                effect(() => wsGateway.registerFrameHandler(instanceId, ops, handler)),
+              registerUpgradeHandler: (matcher, handler) =>
+                effect(() => wsGateway.registerUpgradeHandler(instanceId, matcher, handler)),
+              registerConnectionHook: (hook) =>
+                effect(() => wsGateway.registerConnectionHook(instanceId, hook)),
+              broadcastLocal: (frame) => {
+                assertCurrent();
+                wsGateway.broadcastLocal(frame);
+              },
+            },
+          }
+        : {}),
+      ...(this.kernelResources.runtime ? { kernel: this.kernelResources.runtime } : {}),
       provide: (name, value, opts) => {
         assertCurrent();
         if (instance.status.state !== 'LOADING' || !instance.definition.provides?.includes(name)) {

@@ -39,7 +39,8 @@ import type {
   InstalledPluginInfo,
   Session,
 } from '@harnessmate/protocol';
-import { AGY_RUNTIME_CONTRACT, type AgyRuntimeServiceV1 } from '@harnessmate/plugin-api';
+import { AGY_RUNTIME_CONTRACT, type AgyRuntimeServiceV1, type AuthPrincipalV1, type PluginRouteAuthMode } from '@harnessmate/plugin-api';
+import type { KernelAuthRegistry } from '../../server/auth.js';
 import type { HarnessMateStore } from '../../db/sqlite.js';
 import type { HarnessRegistry } from '../../harnesses/registry.js';
 import type {
@@ -112,6 +113,8 @@ export interface ActiveIsolatedPlugin {
   subscribedServiceChannels: Map<string, () => void>;
   commands: Set<string>;
   routes: Set<string>;
+  routeMeta: Map<string, { auth?: PluginRouteAuthMode }>;
+  authProviderDisposer?: () => void;
   serviceMeta: Record<string, { version?: string; metadata?: Record<string, unknown> }>;
   serviceDisposers: Map<string, () => void>;
   tools: Map<string, { name: string; description: string; inputSchema: Record<string, unknown>; readOnly?: boolean }>;
@@ -140,6 +143,7 @@ export interface ActiveIsolatedPlugin {
 export interface IsolatedManagerOptions {
   dataDirectory?: string;
   requestHost?: (request: { method?: string; path: string; body?: unknown }) => Promise<unknown>;
+  authRegistry?: KernelAuthRegistry;
   store: HarnessMateStore;
   host: PluginHost;
   permissions: PluginPermissionService;
@@ -401,7 +405,18 @@ export class IsolatedPluginManager {
         else if (kind === 'tool') entry.tools.delete(name);
         else if (kind === 'section') entry.sections.delete(name);
         else if (kind === 'slot') entry.slots.delete(name);
-        else if (kind === 'route') entry.routes.delete(name);
+        else if (kind === 'route') {
+          entry.routes.delete(name);
+          entry.routeMeta.delete(name);
+        } else if (kind === 'auth') {
+          entry.authProviderDisposer?.();
+          entry.authProviderDisposer = undefined;
+        }
+      },
+      onAuthRevokePrincipal: (instanceId, runId, principalId, reason) => {
+        const entry = this.active.get(instanceId);
+        if (!entry || entry.runId !== runId) return;
+        this.opts.authRegistry?.revokePrincipal(principalId, reason);
       },
       resolveServiceSelection: opts.resolveServiceSelection,
       runNativeCommand: (sessionId, command, args) => {
@@ -462,6 +477,24 @@ export class IsolatedPluginManager {
     return [...entry.routes.values()];
   }
 
+  getRouteAuthMode(instanceId: string, rawPath: string): PluginRouteAuthMode | undefined {
+    const entry = this.active.get(instanceId);
+    if (!entry || !entry.process.alive) return undefined;
+    const reqPath = typeof rawPath === 'string' && rawPath.trim() ? rawPath : '/';
+    let matchedPrefix = '';
+    let matchedAuth: PluginRouteAuthMode | undefined;
+    for (const prefix of entry.routes) {
+      if (
+        (reqPath === prefix || reqPath.startsWith(prefix === '/' ? '/' : `${prefix}/`) || prefix === '/') &&
+        prefix.length >= matchedPrefix.length
+      ) {
+        matchedPrefix = prefix;
+        matchedAuth = entry.routeMeta.get(prefix)?.auth ?? 'local';
+      }
+    }
+    return matchedAuth;
+  }
+
   async dispatchRoute(instanceId: string, req: PluginRouteRequest): Promise<PluginRouteResponse> {
     const entry = this.active.get(instanceId);
     if (!entry || !entry.process.alive) {
@@ -475,6 +508,8 @@ export class IsolatedPluginManager {
         query: req.query,
         headers: req.headers,
         body: req.body,
+        ...(req.principal ? { principal: req.principal } : {}),
+        ...(req.remoteAddress ? { remoteAddress: req.remoteAddress } : {}),
       },
       ISOLATED_TIMEOUTS.command,
       entry.runId,
@@ -609,6 +644,7 @@ export class IsolatedPluginManager {
           subscribedServiceChannels: new Map(),
           commands: new Set(),
           routes: new Set(),
+          routeMeta: new Map(),
           serviceMeta: {},
           serviceDisposers: new Map(),
           tools: new Map(),
@@ -628,6 +664,8 @@ export class IsolatedPluginManager {
         this.active.set(instanceId, placeholder);
 
         ctx.effect(() => () => {
+          placeholder.authProviderDisposer?.();
+          placeholder.authProviderDisposer = undefined;
           placeholder.serviceDisposers.clear();
           this.router.abortNetStreamsForRun(instanceId, proc.runId);
           this.cleanupPluginDrivers(placeholder);
@@ -658,7 +696,34 @@ export class IsolatedPluginManager {
         placeholder.handshake = handshake;
         for (const ev of handshake.subscribedEvents ?? []) placeholder.subscribedEvents.add(ev);
         for (const cmd of handshake.commands ?? []) placeholder.commands.add(cmd);
-        for (const route of handshake.routes ?? []) placeholder.routes.add(route);
+        for (const route of handshake.routes ?? []) {
+          placeholder.routes.add(route);
+          const meta = handshake.routeMeta?.[route];
+          if (meta) placeholder.routeMeta.set(route, meta);
+        }
+        if (handshake.hasAuthProvider && this.opts.authRegistry) {
+          const capturedRunIdForAuth = proc.runId;
+          placeholder.authProviderDisposer = this.opts.authRegistry.registerProvider(
+            instanceId,
+            capturedRunIdForAuth,
+            {
+              authenticate: async (token, authCtx) => {
+                if (!proc.alive || this.active.get(instanceId)?.runId !== capturedRunIdForAuth) return null;
+                try {
+                  const res = await proc.call<{ principal: AuthPrincipalV1 | null }>(
+                    'host.auth.authenticate',
+                    { token, remoteAddress: authCtx?.remoteAddress },
+                    2_000,
+                    capturedRunIdForAuth,
+                  );
+                  return res?.principal ?? null;
+                } catch {
+                  return null;
+                }
+              },
+            },
+          );
+        }
         placeholder.serviceMeta = handshake.serviceMeta ?? {};
         for (const tool of handshake.tools ?? []) placeholder.tools.set(tool.name, tool);
         for (const slotDef of handshake.slots ?? []) {
@@ -737,6 +802,8 @@ export class IsolatedPluginManager {
     const current = this.active.get(instanceId);
     if (!current || current.runId !== crashedRunId) return;
     const detail = stderr ? `${code ?? signal ?? 'crash'}: ${stderr.slice(0, 200)}` : `exit ${code ?? signal ?? 'unknown'}`;
+    current.authProviderDisposer?.();
+    current.authProviderDisposer = undefined;
     this.router.abortNetStreamsForRun(instanceId, crashedRunId);
     this.cleanupPluginDrivers(current, `隔离进程异常退出 (${detail})`);
     const cliTask = this.cliProcesses.killAllForRun(instanceId, crashedRunId)

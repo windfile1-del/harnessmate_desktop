@@ -71,7 +71,7 @@ export const LEGACY_DIRECT_SEARCH_INDEX_CALL_SITES = [
     replacement: 'Delegate search & reindex to session.search.v1; drop direct FTS writes on import/fork/mergeBack/bundle.',
   },
   {
-    file: 'packages/daemon/src/plugin-host/builtin/services.ts',
+    file: 'packages/daemon/src/plugins/bundled-entries/hm.plugin.session-explorer.ts',
     lines: '358-378',
     symbol: 'hm.plugin.session-explorer builtin kernel registration (session-search)',
     replacement: 'Retire kernel session-search service in favor of bundled hm.plugin.session-search-fts peer plugin.',

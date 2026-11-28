@@ -71,7 +71,10 @@ async function createAgyTestEnv(opts?: {
   });
   activeDaemons.push(daemon);
   await daemon.app.ready();
-  if (opts?.activatePolicy) await daemon.pluginManager.ensureBootstrapped();
+  await daemon.pluginManager.ensureBootstrapped();
+  if (!opts?.activatePolicy) {
+    await daemon.pluginManager.togglePlugin('hm.plugin.approval-policy-default', false);
+  }
 
   const ws = daemon.store.createWorkspace({
     id: 'ws_np07',
@@ -1488,6 +1491,7 @@ rl.on('line', (line) => {
     });
     activeDaemons.push(daemon);
     await daemon.app.ready();
+    await daemon.pluginManager.ensureBootstrapped();
 
     const adapter = new ScriptAgyAdapter({
       profile: {

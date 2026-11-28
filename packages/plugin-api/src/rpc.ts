@@ -36,6 +36,9 @@ export const HOST_SUPPORTED_FEATURES = [
   'desktop.view.v1',
   'plugin.routes.v1',
   'approval.policy.v1',
+  'auth.provider.v1',
+  'sql.shared.v1',
+  'remote.access.v1',
   FILE_PREVIEW_FEATURE,
 ] as const;
 export type HostSupportedFeature = typeof HOST_SUPPORTED_FEATURES[number];
@@ -66,6 +69,8 @@ export interface PluginHandshakeResponse {
   serviceMethods?: Record<string, readonly string[]>;
   serviceMeta?: Record<string, { version?: string; metadata?: Record<string, unknown> }>;
   routes?: readonly string[];
+  routeMeta?: Record<string, { auth?: 'local' | 'authenticated' | 'public' }>;
+  hasAuthProvider?: boolean;
   commands?: readonly string[];
   tools?: Array<{ name: string; description: string; inputSchema: Record<string, unknown>; readOnly?: boolean }>;
   slots?: PluginRuntimeSlotDescriptor[];

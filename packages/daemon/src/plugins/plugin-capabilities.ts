@@ -1,4 +1,3 @@
-import { activeRequestBrokers, getRequestBroker } from './requests-default/index.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { PEER_CONTRACTS, PluginApiError } from '@harnessmate/plugin-api';
 import type { InstalledPluginInfo, PluginAction, PluginPermission, PluginProgram, Session, SetPluginPermissionRequest } from '@harnessmate/protocol';
@@ -8,6 +7,40 @@ import { PluginPermissionService } from '../plugin-host/permissions/permissions.
 import type { ModelToolRouter } from '../plugin-host/builtin/harness-integration.js';
 import type { PluginManager } from './plugin-manager.js';
 import { pluginTextLimit, runPluginProgram } from './plugin-program.js';
+
+interface RequestBrokerFacade {
+  cancelSession(sessionId: string, reason?: string, generation?: string): void;
+  register(
+    input: Record<string, unknown>,
+    delivery: {
+      deliver: (input: { decision: string; comment?: string | null }) => Promise<string>;
+      release?: () => void;
+    },
+  ): unknown;
+  recordExecution(id: string, outcome: 'succeeded' | 'failed'): void;
+}
+
+function listActiveRequestBrokers(plugins: PluginManager): RequestBrokerFacade[] {
+  return plugins.host
+    .listServiceProviders('runtime.requests.internal')
+    .map((p) => plugins.host.getServiceByInstance<RequestBrokerFacade>(p.instanceId, 'runtime.requests.internal'))
+    .filter((b): b is RequestBrokerFacade => Boolean(b));
+}
+
+function resolveRequestBroker(plugins: PluginManager, sessionId?: string): RequestBrokerFacade {
+  const res = plugins.resolveServiceSelection(PEER_CONTRACTS.runtimeRequests, {
+    sessionId,
+    allowSingleCandidate: true,
+  });
+  if (res.status !== 'ready' || !res.instanceId) {
+    throw new PluginApiError('E_SERVICE_UNAVAILABLE', `请求审批服务不可用 (${res.status})`);
+  }
+  const broker = plugins.host.getServiceByInstance<RequestBrokerFacade>(res.instanceId, 'runtime.requests.internal');
+  if (!broker) {
+    throw new PluginApiError('E_SERVICE_UNAVAILABLE', '请求审批服务未就绪');
+  }
+  return broker;
+}
 
 export type ToolDescriptor =
   | {
@@ -180,7 +213,7 @@ export class PluginCapabilities {
       ownerInstanceId: owner?.instanceId, generation: owner?.generation, isHarnessCurrent: owner?.isHarnessCurrent,
       release: () => {
         this.leases.delete(token);
-        if (owner) for (const broker of activeRequestBrokers(this.plugins)) broker.cancelSession(session.id, 'model_tool_lease_released', owner.generation);
+        if (owner) for (const broker of listActiveRequestBrokers(this.plugins)) broker.cancelSession(session.id, 'model_tool_lease_released', owner.generation);
       } };
     this.leases.set(token, lease);
     return lease;
@@ -243,7 +276,7 @@ export class PluginCapabilities {
     const tool = this.listLeaseTools(lease).find((entry) => entry.name === name);
     if (!tool) throw new Error('插件工具未授权或版本已变更');
 
-    const broker = getRequestBroker(this.plugins, session.id);
+    const broker = resolveRequestBroker(this.plugins, session.id);
     // Every tool request, including policy allow/deny, has the same persisted CAS fact.
     return await new Promise<string>((resolve, reject) => {
       const id = `appr_model_${randomBytes(8).toString('hex')}`;

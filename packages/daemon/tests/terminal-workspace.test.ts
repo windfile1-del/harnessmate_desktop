@@ -486,9 +486,11 @@ describe('Phase 4.2 Backend: Integrated PTY Terminal & Context Chips (hm.plugin.
     expect(delRes.statusCode).toBe(200);
     await waitFor(() => !isPidAlive(term1.pid), 6_000);
 
+    const twBeforeDisable = daemon.terminalWorkspace;
     await daemon.pluginManager.togglePlugin(TERMINAL_WORKSPACE_PLUGIN_ID, false);
     await waitFor(() => !isPidAlive(term2.pid), 6_000);
-    expect(daemon.terminalWorkspace.listTerminals(ws.id)).toHaveLength(0);
+    expect(daemon.terminalWorkspace).toBeUndefined();
+    expect(twBeforeDisable.listTerminals(ws.id)).toHaveLength(0);
 
     wsClient.close();
   }, 25_000);

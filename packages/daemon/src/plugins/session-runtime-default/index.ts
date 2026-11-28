@@ -47,6 +47,7 @@ import type { AdapterSessionConfig, AdapterSessionHandle, HarnessAdapter, Normal
 import type { HostPlugin } from '../../plugin-host/runtime/lifecycle.js';
 import type { PluginToolLease } from '../../plugins/plugin-capabilities.js';
 import type { PluginManager } from '../../plugins/plugin-manager.js';
+import { sessionRuntimeMigration } from './persistence.js';
 
 export const SESSION_RUNTIME_DEFAULT_PLUGIN_ID = 'hm.plugin.session-runtime-default';
 
@@ -226,6 +227,7 @@ export function createDefaultSessionRuntimePlugin(
   return {
     provides: [SESSION_RUNTIME_CONTRACT],
     apply(ctx) {
+      ctx.db?.runMigration(sessionRuntimeMigration);
       const pluginManager = deps.getPluginManager();
       const runtimeInstanceId = ctx.instanceId ?? SESSION_RUNTIME_DEFAULT_PLUGIN_ID;
       const runtimeRunId = crypto.randomUUID();

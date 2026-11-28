@@ -204,7 +204,6 @@ export interface AppState {
   sessions: Session[];
   triageBySession: TriageStateBySession;
   discoveredSessions: DiscoveredCliSession[];
-  remoteStatus: RemoteAccessStatus | null;
 
   // Modular Plugin System
   plugins: InstalledPluginInfo[];
@@ -357,7 +356,6 @@ export interface AppState {
   refreshTurnItems: (sessionId: string) => Promise<void>;
   subscribeCommandOutput: (sessionId: string, toolCallId: string) => () => void;
   setTraitValue: (scopeKey: string, key: string, value: TurnOptionValue | null) => void;
-  refreshRemoteStatus: () => Promise<void>;
   loadDiscoveredSessions: (limit?: number) => Promise<boolean>;
 
   addWorkspace: (rootPath: string, name?: string) => Promise<Workspace>;
@@ -427,10 +425,6 @@ export interface AppState {
 
   registerCustomHarness: (cfg: CustomAcpHarnessConfig) => Promise<void>;
   deleteCustomHarness: (id: string) => Promise<void>;
-
-  toggleLanAccess: (enabled: boolean) => Promise<void>;
-  generatePairingCode: () => Promise<void>;
-  revokeDevice: (deviceId: string) => Promise<void>;
 
   pushToast: (toast: Omit<ToastNotice, 'id'>) => void;
   dismissToast: (id: string) => void;
@@ -655,7 +649,6 @@ export const useAppStore = create<AppState>((set, get) => {
     sessions: [],
     triageBySession: {},
     discoveredSessions: [],
-    remoteStatus: null,
 
     plugins: [],
     emptyComposition: false,
@@ -1325,18 +1318,16 @@ export const useAppStore = create<AppState>((set, get) => {
     refreshAll: async () => {
       set({ loading: true });
       try {
-        const [hRes, wRes, sRes, rRes] = await Promise.all([
+        const [hRes, wRes, sRes] = await Promise.all([
           daemonApi.listHarnesses(false),
           daemonApi.listWorkspaces(),
           daemonApi.listSessions(),
-          daemonApi.getRemoteStatus(),
           get().refreshPlugins(),
         ]);
         set({
           harnesses: hRes.harnesses,
           workspaces: wRes.workspaces,
           sessions: sRes.sessions,
-          remoteStatus: rRes,
           loading: false,
         });
       } catch (err) {
@@ -1604,11 +1595,6 @@ export const useAppStore = create<AppState>((set, get) => {
           traitsByScope: { ...state.traitsByScope, [scopeKey]: next },
         };
       });
-    },
-
-    refreshRemoteStatus: async () => {
-      const remoteStatus = await daemonApi.getRemoteStatus();
-      set({ remoteStatus });
     },
 
     loadDiscoveredSessions: async (limit) => {
@@ -2185,27 +2171,6 @@ export const useAppStore = create<AppState>((set, get) => {
       const { harnesses } = await daemonApi.deleteCustomHarness(id);
       set({ harnesses });
       get().pushToast({ kind: 'info', title: '已移除自定义 Harness' });
-    },
-
-    toggleLanAccess: async (enabled) => {
-      const res = await daemonApi.updateRemoteConfig(enabled);
-      set({ remoteStatus: res });
-      get().pushToast({
-        kind: 'info',
-        title: enabled ? '已开启局域网远程访问' : '已关闭局域网远程访问',
-        body: res.restartRequired ? '请重启桌面端 Daemon 以应用网络监听地址变更。' : undefined,
-      });
-    },
-
-    generatePairingCode: async () => {
-      const res = await daemonApi.createPairingCode();
-      set({ remoteStatus: res });
-    },
-
-    revokeDevice: async (deviceId) => {
-      await daemonApi.revokePairedDevice(deviceId);
-      await get().refreshRemoteStatus();
-      get().pushToast({ kind: 'info', title: '已吊销该移动设备的远程访问凭证' });
     },
 
     pushToast: (toast) => {
