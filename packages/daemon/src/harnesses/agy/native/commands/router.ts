@@ -21,7 +21,6 @@ import {
 import {
   AgyConsumerProvenanceError,
   assertAgyConsumerProvenance,
-  mintAgyDispatchProvenance,
   type AgyDispatchProvenance,
   type AgyTargetDescriptor,
 } from '../wiring/provenance.js';
@@ -105,7 +104,7 @@ export interface AgyNativeCommandRouterDeps {
   readonly catalog: AgyNativeCommandCatalogService;
   /** Resolve target descriptor for consumer OAuth provenance enforcement (Risk R-07). */
   readonly resolveTargetDescriptor?: (binding: RuntimeBinding) => AgyTargetDescriptor;
-  /** Optional explicit provenance provider (defaults to verified `human_direct` when invoked via local routes). */
+  /** Optional trusted entrypoint context; missing provenance is never assumed to be human. */
   readonly resolveDefaultProvenance?: (binding: RuntimeBinding) => AgyDispatchProvenance;
   /** Profile-scoped read-only `/usage` query (must NOT write conversation). */
   readonly queryUsage?: (binding: RuntimeBinding) => Promise<NativeQueryResult>;
@@ -386,8 +385,7 @@ export class AgyNativeCommandRouter implements NativeCommandRouterPort {
     const effectiveProvenance =
       input.provenance !== undefined
         ? input.provenance
-        : this.deps.resolveDefaultProvenance?.(input.binding) ??
-          mintAgyDispatchProvenance('human_direct', 'desktop', 'AgyNativeCommandRouter.executeCommand');
+        : this.deps.resolveDefaultProvenance?.(input.binding);
 
     try {
       assertAgyConsumerProvenance(targetDescriptor, effectiveProvenance);

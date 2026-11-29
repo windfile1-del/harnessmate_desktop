@@ -298,6 +298,7 @@ describe('NP-06 Native Command Router: Lanes, Security Negative Cases & Live ACP
     const dispatched: LiveWorkflowDispatchInput[] = [];
     const router = new AgyNativeCommandRouter({
       catalog,
+      resolveDefaultProvenance: () => mintAgyDispatchProvenance('human_direct', 'desktop', 'synthetic command test'),
       applySessionConfig: async () => ({
         applied: false,
         effectiveScope: 'immediate',
@@ -342,6 +343,7 @@ describe('NP-06 Native Command Router: Lanes, Security Negative Cases & Live ACP
 
     const router = new AgyNativeCommandRouter({
       catalog,
+      resolveDefaultProvenance: () => mintAgyDispatchProvenance('human_direct', 'desktop', 'synthetic command test'),
       queryUsage: async (b) => ({
         output: `Usage for ${b.instanceId}: 85% remaining`,
         summaryFields: { remainingPercent: 85 },
@@ -673,8 +675,8 @@ describe('NP-06 Multi-Profile /usage & /skills Isolation, Zero Conversation Writ
 
     expect(skillsA.map((s) => s.name)).toEqual(['profile-a-skill']);
     expect(skillsB.map((s) => s.name)).toEqual(['profile-b-skill']);
-    expect(usageA).toContain('AcctA-Bucket');
-    expect(usageB).toContain('AcctB-Bucket');
+    expect(usageA).toContain('停止主动查询');
+    expect(usageB).toContain('停止主动查询');
 
     // Explicit unknown AGY profile ID MUST NOT silently fall back to default 'agy'
     await expect(tools.listAgySkills(tmp, 'agy-nonexistent-profile')).rejects.toThrow(
@@ -687,7 +689,8 @@ describe('NP-06 Multi-Profile /usage & /skills Isolation, Zero Conversation Writ
       .trim()
       .split(/\r?\n/)
       .map((line) => JSON.parse(line) as { args: string[]; geminiHome: string });
-    expect(calls).toHaveLength(4);
+    expect(calls).toHaveLength(2);
+    expect(calls.every((call) => !call.args.includes('/usage'))).toBe(true);
     for (const call of calls) {
       expect(call.args).not.toContain('--conversation');
       expect(call.args).toContain('--output-format');
@@ -695,8 +698,6 @@ describe('NP-06 Multi-Profile /usage & /skills Isolation, Zero Conversation Writ
     }
     expect(path.resolve(calls[0]!.geminiHome).toLowerCase()).toBe(path.resolve(dirA).toLowerCase());
     expect(path.resolve(calls[1]!.geminiHome).toLowerCase()).toBe(path.resolve(dirB).toLowerCase());
-    expect(path.resolve(calls[2]!.geminiHome).toLowerCase()).toBe(path.resolve(dirA).toLowerCase());
-    expect(path.resolve(calls[3]!.geminiHome).toLowerCase()).toBe(path.resolve(dirB).toLowerCase());
 
     // Confirm no conversation DB files were created by /usage or /skills
     const convDbDirA = path.join(adapterA.getLaunchContextSync(fakeCli).appDataPath, 'conversations');
@@ -757,6 +758,7 @@ describe('NP-06 Shared Wiring Integration: Duplicate Idempotency Key, Stop Contr
 
     const router = new AgyNativeCommandRouter({
       catalog,
+      resolveDefaultProvenance: () => mintAgyDispatchProvenance('human_direct', 'desktop', 'synthetic command test'),
       dispatchLiveWorkflow: async () => {
         liveDispatchCount += 1;
         return {

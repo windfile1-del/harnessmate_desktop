@@ -224,21 +224,11 @@ describe('AcpAdapter (hm.adapter.acp: strict_acp & antigravity) V2 & Offline NDJ
       expect(calls[0]?.CUSTOM_ENV).toBe('acp-val');
       expect(calls[0]?.HARNESSMATE_LOCAL_TOKEN).toBeNull();
 
-      // Verify agy-commands.ts passes isolated env and omits --app-data-dir / --gemini-dir on top-level agy CLI
-      const agyUsage = await inspectAgyCommand(mockBin, tmp, '/usage', {
+      // Quota queries are blocked before even the synthetic CLI can start.
+      await expect(inspectAgyCommand(mockBin, tmp, '/usage', {
         env: { CUSTOM_ACP_KEY: 'agy-isolated' },
-      });
-      expect(agyUsage).toEqual({ description: 'OK' });
-      const allCalls = fs
-        .readFileSync(callsLog, 'utf8')
-        .trim()
-        .split('\n')
-        .map((l) => JSON.parse(l) as Record<string, unknown>);
-      const usageArgs = allCalls[1]?.args as string[];
-      expect(usageArgs).not.toContain('--app-data-dir');
-      expect(usageArgs).not.toContain('--gemini-dir');
-      expect(usageArgs).toContain('/usage');
-      expect(allCalls[1]?.CUSTOM_ENV).toBe('agy-isolated');
+      })).rejects.toThrow('停止主动查询');
+      expect(fs.readFileSync(callsLog, 'utf8').trim().split('\n')).toHaveLength(1);
     } finally {
       if (prevToken === undefined) delete process.env.HARNESSMATE_LOCAL_TOKEN;
       else process.env.HARNESSMATE_LOCAL_TOKEN = prevToken;

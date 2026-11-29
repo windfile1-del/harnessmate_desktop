@@ -248,6 +248,33 @@ describe('B4-W1 AGY Native Plugin Group', () => {
     expect(session.harnessId).toBe('agy');
     expect(session.harnessKind).toBe('agy');
 
+    const nativeService = daemon.pluginManager.host.getServiceByInstance<AgyRuntimeServiceV1>(
+      'harness-agy', AGY_RUNTIME_CONTRACT,
+    )!;
+    const check = (provenance?: Parameters<NonNullable<AgyRuntimeServiceV1['verifyDispatchProvenance']>>[0]['provenance']) =>
+      nativeService.verifyDispatchProvenance!({ harnessId: 'agy', driverId: 'codex', provenance });
+    for (const provenance of [undefined, { channel: 'human_direct' as const, actor: 'desktop' as const,
+      issuedAt: Date.now(), verifiedByHost: true }, JSON.parse(JSON.stringify(USER_PROVENANCE()))]) {
+      const result = await check(provenance);
+      expect(result.ok && result.value.allowed).toBe(false);
+    }
+    const genuine = await check(USER_PROVENANCE());
+    expect(genuine.ok && genuine.value.allowed).toBe(true);
+    const commandBody = { bindingGeneration: 'synthetic-generation', catalogRevision: 1,
+      capabilityId: 'AGY-S15', actionKey: 'query_usage', args: {}, idempotencyKey: 'missing-origin' };
+    const missingOrigin = await nativeService.submitCommand({ sessionId: session.id, body: commandBody });
+    expect(missingOrigin.ok).toBe(false);
+    if (!missingOrigin.ok) expect(missingOrigin.error.code).toBe('CONSUMER_PROVENANCE_BLOCKED');
+    const forgedOrigin = await nativeService.submitCommand({ sessionId: session.id, body: commandBody,
+      provenance: { channel: 'human_direct', actor: 'desktop', issuedAt: Date.now(), verifiedByHost: true } });
+    expect(forgedOrigin.ok).toBe(false);
+    if (!forgedOrigin.ok) expect(forgedOrigin.error.code).toBe('CONSUMER_PROVENANCE_BLOCKED');
+    // The real local UI route supplies its own proof and reaches binding validation.
+    const uiCommand = await daemon.app.inject({ method: 'POST',
+      url: '/api/v1/sessions/' + session.id + '/native/commands', payload: commandBody });
+    expect(uiCommand.statusCode).toBe(409);
+    expect(uiCommand.json().code).toBe('STALE_BINDING');
+
     await daemon.sessionManager.sendTurn(session.id, 'Hello default AGY', undefined, {
       dispatchProvenance: USER_PROVENANCE(),
     });
@@ -550,6 +577,12 @@ describe('B4-W1 AGY Native Plugin Group', () => {
     expect(infoDefault.ok && infoDefault.value.provenancePolicy).toBe('strict_consumer_oauth');
     expect(infoWork.ok && infoWork.value.instanceId).toBe('harness-agy-work');
     expect(infoWork.ok && infoWork.value.provenancePolicy).toBe('permissive');
+    const unsafeConsumer = await svcWork.verifyDispatchProvenance!({
+      harnessId: 'agy.work_peer', driverId: 'codex',
+      provenance: { channel: 'human_direct', actor: 'desktop', issuedAt: Date.now(), verifiedByHost: true },
+    });
+    expect(unsafeConsumer.ok && unsafeConsumer.value.allowed).toBe(false);
+
 
     const acctDefault = daemon.pluginManager.host.getServiceByInstance<AgyAccountsServiceV1>(
       'harness-agy',

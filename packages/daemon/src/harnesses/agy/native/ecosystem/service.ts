@@ -1,3 +1,4 @@
+import { AGY_QUOTA_UNAVAILABLE_MESSAGE } from '../../agy-usage.js';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -618,6 +619,15 @@ export class AgyNativeEcosystemService {
   ): Promise<OptInOfficialQueryResult> {
     const observedAt = this.now();
 
+    if (input.queryKind === 'usage') {
+      return {
+        queryKind: 'usage', executed: false, provenance: 'blocked',
+        mutatedConversation: false, profileInstanceId: input.profile.instanceId,
+        reasonCode: 'ACTIVE_QUOTA_QUERY_DISABLED',
+        error: AGY_QUOTA_UNAVAILABLE_MESSAGE, observedAt,
+      };
+    }
+
     if (!this.gates.officialOptInQueryEnabled) {
       return {
         queryKind: input.queryKind,
@@ -671,7 +681,7 @@ export class AgyNativeEcosystemService {
       };
     }
 
-    if (input.source === 'agy_desktop' && input.queryKind !== 'usage') {
+    if (input.source === 'agy_desktop') {
       return {
         queryKind: input.queryKind,
         executed: false,
@@ -711,34 +721,6 @@ export class AgyNativeEcosystemService {
         reasonCode: 'QUERY_EXECUTOR_NOT_WIRED',
         error: '当前运行环境未挂载官方 CLI 只读查询执行器。',
         observedAt,
-      };
-    }
-
-    if (input.queryKind === 'usage') {
-      if (!this.officialQueryExecutor.runUsageQuery) {
-        return {
-          queryKind: 'usage',
-          executed: false,
-          provenance: 'blocked',
-          mutatedConversation: false,
-          profileInstanceId: input.profile.instanceId,
-          reasonCode: 'QUERY_EXECUTOR_NOT_WIRED',
-          error: '未配置 /usage 查询器。',
-          observedAt,
-        };
-      }
-      const res = await this.officialQueryExecutor.runUsageQuery(
-        input.launchContext,
-        input.workspaceRoot,
-      );
-      return {
-        queryKind: 'usage',
-        executed: true,
-        provenance: 'official_cli_query',
-        mutatedConversation: false,
-        profileInstanceId: input.profile.instanceId,
-        outputSummary: res.output,
-        observedAt: this.now(),
       };
     }
 

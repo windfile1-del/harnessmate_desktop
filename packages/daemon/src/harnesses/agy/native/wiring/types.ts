@@ -302,6 +302,8 @@ export interface NativeCommandRouterPort {
     readonly binding: RuntimeBinding;
     readonly request: NativeCommandRequest;
     readonly receiptId: string;
+    /** Runtime proof passed by the trusted dispatch entrypoint, never a JSON verification flag. */
+    readonly provenance?: unknown;
   }): Promise<NativeCommandResponse>;
 
   executeControl(input: {

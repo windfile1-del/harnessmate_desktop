@@ -242,6 +242,7 @@ describe('NP-09 Boost eligibility, model/tier advertisement, and launch intent v
     const dispatches: LiveWorkflowDispatchInput[] = [];
     const router = new AgyNativeCommandRouter({
       catalog,
+      resolveDefaultProvenance: () => mintAgyDispatchProvenance('human_direct', 'desktop', 'synthetic boost test'),
       dispatchLiveWorkflow: async (input) => {
         dispatches.push(input);
         return {

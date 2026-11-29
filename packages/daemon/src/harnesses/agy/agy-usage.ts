@@ -1,11 +1,8 @@
-import fs from 'node:fs';
 import type {
   AgyAuthMethod,
   InstanceBillingTier,
   RateLimitWindow,
 } from '@harnessmate/protocol';
-import { AgyAuthRequiredError, inspectAgyCommand } from '../agy-commands.js';
-import { resolveBinary } from '../process.js';
 import type { AdapterUsageLimitResult } from '../types.js';
 import type { AgyLaunchContext } from './agy-launch-context.js';
 
@@ -137,69 +134,27 @@ export function parseAgyUsagePayload(
   };
 }
 
-/**
- * Probes quota limits strictly via the official `agy -p /usage --output-format json`
- * command running inside the instance's `AgyLaunchContext` (never via private
- * HTTP endpoints or shared keyring reading).
- */
+/** Active quota queries are unavailable; local usage is collected separately. */
+export const AGY_QUOTA_UNAVAILABLE_MESSAGE =
+  'HarnessMate 已停止主动查询 AGY 账号剩余额度；本地用量统计仍可在用量看板查看。请在官方 Antigravity 客户端或终端中查看 /usage。';
+
+/** Compatibility entrypoint: cached identity only, with no CLI or credential reads. */
 export async function probeAgyUsageViaCli(
   ctx: AgyLaunchContext,
-  opts?: { cwd?: string; fallbackTierName?: string | null },
+  opts?: {
+    cwd?: string;
+    fallbackTierName?: string | null;
+    loggedIn?: boolean;
+    accountLabel?: string | null;
+  },
 ): Promise<AdapterUsageLimitResult> {
-  const authLabel = formatAgyAuthMethodLabel(ctx.authMethod);
-  if (
-    ctx.isolationMode === 'profile_isolated' &&
-    ctx.authMethod === 'oauth-personal' &&
-    !ctx.hasLocalTokenFile()
-  ) {
-    return {
-      loggedIn: false,
-      accountLabel: null,
-      planType: opts?.fallbackTierName ?? null,
-      authMethod: authLabel,
-      billingTier: 'unknown',
-      rateLimits: [],
-      error: 'AGY 隔离账号尚未登录，请在设置中完成官方 Google 登录',
-    };
-  }
-
-  const binary = await resolveBinary('agy', ctx.binaryPath);
-  if (!binary) {
-    return {
-      loggedIn: false,
-      accountLabel: null,
-      planType: opts?.fallbackTierName ?? null,
-      authMethod: authLabel,
-      billingTier: 'unknown',
-      rateLimits: [],
-      error: '未找到 agy CLI 可执行文件',
-    };
-  }
-
-  const cwd = opts?.cwd && fs.existsSync(opts.cwd) ? opts.cwd : process.cwd();
-  try {
-    const data = await inspectAgyCommand(binary, cwd, '/usage', { launchContext: ctx });
-    return parseAgyUsagePayload(data, ctx.authMethod, opts?.fallbackTierName);
-  } catch (err) {
-    if (err instanceof AgyAuthRequiredError) {
-      return {
-        loggedIn: false,
-        accountLabel: null,
-        planType: opts?.fallbackTierName ?? null,
-        authMethod: authLabel,
-        billingTier: 'unknown',
-        rateLimits: [],
-        error: err.message,
-      };
-    }
-    return {
-      loggedIn: false,
-      accountLabel: null,
-      planType: opts?.fallbackTierName ?? null,
-      authMethod: authLabel,
-      billingTier: 'unknown',
-      rateLimits: [],
-      error: err instanceof Error ? err.message : String(err),
-    };
-  }
+  return {
+    loggedIn: opts?.loggedIn ?? false,
+    accountLabel: opts?.accountLabel ?? null,
+    planType: opts?.fallbackTierName ?? null,
+    authMethod: formatAgyAuthMethodLabel(ctx.authMethod),
+    billingTier: resolveAgyBillingTier(ctx.authMethod),
+    rateLimits: [],
+    error: AGY_QUOTA_UNAVAILABLE_MESSAGE,
+  };
 }

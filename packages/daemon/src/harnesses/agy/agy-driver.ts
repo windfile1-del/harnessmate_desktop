@@ -557,9 +557,10 @@ export class AgyAdapter extends AcpAdapter {
   }
 
   override async readUsageLimits(): Promise<AdapterUsageLimitResult> {
-    const ctx = await this.getLaunchContext();
+    const ctx = this.getLaunchContextSync();
     return probeAgyUsageViaCli(ctx, {
-      cwd: ctx.runtimeTempDir,
+      loggedIn: !this.authRequired && Boolean(this.cachedSessionProbe),
+      accountLabel: this.profileConfig.identity?.emailLabel ?? null,
       fallbackTierName:
         this.cachedSessionProbe?.snapshot.tierName ?? this.profileConfig.identity?.tierName ?? null,
     });

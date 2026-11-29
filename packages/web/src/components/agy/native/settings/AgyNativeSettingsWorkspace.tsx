@@ -420,6 +420,10 @@ export function AgyNativeSettingsWorkspace({
                 )}
               </div>
             </div>
+            <p role="note" className="text-[11px] text-[var(--text-muted)]">
+              自定义 Agent（含插件 Agent 及其子代理）采用较高额度费率；上游 1.5.17 的特定 Gemini 模型实测约为默认 Agent 的四倍。
+              HarnessMate 默认不传 --agent；普通开发指令可使用 Rules / Skills，具体费率以 Google 当前说明为准。
+            </p>
 
             <div
               className="flex items-start gap-1.5 rounded p-2 text-[10.5px]"

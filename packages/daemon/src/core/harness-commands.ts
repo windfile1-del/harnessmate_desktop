@@ -2,7 +2,7 @@ import type { HarnessCommandInfo, HarnessKind, Session } from '@harnessmate/prot
 import { inspectAgyCommand } from '../harnesses/agy-commands.js';
 import { AgyAdapter } from '../harnesses/agy/agy-driver.js';
 import type { AgyLaunchContext } from '../harnesses/agy/agy-launch-context.js';
-import { formatAgyUsageSummary } from '../harnesses/agy/agy-usage.js';
+import { AGY_QUOTA_UNAVAILABLE_MESSAGE } from '../harnesses/agy/agy-usage.js';
 import { execCliQuick, resolveBinary } from '../harnesses/process.js';
 import type { HarnessRegistry } from '../harnesses/registry.js';
 import type { HarnessAdapter, NativeSkill } from '../harnesses/types.js';
@@ -61,7 +61,7 @@ export function listHarnessCommands(
   const commands: HarnessCommandInfo[] = [
     { command: 'model', description: '查看列表或切换当前会话的模型', argumentHint: '[模型 ID | default]', supported: true, source: 'builtin' },
     { command: 'plan', description: '进入计划模式，或用 off 退出', argumentHint: '[任务 | off]', supported: true, source: 'builtin' },
-    { command: 'usage', description: '查看底层 CLI 提供的用量或额度', supported: true, source: 'builtin' },
+    { command: 'usage', description: kind === 'agy' ? '查看 AGY 额度查询说明（本地统计见用量看板）' : '查看底层 CLI 提供的用量或额度', supported: true, source: 'builtin' },
   ];
   if (!agyDesktop) {
     commands.push(
@@ -100,10 +100,7 @@ export class HarnessCommandTools {
 
   async getUsage(session: Session): Promise<string> {
     if (session.harnessKind === 'agy') {
-      const launchContext = await this.resolveAgyLaunchContext(session.harnessId);
-      const binary = await this.getBinary('agy', launchContext?.binaryPath);
-      const data = await inspectAgyCommand(binary, session.cwd, '/usage', { launchContext });
-      return formatAgyUsageSummary(data);
+      return AGY_QUOTA_UNAVAILABLE_MESSAGE;
     }
     const service = this.getUsageService(session);
     if (!service) throw new Error('额度服务已停用');

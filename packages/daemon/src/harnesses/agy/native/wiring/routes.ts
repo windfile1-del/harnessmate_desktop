@@ -677,13 +677,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
       const res = await peer.provider.service.submitCommand({
         sessionId: peer.session.id,
         body: (request.body ?? {}) as Record<string, unknown>,
-        provenance: {
-          channel: 'human_direct',
-          actor: 'desktop',
-          issuedAt: Date.now(),
-          reason: 'POST /native/commands',
-          verifiedByHost: true,
-        },
+        provenance: mintAgyDispatchProvenance('human_direct', 'desktop', 'POST /native/commands'),
       });
       if (!res.ok) return mapPeerErrorToNativeReply(reply, res.error);
       return sendPeerNativePayload(reply, res.value);
@@ -849,6 +843,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
         binding,
         request: parsed.data,
         receiptId: claimed.receipt.receiptId,
+        provenance: mintAgyDispatchProvenance('human_direct', 'desktop', 'POST /native/commands'),
       });
       const validatedResponse = NativeCommandResponseSchema.parse(rawResponse);
       const completed = ctx.nativeRegistry.persistence.completeIdempotentReceipt(

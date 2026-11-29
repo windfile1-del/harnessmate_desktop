@@ -315,7 +315,7 @@ export class FailoverCoordinator {
       // users may only perform an explicit manual switch.
       canAutoFailover = false;
       downgradedToManualReason =
-        '合规护栏：多 AGY Google 账号仅支持手动一键切换，禁止自动额度轮换。';
+        '合规护栏：个人 AGY 订阅不支持额度轮换或账号池；手动切换也不代表获得额度接力授权。';
     } else if (firstAvailable && consumerFailoverDecision && !consumerFailoverDecision.allowed) {
       // Compliance guardrail: automated failover from any harness into a consumer OAuth AGY
       // instance is downgraded to explicit manual switch.

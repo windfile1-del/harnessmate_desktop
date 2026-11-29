@@ -64,7 +64,8 @@ import { wireAgyNativeRuntime } from '../../harnesses/agy/native/wiring/composit
 import { NativePersistenceError, computePayloadDigest } from '../../harnesses/agy/native/wiring/persistence.js';
 import {
   evaluateAgyConsumerProvenance,
-  mintAgyDispatchProvenance,
+  isConsumerAgyTarget,
+  isVerifiedAgyDispatchProvenance,
 } from '../../harnesses/agy/native/wiring/provenance.js';
 import { AgyNativeRuntimeRegistry } from '../../harnesses/agy/native/wiring/registry.js';
 import type {
@@ -85,7 +86,7 @@ export const AGY_RUNTIME_INTERNAL_SERVICE = 'agy.runtime.internal';
 export const AGY_SUPPORTED_COMMANDS: DriverCommandCapability[] = [
   { command: 'model', description: '查看列表或切换当前会话的模型', argumentHint: '[模型 ID | default]', supported: true, source: 'builtin' },
   { command: 'plan', description: '进入计划模式，或用 off 退出', argumentHint: '[任务 | off]', supported: true, source: 'builtin' },
-  { command: 'usage', description: '查看底层 CLI 提供的用量或额度', supported: true, source: 'builtin' },
+  { command: 'usage', description: '查看 AGY 额度查询说明（本地统计见用量看板）', supported: true, source: 'builtin' },
   { command: 'compact', description: '压缩原生会话的模型上下文', supported: true, source: 'builtin' },
   { command: 'goal', description: '查看或设置原生目标', argumentHint: '[目标 | status | pause | resume | clear]', supported: true, source: 'builtin' },
   { command: 'skills', description: '列出此工作区可调用的原生技能', supported: true, source: 'builtin' },
@@ -672,29 +673,18 @@ export function createAgyDriverPlugin(
 
       const verifyProvenanceInternal = (
         harnessId: string,
-        driverId: string,
+        _driverId: string,
         provenance?: AgyDispatchProvenanceDto | null,
       ) => {
-        if (provenancePolicy === 'permissive') {
-          return {
-            allowed: true,
-            policyMode: 'permissive' as const,
-            channel: provenance?.channel ?? 'unverified_forged',
-          };
-        }
         const adapter = getOwnedAgyAdapter(harnessId);
         const profile = adapter?.getProfile() ?? localProfiles.get(harnessId) ?? null;
-        const sealedProof = provenance?.verifiedByHost
-          ? mintAgyDispatchProvenance(provenance.channel, provenance.actor, provenance.reason)
-          : undefined;
-        const decision = evaluateAgyConsumerProvenance(
-          {
-            instanceId: harnessId,
-            driverId,
-            profile,
-          },
-          sealedProof,
-        );
+        // This provider owns the target identity; caller flags cannot attest user intent.
+        const target = { instanceId: harnessId, driverId: 'agy', profile };
+        if (provenancePolicy === 'permissive' && !isConsumerAgyTarget(target)) {
+          return { allowed: true, policyMode: 'permissive' as const,
+            channel: provenance?.channel ?? 'unverified_forged' };
+        }
+        const decision = evaluateAgyConsumerProvenance(target, provenance);
         return {
           allowed: decision.allowed,
           ...(decision.code ? { code: decision.code } : {}),
@@ -991,13 +981,7 @@ export function createAgyDriverPlugin(
           const prov = verifyProvenanceInternal(
             resolved.session.harnessId,
             resolved.session.harnessKind,
-            provenance ?? {
-              channel: 'human_direct',
-              actor: 'desktop',
-              issuedAt: Date.now(),
-              reason: 'agy.runtime.v1.submitCommand',
-              verifiedByHost: true,
-            },
+            provenance,
           );
           if (!prov.allowed) {
             return peerErr('CONSUMER_PROVENANCE_BLOCKED', ('reason' in prov && prov.reason) ? prov.reason : 'Consumer provenance blocked');
@@ -1112,6 +1096,7 @@ export function createAgyDriverPlugin(
               binding,
               request: parsed.data,
               receiptId: claimed.receipt.receiptId,
+              provenance: isVerifiedAgyDispatchProvenance(provenance) ? provenance : undefined,
             });
             const validatedResponse = NativeCommandResponseSchema.parse(rawResponse);
             const completed = nativeRegistry.persistence.completeIdempotentReceipt(

@@ -51,8 +51,9 @@ async function loadAccounts(refresh = false) {
   for (const account of result.accounts) {
     const card = node('section', undefined, accountsView);
     node('h3', account.displayName, card);
+    const isAgy = (account.driverId ?? account.harnessKind) === 'agy';
     node('p', [account.accountLabel ?? (account.loggedIn ? '已登录' : '本地统计'), account.planType,
-      account.billingTier, account.loggedIn ? '在线' : '未认证'].filter(Boolean).join(' · '), card);
+      account.billingTier, isAgy ? '仅本地统计，未查询在线状态' : account.loggedIn ? '在线' : '未认证'].filter(Boolean).join(' · '), card);
     for (const limit of account.rateLimits) {
       node('p', `${limit.label} · ${limit.usedPercent}%`, card);
       const bar = node('progress', undefined, card);
@@ -82,7 +83,7 @@ async function loadAccounts(refresh = false) {
     if (account.localCostUsd > 0) node('p', `本机估算 $${account.localCostUsd.toFixed(4)}`, card);
     if (account.error) node('p', account.error, card).className = 'error';
     if ((account.driverId ?? account.harnessKind) === 'agy') {
-      node('small', '多 AGY Google 账号禁止自动额度轮换，仅支持手动一键切换。', card);
+      node('small', '个人订阅不支持额度轮换或账号池；手动切换也不代表获得额度接力授权。', card);
       if (session) button('手动切换至该账号', () => bridge.call('session.switchHarness', {
         targetHarnessId: account.instanceId ?? account.harnessId,
       }), card);

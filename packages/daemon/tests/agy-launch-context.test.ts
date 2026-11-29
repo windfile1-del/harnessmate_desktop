@@ -280,7 +280,7 @@ describe('inspectAgyCommand auth pre-check and stderr fast-abort', () => {
     });
 
     await expect(
-      inspectAgyCommand(mockBin, tmp, '/usage', { launchContext: ctx }),
+      inspectAgyCommand(mockBin, tmp, '/skills', { launchContext: ctx }),
     ).rejects.toBeInstanceOf(AgyAuthRequiredError);
     expect(fs.existsSync(callsLog)).toBe(false);
   });
@@ -324,7 +324,7 @@ setTimeout(() => {}, 15000);`,
 
     const started = Date.now();
     await expect(
-      inspectAgyCommand(mockBin, tmp, '/usage', { launchContext: ctx }),
+      inspectAgyCommand(mockBin, tmp, '/skills', { launchContext: ctx }),
     ).rejects.toBeInstanceOf(AgyAuthRequiredError);
     expect(fs.existsSync(spawnedFlag)).toBe(true);
     expect(Date.now() - started).toBeLessThan(8000);

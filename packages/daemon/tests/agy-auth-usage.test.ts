@@ -204,7 +204,7 @@ describe('AGY OAuth URL & response validation', () => {
 });
 
 describe('AgyAuthService & probeAgyUsageViaCli', () => {
-  it('runs startLogin -> waiting_code -> respondLogin -> authenticated -> /usage -> logout cleanly on isolated profile', async () => {
+  it('runs startLogin -> waiting_code -> respondLogin -> authenticated -> local usage only -> logout cleanly on isolated profile', async () => {
     const tmp = makeTempDir('hm-agy-auth-');
     const profilesRoot = path.join(tmp, 'agy-profiles');
     const { binaryPath } = createMockAgyBinary(tmp);
@@ -237,7 +237,7 @@ describe('AgyAuthService & probeAgyUsageViaCli', () => {
     // Unauthenticated isolated profile must fast-return usage without spawning CLI
     const preUsage = await adapter.readUsageLimits();
     expect(preUsage.loggedIn).toBe(false);
-    expect(preUsage.error).toContain('尚未登录');
+    expect(preUsage.error).toContain('停止主动查询');
 
     const started = await authService.startLogin('agy-work');
     expect(started.phase).toBe('waiting_code');
@@ -257,9 +257,9 @@ describe('AgyAuthService & probeAgyUsageViaCli', () => {
     const usage = await adapter.readUsageLimits();
     expect(usage.loggedIn).toBe(true);
     expect(usage.planType).toBe('Google AI Pro');
-    expect(usage.accountLabel).toBe('alice@example.com');
-    expect(usage.rateLimits).toHaveLength(1);
-    expect(usage.rateLimits[0]?.usedPercent).toBe(25);
+    expect(usage.accountLabel).toBe(adapter.getProfile().identity?.emailLabel);
+    expect(usage.rateLimits).toEqual([]);
+    expect(usage.error).toContain('停止主动查询');
 
     const loggedOut = await authService.logout('agy-work');
     expect(loggedOut.phase).toBe('unauthenticated');
@@ -384,7 +384,7 @@ describe('FailoverCoordinator manual-only AGY switch guard', () => {
     });
     expect(agyToAgy.recommendedInstanceId).toBe('agy-alt');
     expect(agyToAgy.canAutoFailover).toBe(false);
-    expect(agyToAgy.downgradedToManualReason).toContain('禁止自动额度轮换');
+    expect(agyToAgy.downgradedToManualReason).toContain('不支持额度轮换或账号池');
 
     const codexToClaude = coordinator.recommendFailover('sess-2', 'codex', 'usage_limit', {
       unavailableInstances: new Set(['agy', 'agy-alt']),

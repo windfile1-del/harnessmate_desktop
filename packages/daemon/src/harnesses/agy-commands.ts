@@ -1,3 +1,4 @@
+import { AGY_QUOTA_UNAVAILABLE_MESSAGE } from './agy/agy-usage.js';
 import type { AgyLaunchContext } from './agy/agy-launch-context.js';
 import { LIVE_ONLY_INTERACTIVE_WORKFLOW_COMMANDS } from './agy/native/commands/descriptors.js';
 import { execCliQuick } from './process.js';
@@ -75,6 +76,7 @@ export async function inspectAgyCommand(
   command: '/usage' | '/skills',
   opts?: AgyCommandExecutionOptions,
 ): Promise<unknown> {
+  if (command === '/usage') throw new Error(AGY_QUOTA_UNAVAILABLE_MESSAGE);
   if (!ALLOWED_INSPECT_COMMANDS.has(command)) {
     throw new Error(`仅允许只读独立查询 /usage 或 /skills，已拒绝: ${String(command)}`);
   }
@@ -130,6 +132,9 @@ export async function runAgyCommand(
   opts?: AgyCommandExecutionOptions,
 ): Promise<AgyCliResult> {
   const slashName = extractSlashCommandName(command);
+  if (slashName === 'usage' || slashName === 'quota') {
+    throw new Error(AGY_QUOTA_UNAVAILABLE_MESSAGE);
+  }
   if (
     slashName &&
     isInteractiveWorkflowSlashCommand(command, {
