@@ -24,7 +24,7 @@ import {
   stripAnsiAndClip,
   type TerminalBackend,
 } from '../src/core/terminal-workspace-service.js';
-import { HarnessMateStore } from '../src/db/sqlite.js';
+import { HarnessMateStore } from './support/compat-store.js';
 import type {
   AdapterSessionConfig,
   AdapterSessionHandle,
@@ -32,7 +32,7 @@ import type {
   NormalizedAdapterEvent,
   TurnInput,
 } from '../src/harnesses/types.js';
-import { createDaemon, type DaemonInstance } from '../src/server/app.js';
+import { createTestDaemon as createDaemon, type DaemonWithTestStore as DaemonInstance } from './support/test-daemon.js';
 
 const tempDirs: string[] = [];
 const activeDaemons: DaemonInstance[] = [];

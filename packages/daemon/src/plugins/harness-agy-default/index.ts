@@ -635,11 +635,12 @@ export function createAgyDriverPlugin(
         harnessId: binding.instanceId,
       });
 
-      const resolveSessionOrError = (
+      const resolveSessionOrError = async (
         sessionId: string,
-      ):
+      ): Promise<
         | { ok: false; error: ServiceMethodResult<never> }
-        | { ok: true; session: Session; adapter: AgyAdapter | null } => {
+        | { ok: true; session: Session; adapter: AgyAdapter | null }
+      > => {
         if (!accepting) {
           return { ok: false, error: peerErr('plugin_disabled', `AGY 运行时插件实例 (${providerInstanceId}) 已停用`) };
         }
@@ -653,7 +654,11 @@ export function createAgyDriverPlugin(
             ),
           };
         }
-        const session = params.getSessionManager?.()?.getSession(sessionId) ?? params.store?.getSession?.(sessionId) ?? null;
+        const sm = params.getSessionManager?.();
+        const session =
+          (sm ? await sm.getSessionAsync(sessionId).catch(() => null) : null) ??
+          params.store?.getSession?.(sessionId) ??
+          null;
         if (!session) {
           return { ok: false, error: peerErr('NOT_FOUND', 'Session not found') };
         }
@@ -819,7 +824,7 @@ export function createAgyDriverPlugin(
         },
 
         async getSnapshot({ sessionId, harnessId }) {
-          const resolved = resolveSessionOrError(sessionId);
+          const resolved = await resolveSessionOrError(sessionId);
           if (!resolved.ok) return resolved.error;
           const targetHarnessId = harnessId ?? resolved.session.harnessId;
           const projection = nativeRegistry.getProjectionForSession(resolved.session.id, targetHarnessId);
@@ -837,7 +842,7 @@ export function createAgyDriverPlugin(
         },
 
         async getCapabilities({ sessionId, harnessId }) {
-          const resolved = resolveSessionOrError(sessionId);
+          const resolved = await resolveSessionOrError(sessionId);
           if (!resolved.ok) return resolved.error;
           const targetHarnessId = harnessId ?? resolved.session.harnessId;
           const capabilities = nativeRegistry.getCapabilitiesForSession(resolved.session.id, targetHarnessId);
@@ -848,7 +853,7 @@ export function createAgyDriverPlugin(
         },
 
         async readEvents({ sessionId, harnessId, afterSeq, limit, cursor, generation }) {
-          const resolved = resolveSessionOrError(sessionId);
+          const resolved = await resolveSessionOrError(sessionId);
           if (!resolved.ok) return resolved.error;
           const targetHarnessId = harnessId ?? resolved.session.harnessId;
           const res = nativeRegistry.readEventsForSession(resolved.session.id, targetHarnessId, {
@@ -883,7 +888,7 @@ export function createAgyDriverPlugin(
         },
 
         async readTimeline({ sessionId, scopeKind, scopeId, pageToken, limit }) {
-          const resolved = resolveSessionOrError(sessionId);
+          const resolved = await resolveSessionOrError(sessionId);
           if (!resolved.ok) return resolved.error;
           const projection = nativeRegistry.getProjectionForSession(resolved.session.id, resolved.session.harnessId);
           const flags = nativeRegistry.getFeatureFlags();
@@ -920,7 +925,7 @@ export function createAgyDriverPlugin(
         },
 
         async readWorkflowResource({ sessionId, workflowId, resource, pageToken, limit }) {
-          const resolved = resolveSessionOrError(sessionId);
+          const resolved = await resolveSessionOrError(sessionId);
           if (!resolved.ok) return resolved.error;
           const parsedResource = NativeWorkflowResourceKindSchema.safeParse(resource);
           if (!parsedResource.success) {
@@ -973,7 +978,7 @@ export function createAgyDriverPlugin(
         },
 
         async submitCommand({ sessionId, body, provenance }) {
-          const resolved = resolveSessionOrError(sessionId);
+          const resolved = await resolveSessionOrError(sessionId);
           if (!resolved.ok) return resolved.error;
           const flags = nativeRegistry.getFeatureFlags();
           if (!flags.enabled || !flags.nativeCommands) {
@@ -1148,7 +1153,7 @@ export function createAgyDriverPlugin(
         },
 
         async dispatchControl({ sessionId, body }) {
-          const resolved = resolveSessionOrError(sessionId);
+          const resolved = await resolveSessionOrError(sessionId);
           if (!resolved.ok) return resolved.error;
           const flags = nativeRegistry.getFeatureFlags();
           if (!flags.enabled || !flags.nativeCommands) {
@@ -1345,7 +1350,7 @@ export function createAgyDriverPlugin(
         },
 
         async getRequestDetails({ sessionId }) {
-          const resolved = resolveSessionOrError(sessionId);
+          const resolved = await resolveSessionOrError(sessionId);
           if (!resolved.ok) return resolved.error;
           const flags = nativeRegistry.getFeatureFlags();
           if (!flags.enabled || !flags.nativePermissions) {
@@ -1364,7 +1369,7 @@ export function createAgyDriverPlugin(
         },
 
         async resolveNativeRequest({ sessionId, requestId: approvalId, body }) {
-          const resolved = resolveSessionOrError(sessionId);
+          const resolved = await resolveSessionOrError(sessionId);
           if (!resolved.ok) return resolved.error;
           const flags = nativeRegistry.getFeatureFlags();
           if (!flags.enabled || !flags.nativePermissions) {
@@ -1486,7 +1491,7 @@ export function createAgyDriverPlugin(
         },
 
         async listSubagents({ sessionId }) {
-          const resolved = resolveSessionOrError(sessionId);
+          const resolved = await resolveSessionOrError(sessionId);
           if (!resolved.ok) return resolved.error;
           if (!resolved.adapter) {
             return peerErr('UNSUPPORTED_ACTION', 'Session is not bound to an AGY adapter');
@@ -1501,7 +1506,7 @@ export function createAgyDriverPlugin(
         },
 
         async readSubagentDetail({ sessionId, subagentId }) {
-          const resolved = resolveSessionOrError(sessionId);
+          const resolved = await resolveSessionOrError(sessionId);
           if (!resolved.ok) return resolved.error;
           if (!resolved.adapter) {
             return peerErr('UNSUPPORTED_ACTION', 'Session is not bound to an AGY adapter');
@@ -1518,7 +1523,7 @@ export function createAgyDriverPlugin(
         },
 
         async listArtifacts({ sessionId }) {
-          const resolved = resolveSessionOrError(sessionId);
+          const resolved = await resolveSessionOrError(sessionId);
           if (!resolved.ok) return resolved.error;
           if (!resolved.adapter) {
             return peerErr('UNSUPPORTED_ACTION', 'Session is not bound to an AGY adapter');
@@ -1533,7 +1538,7 @@ export function createAgyDriverPlugin(
         },
 
         async readArtifact({ sessionId, name }) {
-          const resolved = resolveSessionOrError(sessionId);
+          const resolved = await resolveSessionOrError(sessionId);
           if (!resolved.ok) return resolved.error;
           if (!resolved.adapter) {
             return peerErr('UNSUPPORTED_ACTION', 'Session is not bound to an AGY adapter');
@@ -1550,7 +1555,7 @@ export function createAgyDriverPlugin(
         },
 
         async getEcosystem({ sessionId }) {
-          const resolved = resolveSessionOrError(sessionId);
+          const resolved = await resolveSessionOrError(sessionId);
           if (!resolved.ok) return resolved.error;
           if (!resolved.adapter) {
             return peerErr('UNSUPPORTED_ACTION', 'Session is not bound to an AGY adapter');

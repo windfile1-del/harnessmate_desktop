@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { PluginManifest, PluginPanelSnapshot } from '@harnessmate/protocol';
 import { expect, it } from 'vitest';
-import { createDaemon } from '../src/server/app.js';
+import { createTestDaemon as createDaemon } from './support/test-daemon.js';
 
 it('projects persisted CLI events across a workspace and preserves the active panel on a failed upgrade', async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-plugin-sdk-'));

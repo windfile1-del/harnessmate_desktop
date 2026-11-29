@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AgyAdapter } from '../src/harnesses/agy/agy-driver.js';
 import { DEFAULT_AGY_APP_DATA_DIR_NAME } from '../src/harnesses/agy/agy-launch-context.js';
-import { createDaemon } from '../src/server/app.js';
+import { createTestDaemon as createDaemon } from './support/test-daemon.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = path.join(__dirname, 'fixtures', 'agy-1.5.14');
@@ -261,7 +261,7 @@ describe('Phase AGY-6: AGY 1.5.14 Offline Protocol Replay Suite', () => {
     // Scenario 5: Mid-turn Steering while running (no session/cancel)
     const steered = await daemon.sessionManager.sendTurn(sess.id, 'STEER_MSG', undefined, { dispatchProvenance });
     expect(steered.turnId).toBe(t1.turnId);
-    await waitFor(() => daemon.sessionManager.getSession(sess.id)?.status === 'idle');
+    await waitFor(() => daemon.store.getSession(sess.id)?.status === 'idle');
 
     // Scenario 2: Switch model via updateSession -> config_option_update refreshes thought_level cache
     await daemon.sessionManager.updateSession(sess.id, { model: 'gemini-3.1-pro-preview' });
@@ -279,16 +279,16 @@ describe('Phase AGY-6: AGY 1.5.14 Offline Protocol Replay Suite', () => {
       { questionAnswer: { selectedOptionIds: ['staging'] } },
       'desktop',
     );
-    await waitFor(() => daemon.sessionManager.getSession(sess.id)?.status === 'idle');
+    await waitFor(() => daemon.store.getSession(sess.id)?.status === 'idle');
 
     // Scenario 6: session/cancel interrupt & subsequent RECOVERY_TURN
     await daemon.sessionManager.sendTurn(sess.id, 'CANCEL_ME', undefined, { dispatchProvenance });
-    await waitFor(() => daemon.sessionManager.getSession(sess.id)?.status === 'running');
+    await waitFor(() => daemon.store.getSession(sess.id)?.status === 'running');
     await daemon.sessionManager.interruptSession(sess.id);
-    await waitFor(() => daemon.sessionManager.getSession(sess.id)?.status === 'idle');
+    await waitFor(() => daemon.store.getSession(sess.id)?.status === 'idle');
 
     await daemon.sessionManager.sendTurn(sess.id, 'RECOVERY_TURN', undefined, { dispatchProvenance });
-    await waitFor(() => daemon.sessionManager.getSession(sess.id)?.status === 'idle');
+    await waitFor(() => daemon.store.getSession(sess.id)?.status === 'idle');
 
     // Scenario 7: QUOTA_EXHAUSTED structured failure
     await daemon.sessionManager.sendTurn(sess.id, 'QUOTA_TURN', undefined, { dispatchProvenance });

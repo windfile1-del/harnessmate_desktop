@@ -4,7 +4,6 @@ import type { HostPluginContext } from '../../plugin-host/runtime/lifecycle.js';
 import type { DaemonPersistedConfig, DaemonRuntimePaths } from '../../config.js';
 import type { DaemonEventBus } from '../../core/event-bus.js';
 import type { KernelDatabase } from '../../db/kernel-db.js';
-import { HarnessMateStore } from '../../db/sqlite.js';
 import type { HarnessRegistry } from '../../harnesses/registry.js';
 import type { HarnessAdapter } from '../../harnesses/types.js';
 import type { AgyNativeFeatureFlags } from '../../harnesses/agy/native/wiring/types.js';
@@ -15,7 +14,6 @@ import type { WsGateway } from '../../server/ws.js';
 
 export interface KernelRuntimeBag {
   kernelDb: KernelDatabase;
-  getStoreView(): HarnessMateStore;
   registry: HarnessRegistry;
   pluginManager: PluginManager;
   config: DaemonPersistedConfig;
@@ -32,17 +30,6 @@ export interface KernelRuntimeBag {
   report(error: unknown): void;
 }
 
-const storeViewCache = new WeakMap<KernelDatabase, HarnessMateStore>();
-
-export function getStoreViewFromKernelDb(kernelDb: KernelDatabase): HarnessMateStore {
-  let cached = storeViewCache.get(kernelDb);
-  if (!cached) {
-    cached = HarnessMateStore.fromKernel(kernelDb);
-    storeViewCache.set(kernelDb, cached);
-  }
-  return cached;
-}
-
 export function requireKernelRuntime(ctx: HostPluginContext, pluginId: string): KernelRuntimeBag {
   const raw = ctx.kernel as Partial<KernelRuntimeBag> | undefined;
   if (!raw?.kernelDb || !raw.registry || !raw.pluginManager) {
@@ -52,7 +39,6 @@ export function requireKernelRuntime(ctx: HostPluginContext, pluginId: string): 
   const fallbackDataDir = path.join(os.tmpdir(), 'harnessmate-runtime');
   return {
     kernelDb,
-    getStoreView: raw.getStoreView ?? (() => getStoreViewFromKernelDb(kernelDb)),
     registry: raw.registry,
     pluginManager: raw.pluginManager,
     config: raw.config ?? {

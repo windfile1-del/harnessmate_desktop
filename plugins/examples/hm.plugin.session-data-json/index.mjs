@@ -899,6 +899,25 @@ export async function apply(ctx, config = {}) {
         return peerOk({ recoveredRuns, recoveredItems });
       });
     },
+
+    async updateSessionForkMeta(req) {
+      return serialize(async () => {
+        if (!active || !writable) return peerErr('plugin_disabled', `外部数据插件 ${instanceId} 当前不可写入`);
+        const s = state.sessions[req.sessionId];
+        if (!s) return peerErr('not_found', `会话不存在: ${req.sessionId}`);
+        s.parentSessionId = req.parentSessionId ?? null;
+        s.forkedFromTurnSeq = req.forkedFromTurnSeq ?? null;
+        s.forkMode = req.forkMode ?? null;
+        s.updatedAt = Date.now();
+        persistStateAtomic(storageFile, state);
+        return peerOk({ ok: true });
+      });
+    },
+
+    async getNativeHistory() {
+      if (!active) return peerErr('plugin_disabled', `外部数据插件 ${instanceId} 已停用`);
+      return peerOk(null);
+    },
   };
 
   const legacyCompatService = {

@@ -12,7 +12,7 @@ import {
   asWorkId,
   type AgentIdentity,
 } from '@harnessmate/protocol';
-import { HarnessMateStore } from '../src/db/sqlite.js';
+import { HarnessMateStore } from './support/compat-store.js';
 import {
   AgyNativeCommandCatalogService,
   AgyNativeCommandRouter,

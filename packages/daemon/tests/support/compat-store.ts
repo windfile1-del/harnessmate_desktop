@@ -1,3 +1,4 @@
+import type { DatabaseSync } from 'node:sqlite';
 import {
   KernelDatabase,
   KERNEL_TABLES,
@@ -5,7 +6,7 @@ import {
   type SqlTransactionAccess,
   type SqlTransactionContext,
   type StoredPluginPermission,
-} from './kernel-db.js';
+} from '../../src/db/kernel-db.js';
 import {
   SessionDataRepository,
   type CommittedChangeRawRow,
@@ -16,15 +17,29 @@ import {
   type SessionChangeKind,
   type SessionTurnReceiptRecord,
   type SnapshotTurnItemRow,
-} from '../plugins/session-data-default/repository.js';
-import { TaskLedgerRepository } from '../plugins/task-ledger/persistence.js';
-import { HandoffRepository } from '../plugins/session-handoff-default/persistence.js';
-import { CheckpointRepository } from '../plugins/git-inspector/persistence.js';
-import { OrchestratorRepository } from '../plugins/orchestrator-default/persistence.js';
-import type { DatabaseSync } from 'node:sqlite';
+} from '../../src/plugins/session-data-default/repository.js';
+import { sessionDataMigration } from '../../src/plugins/session-data-default/persistence.js';
+import { approvalCenterMigration, ApprovalRepository } from '../../src/plugins/requests-default/persistence.js';
+import { sessionRuntimeMigration, RuntimeOutboxRepository } from '../../src/plugins/session-runtime-default/persistence.js';
+import { agyNativeMigration, getNativeRuntimeSchemaStatus } from '../../src/plugins/harness-agy-default/persistence.js';
+import { remoteMobileMigration } from '../../src/plugins/remote-mobile/persistence.js';
+import { taskLedgerMigration, TaskLedgerRepository } from '../../src/plugins/task-ledger/persistence.js';
+import { sessionHandoffMigration, HandoffRepository } from '../../src/plugins/session-handoff-default/persistence.js';
+import { gitInspectorMigration, CheckpointRepository } from '../../src/plugins/git-inspector/persistence.js';
+import { orchestratorMigration, OrchestratorRepository } from '../../src/plugins/orchestrator-default/persistence.js';
+import {
+  sessionSearchFtsMigration,
+  SearchFtsRepository,
+  escapeFts5Query,
+  escapeHtml,
+} from '../../src/plugins/session-search-fts/persistence.js';
+import type { CanonicalEvent, DiscoveredCliSession, Session, Workspace } from '@harnessmate/protocol';
+
 export {
   KernelDatabase,
   KERNEL_TABLES,
+  escapeFts5Query,
+  escapeHtml,
   type CommittedChangeRawRow,
   type HistoryImportMappingRecord,
   type HistoryImportReceiptRecord,
@@ -38,58 +53,24 @@ export {
   type SqlTransactionContext,
   type StoredPluginPermission,
 };
-import {
-  AGY_NATIVE_MIGRATION_COMPONENT,
-  AGY_NATIVE_MIGRATION_VERSION,
-  type ApprovalAnnotationDto,
-  ApprovalDecision,
-  ApprovalRequest,
-  ApprovalStatus,
-  CanonicalEvent,
-  CanonicalEventType,
-  ContextInjectionDriver,
-  ContextSyncMode,
-  DailyTokenBucket,
-  DiscoveredCliSession,
-  EffectOutboxDurability,
-  EffectOutboxRecord,
-  EffectOutboxStatus,
-  HandoffDeliveryStatus,
-  HarnessKind,
-  PairedDevice,
-  PluginPanelQuery,
-  PluginProjection,
-  PluginTurnRow,
-  PermissionMode,
-  ReasoningEffort,
-  RiskLevel,
-  RuntimeRequestKind,
-  SecretRequestSpec,
-  Session,
-  SessionCheckpointRecord,
-  SessionHandoffRecord,
-  SessionHarnessBinding,
-  SessionRunRecord,
-  SessionRunStatus,
-  SessionSearchHit,
-  SessionStatus,
-  SessionTaskState,
-  SubagentDiffStat,
-  SubagentIsolation,
-  SubagentRunRecord,
-  SubagentStatus,
-  TaskFailedAttempt,
-  TaskStep,
-  TaskVerification,
-  TokenUsage,
-  ToolKind,
-  TurnBlockRecord,
-  TurnBlockStatus,
-  UserQuestionAnswer,
-  UserQuestionSpec,
-  Workspace,
-} from '@harnessmate/protocol';
 
+function runAllDomainMigrationsForCompatTests(kernelDb: KernelDatabase): void {
+  kernelDb.runMigration(sessionDataMigration);
+  kernelDb.runMigration(sessionRuntimeMigration);
+  kernelDb.runMigration(approvalCenterMigration);
+  kernelDb.runMigration(agyNativeMigration);
+  kernelDb.runMigration(remoteMobileMigration);
+  kernelDb.runMigration(taskLedgerMigration);
+  kernelDb.runMigration(sessionHandoffMigration);
+  kernelDb.runMigration(gitInspectorMigration);
+  kernelDb.runMigration(orchestratorMigration);
+  kernelDb.runMigration(sessionSearchFtsMigration);
+}
+
+/**
+ * TEST-ONLY compatibility assembler over per-plugin repositories.
+ * Production kernel and production plugins MUST NEVER import this file.
+ */
 export class HarnessMateStoreView {
   readonly kernelDb: KernelDatabase;
   protected readonly db: DatabaseSync;
@@ -147,8 +128,7 @@ export class HarnessMateStoreView {
     }
   }
 
-  // ── Workspaces (W1 transitional delegation -> SessionDataRepository; W3 removes) ──
-
+  // Workspaces
   listWorkspaces = (...args: Parameters<SessionDataRepository['listWorkspaces']>) =>
     this.sessionDataRepo.listWorkspaces(...args);
   getWorkspace = (...args: Parameters<SessionDataRepository['getWorkspace']>) =>
@@ -160,14 +140,12 @@ export class HarnessMateStoreView {
     this.sessionDataRepo.updateWorkspaceGit(...args);
   deleteWorkspace = (id: string) => this.sessionDataRepo.deleteWorkspace(id);
 
-  // ── Sessions (W1 transitional delegation -> SessionDataRepository; W3 removes) ────
-
+  // Sessions
   listSessions = (...args: Parameters<SessionDataRepository['listSessions']>) =>
     this.sessionDataRepo.listSessions(...args);
   getSession = (...args: Parameters<SessionDataRepository['getSession']>) =>
     this.sessionDataRepo.getSession(...args);
-  createSession = (session: Session) =>
-    this.sessionDataRepo.createSession(session);
+  createSession = (session: Session) => this.sessionDataRepo.createSession(session);
   getImportedSession = (...args: Parameters<SessionDataRepository['getImportedSession']>) =>
     this.sessionDataRepo.getImportedSession(...args);
   getImportedSessionBySourceId = (...args: Parameters<SessionDataRepository['getImportedSessionBySourceId']>) =>
@@ -196,8 +174,7 @@ export class HarnessMateStoreView {
   getUsageAggregatesByInstance = (...args: Parameters<SessionDataRepository['getUsageAggregatesByInstance']>) =>
     this.sessionDataRepo.getUsageAggregatesByInstance(...args);
 
-  // ── Canonical Events (W1 transitional delegation -> SessionDataRepository) ────────
-
+  // Canonical Events
   appendEvent = (...args: Parameters<SessionDataRepository['appendEvent']>) =>
     this.sessionDataRepo.appendEvent(...args);
   insertEventsBatchInTx = (...args: Parameters<SessionDataRepository['insertEventsBatchInTx']>) =>
@@ -223,8 +200,7 @@ export class HarnessMateStoreView {
   getPluginTurnToolEvents = (...args: Parameters<SessionDataRepository['getPluginTurnToolEvents']>) =>
     this.sessionDataRepo.getPluginTurnToolEvents(...args);
 
-  // ── Kernel Permissions, KV & Bindings (W1 delegation -> KernelDatabase; W3 removes) ──
-
+  // Kernel Permissions, KV & Bindings
   getPluginPermissions = (...args: Parameters<KernelDatabase['getPluginPermissions']>) =>
     this.kernelDb.getPluginPermissions(...args);
   getGlobalPluginPermissions = (...args: Parameters<KernelDatabase['getGlobalPluginPermissions']>) =>
@@ -238,10 +214,8 @@ export class HarnessMateStoreView {
 
   getLatestCompletedTurnSeq = (...args: Parameters<SessionDataRepository['getLatestCompletedTurnSeq']>) =>
     this.sessionDataRepo.getLatestCompletedTurnSeq(...args);
-
   hasRunningSubagents = (...args: Parameters<OrchestratorRepository['hasRunningSubagents']>) =>
     this.orchestratorRepo.hasRunningSubagents(...args);
-
   listSessionIds = (...args: Parameters<SessionDataRepository['listSessionIds']>) =>
     this.sessionDataRepo.listSessionIds(...args);
 
@@ -263,8 +237,7 @@ export class HarnessMateStoreView {
   deleteCapabilityBindingsForScope = (...args: Parameters<KernelDatabase['deleteCapabilityBindingsForScope']>) =>
     this.kernelDb.deleteCapabilityBindingsForScope(...args);
 
-  // ── Session Harness Bindings (W1 transitional delegation -> SessionDataRepository) ──
-
+  // Session Harness Bindings
   listSessionBindings = (...args: Parameters<SessionDataRepository['listSessionBindings']>) =>
     this.sessionDataRepo.listSessionBindings(...args);
   getSessionBinding = (...args: Parameters<SessionDataRepository['getSessionBinding']>) =>
@@ -274,15 +247,13 @@ export class HarnessMateStoreView {
   setSessionBindingExact = (...args: Parameters<SessionDataRepository['setSessionBindingExact']>) =>
     this.sessionDataRepo.setSessionBindingExact(...args);
 
-  // ── Externalized Task State Ledger (W2 transitional delegation -> TaskLedgerRepository; W3 removes) ──
-
+  // Task State Ledger
   getTaskState = (...args: Parameters<TaskLedgerRepository['getTaskState']>) =>
     this.taskLedgerRepo.getTaskState(...args);
   upsertTaskState = (...args: Parameters<TaskLedgerRepository['upsertTaskState']>) =>
     this.taskLedgerRepo.upsertTaskState(...args);
 
-  // ── Turn Items, Change Log & Session Runs (W1 transitional delegation -> SessionDataRepository) ──
-
+  // Turn Items, Change Log & Session Runs
   upsertTurnItem = (...args: Parameters<SessionDataRepository['upsertTurnItem']>) =>
     this.sessionDataRepo.upsertTurnItem(...args);
   deleteTurnItem = (...args: Parameters<SessionDataRepository['deleteTurnItem']>) =>
@@ -306,10 +277,7 @@ export class HarnessMateStoreView {
   listSessionRuns = (...args: Parameters<SessionDataRepository['listSessionRuns']>) =>
     this.sessionDataRepo.listSessionRuns(...args);
 
-  // ── Handoffs, Checkpoints & Subagents (W2 transitional delegation; W3 removes) ──
-  // Cross-domain `recoverCrashStateOnStartup` and raw outbox/command-receipt SQL have been deleted;
-  // each domain plugin owns its own repository and startup recovery.
-
+  // Handoffs, Checkpoints & Subagents
   createHandoffRecord = (...args: Parameters<HandoffRepository['createHandoffRecord']>) =>
     this.handoffRepo.createHandoffRecord(...args);
   updateHandoffDeliveryStatus = (...args: Parameters<HandoffRepository['updateHandoffDeliveryStatus']>) =>
@@ -360,4 +328,97 @@ export class HarnessMateStoreView {
     this.sessionDataRepo.upsertSessionTurnReceipt(...args);
   updateSessionTurnReceiptStatus = (...args: Parameters<SessionDataRepository['updateSessionTurnReceiptStatus']>) =>
     this.sessionDataRepo.updateSessionTurnReceiptStatus(...args);
+}
+
+/**
+ * TEST-ONLY composite store for standalone unit tests that inspect SQLite domain tables directly.
+ */
+export class HarnessMateStore extends HarnessMateStoreView {
+  private readonly testApprovalRepo: ApprovalRepository;
+  private readonly testOutboxRepo: RuntimeOutboxRepository;
+  private readonly testDataRepo: SessionDataRepository;
+  private readonly testSearchRepo: SearchFtsRepository;
+
+  constructor(dbPathOrKernel: string | KernelDatabase, opts?: { runDomainMigrations?: boolean }) {
+    super(dbPathOrKernel);
+    const shouldMigrateDomains = opts?.runDomainMigrations ?? (typeof dbPathOrKernel === 'string');
+    if (shouldMigrateDomains) {
+      runAllDomainMigrationsForCompatTests(this.kernelDb);
+    }
+    const sql = this.kernelDb.createScopedSqlResource(() => {});
+    this.testApprovalRepo = new ApprovalRepository(sql);
+    this.testOutboxRepo = new RuntimeOutboxRepository(sql);
+    this.testDataRepo = new SessionDataRepository(sql);
+    this.testSearchRepo = new SearchFtsRepository(sql);
+  }
+
+  static override fromKernel(kernelDb: KernelDatabase): HarnessMateStore {
+    return new HarnessMateStore(kernelDb, { runDomainMigrations: false });
+  }
+
+  createApproval = (...args: Parameters<ApprovalRepository['createApproval']>) =>
+    this.testApprovalRepo.createApproval(...args);
+  getApproval = (...args: Parameters<ApprovalRepository['getApproval']>) =>
+    this.testApprovalRepo.getApproval(...args);
+  listPendingApprovals = (...args: Parameters<ApprovalRepository['listPendingApprovals']>) =>
+    this.testApprovalRepo.listPendingApprovals(...args);
+  listApprovals = (...args: Parameters<ApprovalRepository['listApprovals']>) =>
+    this.testApprovalRepo.listApprovals(...args);
+  addApprovalAnnotation = (...args: Parameters<ApprovalRepository['addApprovalAnnotation']>) =>
+    this.testApprovalRepo.addApprovalAnnotation(...args);
+  setApprovalAnnotationsAndRisk = (...args: Parameters<ApprovalRepository['setApprovalAnnotationsAndRisk']>) =>
+    this.testApprovalRepo.setApprovalAnnotationsAndRisk(...args);
+  resolveApprovalIfPending = (...args: Parameters<ApprovalRepository['resolveApprovalIfPending']>) =>
+    this.testApprovalRepo.resolveApprovalIfPending(...args);
+  cancelPendingApprovals = (...args: Parameters<ApprovalRepository['cancelPendingApprovals']>) =>
+    this.testApprovalRepo.cancelPendingApprovals(...args);
+  expirePendingApprovals = (...args: Parameters<ApprovalRepository['expirePendingApprovals']>) =>
+    this.testApprovalRepo.expirePendingApprovals(...args);
+  expireApprovalIfPending = (...args: Parameters<ApprovalRepository['expireApprovalIfPending']>) =>
+    this.testApprovalRepo.expireApprovalIfPending(...args);
+  listUnpublishedExpiredApprovals = (...args: Parameters<ApprovalRepository['listUnpublishedExpiredApprovals']>) =>
+    this.testApprovalRepo.listUnpublishedExpiredApprovals(...args);
+
+  recordCommandReceipt = (...args: Parameters<RuntimeOutboxRepository['recordCommandReceipt']>) =>
+    this.testOutboxRepo.recordCommandReceipt(...args);
+  getCommandReceiptByKey = (...args: Parameters<RuntimeOutboxRepository['getCommandReceiptByKey']>) =>
+    this.testOutboxRepo.getCommandReceiptByKey(...args);
+  enqueueOutboxEffect = (...args: Parameters<RuntimeOutboxRepository['enqueueOutboxEffect']>) =>
+    this.testOutboxRepo.enqueueOutboxEffect(...args);
+  claimPendingOutboxEffects = (...args: Parameters<RuntimeOutboxRepository['claimPendingOutboxEffects']>) =>
+    this.testOutboxRepo.claimPendingOutboxEffects(...args);
+  completeOutboxEffect = (...args: Parameters<RuntimeOutboxRepository['completeOutboxEffect']>) =>
+    this.testOutboxRepo.completeOutboxEffect(...args);
+  failOutboxEffect = (...args: Parameters<RuntimeOutboxRepository['failOutboxEffect']>) =>
+    this.testOutboxRepo.failOutboxEffect(...args);
+  listOutboxEffects = (...args: Parameters<RuntimeOutboxRepository['listOutboxEffects']>) =>
+    this.testOutboxRepo.listOutboxEffects(...args);
+
+  indexSearchItem = (...args: Parameters<SearchFtsRepository['indexSearchItem']>) =>
+    this.testSearchRepo.indexSearchItem(...args);
+  deleteSessionSearchIndex = (...args: Parameters<SearchFtsRepository['deleteSessionSearchIndex']>) =>
+    this.testSearchRepo.deleteSessionSearchIndex(...args);
+  searchSessionFts = (...args: Parameters<SearchFtsRepository['searchSessionFts']>) =>
+    this.testSearchRepo.searchSessionFts(...args);
+  searchSessionFtsV2 = (...args: Parameters<SearchFtsRepository['searchSessionFtsV2']>) =>
+    this.testSearchRepo.searchSessionFtsV2(...args);
+
+  getNativeRuntimeSchemaStatus = () =>
+    getNativeRuntimeSchemaStatus(this.kernelDb);
+
+  recoverCrashStateOnStartup() {
+    const data = this.testDataRepo.recoverCrashState();
+    const outbox = this.testOutboxRepo.recoverCrashState();
+    const settledSubagents = this.settleActiveSubagentRuns(
+      'Daemon restarted; subagent stopped and worktree preserved',
+    ).length;
+    return {
+      settledRuns: data.recoveredRuns,
+      settledItems: data.recoveredItems,
+      cancelledProcessBoundEffects: outbox.cancelledProcessBoundEffects,
+      requeuedReplaySafeEffects: outbox.requeuedReplaySafeEffects,
+      expiredApprovals: 0,
+      settledSubagents,
+    };
+  }
 }

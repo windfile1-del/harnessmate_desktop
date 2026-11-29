@@ -162,7 +162,8 @@ try {
   assert.deepEqual(availableTools.map(({ instanceId }) => instanceId).sort(), [fixtureAlias, fixturePlugin].sort());
   assert.equal(new Set(availableTools.map(({ name }) => name)).size, 2);
   const identityLease = currentRouter.prepareLease(two, two.harnessId, availableTools, () => true);
-  daemon.store.updateSession(two.id, { status: 'running' });
+  const dataSvc = daemon.pluginManager.host.getServiceByInstance('hm.plugin.session-data-default', 'session.data.v1');
+  await dataSvc.updateSession({ sessionId: two.id, patch: { status: 'running' } });
   for (const tool of availableTools) {
     const result = await daemon.app.inject({
       url: '/api/v1/plugin-tools', method: 'POST',
@@ -172,19 +173,19 @@ try {
     assert.equal(result.statusCode, 200, result.body);
     assert.deepEqual(result.json().result.content, [{ type: 'text', text: tool.instanceId }], result.body);
   }
-  daemon.store.updateSession(two.id, { status: 'idle' });
+  await dataSvc.updateSession({ sessionId: two.id, patch: { status: 'idle' } });
   identityLease.release();
 
   await daemon.sessionManager.sendTurn(one.id, 'W3 replay fixture');
-  assert.equal(daemon.store.getSession(one.id).status, 'error');
+  assert.equal((await daemon.sessionManager.getSessionAsync(one.id)).status, 'error');
   const switching = await api(`/api/v1/sessions/${one.id}/failover`, 'POST', {
     targetHarnessId: b.id,
     retryLastFailedTurn: true,
   });
   assert.equal(switching.statusCode, 200, switching.body);
   assert.ok(switching.json().retriedTurnId);
-  assert.equal(daemon.store.getSession(one.id).harnessId, b.id);
-  assert.ok(daemon.sessionManager.getSessionEvents(one.id, 0)
+  assert.equal((await daemon.sessionManager.getSessionAsync(one.id)).harnessId, b.id);
+  assert.ok((await daemon.sessionManager.getSessionEventsAsync(one.id, 0))
     .some((event) => event.payload.text === 'fixture replay: W3 replay fixture'));
 
   const alternatePolicy = 'fixture.failover';
@@ -203,8 +204,8 @@ try {
   assert.equal((await api('/api/v1/mcp/servers')).statusCode, 409);
   assert.equal((await api(`/api/v1/sessions/${one.id}/model-candidates`)).statusCode, 409);
   assert.equal((await ping(leaseA)).statusCode, 403);
-  assert.ok(daemon.store.getSession(one.id));
   await daemon.pluginManager.restoreComposition('previous');
+  assert.ok(await daemon.sessionManager.getSessionAsync(one.id));
   assert.equal((await api(`/api/v1/sessions/${one.id}/model-candidates`)).statusCode, 200);
   assert.deepEqual((await api(policyURL)).json().policy.priorityChain, [b.id]);
 

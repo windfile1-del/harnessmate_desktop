@@ -28,17 +28,30 @@ if (!fs.existsSync(daemonEntry)) {
 }
 
 const FORBIDDEN_DAEMON_KERNEL_MODULES = [
+  '/db/sqlite.',
+  '/db/sqlite-view.',
+  '/db/approval-queries.',
+  '/tests/support/',
   '/plugin-host/builtin/services.',
   '/core/session-manager.',
+  '/core/session-explorer-service.',
   '/core/terminal-workspace-service.',
   '/core/orchestrator-service.',
   '/core/context-compression-service.',
+  '/core/task-ledger-service.',
+  '/core/checkpoint-service.',
+  '/core/context-compiler.',
+  '/core/approval-center-service.',
+  '/core/history-import-adapter.',
   '/plugins/remote-mobile/',
   '/plugins/requests-default/',
   '/plugins/session-data-default/',
   '/plugins/session-runtime-default/',
   '/plugins/session-handoff-default/',
   '/plugins/session-collaboration-default/',
+  '/plugins/session-search-fts/',
+  '/plugins/task-ledger/',
+  '/plugins/git-inspector/',
   '/plugins/orchestrator-default/',
   '/plugins/context-compression-default/',
   '/plugins/harness-agy-default/',
@@ -58,6 +71,29 @@ const FORBIDDEN_DAEMON_KERNEL_MODULES = [
   '/server/routes/session-search-compat.',
 ];
 
+// Content & renamed-bypass static audit rules applied to the emitted daemon.cjs bundle.
+// Generic kernel SQL execution (KernelDatabase, 6 kernel tables) is explicitly allowed;
+// domain table DML/DDL and monolithic store symbols are forbidden even if files are renamed.
+const FORBIDDEN_DAEMON_KERNEL_CONTENT_PATTERNS = [
+  { id: 'symbol:HarnessMateStoreView', pattern: /\bHarnessMateStoreView\b/ },
+  { id: 'symbol:HarnessMateStore', pattern: /\bHarnessMateStore\b/ },
+  { id: 'symbol:getStoreViewFromKernelDb', pattern: /\bgetStoreViewFromKernelDb\b/ },
+  { id: 'symbol:getStoreView', pattern: /\bgetStoreView\s*\(/ },
+  { id: 'symbol:SessionDataRepository', pattern: /\bSessionDataRepository\b/ },
+  { id: 'symbol:ApprovalRepository', pattern: /\bApprovalRepository\b/ },
+  { id: 'symbol:TaskLedgerRepository', pattern: /\bTaskLedgerRepository\b/ },
+  { id: 'symbol:HandoffRepository', pattern: /\bHandoffRepository\b/ },
+  { id: 'symbol:CheckpointRepository', pattern: /\bCheckpointRepository\b/ },
+  { id: 'symbol:OrchestratorRepository', pattern: /\bOrchestratorRepository\b/ },
+  { id: 'symbol:SearchFtsRepository', pattern: /\bSearchFtsRepository\b/ },
+  { id: 'symbol:RuntimeOutboxRepository', pattern: /\bRuntimeOutboxRepository\b/ },
+  { id: 'symbol:openTestStore', pattern: /\bopenTestStore\b/ },
+  { id: 'sql:domain_table_ddl', pattern: /CREATE\s+(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:workspaces|sessions|canonical_events|approvals|paired_devices|session_checkpoints|session_handoffs|session_task_state|subagent_runs|session_turn_items|session_runs|session_harness_bindings|session_search_fts|command_receipts|effect_outbox|agy_native_)\b/i },
+  { id: 'sql:domain_table_dml', pattern: /\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|UPDATE|DELETE\s+FROM)\s+(?:workspaces|sessions|canonical_events|approvals|paired_devices|session_checkpoints|session_handoffs|session_task_state|subagent_runs|session_turn_items|session_runs|session_harness_bindings|session_search_fts|command_receipts|effect_outbox)\b/i },
+  { id: 'sql:domain_table_select', pattern: /\bFROM\s+(?:workspaces|sessions|canonical_events|approvals|paired_devices|session_checkpoints|session_handoffs|session_task_state|subagent_runs|session_turn_items|session_runs|session_harness_bindings|session_search_fts|command_receipts|effect_outbox)\b/i },
+];
+
+const daemonOutPath = path.join(daemonOutDir, 'daemon.cjs');
 const daemonBuild = await esbuild.build({
   entryPoints: [daemonEntry],
   bundle: true,
@@ -65,7 +101,7 @@ const daemonBuild = await esbuild.build({
   platform: 'node',
   target: 'node22',
   format: 'cjs',
-  outfile: path.join(daemonOutDir, 'daemon.cjs'),
+  outfile: daemonOutPath,
   external: ['node:*'],
   sourcemap: false,
   minify: false,
@@ -77,15 +113,30 @@ const violations = [];
 for (const input of daemonInputs) {
   for (const forbidden of FORBIDDEN_DAEMON_KERNEL_MODULES) {
     if (input.includes(forbidden)) {
-      violations.push({ input, forbidden });
+      violations.push({ kind: 'module_path', input, forbidden });
     }
   }
 }
-if (violations.length > 0) {
+
+const daemonBundleCode = fs.readFileSync(daemonOutPath, 'utf8');
+const contentViolations = [];
+for (const rule of FORBIDDEN_DAEMON_KERNEL_CONTENT_PATTERNS) {
+  const match = daemonBundleCode.match(rule.pattern);
+  if (match) {
+    contentViolations.push({
+      kind: 'bundle_content',
+      rule: rule.id,
+      sample: match[0],
+    });
+  }
+}
+
+if (violations.length > 0 || contentViolations.length > 0) {
   throw new Error(
-    `Daemon kernel bundle (daemon.cjs) statically pulled forbidden business module(s):\n${violations
-      .map((v) => `  - ${v.input} (matched ${v.forbidden})`)
-      .join('\n')}`,
+    `Daemon kernel bundle (daemon.cjs) failed reachability/content audit:\n${[
+      ...violations.map((v) => `  - [module] ${v.input} (matched ${v.forbidden})`),
+      ...contentViolations.map((v) => `  - [content] ${v.rule}: matched "${v.sample}"`),
+    ].join('\n')}`,
   );
 }
 fs.writeFileSync(
@@ -93,9 +144,12 @@ fs.writeFileSync(
   JSON.stringify(
     {
       generatedAt: new Date().toISOString(),
+      bundleBytes: Buffer.byteLength(daemonBundleCode, 'utf8'),
       inputCount: daemonInputs.length,
       forbiddenPatternsChecked: FORBIDDEN_DAEMON_KERNEL_MODULES.length,
+      contentPatternsChecked: FORBIDDEN_DAEMON_KERNEL_CONTENT_PATTERNS.length,
       violations: [],
+      contentViolations: [],
       inputs: daemonInputs,
     },
     null,

@@ -33,8 +33,10 @@ import {
   type PublicTurnBlock,
   type ResolveServiceSelectionOptions,
   type ServiceResolutionV1,
+  type SessionCollaborationServiceV1,
   type SessionDataServiceV1,
   type SessionRecordDto,
+  type SessionRuntimeServiceV1,
   type SessionWorkspaceDto,
   type SpawnCliSpec,
   type SwitchSessionInstanceOptions,
@@ -53,7 +55,6 @@ import {
 import type { ContextCompiler } from '../../core/context-compiler.js';
 import type { TaskLedgerService } from '../../core/task-ledger-service.js';
 import type { KernelDatabase } from '../../db/kernel-db.js';
-import type { HarnessMateStore } from '../../db/sqlite.js';
 import type { AdapterSessionConfig } from '../../harnesses/types.js';
 import { AGY_RUNTIME_CONTRACT, type AgyRuntimeServiceV1 } from '@harnessmate/plugin-api';
 import { handoffRedactionMap } from '../../core/handoff-redaction-map.js';
@@ -81,8 +82,7 @@ export interface PluginLogEntry {
 
 export interface PluginRouterDeps {
   requestHost?: (instanceId: string, runId: string, request: { method?: string; path: string; body?: unknown }) => Promise<unknown>;
-  kernelDb?: KernelDatabase;
-  store: HarnessMateStore;
+  kernelDb: KernelDatabase;
   host: PluginHost;
   permissions: PluginPermissionService;
   getPluginInfo: (pluginId: string) => InstalledPluginInfo | undefined;
@@ -338,7 +338,7 @@ export class IsolatedPluginRpcRouter {
   private resolveSessionDataAccess(options?: {
     sessionId?: string;
     workspaceId?: string;
-  }): { mode: 'peer'; service: SessionDataServiceV1; instanceId: string } | { mode: 'multi_peer' } | { mode: 'legacy_store' } {
+  }): { mode: 'peer'; service: SessionDataServiceV1; instanceId: string } | { mode: 'multi_peer' } {
     const providers = this.deps.host.listServiceProviders('session.data.v1');
     const resolution = this.resolveServiceWithFallback('session.data.v1', {
       sessionId: options?.sessionId,
@@ -351,30 +351,25 @@ export class IsolatedPluginRpcRouter {
         return { mode: 'peer', service, instanceId: resolution.instanceId };
       }
     }
+    if (resolution.status === 'disabled') {
+      throw new PluginApiError('E_PLUGIN_DISABLED', '会话数据服务当前已停用');
+    }
     if (resolution.status === 'unavailable') {
       throw new PluginApiError(serviceResolutionErrorCode(resolution.status), '会话数据服务当前不可用或已停用');
     }
     if (resolution.status === 'selection_required' && providers.length > 0) {
       return { mode: 'multi_peer' };
     }
-    if (providers.length === 0 && !this.deps.resolveServiceSelection) {
-      return { mode: 'legacy_store' };
-    }
     throw new PluginApiError('E_SERVICE_UNAVAILABLE', '会话数据服务当前不可用或未就绪');
   }
 
   private async resolveSessionWithProvider(sessionId: unknown): Promise<{
     session: Session;
-    service?: SessionDataServiceV1;
-    instanceId?: string;
+    service: SessionDataServiceV1;
+    instanceId: string;
   }> {
     if (typeof sessionId !== 'string' || !sessionId) throw new PluginApiError('E_INVALID_INPUT', '缺少 sessionId');
     const access = this.resolveSessionDataAccess({ sessionId });
-    if (access.mode === 'legacy_store') {
-      const session = this.deps.store.getSession(sessionId);
-      if (!session) throw new PluginApiError('E_INVALID_INPUT', `会话不存在: ${sessionId}`);
-      return { session };
-    }
     if (access.mode === 'peer') {
       const res = await access.service.getSession({ sessionId });
       if (res.ok && res.value.session) {
@@ -445,11 +440,6 @@ export class IsolatedPluginRpcRouter {
   private async getWorkspaceOrThrow(workspaceId: unknown): Promise<Workspace> {
     if (typeof workspaceId !== 'string' || !workspaceId) throw new PluginApiError('E_INVALID_INPUT', '缺少 workspaceId');
     const access = this.resolveSessionDataAccess({ workspaceId });
-    if (access.mode === 'legacy_store') {
-      const workspace = this.deps.store.getWorkspace(workspaceId);
-      if (!workspace) throw new PluginApiError('E_INVALID_INPUT', `工作区不存在: ${workspaceId}`);
-      return workspace;
-    }
     if (access.mode === 'peer') {
       const res = await access.service.getWorkspace({ workspaceId });
       if (res.ok && res.value.workspace) {
@@ -466,6 +456,29 @@ export class IsolatedPluginRpcRouter {
       }
     }
     throw new PluginApiError('E_INVALID_INPUT', `工作区不存在: ${workspaceId}`);
+  }
+
+  private async listKnownWorkspaceIds(): Promise<string[]> {
+    const ids = new Set<string>();
+    for (const owner of this.deps.kernelDb.listResourceOwners({
+      resourceType: 'workspace',
+      contract: PEER_CONTRACTS.sessionData,
+    })) {
+      ids.add(owner.resourceId);
+    }
+    for (const provider of this.deps.host.listServiceProviders('session.data.v1')) {
+      const svc = this.deps.host.getServiceByInstance<SessionDataServiceV1>(provider.instanceId, 'session.data.v1');
+      if (!svc) continue;
+      try {
+        const res = await svc.listWorkspaces();
+        if (res.ok) {
+          for (const ws of res.value.workspaces) ids.add(ws.id);
+        }
+      } catch {
+        // ignore failing provider during ambient permission check
+      }
+    }
+    return [...ids];
   }
 
   async handle(
@@ -690,24 +703,19 @@ export class IsolatedPluginRpcRouter {
         const requestedTypes = Array.isArray(params.types) ? (params.types as PluginEventName[]) : undefined;
         const afterSeq = typeof params.afterSeq === 'number' && Number.isFinite(params.afterSeq) ? Math.max(0, Math.floor(params.afterSeq)) : 0;
         const limit = typeof params.limit === 'number' && Number.isFinite(params.limit) ? Math.min(200, Math.max(1, Math.floor(params.limit))) : 50;
-        let raw: CanonicalEvent[];
-        if (resolved.service) {
-          const peerRes = await resolved.service.listEvents({ sessionId: session.id, afterSeq, limit: limit * 4 });
-          if (!peerRes.ok) {
-            const code = peerRes.error.code === 'permission_denied' ? 'E_PERMISSION_DENIED' : 'E_SERVICE_UNAVAILABLE';
-            throw new PluginApiError(code, peerRes.error.message);
-          }
-          raw = peerRes.value.events.map((ev) => ({
-            sessionId: ev.sessionId,
-            seq: ev.seq,
-            type: ev.type as CanonicalEventType,
-            turnId: ev.turnId,
-            payload: ev.payload,
-            createdAt: ev.createdAt,
-          }));
-        } else {
-          raw = this.deps.store.getEventsAfter(session.id, afterSeq, limit * 4);
+        const peerRes = await resolved.service.listEvents({ sessionId: session.id, afterSeq, limit: limit * 4 });
+        if (!peerRes.ok) {
+          const code = peerRes.error.code === 'permission_denied' ? 'E_PERMISSION_DENIED' : 'E_SERVICE_UNAVAILABLE';
+          throw new PluginApiError(code, peerRes.error.message);
         }
+        const raw: CanonicalEvent[] = peerRes.value.events.map((ev) => ({
+          sessionId: ev.sessionId,
+          seq: ev.seq,
+          type: ev.type as CanonicalEventType,
+          turnId: ev.turnId,
+          payload: ev.payload,
+          createdAt: ev.createdAt,
+        }));
         const mapped: PluginEventV4[] = [];
         for (const ev of raw) {
           const dto = toPluginEvent(ev);
@@ -726,9 +734,7 @@ export class IsolatedPluginRpcRouter {
         const harnessId = typeof params.harnessId === 'string' ? params.harnessId : undefined;
         const access = this.resolveSessionDataAccess(workspaceId ? { workspaceId } : undefined);
         let list: Session[] = [];
-        if (access.mode === 'legacy_store') {
-          list = this.deps.store.listSessions({ workspaceId, harnessId });
-        } else if (access.mode === 'peer') {
+        if (access.mode === 'peer') {
           const res = await access.service.listSessions({ workspaceId, harnessId });
           list = res.ok ? res.value.sessions.map(fromSessionRecordDto) : [];
         } else {
@@ -825,35 +831,21 @@ export class IsolatedPluginRpcRouter {
           ? Math.min(200, Math.max(1, Math.floor(opts.limit)))
           : 50;
         const includeOmittedBodies = opts.includeOmittedBodies === true;
-        if (resolved.service) {
-          const peerRes = await resolved.service.listTurnItems({
-            sessionId: session.id,
-            afterSeq,
-            beforeSeq,
-            blockTypes: types && types.length > 0 ? types : undefined,
-            limit,
-          });
-          if (!peerRes.ok) {
-            throw new PluginApiError('E_SERVICE_UNAVAILABLE', peerRes.error.message);
-          }
-          return {
-            items: peerRes.value.items.map((item) => (!includeOmittedBodies && item.outputOmitted && item.textBody.length > 512
-              ? { ...item, textBody: item.textBody.slice(0, 512) }
-              : item)),
-            nextSeq: peerRes.value.nextSeq,
-          };
-        }
-        const raw = this.deps.store.listTurnItems(session.id, {
+        const peerRes = await resolved.service.listTurnItems({
+          sessionId: session.id,
           afterSeq,
+          beforeSeq,
           blockTypes: types && types.length > 0 ? types : undefined,
-          limit: 2000,
+          limit,
         });
-        const filtered = beforeSeq !== undefined ? raw.filter((item) => item.seq < beforeSeq) : raw;
-        const sliced = filtered.slice(0, limit);
-        const nextSeq = filtered.length > limit && sliced.length > 0 ? sliced[sliced.length - 1]!.seq : null;
+        if (!peerRes.ok) {
+          throw new PluginApiError('E_SERVICE_UNAVAILABLE', peerRes.error.message);
+        }
         return {
-          items: sliced.map((item) => toPublicTurnBlock(item, !includeOmittedBodies)),
-          nextSeq,
+          items: peerRes.value.items.map((item) => (!includeOmittedBodies && item.outputOmitted && item.textBody.length > 512
+            ? { ...item, textBody: item.textBody.slice(0, 512) }
+            : item)),
+          nextSeq: peerRes.value.nextSeq,
         };
       }
 
@@ -871,41 +863,20 @@ export class IsolatedPluginRpcRouter {
         const maxChars = typeof opts.maxChars === 'number' && Number.isFinite(opts.maxChars)
           ? Math.min(64_000, Math.max(1, Math.floor(opts.maxChars)))
           : 16_000;
-        if (resolved.service) {
-          const peerRes = await resolved.service.getTurnItem({
-            sessionId: session.id,
-            itemId,
-            ...(hasSliceOpts ? { textOffset: offset, maxChars } : {}),
-          });
-          if (!peerRes.ok) {
-            const code = peerRes.error.code === 'permission_denied' ? 'E_PERMISSION_DENIED' : 'E_SERVICE_UNAVAILABLE';
-            throw new PluginApiError(code, peerRes.error.message);
-          }
-          if (!peerRes.value) return null;
-          return {
-            item: peerRes.value.item,
-            bodyChunk: peerRes.value.text,
-            nextTextOffset: peerRes.value.nextTextOffset,
-          };
+        const peerRes = await resolved.service.getTurnItem({
+          sessionId: session.id,
+          itemId,
+          ...(hasSliceOpts ? { textOffset: offset, maxChars } : {}),
+        });
+        if (!peerRes.ok) {
+          const code = peerRes.error.code === 'permission_denied' ? 'E_PERMISSION_DENIED' : 'E_SERVICE_UNAVAILABLE';
+          throw new PluginApiError(code, peerRes.error.message);
         }
-        const item = this.deps.store.getTurnItem(itemId);
-        if (!item) return null;
-        if (item.sessionId !== session.id) {
-          throw new PluginApiError('E_PERMISSION_DENIED', '无权读取其他会话的 TurnItem');
-        }
-        if (hasSliceOpts) {
-          const bodyChunk = item.textBody.slice(offset, offset + maxChars);
-          const nextTextOffset = offset + maxChars < item.textBody.length ? offset + maxChars : null;
-          return {
-            item: toPublicTurnBlock(item, false),
-            bodyChunk,
-            nextTextOffset,
-          };
-        }
+        if (!peerRes.value) return null;
         return {
-          item: toPublicTurnBlock(item, false),
-          bodyChunk: item.textBody,
-          nextTextOffset: null,
+          item: peerRes.value.item,
+          bodyChunk: peerRes.value.text,
+          nextTextOffset: peerRes.value.nextTextOffset,
         };
       }
 
@@ -913,26 +884,23 @@ export class IsolatedPluginRpcRouter {
         const resolved = await this.resolveSessionWithProvider(params.sessionId);
         const session = resolved.session;
         this.deps.permissions.assertGranted(plugin, 'session:read', session.workspaceId);
-        if (resolved.service) {
-          const peerRes = await resolved.service.listHarnessBindings({ sessionId: session.id });
-          if (!peerRes.ok) {
-            const code = peerRes.error.code === 'permission_denied' ? 'E_PERMISSION_DENIED' : 'E_SERVICE_UNAVAILABLE';
-            throw new PluginApiError(code, peerRes.error.message);
-          }
-          return peerRes.value.bindings.map((b) => ({
-            sessionId: b.sessionId,
-            harnessId: b.harnessId,
-            harnessKind: b.harnessKind,
-            nativeSessionId: b.nativeSessionId,
-            lastModel: b.lastModel ?? null,
-            lastActualModel: b.lastActualModel ?? null,
-            lastEffort: b.lastEffort ?? null,
-            syncedUpToSeq: b.syncedUpToSeq,
-            driverUsed: b.driverUsed ?? null,
-            updatedAt: b.updatedAt,
-          }));
+        const peerRes = await resolved.service.listHarnessBindings({ sessionId: session.id });
+        if (!peerRes.ok) {
+          const code = peerRes.error.code === 'permission_denied' ? 'E_PERMISSION_DENIED' : 'E_SERVICE_UNAVAILABLE';
+          throw new PluginApiError(code, peerRes.error.message);
         }
-        return this.deps.store.listSessionBindings(session.id).map(toPublicBinding);
+        return peerRes.value.bindings.map((b) => ({
+          sessionId: b.sessionId,
+          harnessId: b.harnessId,
+          harnessKind: b.harnessKind,
+          nativeSessionId: b.nativeSessionId,
+          lastModel: b.lastModel ?? null,
+          lastActualModel: b.lastActualModel ?? null,
+          lastEffort: b.lastEffort ?? null,
+          syncedUpToSeq: b.syncedUpToSeq,
+          driverUsed: b.driverUsed ?? null,
+          updatedAt: b.updatedAt,
+        }));
       }
 
       case 'sessions.fork': {
@@ -940,132 +908,48 @@ export class IsolatedPluginRpcRouter {
         const source = resolved.session;
         this.deps.permissions.assertGranted(plugin, 'session:fork', source.workspaceId);
         const opts = params as unknown as ForkSessionOptions;
+        if (opts.createWorktree === true) {
+          this.deps.permissions.assertGranted(plugin, 'workspace:git:write', source.workspaceId);
+        }
         const targetId = typeof opts.targetInstanceId === 'string' && opts.targetInstanceId.trim()
           ? opts.targetInstanceId.trim()
           : source.harnessId;
-        const registry = this.deps.host.getRegistryBridge();
-        const targetAdapter = registry?.get(targetId);
-        if (registry && !targetAdapter) {
-          throw new PluginApiError('E_INVALID_INPUT', `目标 Harness 实例不存在: ${targetId}`);
+        const collabResolution = this.resolveServiceWithFallback(PEER_CONTRACTS.sessionCollaboration, {
+          callerInstanceId: instanceId,
+          sessionId: source.id,
+          workspaceId: source.workspaceId,
+          allowSingleCandidate: true,
+        });
+        if (collabResolution.status !== 'ready') {
+          throw new PluginApiError(
+            collabResolution.status === 'disabled'
+              ? 'E_PLUGIN_DISABLED'
+              : serviceResolutionErrorCode(collabResolution.status),
+            `会话协作服务 (${PEER_CONTRACTS.sessionCollaboration}) 不可用 (${collabResolution.status})`,
+          );
         }
-        const targetKind = targetAdapter?.kind ?? (targetId === source.harnessId ? source.harnessKind : null);
-        if (!targetKind) {
-          throw new PluginApiError('E_INVALID_INPUT', `无法解析目标 Harness 类型: ${targetId}`);
+        const collabSvc = this.deps.host.getServiceByInstance<SessionCollaborationServiceV1>(
+          collabResolution.instanceId,
+          PEER_CONTRACTS.sessionCollaboration,
+        );
+        if (!collabSvc || typeof collabSvc.forkSession !== 'function') {
+          throw new PluginApiError('E_SERVICE_UNAVAILABLE', '会话协作服务未提供 forkSession 能力');
         }
-        let cwd = source.cwd;
-        let worktreeBranch = source.worktreeBranch ?? null;
-        if (opts.createWorktree === true) {
-          this.deps.permissions.assertGranted(plugin, 'workspace:git:write', source.workspaceId);
-          const workspace = await this.getWorkspaceOrThrow(source.workspaceId);
-          const branchName = `fork-${Date.now()}`;
-          const gitResolution = this.resolveServiceWithFallback(PEER_CONTRACTS.gitWorkspace, {
-            callerInstanceId: instanceId,
-            sessionId: source.id,
-            workspaceId: source.workspaceId,
-            allowSingleCandidate: true,
-          });
-          if (gitResolution.status === 'ready') {
-            const peerGit = this.deps.host.getServiceByInstance<GitWorkspaceServiceV1>(
-              gitResolution.instanceId,
-              PEER_CONTRACTS.gitWorkspace,
-            );
-            if (peerGit && typeof peerGit.createWorktree === 'function') {
-              const wtRes = await peerGit.createWorktree({ repoRoot: workspace.rootPath, branchName });
-              if (!wtRes.ok) {
-                throw new PluginApiError('E_SERVICE_UNAVAILABLE', wtRes.error.message);
-              }
-              cwd = wtRes.value.worktreePath;
-              worktreeBranch = wtRes.value.branch;
-            }
-          }
-          if (cwd === source.cwd) {
-            const git = this.deps.host.get<GitService>('git');
-            if (!git?.worktree) {
-              throw new PluginApiError('E_SERVICE_UNAVAILABLE', 'git worktree 服务不可用');
-            }
-            const wt = await git.worktree(workspace.rootPath, branchName);
-            cwd = wt.worktreePath;
-            worktreeBranch = wt.branch;
-          }
+        const forkRes = await collabSvc.forkSession({
+          sessionId: source.id,
+          targetHarnessId: targetId,
+          title: typeof opts.title === 'string' && opts.title.trim() ? opts.title.trim().slice(0, 120) : undefined,
+          createWorktree: opts.createWorktree === true,
+        });
+        if (!forkRes.ok) {
+          const code = forkRes.error.code === 'plugin_disabled'
+            ? 'E_PLUGIN_DISABLED'
+            : forkRes.error.code === 'invalid_request' || forkRes.error.code === 'not_found'
+              ? 'E_INVALID_INPUT'
+              : 'E_SERVICE_UNAVAILABLE';
+          throw new PluginApiError(code, forkRes.error.message);
         }
-        const now = Date.now();
-        const forkedTitle = typeof opts.title === 'string' && opts.title.trim()
-          ? opts.title.trim().slice(0, 120)
-          : `分支 · ${source.title}`;
-        let forkedSession: Session;
-        if (resolved.service) {
-          const createdRes = await resolved.service.createSession({
-            session: {
-              id: randomUUID(),
-              workspaceId: source.workspaceId,
-              harnessId: targetId,
-              harnessKind: targetKind,
-              nativeSessionId: null,
-              participatingHarnesses: [targetId],
-              contextSyncMode: source.contextSyncMode,
-              cwd,
-              worktreeBranch,
-              title: forkedTitle,
-              status: 'idle',
-              model: targetId === source.harnessId ? source.model : null,
-              actualModel: null,
-              modelReroutedReason: null,
-              reasoningEffort: targetId === source.harnessId ? source.reasoningEffort : null,
-              permissionMode: source.permissionMode,
-              lastSeq: 0,
-              usage: null,
-              pendingApprovalCount: 0,
-              createdAt: now,
-              updatedAt: now,
-            },
-          });
-          if (!createdRes.ok) throw new PluginApiError('E_SERVICE_UNAVAILABLE', createdRes.error.message);
-          forkedSession = fromSessionRecordDto(createdRes.value.session);
-          if (resolved.instanceId) {
-            (this.deps.kernelDb ?? this.deps.store.kernelDb).upsertResourceOwner({
-              resourceType: 'session',
-              resourceId: forkedSession.id,
-              contract: 'session.data.v1',
-              instanceId: resolved.instanceId,
-              workspaceId: forkedSession.workspaceId,
-            });
-          }
-        } else {
-          forkedSession = this.deps.store.createSession({
-            id: randomUUID(),
-            workspaceId: source.workspaceId,
-            harnessId: targetId,
-            harnessKind: targetKind,
-            nativeSessionId: null,
-            participatingHarnesses: [targetId],
-            contextSyncMode: source.contextSyncMode,
-            cwd,
-            worktreeBranch,
-            title: forkedTitle,
-            status: 'idle',
-            model: targetId === source.harnessId ? source.model : null,
-            actualModel: null,
-            modelReroutedReason: null,
-            reasoningEffort: targetId === source.harnessId ? source.reasoningEffort : null,
-            permissionMode: source.permissionMode,
-            lastSeq: 0,
-            usage: null,
-            pendingApprovalCount: 0,
-            createdAt: now,
-            updatedAt: now,
-          });
-        }
-        const sourceLedger = this.deps.store.getTaskState(source.id);
-        if (sourceLedger) {
-          this.deps.store.upsertTaskState({
-            ...sourceLedger,
-            sessionId: forkedSession.id,
-            version: 1,
-            ledgerFilePath: null,
-            updatedAt: now,
-          });
-        }
-        return toPublicSession(forkedSession);
+        return toPublicSession(fromSessionRecordDto(forkRes.value.session));
       }
 
       case 'sessions.switchInstance': {
@@ -1106,112 +990,43 @@ export class IsolatedPluginRpcRouter {
             }
           }
         }
-        const forceFresh = opts.forceFreshNativeSession === true;
-        if (resolved.service) {
-          const existingRes = await resolved.service.getHarnessBinding({ sessionId: session.id, harnessId: targetAdapter.id });
-          const existingBinding = existingRes.ok ? existingRes.value.binding : null;
-          const nextNativeSessionId = forceFresh ? null : (existingBinding?.nativeSessionId ?? null);
-          const participating = Array.from(
-            new Set([...(session.participatingHarnesses ?? []), session.harnessId, targetAdapter.id]),
-          );
-          const commitRes = await resolved.service.commitBatch({
-            sessionId: session.id,
-            sessionPatch: {
-              harnessId: targetAdapter.id,
-              harnessKind: targetAdapter.kind,
-              nativeSessionId: nextNativeSessionId,
-              participatingHarnesses: participating,
-              status: session.status === 'error' ? 'idle' : session.status,
-            },
-            bindingUpsert: existingBinding
-              ? (forceFresh
-                  ? {
-                      ...existingBinding,
-                      nativeSessionId: null,
-                      syncedUpToSeq: 0,
-                      driverUsed: null,
-                      updatedAt: Date.now(),
-                    }
-                  : {
-                      ...existingBinding,
-                      harnessKind: targetAdapter.kind,
-                      updatedAt: Date.now(),
-                    })
-              : {
-                  sessionId: session.id,
-                  harnessId: targetAdapter.id,
-                  harnessKind: targetAdapter.kind,
-                  nativeSessionId: null,
-                  lastModel: session.model,
-                  lastActualModel: null,
-                  lastEffort: session.reasoningEffort,
-                  syncedUpToSeq: 0,
-                  driverUsed: null,
-                  updatedAt: Date.now(),
-                },
-            events: [{
-              type: 'session.harness_switched',
-              payload: {
-                fromHarnessId: session.harnessId,
-                fromHarnessKind: session.harnessKind,
-                toHarnessId: targetAdapter.id,
-                toHarnessKind: targetAdapter.kind,
-                forceFreshNativeSession: forceFresh,
-                initiatedByPlugin: meta.pluginId,
-              },
-            }],
-          });
-          if (!commitRes.ok) throw new PluginApiError('E_SERVICE_UNAVAILABLE', commitRes.error.message);
-          return { ok: true };
-        }
-        const existingBinding = this.deps.store.getSessionBinding(session.id, targetAdapter.id);
-        const nextNativeSessionId = forceFresh ? null : (existingBinding?.nativeSessionId ?? null);
-        const participating = Array.from(
-          new Set([...(session.participatingHarnesses ?? []), session.harnessId, targetAdapter.id]),
-        );
-        this.deps.store.updateSession(session.id, {
-          harnessId: targetAdapter.id,
-          harnessKind: targetAdapter.kind,
-          nativeSessionId: nextNativeSessionId,
-          participatingHarnesses: participating,
-          status: session.status === 'error' ? 'idle' : session.status,
+        const runtimeResolution = this.resolveServiceWithFallback(PEER_CONTRACTS.sessionRuntime, {
+          callerInstanceId: instanceId,
+          sessionId: session.id,
+          workspaceId: session.workspaceId,
+          allowSingleCandidate: true,
         });
-        if (existingBinding) {
-          if (forceFresh) {
-            this.deps.store.setSessionBindingExact(session.id, targetAdapter.id, {
-              nativeSessionId: null,
-              syncedUpToSeq: 0,
-              driverUsed: null,
-            });
-          } else {
-            this.deps.store.upsertSessionBinding({
-              ...existingBinding,
-              harnessKind: targetAdapter.kind,
-              updatedAt: Date.now(),
-            });
-          }
-        } else {
-          this.deps.store.upsertSessionBinding({
-            sessionId: session.id,
-            harnessId: targetAdapter.id,
-            harnessKind: targetAdapter.kind,
-            nativeSessionId: null,
-            lastModel: session.model,
-            lastActualModel: null,
-            lastEffort: session.reasoningEffort,
-            syncedUpToSeq: 0,
-            driverUsed: null,
-            updatedAt: Date.now(),
-          });
+        if (runtimeResolution.status !== 'ready') {
+          throw new PluginApiError(
+            runtimeResolution.status === 'disabled'
+              ? 'E_PLUGIN_DISABLED'
+              : serviceResolutionErrorCode(runtimeResolution.status),
+            `会话运行时服务 (${PEER_CONTRACTS.sessionRuntime}) 不可用 (${runtimeResolution.status})`,
+          );
         }
-        this.deps.store.appendEvent(session.id, 'session.harness_switched', {
-          fromHarnessId: session.harnessId,
-          fromHarnessKind: session.harnessKind,
-          toHarnessId: targetAdapter.id,
-          toHarnessKind: targetAdapter.kind,
-          forceFreshNativeSession: forceFresh,
+        const runtimeSvc = this.deps.host.getServiceByInstance<SessionRuntimeServiceV1>(
+          runtimeResolution.instanceId,
+          PEER_CONTRACTS.sessionRuntime,
+        );
+        if (!runtimeSvc || typeof runtimeSvc.switchHarness !== 'function') {
+          throw new PluginApiError('E_SERVICE_UNAVAILABLE', '会话运行时服务未提供 switchHarness 能力');
+        }
+        const switchRes = await runtimeSvc.switchHarness({
+          sessionId: session.id,
+          targetHarnessId: targetAdapter.id,
+          forceFreshNativeSession: opts.forceFreshNativeSession === true,
           initiatedByPlugin: meta.pluginId,
         });
+        if (!switchRes.ok) {
+          const code = switchRes.error.code === 'conflict'
+            ? 'E_CONFLICT'
+            : switchRes.error.code === 'plugin_disabled'
+              ? 'E_PLUGIN_DISABLED'
+              : switchRes.error.code === 'invalid_request' || switchRes.error.code === 'not_found'
+                ? 'E_INVALID_INPUT'
+                : 'E_SERVICE_UNAVAILABLE';
+          throw new PluginApiError(code, switchRes.error.message);
+        }
         return { ok: true };
       }
 
@@ -1230,28 +1045,38 @@ export class IsolatedPluginRpcRouter {
         const code = typeof notice.code === 'string' && notice.code.trim()
           ? notice.code.trim().slice(0, 80)
           : undefined;
-        if (resolved.service) {
-          const commitRes = await resolved.service.commitBatch({
-            sessionId: session.id,
-            events: [{
-              type: 'handoff.system_notice',
-              payload: {
-                level: notice.level,
-                message,
-                ...(code ? { code } : {}),
-                pluginId: meta.pluginId,
-              },
-            }],
-          });
-          if (!commitRes.ok) throw new PluginApiError('E_SERVICE_UNAVAILABLE', commitRes.error.message);
-          return { ok: true };
+        const runtimeResolution = this.resolveServiceWithFallback(PEER_CONTRACTS.sessionRuntime, {
+          callerInstanceId: instanceId,
+          sessionId: session.id,
+          workspaceId: session.workspaceId,
+          allowSingleCandidate: true,
+        });
+        if (runtimeResolution.status !== 'ready') {
+          throw new PluginApiError(
+            runtimeResolution.status === 'disabled'
+              ? 'E_PLUGIN_DISABLED'
+              : serviceResolutionErrorCode(runtimeResolution.status),
+            `会话运行时服务 (${PEER_CONTRACTS.sessionRuntime}) 不可用 (${runtimeResolution.status})`,
+          );
         }
-        this.deps.store.appendEvent(session.id, 'handoff.system_notice', {
+        const runtimeSvc = this.deps.host.getServiceByInstance<SessionRuntimeServiceV1>(
+          runtimeResolution.instanceId,
+          PEER_CONTRACTS.sessionRuntime,
+        );
+        if (!runtimeSvc || typeof runtimeSvc.postSystemNotice !== 'function') {
+          throw new PluginApiError('E_SERVICE_UNAVAILABLE', '会话运行时服务未提供 postSystemNotice 能力');
+        }
+        const noticeRes = await runtimeSvc.postSystemNotice({
+          sessionId: session.id,
           level: notice.level,
           message,
           ...(code ? { code } : {}),
           pluginId: meta.pluginId,
         });
+        if (!noticeRes.ok) {
+          const errCode = noticeRes.error.code === 'plugin_disabled' ? 'E_PLUGIN_DISABLED' : 'E_SERVICE_UNAVAILABLE';
+          throw new PluginApiError(errCode, noticeRes.error.message);
+        }
         return { ok: true };
       }
 
@@ -1268,24 +1093,34 @@ export class IsolatedPluginRpcRouter {
         if (!targetKind) {
           throw new PluginApiError('E_INVALID_INPUT', `目标 Harness 实例不存在: ${targetInstanceId}`);
         }
-        const compiler = this.deps.host.get<ContextCompiler>('handoff');
+        const handoffResolution = this.resolveServiceWithFallback(PEER_CONTRACTS.sessionHandoff, {
+          callerInstanceId: instanceId,
+          sessionId: session.id,
+          workspaceId: session.workspaceId,
+          allowSingleCandidate: true,
+        });
+        const compiler = handoffResolution.status === 'ready'
+          ? (this.deps.host.getServiceByInstance<ContextCompiler>(handoffResolution.instanceId, 'handoff')
+            ?? this.deps.host.get<ContextCompiler>('handoff'))
+          : this.deps.host.get<ContextCompiler>('handoff');
         if (!compiler) {
-          throw new PluginApiError('E_SERVICE_UNAVAILABLE', 'handoff 服务不可用');
+          throw new PluginApiError(
+            handoffResolution.status === 'disabled' ? 'E_PLUGIN_DISABLED' : 'E_SERVICE_UNAVAILABLE',
+            'handoff 服务不可用',
+          );
         }
-        const binding = resolved.service
-          ? await resolved.service.getHarnessBinding({ sessionId: session.id, harnessId: targetInstanceId }).then((r) => (r.ok && r.value.binding ? {
-              sessionId: r.value.binding.sessionId,
-              harnessId: r.value.binding.harnessId,
-              harnessKind: r.value.binding.harnessKind,
-              nativeSessionId: r.value.binding.nativeSessionId,
-              lastModel: r.value.binding.lastModel ?? null,
-              lastActualModel: r.value.binding.lastActualModel ?? null,
-              lastEffort: r.value.binding.lastEffort ?? null,
-              syncedUpToSeq: r.value.binding.syncedUpToSeq,
-              driverUsed: (r.value.binding.driverUsed as SessionHarnessBinding['driverUsed']) ?? null,
-              updatedAt: r.value.binding.updatedAt,
-            } : null))
-          : this.deps.store.getSessionBinding(session.id, targetInstanceId);
+        const binding = await resolved.service.getHarnessBinding({ sessionId: session.id, harnessId: targetInstanceId }).then((r) => (r.ok && r.value.binding ? {
+          sessionId: r.value.binding.sessionId,
+          harnessId: r.value.binding.harnessId,
+          harnessKind: r.value.binding.harnessKind,
+          nativeSessionId: r.value.binding.nativeSessionId,
+          lastModel: r.value.binding.lastModel ?? null,
+          lastActualModel: r.value.binding.lastActualModel ?? null,
+          lastEffort: r.value.binding.lastEffort ?? null,
+          syncedUpToSeq: r.value.binding.syncedUpToSeq,
+          driverUsed: (r.value.binding.driverUsed as SessionHarnessBinding['driverUsed']) ?? null,
+          updatedAt: r.value.binding.updatedAt,
+        } : null));
         const packet = await compiler.compile({
           session,
           targetHarnessId: targetInstanceId,
@@ -1512,21 +1347,25 @@ export class IsolatedPluginRpcRouter {
 
       case 'approvals.annotate': {
         const approvalId = typeof params.approvalId === 'string' ? params.approvalId : '';
-        const approval = approvalId ? this.deps.store.getApproval(approvalId) : null;
-        if (!approval) throw new PluginApiError('E_INVALID_INPUT', '审批项不存在');
-        const session = await this.getSessionOrThrow(approval.sessionId);
-        this.deps.permissions.assertGranted(plugin, 'approvals:annotate', session.workspaceId);
+        if (!approvalId) throw new PluginApiError('E_INVALID_INPUT', '审批项不存在');
         const providers = this.deps.host.listServiceProviders('runtime.requests.internal');
+        if (providers.length === 0) {
+          throw new PluginApiError('E_SERVICE_UNAVAILABLE', '原请求提供方不可用');
+        }
         for (const provider of providers) {
           const requests = this.deps.host.getServiceByInstance<{
-            get(id: string): unknown;
+            get(id: string): { approval?: { sessionId?: string }; sessionId?: string } | null | undefined;
             addAnnotation(id: string, pluginId: string, note: PublicApprovalAnnotationInput): void;
           }>(provider.instanceId, 'runtime.requests.internal');
-          if (!requests?.get(approvalId)) continue;
-          requests.addAnnotation(approvalId, meta.pluginId, (params.note ?? {}) as PublicApprovalAnnotationInput);
+          const found = requests?.get(approvalId);
+          if (!found) continue;
+          const sessionId = found.approval?.sessionId ?? found.sessionId;
+          const session = await this.getSessionOrThrow(sessionId);
+          this.deps.permissions.assertGranted(plugin, 'approvals:annotate', session.workspaceId);
+          requests!.addAnnotation(approvalId, meta.pluginId, (params.note ?? {}) as PublicApprovalAnnotationInput);
           return { ok: true };
         }
-        throw new PluginApiError('E_SERVICE_UNAVAILABLE', '原请求提供方不可用');
+        throw new PluginApiError('E_INVALID_INPUT', '审批项不存在');
       }
 
       case 'storage.plugin.get':
@@ -1618,7 +1457,7 @@ export class IsolatedPluginRpcRouter {
         const granted = workspaceId
           ? this.deps.permissions.isGranted(plugin, capability, workspaceId)
           : this.deps.permissions.isGranted(plugin, capability) ||
-            this.deps.store.listWorkspaces().some((ws) => this.deps.permissions.isGranted(plugin, capability, ws.id));
+            (await this.listKnownWorkspaceIds()).some((wsId) => this.deps.permissions.isGranted(plugin, capability, wsId));
         if (!granted) {
           throw new PluginApiError('E_PERMISSION_DENIED', `插件 ${plugin.id} 未获得网络权限 ${capability}`);
         }
@@ -1667,7 +1506,7 @@ export class IsolatedPluginRpcRouter {
         const granted = workspaceId
           ? this.deps.permissions.isGranted(plugin, capability, workspaceId)
           : this.deps.permissions.isGranted(plugin, capability) ||
-            this.deps.store.listWorkspaces().some((ws) => this.deps.permissions.isGranted(plugin, capability, ws.id));
+            (await this.listKnownWorkspaceIds()).some((wsId) => this.deps.permissions.isGranted(plugin, capability, wsId));
         if (!granted) {
           throw new PluginApiError('E_PERMISSION_DENIED', `插件 ${plugin.id} 未获得网络权限 ${capability}`);
         }
@@ -1859,7 +1698,7 @@ export class IsolatedPluginRpcRouter {
   }
 
   private handleStorage(scope: string, pluginId: string, op: string, params: Record<string, unknown>) {
-    const kv = this.deps.kernelDb ?? this.deps.store.kernelDb;
+    const kv = this.deps.kernelDb;
     if (op === 'keys') {
       return kv.listPluginStorageKeys(scope, pluginId);
     }

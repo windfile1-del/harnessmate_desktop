@@ -370,6 +370,16 @@ export interface SessionDataServiceV1 {
     sessionId: string;
     patch: SessionUpdatePatchDto;
   }): Promise<ServiceMethodResult<{ session: SessionRecordDto | null }>>;
+  updateSessionForkMeta?(req: {
+    sessionId: string;
+    parentSessionId: string | null;
+    forkedFromTurnSeq: number | null;
+    forkMode: 'with_context' | 'clean_fork' | null;
+  }): Promise<ServiceMethodResult<{ ok: true }>>;
+  getNativeHistory?(req: {
+    sessionId: string;
+    nativeSessionId: string;
+  }): Promise<ServiceMethodResult<{ source: string; sourcePath?: string | null } | null>>;
   deleteSession(req: { sessionId: string }): Promise<ServiceMethodResult<{ deleted: boolean }>>;
 
   // Events & Turn Blocks & Atomic Commits
@@ -694,6 +704,23 @@ export interface SessionRuntimeServiceV1 {
   listActiveTurns(req?: { workspaceId?: string }): Promise<ServiceMethodResult<{ turns: RuntimeActiveTurnStateDto[] }>>;
   listPendingRecoveries(): Promise<ServiceMethodResult<{ recoveries: RuntimePendingRecoveryDto[] }>>;
   recoverStaleRuns(req?: { dataInstanceId?: string }): Promise<ServiceMethodResult<{ recoveredCount: number }>>;
+  switchHarness?(req: {
+    sessionId: string;
+    targetHarnessId: string;
+    targetModel?: string | null;
+    reasoningEffort?: PublicReasoningEffort | null;
+    syncMode?: 'auto' | 'full_ledger' | 'delta_only';
+    forceFreshNativeSession?: boolean;
+    initiatedByPlugin?: string;
+    driverProviderInstanceId?: string;
+  }): Promise<ServiceMethodResult<{ session: SessionRecordDto; ok: true }>>;
+  postSystemNotice?(req: {
+    sessionId: string;
+    level: 'info' | 'warn' | 'error';
+    message: string;
+    code?: string;
+    pluginId?: string;
+  }): Promise<ServiceMethodResult<{ ok: true }>>;
   drainAndStop(req?: { reason?: string }): Promise<ServiceMethodResult<{ drainedTurns: number; closedHandles: number }>>;
 }
 

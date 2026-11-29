@@ -12,7 +12,7 @@ import {
   PluginApiError,
   type AgyRuntimeBindingDto,
 } from '@harnessmate/plugin-api';
-import type { HarnessMateStore } from '../db/sqlite.js';
+import type { KernelResourceOwnerStore } from '../db/kernel-db.js';
 import {
   AgyConsumerProvenanceError,
   assertAgyConsumerProvenance,
@@ -60,7 +60,7 @@ import {
 import { resolveGitCheckpointProvider, unwrapPeerServiceResult } from './w1-service-helpers.js';
 
 export interface HostRuntimePortDeps {
-  store: HarnessMateStore;
+  store: KernelResourceOwnerStore;
   registry: HarnessRegistry;
   eventBus: DaemonEventBus;
   getPluginManager: () => PluginManager;

@@ -8,7 +8,7 @@ import {
 } from '@harnessmate/protocol';
 import { FailoverCoordinator } from '../src/core/failover-service.js';
 import { OrchestratorError, OrchestratorService } from '../src/core/orchestrator-service.js';
-import { HarnessMateStore } from '../src/db/sqlite.js';
+import { HarnessMateStore } from './support/compat-store.js';
 import { listAgySessionArtifacts, readAgySessionArtifact } from '../src/harnesses/agy/agy-artifacts.js';
 import { validateGoogleOAuthUrl } from '../src/harnesses/agy/agy-auth-service.js';
 import { AgyAdapter } from '../src/harnesses/agy/agy-driver.js';

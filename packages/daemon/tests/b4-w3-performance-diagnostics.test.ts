@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { HarnessMateStore } from '../src/db/sqlite.js';
+import { HarnessMateStore } from './support/compat-store.js';
 import { perfDiagnostics } from '../src/core/perf-diagnostics.js';
 import { createDefaultSessionDataPlugin } from '../src/plugins/session-data-default/index.js';
 import { SessionChangeFeedService } from '../src/core/session-change-feed.js';

@@ -20,7 +20,7 @@ import {
   setSetupScriptTrust,
   workspaceTruthDigest,
 } from '../src/core/git-service.js';
-import { HarnessMateStore } from '../src/db/sqlite.js';
+import { HarnessMateStore } from './support/compat-store.js';
 
 const tempDirs: string[] = [];
 

@@ -10,14 +10,17 @@ import {
 
 const SESSION_LEDGER_CONTRACT = 'session.ledger.v1';
 import type { CanonicalEvent, Session } from '@harnessmate/protocol';
-import { SessionExplorerService, type SessionExplorerHooks } from '../../core/session-explorer-service.js';
+import {
+  createSessionExplorerDataPortFromClient,
+  SessionExplorerService,
+  type SessionExplorerHooks,
+} from '../../core/session-explorer-service.js';
 import type { TaskLedgerService } from '../../core/task-ledger-service.js';
-import type { HarnessMateStore } from '../../db/sqlite.js';
 import type { HarnessRegistry } from '../../harnesses/registry.js';
 import type { HostPlugin } from '../../plugin-host/runtime/lifecycle.js';
 import type { PluginManager } from '../plugin-manager.js';
 import { SessionDataClient } from '../../core/session-data-client.js';
-import { SearchFtsRepository, sessionSearchFtsMigration } from '../session-search-fts/persistence.js';
+import { SearchFtsRepository } from '../session-search-fts/persistence.js';
 
 export const SESSION_COLLABORATION_DEFAULT_PLUGIN_ID = 'hm.plugin.session-explorer';
 
@@ -69,7 +72,7 @@ export interface SessionCollaborationRuntimeBridge {
     type: CanonicalEvent['type'],
     payload: Record<string, unknown>,
     turnId?: string | null,
-  ) => CanonicalEvent;
+  ) => CanonicalEvent | Promise<CanonicalEvent>;
   createSession?: SessionExplorerHooks['createSession'];
   addWorkspace?: SessionExplorerHooks['addWorkspace'];
   tryNativeFork?: SessionExplorerHooks['tryNativeFork'];
@@ -77,31 +80,43 @@ export interface SessionCollaborationRuntimeBridge {
 }
 
 export function createSessionCollaborationPlugin(params: {
-  store: HarnessMateStore;
   registry: HarnessRegistry;
-  getPluginManager?: () => PluginManager;
+  getPluginManager: () => PluginManager;
   bridge?: SessionCollaborationRuntimeBridge;
 }): Omit<HostPlugin, 'id' | 'enabled' | 'revision'> {
   return {
     provides: [SESSION_COLLABORATION_CONTRACT, 'session-search'],
     apply(ctx) {
-      const sqlResource = ctx.db ?? params.store.kernelDb.createScopedSqlResource(() => {});
-      const searchRepo = new SearchFtsRepository(sqlResource);
-      searchRepo.ensureMigrated();
+      let searchRepo: SearchFtsRepository | undefined;
+      if (ctx.db) {
+        searchRepo = new SearchFtsRepository(ctx.db);
+        searchRepo.ensureMigrated();
+      }
       let active = true;
-      const explorer = new SessionExplorerService(params.store, params.registry);
-      const pmForSearch = params.getPluginManager?.();
+      const pm = params.getPluginManager();
+      const dataClient = new SessionDataClient(pm);
+      const getTaskLedger = (): TaskLedgerService | undefined => {
+        const currentPm = params.getPluginManager();
+        const sel = currentPm.resolveServiceSelection(SESSION_LEDGER_CONTRACT, { allowSingleCandidate: true });
+        if (sel.status === 'ready' && sel.instanceId) {
+          const svc = currentPm.host.getServiceByInstance<TaskLedgerService>(sel.instanceId, 'ledger');
+          if (svc) return svc;
+        }
+        return currentPm.host.get<TaskLedgerService>('ledger');
+      };
+      const dataPort = createSessionExplorerDataPortFromClient(dataClient, getTaskLedger);
+      const explorer = new SessionExplorerService(dataPort, params.registry);
       explorer.attachSearchDeps({
         searchRepo,
-        dataClient: pmForSearch?.host ? new SessionDataClient(pmForSearch) : undefined,
+        dataClient,
       });
 
       explorer.attachHooks({
-        emitCanonical: (sessionId, type, payload, turnId) => {
+        emitCanonical: async (sessionId, type, payload, turnId) => {
           if (params.bridge?.emitCanonical) {
-            return params.bridge.emitCanonical(sessionId, type, payload, turnId ?? null);
+            return await params.bridge.emitCanonical(sessionId, type, payload, turnId ?? null);
           }
-          return params.store.appendEvent(sessionId, type, payload, turnId ?? null);
+          return await dataPort.appendEvent(sessionId, type, payload, turnId ?? null);
         },
         createSession: (req) => {
           if (!params.bridge?.createSession) {
@@ -116,22 +131,7 @@ export function createSessionCollaborationPlugin(params: {
           return params.bridge.addWorkspace(rootPath, name);
         },
         tryNativeFork: params.bridge?.tryNativeFork,
-        getTaskLedger: () => {
-          const pm = params.getPluginManager?.();
-          if (pm) {
-            const sel = pm.resolveServiceSelection(SESSION_LEDGER_CONTRACT, { allowSingleCandidate: true });
-            if (sel.status === 'ready' && sel.instanceId) {
-              const svc = pm.host.getServiceByInstance<TaskLedgerService>(sel.instanceId, 'ledger');
-              if (svc) return svc;
-            }
-            return pm.host.get<TaskLedgerService>('ledger');
-          }
-          try {
-            return ctx.get<TaskLedgerService>('ledger');
-          } catch {
-            return undefined;
-          }
-        },
+        getTaskLedger,
         onSessionImported: params.bridge?.onSessionImported,
       });
 
@@ -169,7 +169,7 @@ export function createSessionCollaborationPlugin(params: {
         async mergeBack(request) {
           if (!active) return peerErr('plugin_disabled', '会话分叉与协作插件已停用');
           try {
-            const res = explorer.mergeBack(request.childSessionId, {
+            const res = await explorer.mergeBack(request.childSessionId, {
               summaryOverride: request.summary,
               includeTouchedFiles: request.pinnedFacts ? true : undefined,
             });
@@ -224,7 +224,7 @@ export function createSessionCollaborationPlugin(params: {
         async exportSession(request) {
           if (!active) return peerErr('plugin_disabled', '会话分叉与协作插件已停用');
           try {
-            const res = explorer.exportSession(request.sessionId, request.format, {
+            const res = await explorer.exportSession(request.sessionId, request.format, {
               redact: request.redact,
             });
             if (res.format === 'markdown') {

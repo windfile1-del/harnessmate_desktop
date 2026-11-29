@@ -39,7 +39,7 @@ import { CONTEXT_COMPRESSION_PLUGIN_ID } from '../src/plugins/context-compressio
 import { SESSION_HANDOFF_DEFAULT_PLUGIN_ID } from '../src/plugins/session-handoff-default/index.js';
 import { SESSION_COLLABORATION_DEFAULT_PLUGIN_ID } from '../src/plugins/session-collaboration-default/index.js';
 import { ORCHESTRATOR_PLUGIN_ID } from '../src/plugins/orchestrator-default/index.js';
-import { createDaemon, type DaemonInstance } from '../src/server/app.js';
+import { createTestDaemon as createDaemon, type DaemonWithTestStore as DaemonInstance } from './support/test-daemon.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..', '..', '..');
@@ -506,7 +506,7 @@ describe('Batch 3 · W2 Universal Drivers & Session Collaboration', () => {
         payload: { workspaceId: ws.workspace.id, harnessId: 'acp-review', title: 'ACP Session' },
       })
     ).json() as { session: Session };
-    const acpCommands = daemon.sessionManager.getHarnessCommands(acpSess.session);
+    const acpCommands = await daemon.sessionManager.getHarnessCommandsAsync(acpSess.session);
     expect(acpCommands.find((c) => c.command === 'compact')?.supported).toBe(false);
     const acpCompactRes = await daemon.app.inject({
       method: 'POST',

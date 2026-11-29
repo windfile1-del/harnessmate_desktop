@@ -4,12 +4,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { NormalizedAdapterEvent, AdapterSessionConfig } from '../src/harnesses/types.js';
-import { HarnessMateStore } from '../src/db/sqlite.js';
+import { HarnessMateStore } from './support/compat-store.js';
 import { DaemonEventBus } from '../src/core/event-bus.js';
 import { RequestBroker } from '../src/plugins/requests-default/index.js';
 import { ApprovalRepository } from '../src/plugins/requests-default/persistence.js';
 import type { PluginManager } from '../src/plugins/plugin-manager.js';
-import { createDaemon } from '../src/server/app.js';
+import { createTestDaemon as createDaemon } from './support/test-daemon.js';
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });

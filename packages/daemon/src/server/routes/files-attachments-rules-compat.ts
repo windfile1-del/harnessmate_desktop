@@ -3,7 +3,6 @@ import type { FastifyInstance } from 'fastify';
 import { UploadAttachmentRequestSchema } from '@harnessmate/protocol';
 import { AttachmentService, inferMimeType } from '../../core/attachment-service.js';
 import type { SessionManager } from '../../core/session-manager.js';
-import type { HarnessMateStore } from '../../db/sqlite.js';
 import { renderLegacyFilePreview } from '../../plugin-host/compat/legacy-compat.js';
 import type { PluginManager } from '../../plugins/plugin-manager.js';
 import {
@@ -16,7 +15,6 @@ import {
 } from '../../core/w1-service-helpers.js';
 
 export interface FilesAttachmentsRulesCompatDeps {
-  store: HarnessMateStore;
   pluginManager: PluginManager;
   sessionManager: SessionManager;
   attachmentsRoot: string;
@@ -31,7 +29,7 @@ export function registerFilesAttachmentsRulesCompatRoutes(
 
   app.post('/api/v1/sessions/:id/attachments', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = sessionManager.getSession(id);
+    const session = await sessionManager.getSessionAsync(id);
     if (!session) {
       return reply.code(404).send({ error: 'Session not found' });
     }
@@ -69,7 +67,7 @@ export function registerFilesAttachmentsRulesCompatRoutes(
 
   app.get('/api/v1/attachments/:sessionId/:filename', async (request, reply) => {
     const { sessionId, filename } = request.params as { sessionId: string; filename: string };
-    const session = sessionManager.getSession(sessionId);
+    const session = await sessionManager.getSessionAsync(sessionId);
 
     // 1. Try active resolved session.attachments.v1 provider first
     try {
@@ -132,7 +130,7 @@ export function registerFilesAttachmentsRulesCompatRoutes(
 
   app.get('/api/v1/sessions/:id/files', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = sessionManager.getSession(id);
+    const session = await sessionManager.getSessionAsync(id);
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     const q = request.query as { q?: string; instanceId?: string };
     try {
@@ -160,7 +158,7 @@ export function registerFilesAttachmentsRulesCompatRoutes(
 
   app.get('/api/v1/sessions/:id/file-content', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = sessionManager.getSession(id);
+    const session = await sessionManager.getSessionAsync(id);
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     const q = request.query as { path?: string; instanceId?: string };
     if (!q.path) return reply.code(400).send({ error: 'Missing path parameter' });
@@ -186,7 +184,7 @@ export function registerFilesAttachmentsRulesCompatRoutes(
 
   app.get('/api/v1/sessions/:id/file-preview', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = sessionManager.getSession(id);
+    const session = await sessionManager.getSessionAsync(id);
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     const q = request.query as { path?: string; line?: string; instanceId?: string };
     if (typeof q.path !== 'string' || !q.path) return reply.code(400).send({ error: 'Missing path parameter' });
@@ -216,7 +214,7 @@ export function registerFilesAttachmentsRulesCompatRoutes(
 
   app.get('/api/v1/sessions/:id/file-view', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = sessionManager.getSession(id);
+    const session = await sessionManager.getSessionAsync(id);
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     const q = request.query as { path?: string; line?: string; instanceId?: string };
     if (typeof q.path !== 'string' || !q.path) return reply.code(400).send({ error: 'Missing path parameter' });
@@ -257,7 +255,7 @@ export function registerFilesAttachmentsRulesCompatRoutes(
 
   app.get('/api/v1/sessions/:id/rules', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = sessionManager.getSession(id);
+    const session = await sessionManager.getSessionAsync(id);
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     const q = (request.query ?? {}) as { instanceId?: string };
     try {

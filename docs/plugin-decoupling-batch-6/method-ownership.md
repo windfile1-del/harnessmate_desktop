@@ -1,26 +1,26 @@
 # HarnessMate Batch 6 方法、字段与调用方归属清单 (`method-ownership.md`)
 
-> 维护人：B6-W1 起表并关闭 W1 项；B6-W2 逐域迁移并关闭其余领域项；B6-W3 删除生产 `HarnessMateStoreView` / `_kernel-runtime.getStoreView` / `sqlite-view.ts` 生产可达路径并归零。
+> 维护人：B6-W1 起表并关闭 W1 项；B6-W2 逐域迁移并关闭其余领域项；B6-W3 已彻底删除生产 `HarnessMateStoreView` / `_kernel-runtime.getStoreView` / `db/sqlite.ts` / `db/sqlite-view.ts` 生产可达路径，全部归零关闭。
 >
-> 审计基准：`c36d6bebeb855348a03b91e9f2e244f8f9d09581`（源码起点 `091fe3f2f96bb398b2bc9d794de09bab3eba3bea`）。
+> 审计基准：`c36d6bebeb855348a03b91e9f2e244f8f9d09581`（源码起点 `091fe3f2f96bb398b2bc9d794de09bab3eba3bea`）；锁定前置 W1 SHA `b222ab46ec3b876d13161d8bdd6d045d1301802e`、W2 SHA `4085b136927830a8cb5c083ab90be0cbf7d4a3be`。
 
 ---
 
 ## 1. 运行时导入 vs 纯类型引用区分（`packages/daemon/src`）
 
-### 1.1 实际运行时导入（初始 6 处；W2 清除 2 处，剩余 3 处归 W3）
+### 1.1 实际运行时导入（初始 6 处；W2 清除 2 处，W3 清除最后 3 处，**当前剩余 0 处**）
 
-| 文件与行号 | 导入语句 | 说明 | 状态与删除责任人 |
+| 文件与行号 | 导入语句 | 说明 | 状态与关闭责任人 |
 | --- | --- | --- | --- |
-| `packages/daemon/src/db/sqlite-view.ts:1` | ~~`import { ApprovalRepository } from './approval-queries.js'`~~ | 审批领域实现被总 view 静态导入 | **W2 已删除**（`db/approval-queries.ts` 已删除） |
+| `packages/daemon/src/db/sqlite-view.ts:1` | ~~`import { ApprovalRepository } from './approval-queries.js'`~~ | 审批领域实现被总 view 静态导入 | **W2 已关闭**（`db/approval-queries.ts` 已删除） |
 | `packages/daemon/src/plugins/requests-default/persistence.ts:2` | ~~`export { ApprovalRepository } from '../../db/approval-queries.js'`~~ | 审批持久化透传旧 `db/approval-queries.ts` | **W2 已关闭**（`ApprovalRepository` 实体已迁入 `plugins/requests-default/persistence.ts`） |
-| `packages/daemon/src/db/sqlite.ts:12,14` | `import { HarnessMateStoreView } from './sqlite-view.js'; export * from './sqlite-view.js'` | 单元测试兼容拼装器（不应进入生产包） | W3（迁入 `tests/support`） |
-| `packages/daemon/src/plugins/bundled-entries/_kernel-runtime.ts:7` | `import { HarnessMateStore } from '../../db/sqlite.js'` | 过渡 `getStoreViewFromKernelDb` 构造回落与缓存 | W3（剩余 4 处过渡入口清完后删除） |
-| `packages/daemon/src/server/app.ts:36` | `import { HarnessMateStoreView, type HarnessMateStoreView as HarnessMateStore } from '../db/sqlite-view.js'` | 宿主启动仍构造 `storeView` 并注入 `getStoreView` | W3（全部消费者退场后从 `app.ts` 删除） |
+| `packages/daemon/src/db/sqlite.ts:12,14` | ~~`import { HarnessMateStoreView } from './sqlite-view.js'; export * from './sqlite-view.js'`~~ | 单元测试兼容拼装器 | **W3 已关闭**（已删除 `src/db/sqlite.ts` 与 `src/db/sqlite-view.ts`，单测兼容夹具迁至 `packages/daemon/tests/support/compat-store.ts` 与 `test-daemon.ts`） |
+| `packages/daemon/src/plugins/bundled-entries/_kernel-runtime.ts:7` | ~~`import { HarnessMateStore } from '../../db/sqlite.js'`~~ | 过渡 `getStoreViewFromKernelDb` 构造回落与缓存 | **W3 已关闭**（已彻底删除 `getStoreView` / `getStoreViewFromKernelDb` / 缓存与回落） |
+| `packages/daemon/src/server/app.ts:36` | ~~`import { HarnessMateStoreView, type HarnessMateStoreView as HarnessMateStore } from '../db/sqlite-view.js'`~~ | 宿主启动构造 `storeView` 并注入 `getStoreView` | **W3 已关闭**（已删除 `storeView` 构造、`getStoreView` 注入与 `DaemonInstance.store`） |
 
-> 注：`hm.plugin.session-data-default` 在 W1 完成后不再通过 `kernel.getStoreView()` 获取仓库，改为从 `ctx.db` 直接构造自有 `SessionDataRepository`。
+> 最终核对：`git grep -n "HarnessMateStore\|db/sqlite" packages/*/src/` 零运行时导入、零类型导入（仅 3 处历史说明注释）。
 
-### 1.2 纯类型引用（初始基线 53 处，按责任包逐步改为窄接口/领域仓库类型）
+### 1.2 纯类型引用（初始基线 53 处，W1/W2/W3 全部清零，**当前剩余 0 处**）
 
 - **W1 解除纯类型引用的内核与会话数据文件（10 处）**：
   - `plugin-host/permissions/permissions.ts` → 改用 `KernelPermissionStore` / `KernelDatabase`
@@ -37,10 +37,10 @@
   - `plugins/bundled-entries/core.git-inspector.ts`、`plugins/context-compression-default/index.ts`、`plugins/harness-agy-default/index.ts`、`plugins/orchestrator-default/index.ts`、`plugins/requests-default/{index,rules}.ts`、`plugins/session-collaboration-default/index.ts`、`plugins/session-handoff-default/index.ts`
   - `plugin-host/builtin/{harness-integration,session-assistance}.ts`
   - `server/routes/{checkpoints,files-attachments-rules,git-worktrees,harness-integration,history-import,session-assistance,terminal}-compat.ts`
-- **W3 解除纯类型引用的宿主/隔离/工具文件（8 处）**：
-  - `plugin-host/isolation/{cli-process-manager,isolated-manager,rpc-router}.ts`
-  - `plugins/{plugin-capabilities,plugin-manager,plugin-mcp,plugin-panels}.ts`
-  - `server/app.ts`（类型别名）
+- **W3 已解除纯类型引用的宿主/隔离/工具文件（8 处，全部清零）**：
+  - `plugin-host/isolation/{cli-process-manager,isolated-manager,rpc-router}.ts` → 改用 `KernelDatabase` 窄接口 + `SessionDataClient` + 公开 `session.runtime.v1` / `session.collaboration.v1`
+  - `plugins/{plugin-capabilities,plugin-manager,plugin-mcp,plugin-panels}.ts` → 改用 `KernelDatabase` + `SessionDataClient` / 窄数据端口
+  - `server/app.ts` → 彻底移除 `HarnessMateStore` / `HarnessMateStoreView` 类型别名与 `DaemonInstance.store`
 
 ---
 
@@ -190,11 +190,11 @@
 
 ---
 
-## 5. W1 过渡代理登记表（交由 W2/W3 清除）
+## 5. 过渡代理归零状态（B6-W3 全部关闭，剩余 0 项）
 
-以下代理仅在 W1 期间存在，且**不包含第二套 SQL 权威实现**：
+以下全部 W1/W2 过渡代理已在 **B6-W3** 彻底删除，生产代码与构建产物中零残留：
 
-1. `packages/daemon/src/db/sqlite-view.ts` 中的 47 个会话数据方法 → 委托给 `this.sessionDataRepo`（`SessionDataRepository`）；24 个内核方法 → 委托给 `this.kernelDb`（`KernelDatabase`）。由 **W3** 在所有生产消费者迁完后随 `sqlite-view.ts` 一并退出生产包。
-2. `packages/daemon/src/db/sqlite-view.ts` 中的 `createSession` 过渡保留 `session_task_state` 初始化（表存在时）与 `deleteSession` 过渡保留 `session_search_fts` 清理（表存在时），由 **W2** 在账本插件与搜索插件解耦后移除。
-3. `packages/daemon/src/plugins/bundled-entries/_kernel-runtime.ts` 中的 `getStoreView` / `getStoreViewFromKernelDb` → `hm.plugin.session-data-default` 已在 W1 退场；其余 bundled-entry 由 **W2** 逐一退场，**W3** 删除 `_kernel-runtime.ts` 中的 `getStoreView` 路径。
-4. `packages/daemon/src/server/app.ts:120` 的 `HarnessMateStoreView.fromKernel(kernelDb)` → 由 **W3** 删除。
+1. ~~`packages/daemon/src/db/sqlite-view.ts` 中的 47 个会话数据方法与 24 个内核方法过渡代理~~ → **W3 已彻底删除 `src/db/sqlite-view.ts` 与 `src/db/sqlite.ts`**；全部 125 个公开成员均已归属 `KernelDatabase`、各自领域插件仓库或 `packages/daemon/tests/support/compat-store.ts`（仅测试夹具，构建审计明令禁止进入内核及任一生产插件包）。
+2. ~~`packages/daemon/src/db/sqlite-view.ts` 中的 `createSession`/`deleteSession` 跨领域兼容钩子~~ → **W2 已移除，W3 随文件删除**。
+3. ~~`packages/daemon/src/plugins/bundled-entries/_kernel-runtime.ts` 中的 `getStoreView` / `getStoreViewFromKernelDb` / cache~~ → **W3 已彻底删除**（`_kernel-runtime.ts` 不再导出任何 store-view 工厂）。
+4. ~~`packages/daemon/src/server/app.ts:120` 的 `HarnessMateStoreView.fromKernel(kernelDb)` 及 `DaemonInstance.store`~~ → **W3 已彻底删除**；`packages/electron/scripts/stage-bundle.mjs`（41 条模块路径规则 + 16 条产物内容/SQL/符号规则）与 `scripts/build-bundled-plugins.mjs`（30 个预装插件 metafile 审计）双重验证 0 违规。

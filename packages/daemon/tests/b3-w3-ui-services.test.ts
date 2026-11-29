@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
 import { afterEach, expect, it } from 'vitest';
-import { createDaemon, type DaemonInstance } from '../src/server/app.js';
+import { createTestDaemon as createDaemon, type DaemonWithTestStore as DaemonInstance } from './support/test-daemon.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const tmp = process.env.HARNESSMATE_TEST_TMP ?? path.join(root, '.tmp/w3/tests');

@@ -10,7 +10,6 @@ import type {
   ContextPreview,
   ContextSyncMode,
   CreateSessionRequest,
-  DiscoveredCliSession,
   FailoverRequest,
   ForkSessionRequest,
   ForkSessionResult,
@@ -23,14 +22,12 @@ import type {
   MergeBackRequest,
   MergeBackResult,
   PermissionMode,
-  PortableSessionBundleV2,
   ReasoningEffort,
   ResolveApprovalRequest,
   RevertCheckpointRequest,
   RunHarnessCommandRequest,
   RunPluginActionRequest,
   RuntimeBinding,
-  RuntimeRequestKind,
   Session,
   SessionCheckpointRecord,
   SessionPluginAction,
@@ -47,9 +44,7 @@ import type {
   UpdateSessionRequest,
   Workspace,
 } from '@harnessmate/protocol';
-import type { HarnessMateStore } from '../db/sqlite.js';
-import { AcpAdapter } from '../harnesses/acp-adapter.js';
-import { findLocalSession, readJsonlHistory } from '../harnesses/history-scanner.js';
+import type { KernelDatabase } from '../db/kernel-db.js';
 import { AgyAdapter } from '../harnesses/agy/agy-driver.js';
 import {
   assertAgyConsumerProvenance,
@@ -60,38 +55,33 @@ import type { AgyNativeRuntimeRegistry } from '../harnesses/agy/native/wiring/re
 import type { TurnSettlement } from '../harnesses/agy/native/wiring/types.js';
 import type { HarnessRegistry } from '../harnesses/registry.js';
 import type {
-  AdapterSessionConfig,
   AdapterSessionHandle,
   HarnessAdapter,
-  NormalizedAdapterEvent,
-  TurnInput,
 } from '../harnesses/types.js';
 import type { PluginManager } from '../plugins/plugin-manager.js';
-import type { PluginCapabilities, PluginToolLease } from '../plugins/plugin-capabilities.js';
+import type { PluginCapabilities } from '../plugins/plugin-capabilities.js';
 import {
-  failoverContract, modelCatalogContract, modelToolsContract, selectedHarnessService,
-  type FailoverContract, type ModelCatalog, type ModelToolRouter,
+  failoverContract,
+  modelCatalogContract,
+  modelToolsContract,
+  selectedHarnessService,
+  type FailoverContract,
+  type ModelCatalog,
+  type ModelToolRouter,
 } from '../plugin-host/builtin/harness-integration.js';
 import type { ApprovalCenterService, ExternalApprovalAnnotator } from './approval-center-service.js';
 import { activeRequestBrokers, getRequestBroker } from '../plugins/requests-default/index.js';
 import {
-  CONTEXT_COMPRESSION_PLUGIN_ID,
   ContextCompressionError,
   ContextCompressionService,
 } from './context-compression-service.js';
-import { ORCHESTRATOR_PLUGIN_ID, OrchestratorError, OrchestratorService } from './orchestrator-service.js';
-import { CheckpointError, type CheckpointDiffResult, type CheckpointRevertHooks, type CheckpointService } from './checkpoint-service.js';
+import { OrchestratorError, OrchestratorService } from './orchestrator-service.js';
+import { CheckpointError, type CheckpointDiffResult, type CheckpointRevertHooks } from './checkpoint-service.js';
 import { CommandOutputHub } from './command-output-hub.js';
-import type { ContextCompiler } from './context-compiler.js';
 import type { DaemonEventBus } from './event-bus.js';
-import { classifyTerminalFailure, FAILOVER_TRIGGER_CLASSES } from './failover-service.js';
 import { SessionExplorerService, type SessionExplorerQueryOptions } from './session-explorer-service.js';
 import type { TaskLedgerService } from './task-ledger-service.js';
-import {
-  stripAnsiAndClip,
-  type TerminalWorkspaceService,
-} from './terminal-workspace-service.js';
-import { TextDeltaCoalescer } from './text-delta-coalescer.js';
+import type { TerminalWorkspaceService } from './terminal-workspace-service.js';
 import {
   AGY_RUNTIME_CONTRACT,
   PEER_CONTRACTS,
@@ -108,13 +98,8 @@ import {
   type AgyRuntimeInternalHandle,
 } from '../plugins/harness-agy-default/index.js';
 import { resolveOptionalAgyRuntimeProvider } from './agy-peer-router.js';
-import type { GitService } from '../plugins/git-inspector/git-service-facade.js';
 import type { NativeCommandsService } from './harness-commands.js';
 import { sessionPluginEvent } from '../plugin-host/runtime/events.js';
-import { dispatchTurn } from './outbound-gate.js';
-import {
-  SESSION_DATA_DEFAULT_PLUGIN_ID,
-} from '../plugins/session-data-default/index.js';
 import {
   SESSION_RUNTIME_DEFAULT_PLUGIN_ID,
   type SessionRuntimeDefaultController,
@@ -138,7 +123,6 @@ import {
   listActiveSessionDataProviders,
   recordResourceOwner,
   removeResourceOwner,
-  resolveOptionalSessionDataProvider,
   resolveSessionDataProvider,
   resolveSessionRuntimeProvider,
 } from './session-peer-router.js';
@@ -149,6 +133,7 @@ import {
   resolveOptionalGitWorkspaceProvider,
   unwrapPeerServiceResult,
 } from './w1-service-helpers.js';
+import { SessionDataClient } from './session-data-client.js';
 
 function workspaceDtoToModel(dto: SessionWorkspaceDto): Workspace {
   return {
@@ -240,38 +225,6 @@ function runDtoToModel(dto: SessionRunRecordDto): SessionRunRecord {
   };
 }
 
-interface LiveHandleEntry {
-  key: string;
-  sessionId: string;
-  harnessId: string;
-  harnessKind: HarnessKind;
-  adapter: HarnessAdapter;
-  handle: AdapterSessionHandle;
-  unsubscribe: () => void;
-  nativeToGlobalApprovalId: Map<string, string>;
-  lastUsedAt: number;
-  pluginToolKey: string;
-  pluginToolLease?: PluginToolLease;
-  nativeBinding?: RuntimeBinding;
-}
-
-interface ActiveTurnMeta {
-  runId: string;
-  turnId: string;
-  harnessId: string;
-  harnessKind: HarnessKind;
-  model: string | null;
-  actualModel: string | null;
-  turnSeq?: number;
-  preTurnTreeSha?: string | null;
-  advanceWatermark?: boolean;
-  reloadHandle?: boolean;
-  maintenance?: boolean;
-}
-
-const MAX_WARM_HANDLES = 6;
-const MAX_STORED_TOOL_OUTPUT_CHARS = 16_384;
-const MAX_TURN_ITEM_TEXT_CHARS = 512_000;
 type TurnOptions = {
   requestId?: string;
   harnessId?: string;
@@ -290,14 +243,12 @@ type TurnOptions = {
 
 export class SessionManager {
   readonly commandOutputHub: CommandOutputHub;
-  private readonly deltaCoalescer: TextDeltaCoalescer;
-  private readonly liveHandles = new Map<string, LiveHandleEntry>();
-  private readonly activeTurnMeta = new Map<string, ActiveTurnMeta>();
+  private readonly dataClient: SessionDataClient;
   private readonly startingSessions = new Set<string>();
-  private readonly importingSessions = new Map<string, Promise<Session>>();
   private runtimeController: SessionRuntimeDefaultController | null = null;
+
   constructor(
-    private readonly store: HarnessMateStore,
+    private readonly kernelDb: KernelDatabase,
     private readonly registry: HarnessRegistry,
     private readonly eventBus: DaemonEventBus,
     private readonly pluginManager: PluginManager,
@@ -307,27 +258,7 @@ export class SessionManager {
     private readonly explicitNativeRegistry?: AgyNativeRuntimeRegistry,
   ) {
     this.commandOutputHub = commandOutputHub ?? new CommandOutputHub();
-    this.deltaCoalescer = new TextDeltaCoalescer({
-      windowMs: 50,
-      onFlush: (batch) => {
-        if (batch.channel === 'assistant') {
-          this.emitCanonical(
-            batch.sessionId,
-            'message.assistant.delta',
-            {
-              text: batch.text,
-              messageId: batch.messageId,
-              parentToolUseId: batch.parentToolUseId,
-              harnessId: batch.harnessId,
-              actualModel: batch.actualModel,
-            },
-            batch.turnId,
-          );
-        } else {
-          this.emitCanonical(batch.sessionId, 'thinking.delta', { text: batch.text }, batch.turnId);
-        }
-      },
-    });
+    this.dataClient = new SessionDataClient(pluginManager);
     // Stale running/turn crash recovery is owned by session.runtime.v1 & session.data.v1 plugins.
     // AGY native binding recovery is owned by core.harness.agy on plugin activation.
     this.explicitNativeRegistry?.persistence.markAttachedBindingsReconcilingOnStartup();
@@ -336,11 +267,15 @@ export class SessionManager {
 
   createSettlementSink() {
     return {
-      settleTurn: (params: Parameters<SessionManager['settleHeldNativeTurn']>[0]) => {
+      settleTurn: (params: {
+        readonly binding: RuntimeBinding;
+        readonly turnId: string;
+        readonly settlement: Extract<TurnSettlement, { kind: 'eligible' | 'disconnected' }>;
+      }) => {
         if (this.runtimeController?.isActive()) {
           return this.runtimeController.settleHeldNativeTurn(params);
         }
-        return this.settleHeldNativeTurn(params);
+        return { settled: false, reason: 'runtime_inactive' };
       },
     };
   }
@@ -355,10 +290,6 @@ export class SessionManager {
       );
       internal?.bindTurnSettlementSink(sink);
     }
-  }
-
-  private get nativeRegistry(): AgyNativeRuntimeRegistry | undefined {
-    return this.getNativeRegistry();
   }
 
   attachRuntimeController(controller: SessionRuntimeDefaultController | null): void {
@@ -377,22 +308,6 @@ export class SessionManager {
     return this.getActiveOrchestrator() ?? undefined;
   }
 
-  private assertDefaultDataEnabledForSyncRead(): void {
-    if (
-      this.pluginManager.hasLoadedRegistry() &&
-      this.pluginManager.isInstanceKnownDisabled(SESSION_DATA_DEFAULT_PLUGIN_ID)
-    ) {
-      throw new PluginApiError(
-        'E_PLUGIN_DISABLED',
-        `默认会话数据插件 (${SESSION_DATA_DEFAULT_PLUGIN_ID}) 已停用`,
-      );
-    }
-  }
-
-  private handleKey(sessionId: string, harnessId: string): string {
-    return `${sessionId}::${harnessId}`;
-  }
-
   private async withSessionStartup<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {
     if (this.startingSessions.has(sessionId)) throw new Error('此会话正在启动另一项操作');
     this.startingSessions.add(sessionId);
@@ -407,7 +322,7 @@ export class SessionManager {
     if (this.explicitNativeRegistry) return this.explicitNativeRegistry;
     const resolved = resolveOptionalAgyRuntimeProvider(this.pluginManager, {
       sessionId,
-      store: this.store,
+      store: this.kernelDb,
       allowSingleCandidate: true,
     });
     if (!resolved) return undefined;
@@ -417,71 +332,17 @@ export class SessionManager {
     )?.nativeRegistry;
   }
 
-  getSessionTurnItems(
-    sessionId: string,
-    opts?: { afterSeq?: number; turnId?: string; blockTypes?: string[]; limit?: number },
-  ): TurnBlockRecord[] {
-    this.assertDefaultDataEnabledForSyncRead();
-    return this.store.listTurnItems(sessionId, opts);
-  }
-
   async getSessionTurnItemsAsync(
     sessionId: string,
     opts?: { afterSeq?: number; turnId?: string; blockTypes?: string[]; limit?: number },
   ): Promise<TurnBlockRecord[]> {
     await this.pluginManager.ensureBootstrapped();
     const found = await findSessionWithProvider(this.pluginManager, sessionId);
-    if (!found) {
-      if (this.pluginManager.hasLoadedRegistry()) return [];
-      return this.store.listTurnItems(sessionId, opts);
-    }
+    if (!found) return [];
     const res = unwrapPeerServiceResult(
       await found.provider.service.listTurnItems({ sessionId, ...opts }),
     );
     return res.items.map(turnBlockDtoToModel);
-  }
-
-  getSessionTurnItemSlice(
-    sessionId: string,
-    itemId: string,
-    opts: { textOffset: number; maxChars: number },
-  ): {
-    item: TurnBlockRecord;
-    text: string;
-    totalChars: number;
-    textOffset: number;
-    nextTextOffset: number | null;
-    hasMore: boolean;
-  } | null {
-    this.assertDefaultDataEnabledForSyncRead();
-    const item = this.store.getTurnItem(itemId);
-    if (!item || item.sessionId !== sessionId) return null;
-    let fullText = item.textBody;
-    const toolCallId =
-      typeof item.payload?.toolCallId === 'string'
-        ? item.payload.toolCallId
-        : item.itemId.startsWith('tool:')
-          ? item.itemId.slice(5)
-          : undefined;
-    if (toolCallId) {
-      const liveSnap = this.commandOutputHub.getSnapshot(sessionId, toolCallId);
-      if (liveSnap && liveSnap.text.length > fullText.length) {
-        fullText = liveSnap.text;
-      }
-    }
-    const totalChars = fullText.length;
-    const start = Math.min(Math.max(0, opts.textOffset), totalChars);
-    const end = Math.min(start + Math.max(1, opts.maxChars), totalChars);
-    const text = fullText.slice(start, end);
-    const hasMore = end < totalChars;
-    return {
-      item: { ...item, textBody: text },
-      text,
-      totalChars,
-      textOffset: start,
-      nextTextOffset: hasMore ? end : null,
-      hasMore,
-    };
   }
 
   async getSessionTurnItemSliceAsync(
@@ -498,10 +359,7 @@ export class SessionManager {
   } | null> {
     await this.pluginManager.ensureBootstrapped();
     const found = await findSessionWithProvider(this.pluginManager, sessionId);
-    if (!found) {
-      if (this.pluginManager.hasLoadedRegistry()) return null;
-      return this.getSessionTurnItemSlice(sessionId, itemId, opts);
-    }
+    if (!found) return null;
     const sliceRes = unwrapPeerServiceResult(await found.provider.service.getTurnItem({ sessionId, itemId }));
     if (!sliceRes) return null;
     const item = turnBlockDtoToModel(sliceRes.item);
@@ -533,18 +391,10 @@ export class SessionManager {
     };
   }
 
-  getSessionRuns(sessionId: string, limit = 100): SessionRunRecord[] {
-    this.assertDefaultDataEnabledForSyncRead();
-    return this.store.listSessionRuns(sessionId, limit);
-  }
-
   async getSessionRunsAsync(sessionId: string, limit = 100): Promise<SessionRunRecord[]> {
     await this.pluginManager.ensureBootstrapped();
     const found = await findSessionWithProvider(this.pluginManager, sessionId);
-    if (!found) {
-      if (this.pluginManager.hasLoadedRegistry()) return [];
-      return this.store.listSessionRuns(sessionId, limit);
-    }
+    if (!found) return [];
     const res = unwrapPeerServiceResult(
       await found.provider.service.listSessionRuns({ sessionId, limit }),
     );
@@ -553,27 +403,17 @@ export class SessionManager {
 
   // ── Session Checkpoints & Atomic Revert ──────────────────────────────
 
-  listSessionCheckpoints(sessionId: string, limit = 100): SessionCheckpointRecord[] {
-    const svc = this.pluginManager.host.get<CheckpointService>('checkpoints');
-    if (svc) return svc.list(sessionId, limit);
-    return this.store.listCheckpointRecords(sessionId, limit);
-  }
-
   async listSessionCheckpointsAsync(sessionId: string, limit = 100): Promise<SessionCheckpointRecord[]> {
-    const session = this.store.getSession(sessionId);
-    try {
-      const { provider } = resolveGitCheckpointProvider(this.pluginManager, {
-        sessionId,
-        workspaceId: session?.workspaceId,
-      });
-      return await provider.list(sessionId, limit);
-    } catch {
-      return this.store.listCheckpointRecords(sessionId, limit);
-    }
+    const session = await this.getSessionAsync(sessionId);
+    const { provider } = resolveGitCheckpointProvider(this.pluginManager, {
+      sessionId,
+      workspaceId: session?.workspaceId,
+    });
+    return await provider.list(sessionId, limit);
   }
 
   async captureManualCheckpoint(sessionId: string): Promise<SessionCheckpointRecord> {
-    const session = this.store.getSession(sessionId);
+    const session = await this.getSessionAsync(sessionId);
     if (!session) throw new CheckpointError('E_SESSION_NOT_FOUND', `Session not found: ${sessionId}`);
     const { provider } = resolveGitCheckpointProvider(this.pluginManager, {
       sessionId,
@@ -590,7 +430,7 @@ export class SessionManager {
     if (!record) {
       throw new CheckpointError('E_NOT_GIT_REPO', '当前工作区不是有效的 Git 仓库，无法捕获检查点');
     }
-    this.emitCanonical(sessionId, 'checkpoint.captured', {
+    await this.emitCanonicalAsync(sessionId, 'checkpoint.captured', {
       checkpoint: record,
       phase: record.phase,
     });
@@ -601,7 +441,7 @@ export class SessionManager {
     sessionId: string,
     opts: { fromCheckpointId?: string; toCheckpointId?: string; fromSeq?: number; toSeq?: number },
   ): Promise<CheckpointDiffResult> {
-    const session = this.store.getSession(sessionId);
+    const session = await this.getSessionAsync(sessionId);
     if (!session) throw new CheckpointError('E_SESSION_NOT_FOUND', `Session not found: ${sessionId}`);
     const { provider } = resolveGitCheckpointProvider(this.pluginManager, {
       sessionId,
@@ -618,7 +458,7 @@ export class SessionManager {
     sessionId: string,
     req: RevertCheckpointRequest,
   ): Promise<CheckpointRevertResult> {
-    const session = this.store.getSession(sessionId);
+    const session = await this.getSessionAsync(sessionId);
     if (!session) throw new CheckpointError('E_SESSION_NOT_FOUND', `Session not found: ${sessionId}`);
     if (session.status === 'running' || session.status === 'awaiting_approval') {
       throw new CheckpointError('E_SESSION_BUSY', '请先等待或中止当前运行中的轮次后再执行回滚');
@@ -631,7 +471,6 @@ export class SessionManager {
     const adapter = this.registry.get(session.harnessId);
     const supportsNativeRollback = Boolean(adapter?.capabilitiesV2?.supportsNativeRollback);
 
-    // Estimate how many turns have occurred since targetTurnSeq for native rollback
     const allCheckpoints = await provider.list(sessionId, 500);
     const targetRecord = req.checkpointId ? await provider.get(req.checkpointId) : undefined;
     const targetSeq =
@@ -675,9 +514,9 @@ export class SessionManager {
       },
       resetNativeBinding: async () => {
         await this.disposeSessionHandles(sessionId);
-        this.store.updateSession(sessionId, { nativeSessionId: null });
-        const existingBinding = this.store.getSessionBinding(sessionId, session.harnessId);
-        this.store.upsertSessionBinding({
+        await this.dataClient.updateSession(sessionId, { nativeSessionId: null });
+        const existingBinding = await this.dataClient.getHarnessBinding(sessionId, session.harnessId);
+        await this.dataClient.upsertHarnessBinding({
           sessionId,
           harnessId: session.harnessId,
           harnessKind: session.harnessKind,
@@ -690,8 +529,8 @@ export class SessionManager {
           updatedAt: Date.now(),
         });
       },
-      onReverted: (revertResult: CheckpointRevertResult, target: SessionCheckpointRecord) => {
-        const ev = this.emitCanonical(sessionId, 'checkpoint.reverted', {
+      onReverted: async (revertResult: CheckpointRevertResult, target: SessionCheckpointRecord) => {
+        const ev = await this.emitCanonicalAsync(sessionId, 'checkpoint.reverted', {
           ...revertResult,
           checkpointId: target.checkpointId,
           gitRef: target.gitRef,
@@ -704,7 +543,7 @@ export class SessionManager {
             : revertResult.modeUsed === 'fork_new_branch'
               ? '工作区文件已还原，并已重置原生会话绑定以新分支续跑'
               : '仅还原了工作区文件（对话上下文保留原状，未伪造对话回滚）';
-        this.store.upsertTurnItem({
+        await this.dataClient.upsertTurnItem({
           itemId: `revert:${ev.seq}`,
           schemaVersion: 2,
           sessionId,
@@ -722,7 +561,7 @@ export class SessionManager {
           createdAt: ev.createdAt,
           updatedAt: ev.createdAt,
         });
-        const refreshed = this.store.getSession(sessionId);
+        const refreshed = await this.getSessionAsync(sessionId);
         if (refreshed) {
           this.pluginManager.host.get<TaskLedgerService>('ledger')?.syncSession(refreshed);
         }
@@ -782,7 +621,7 @@ export class SessionManager {
     sessionId: string,
     req: GcCheckpointsRequest,
   ): Promise<{ deletedCount: number; deletedRefs: string[] }> {
-    const session = this.store.getSession(sessionId);
+    const session = await this.getSessionAsync(sessionId);
     if (!session) throw new CheckpointError('E_SESSION_NOT_FOUND', `Session not found: ${sessionId}`);
     const { provider } = resolveGitCheckpointProvider(this.pluginManager, {
       sessionId,
@@ -794,101 +633,6 @@ export class SessionManager {
       keepLast: req.keepLast,
       olderThanDays: req.olderThanDays,
     });
-  }
-
-  private async capturePostTurnCheckpoint(
-    session: Session,
-    meta: ActiveTurnMeta,
-    turnId: string,
-  ): Promise<void> {
-    if (meta.maintenance || meta.turnSeq === undefined) return;
-    let provider;
-    try {
-      provider = resolveGitCheckpointProvider(this.pluginManager, {
-        sessionId: session.id,
-        workspaceId: session.workspaceId,
-      }).provider;
-    } catch {
-      return;
-    }
-    try {
-      const record = await provider.capture({
-        sessionId: session.id,
-        cwd: session.cwd,
-        turnSeq: meta.turnSeq,
-        phase: 'turn_post',
-        skipIfUnchangedFromTreeSha: meta.preTurnTreeSha ?? null,
-        compareAgainstTreeSha: meta.preTurnTreeSha ?? null,
-      });
-      if (!record) return;
-      const ev = this.emitCanonical(
-        session.id,
-        'checkpoint.captured',
-        {
-          checkpoint: record,
-          phase: record.phase,
-          turnSeq: record.turnSeq,
-          filesChanged: record.filesChanged,
-          insertions: record.insertions,
-          deletions: record.deletions,
-        },
-        turnId,
-      );
-      this.store.upsertTurnItem({
-        itemId: `${turnId}:checkpoint:${record.checkpointId}`,
-        schemaVersion: 2,
-        sessionId: session.id,
-        turnId,
-        seq: ev.seq,
-        instanceId: meta.harnessId,
-        driverId: meta.harnessKind,
-        blockType: 'checkpoint_marker',
-        status: 'completed',
-        title: `检查点 · Turn #${record.turnSeq}`,
-        textBody: `+${record.insertions} -${record.deletions} · ${record.filesChanged} 个文件变更`,
-        payload: {
-          checkpointId: record.checkpointId,
-          turnSeq: record.turnSeq,
-          phase: record.phase,
-          gitRef: record.gitRef,
-          treeSha: record.treeSha,
-          filesChanged: record.filesChanged,
-          insertions: record.insertions,
-          deletions: record.deletions,
-          skippedLargeFiles: record.skippedLargeFiles,
-        },
-        outputOmitted: false,
-        omittedBytes: 0,
-        createdAt: ev.createdAt,
-        updatedAt: ev.createdAt,
-      });
-    } catch {
-      // Never fail or crash a completed turn due to checkpoint capture errors
-    }
-  }
-
-  settleOrphanedSession(sessionId: string, reason = 'Adapter process exited unexpectedly'): void {
-    this.deltaCoalescer.flushSession(sessionId);
-    const meta = this.activeTurnMeta.get(sessionId);
-    if (meta) {
-      this.store.finishSessionRun(meta.runId, {
-        status: 'interrupted',
-        failureClass: 'process_exit',
-      });
-      this.activeTurnMeta.delete(sessionId);
-    }
-    this.store.settleRunningTurnItems(sessionId, 'interrupted');
-    this.cancelSessionApprovals(sessionId, '会话连接中断，待处理请求已自动取消');
-    const session = this.store.getSession(sessionId);
-    if (session && (session.status === 'running' || session.status === 'awaiting_approval')) {
-      this.emitCanonical(sessionId, 'diagnostic.log', {
-        level: 'warn',
-        stream: 'protocol',
-        message: reason,
-        harnessId: session.harnessId,
-      });
-      this.setSessionStatus(sessionId, 'error');
-    }
   }
 
   getExplorerService(sessionId?: string): SessionExplorerService {
@@ -905,8 +649,12 @@ export class SessionManager {
     return svc;
   }
 
-  getRequestBroker(sessionId?: string, requestId?: string) { return getRequestBroker(this.pluginManager, sessionId, requestId); }
-  getApprovalCenter(): ApprovalCenterService { return this.getRequestBroker().rules; }
+  getRequestBroker(sessionId?: string, requestId?: string) {
+    return getRequestBroker(this.pluginManager, sessionId, requestId);
+  }
+  getApprovalCenter(): ApprovalCenterService {
+    return this.getRequestBroker().rules;
+  }
 
   getOrchestratorService(parentSessionId?: string): OrchestratorService {
     try {
@@ -986,8 +734,8 @@ export class SessionManager {
     return this.getExplorerService(sessionId).forkSession(sessionId, req);
   }
 
-  mergeBackSession(childSessionId: string, req: MergeBackRequest): MergeBackResult {
-    return this.getExplorerService(childSessionId).mergeBack(childSessionId, req);
+  async mergeBackSession(childSessionId: string, req: MergeBackRequest): Promise<MergeBackResult> {
+    return await this.getExplorerService(childSessionId).mergeBack(childSessionId, req);
   }
 
   getSideChat(sessionId: string): SideChatMessage[] {
@@ -1006,12 +754,12 @@ export class SessionManager {
     return this.getExplorerService(sessionId).promoteSideChatToFork(sessionId, req);
   }
 
-  exportSession(
+  async exportSession(
     sessionId: string,
     format: 'markdown' | 'json_bundle',
     opts?: { redact?: boolean },
   ) {
-    return this.getExplorerService(sessionId).exportSession(sessionId, format, opts);
+    return await this.getExplorerService(sessionId).exportSession(sessionId, format, opts);
   }
 
   async importSessionBundle(req: ImportSessionBundleRequest): Promise<Session> {
@@ -1026,7 +774,8 @@ export class SessionManager {
 
   private getLocalLedger(session: Session): TaskLedgerService | undefined {
     const selection = this.pluginManager.resolveServiceSelection('session.ledger.v1', {
-      sessionId: session.id, allowSingleCandidate: true,
+      sessionId: session.id,
+      allowSingleCandidate: true,
     });
     if (selection.status === 'ready') {
       return this.pluginManager.host.getServiceByInstance<TaskLedgerService>(selection.instanceId, 'ledger');
@@ -1049,7 +798,7 @@ export class SessionManager {
     const existingRes = unwrapPeerServiceResult(await provider.service.getWorkspaceByPath({ rootPath: resolved }));
     if (existingRes.workspace) {
       const existing = existingRes.workspace;
-      recordResourceOwner(this.store, 'workspace', existing.id, provider.instanceId, existing.id);
+      recordResourceOwner(this.kernelDb, 'workspace', existing.id, provider.instanceId, existing.id);
       if (dataInstanceId) {
         await this.pluginManager.setWorkspaceBinding(existing.id, PEER_CONTRACTS.sessionData, provider.instanceId).catch(() => {});
       }
@@ -1081,7 +830,7 @@ export class SessionManager {
       }),
     );
     recordResourceOwner(
-      this.store,
+      this.kernelDb,
       'workspace',
       createdRes.workspace.id,
       provider.instanceId,
@@ -1097,20 +846,11 @@ export class SessionManager {
     return workspaceDtoToModel(createdRes.workspace);
   }
 
-  listWorkspaces(): Workspace[] {
-    this.assertDefaultDataEnabledForSyncRead();
-    return this.store.listWorkspaces();
-  }
-
   async listWorkspacesAsync(): Promise<Workspace[]> {
     await this.pluginManager.ensureBootstrapped();
     const providers = listActiveSessionDataProviders(this.pluginManager);
     if (providers.length === 0) {
-      this.assertDefaultDataEnabledForSyncRead();
-      if (this.pluginManager.hasLoadedRegistry()) {
-        throw new PluginApiError('E_SERVICE_UNAVAILABLE', '当前没有可用的会话数据插件实例');
-      }
-      return this.store.listWorkspaces();
+      throw new PluginApiError('E_SERVICE_UNAVAILABLE', '当前没有可用的会话数据插件实例');
     }
     const seen = new Map<string, Workspace>();
     for (const provider of providers) {
@@ -1144,43 +884,23 @@ export class SessionManager {
         await releaseTerminalsUsingPath(this.pluginManager, s.cwd, id).catch(() => {});
       }
       await this.disposeSessionHandles(s.id);
-      removeResourceOwner(this.store, 'session', s.id);
+      removeResourceOwner(this.kernelDb, 'session', s.id);
     }
     const deletedRes = unwrapPeerServiceResult(await provider.service.deleteWorkspace({ workspaceId: id }));
     if (deletedRes.deleted) {
-      removeResourceOwner(this.store, 'workspace', id);
+      removeResourceOwner(this.kernelDb, 'workspace', id);
     }
     return deletedRes.deleted;
   }
 
-  recordTerminalEvent(
+  async recordTerminalEventAsync(
     sessionId: string,
     type: 'terminal.opened' | 'terminal.exited' | 'terminal.context_attached',
     payload: Record<string, unknown>,
-  ): void {
-    if (!this.store.getSession(sessionId)) return;
-    this.emitCanonical(sessionId, type, payload, null);
-  }
-
-  private formatTerminalContextsBlock(chips: readonly TerminalContextChip[]): string {
-    const sections = chips.slice(0, 12).map((chip) => {
-      const sanitized = stripAnsiAndClip(chip.cleanText, {
-        lineStart: 1,
-        lineEnd: 500,
-        maxBytes: 16_384,
-      });
-      const exitLabel =
-        chip.exitCode !== null && chip.exitCode !== undefined ? ` · exit ${chip.exitCode}` : '';
-      const truncLabel = chip.truncated || sanitized.truncated ? ' · truncated' : '';
-      return [
-        `### ${chip.terminalTitle} (lines ${chip.lineStart}–${chip.lineEnd}${exitLabel}${truncLabel})`,
-        `- **CWD**: \`${chip.cwd}\``,
-        '```text',
-        sanitized.cleanText,
-        '```',
-      ].join('\n');
-    });
-    return [`## Attached Terminal Context (${sections.length})`, '', ...sections].join('\n');
+  ): Promise<void> {
+    const session = await this.getSessionAsync(sessionId).catch(() => null);
+    if (!session) return;
+    await this.emitCanonicalAsync(sessionId, type, payload, null);
   }
 
   // ── Sessions ─────────────────────────────────────────────────────────
@@ -1188,14 +908,9 @@ export class SessionManager {
   private withDriverProvider(session: Session): Session {
     const providerInstanceId =
       session.driverProviderInstanceId
-      ?? getRecordedDriverOwner(this.store, session.id)
+      ?? getRecordedDriverOwner(this.kernelDb, session.id)
       ?? this.registry.getEntry(session.harnessId)?.providerInstanceId;
     return providerInstanceId ? { ...session, driverProviderInstanceId: providerInstanceId } : session;
-  }
-
-  listSessions(filter?: { workspaceId?: string; harnessId?: string; includeArchived?: boolean }): Session[] {
-    this.assertDefaultDataEnabledForSyncRead();
-    return this.store.listSessions(filter).map((s) => this.withDriverProvider(s));
   }
 
   async listSessionsAsync(filter?: {
@@ -1206,20 +921,13 @@ export class SessionManager {
     await this.pluginManager.ensureBootstrapped();
     if (filter?.workspaceId) {
       const wsFound = await findWorkspaceWithProvider(this.pluginManager, filter.workspaceId);
-      if (!wsFound) {
-        if (this.pluginManager.hasLoadedRegistry()) return [];
-        return this.store.listSessions(filter).map((s) => this.withDriverProvider(s));
-      }
+      if (!wsFound) return [];
       const res = unwrapPeerServiceResult(await wsFound.provider.service.listSessions(filter));
       return res.sessions.map((s) => this.withDriverProvider(sessionDtoToModel(s)));
     }
     const providers = listActiveSessionDataProviders(this.pluginManager);
     if (providers.length === 0) {
-      this.assertDefaultDataEnabledForSyncRead();
-      if (this.pluginManager.hasLoadedRegistry()) {
-        throw new PluginApiError('E_SERVICE_UNAVAILABLE', '当前没有可用的会话数据插件实例');
-      }
-      return this.store.listSessions(filter).map((s) => this.withDriverProvider(s));
+      throw new PluginApiError('E_SERVICE_UNAVAILABLE', '当前没有可用的会话数据插件实例');
     }
     const seen = new Map<string, Session>();
     for (const provider of providers) {
@@ -1232,24 +940,10 @@ export class SessionManager {
     return [...seen.values()].sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
-  getSession(id: string): Session | null {
-    this.assertDefaultDataEnabledForSyncRead();
-    const s = this.store.getSession(id);
-    return s ? this.withDriverProvider(s) : null;
-  }
-
   async getSessionAsync(id: string): Promise<Session | null> {
     await this.pluginManager.ensureBootstrapped();
     const found = await findSessionWithProvider(this.pluginManager, id);
-    if (found) return this.withDriverProvider(sessionDtoToModel(found.session));
-    if (this.pluginManager.hasLoadedRegistry()) return null;
-    const fallback = this.store.getSession(id);
-    return fallback ? this.withDriverProvider(fallback) : null;
-  }
-
-  getSessionEvents(sessionId: string, afterSeq = 0): CanonicalEvent[] {
-    this.assertDefaultDataEnabledForSyncRead();
-    return this.store.getEventsAfter(sessionId, afterSeq);
+    return found ? this.withDriverProvider(sessionDtoToModel(found.session)) : null;
   }
 
   async getSessionEventsAsync(sessionId: string, afterSeq = 0): Promise<CanonicalEvent[]> {
@@ -1266,17 +960,7 @@ export class SessionManager {
     await this.pluginManager.ensureBootstrapped();
     const found = await findSessionWithProvider(this.pluginManager, sessionId);
     if (!found) {
-      if (this.pluginManager.hasLoadedRegistry()) {
-        return { events: [], lastSeq: 0, hasMore: false, stream: null };
-      }
-      const events = this.store.getEventsAfter(sessionId, afterSeq);
-      const sess = this.store.getSession(sessionId);
-      return {
-        events,
-        lastSeq: sess?.lastSeq ?? 0,
-        hasMore: false,
-        stream: null,
-      };
+      return { events: [], lastSeq: 0, hasMore: false, stream: null };
     }
     const res = unwrapPeerServiceResult(
       await found.provider.service.listEvents({ sessionId, afterSeq }),
@@ -1289,13 +973,10 @@ export class SessionManager {
     };
   }
 
-  iterateSessionEvents(sessionId: string, afterSeq = 0): Iterable<CanonicalEvent> {
-    this.assertDefaultDataEnabledForSyncRead();
-    return this.store.iterateEvents(sessionId, afterSeq);
-  }
-
   listPendingApprovals(sessionId?: string): ApprovalRequest[] {
-    return activeRequestBrokers(this.pluginManager).flatMap(broker => broker.list(sessionId)).map(f => f.approval as unknown as ApprovalRequest);
+    return activeRequestBrokers(this.pluginManager)
+      .flatMap((broker) => broker.list(sessionId))
+      .map((f) => f.approval as unknown as ApprovalRequest);
   }
 
   async createSession(req: CreateSessionRequest): Promise<Session> {
@@ -1344,9 +1025,9 @@ export class SessionManager {
       ...sessionDtoToModel(createdRes.session),
       ...(driverProviderInstanceId ? { driverProviderInstanceId } : {}),
     };
-    recordResourceOwner(this.store, 'session', created.id, wsFound.provider.instanceId, created.workspaceId);
+    recordResourceOwner(this.kernelDb, 'session', created.id, wsFound.provider.instanceId, created.workspaceId);
     if (driverProviderInstanceId) {
-      recordDriverOwner(this.store, created.id, driverProviderInstanceId, created.workspaceId);
+      recordDriverOwner(this.kernelDb, created.id, driverProviderInstanceId, created.workspaceId);
     }
 
     const statusEvRes = unwrapPeerServiceResult(
@@ -1371,94 +1052,6 @@ export class SessionManager {
     });
   }
 
-  async importNativeSession(req: ImportNativeSessionRequest): Promise<Session> {
-    const existing = this.store.getImportedSession(req.source, req.nativeSessionId);
-    if (existing) return existing;
-    const importKey = `${req.source}:${req.nativeSessionId}`;
-    const pending = this.importingSessions.get(importKey);
-    if (pending) return pending;
-    const importing = this.loadNativeHistory(req);
-    this.importingSessions.set(importKey, importing);
-    try {
-      return await importing;
-    } finally {
-      this.importingSessions.delete(importKey);
-    }
-  }
-
-  private async loadNativeHistory(req: ImportNativeSessionRequest): Promise<Session> {
-    const kind = req.source.startsWith('codex_') ? 'codex' : req.source.startsWith('agy_') ? 'agy' : 'claude';
-    const native = await findLocalSession(kind, req.nativeSessionId, req.source);
-    if (!native || native.source !== req.source) throw new Error('找不到此原生会话');
-    return this.importHistory(native, req.workspaceId);
-  }
-
-  private async importHistory(native: DiscoveredCliSession, workspaceId?: string): Promise<Session> {
-    const fallback = workspaceId ? this.store.getWorkspace(workspaceId) : null;
-    let hasLocalCwd = false;
-    if (native.cwd && path.isAbsolute(native.cwd)) {
-      try { hasLocalCwd = fs.statSync(native.cwd, { throwIfNoEntry: false })?.isDirectory() ?? false; }
-      catch { /* the original root may no longer be accessible */ }
-    }
-    const cwd = hasLocalCwd ? native.cwd! : fallback?.rootPath;
-    if (!cwd) throw new Error('原工作目录不可用，请选择一个本地工作区');
-    const adapter = this.registry.get(native.harnessKind);
-    if (!adapter) throw new Error('原生会话对应的 Harness 尚未注册');
-    const messages = native.harnessKind === 'agy' && adapter instanceof AcpAdapter
-      ? await adapter.readHistory(native, cwd)
-      : await readJsonlHistory(native);
-    if (!messages.some((message) => message.text.trim())) throw new Error('此会话没有可导入的文本消息');
-
-    const workspace = hasLocalCwd ? await this.addWorkspace(cwd) : fallback!;
-    const session = await this.buildSession({
-      workspaceId: workspace.id, harnessId: adapter.id, title: native.title,
-      nativeSessionId: native.nativeSessionId, permissionMode: 'manual',
-    });
-    const attribution = { harnessId: adapter.id, harnessKind: adapter.kind, imported: true };
-    const events: Array<Omit<CanonicalEvent, 'sessionId' | 'seq'>> = [];
-    let user: { text: string; timestamp?: number } | undefined;
-    let assistant: string[] = [];
-    let assistantTimestamp: number | undefined;
-    let turn = 0;
-    const flush = () => {
-      if (!user && !assistant.length) return;
-      const turnId = `import_${++turn}`;
-      const createdAt = user?.timestamp || assistantTimestamp || native.updatedAt || session.createdAt;
-      if (user) events.push({
-        type: 'message.user', turnId, createdAt, payload: { ...attribution, text: user.text },
-      });
-      if (assistant.length) events.push({
-        type: 'message.assistant.completed', turnId, createdAt: assistantTimestamp || createdAt,
-        payload: { ...attribution, text: assistant.join('\n\n') },
-      });
-      events.push({
-        type: 'turn.completed', turnId, createdAt: assistantTimestamp || createdAt,
-        payload: { ...attribution, stopReason: 'imported_history' },
-      });
-      user = undefined;
-      assistant = [];
-      assistantTimestamp = undefined;
-    };
-    for (const message of messages) {
-      if (!message.text.trim()) continue;
-      if (message.role === 'user') {
-        flush();
-        user = message;
-      } else {
-        assistant.push(message.text);
-        assistantTimestamp = message.timestamp || assistantTimestamp;
-      }
-    }
-    flush();
-    return this.store.importSession(session, native.source!, native.sourcePath, events);
-  }
-
-  private async buildSession(req: CreateSessionRequest): Promise<Session> {
-    const found = await findWorkspaceWithProvider(this.pluginManager, req.workspaceId);
-    if (!found) throw new Error(`Workspace not found: ${req.workspaceId}`);
-    return this.buildSessionFromWorkspace(req, workspaceDtoToModel(found.workspace));
-  }
-
   private async buildSessionFromWorkspace(req: CreateSessionRequest, ws: Workspace): Promise<Session> {
     let resolvedHarnessId = req.harnessId?.trim();
     let adapter: HarnessAdapter | undefined;
@@ -1470,7 +1063,7 @@ export class SessionManager {
         harnessId: targetKey,
         driverProviderInstanceId: req.driverProviderInstanceId,
         workspaceId: ws.id,
-        store: this.store,
+        store: this.kernelDb,
       });
       adapter = resolved.adapter;
       driverProviderInstanceId = resolved.providerInstanceId;
@@ -1523,7 +1116,6 @@ export class SessionManager {
       createdAt: now,
       updatedAt: now,
     };
-
   }
 
   async updateSession(id: string, req: UpdateSessionRequest, configAlreadyApplied = false): Promise<Session> {
@@ -1631,7 +1223,7 @@ export class SessionManager {
     await this.disposeSessionHandles(id);
     const deletedRes = unwrapPeerServiceResult(await found.provider.service.deleteSession({ sessionId: id }));
     if (deletedRes.deleted) {
-      removeResourceOwner(this.store, 'session', id);
+      removeResourceOwner(this.kernelDb, 'session', id);
     }
     return deletedRes.deleted;
   }
@@ -1700,11 +1292,6 @@ export class SessionManager {
     return res.preview as unknown as ContextPreview;
   }
 
-  /**
-   * Switches the active Harness inside the SAME unified session without
-   * splitting history or losing context. Previously warm handles stay cached
-   * in the LRU pool for fast round-trip switching.
-   */
   async switchHarness(
     sessionId: string,
     req: SwitchHarnessRequest,
@@ -1716,26 +1303,30 @@ export class SessionManager {
     sessionId: string,
     req: SwitchHarnessRequest,
   ): Promise<{ session: Session; contextPreview: ContextPreview }> {
-    const current = this.store.getSession(sessionId);
-    if (!current) throw new Error(`Session not found: ${sessionId}`);
+    const found = await findSessionWithProvider(this.pluginManager, sessionId);
+    if (!found) throw new Error(`Session not found: ${sessionId}`);
+    const current = this.withDriverProvider(sessionDtoToModel(found.session));
     if (current.status === 'running' || current.status === 'awaiting_approval') {
       throw new Error('Cannot switch harness while a turn is active or awaiting approval.');
     }
 
     const targetResolved = resolveDriverForScope(this.pluginManager, this.registry, {
       harnessId: req.targetHarnessId,
+      currentHarnessId: current.harnessId,
       driverProviderInstanceId: req.driverProviderInstanceId,
       sessionId,
       workspaceId: current.workspaceId,
-      store: this.store,
+      store: this.kernelDb,
     });
     const targetAdapter = targetResolved.adapter;
     const targetHarnessId = targetResolved.harnessId || req.targetHarnessId;
     if (targetResolved.providerInstanceId) {
-      recordDriverOwner(this.store, sessionId, targetResolved.providerInstanceId, current.workspaceId);
+      recordDriverOwner(this.kernelDb, sessionId, targetResolved.providerInstanceId, current.workspaceId);
     }
 
-    const existingBinding = this.store.getSessionBinding(sessionId, targetHarnessId);
+    const existingBinding = unwrapPeerServiceResult(
+      await found.provider.service.getHarnessBinding({ sessionId, harnessId: targetHarnessId }),
+    ).binding;
     const resolvedModel =
       req.targetModel !== undefined
         ? req.targetModel
@@ -1743,7 +1334,7 @@ export class SessionManager {
     const resolvedEffort =
       req.reasoningEffort !== undefined
         ? req.reasoningEffort
-        : existingBinding?.lastEffort ?? null;
+        : (existingBinding?.lastEffort as ReasoningEffort | null) ?? null;
     const resolvedSyncMode = req.syncMode ?? current.contextSyncMode ?? 'auto';
 
     // If same harness and only updating model/effort/syncMode
@@ -1766,7 +1357,6 @@ export class SessionManager {
     const fromHarnessId = current.harnessId;
     const fromHarnessKind = current.harnessKind;
 
-    // Preview exact delta that target harness will receive on next turn
     const previewBefore = await this.getContextPreviewOptional(
       current,
       targetHarnessId,
@@ -1779,35 +1369,43 @@ export class SessionManager {
       new Set([...(current.participatingHarnesses ?? []), fromHarnessId, targetHarnessId]),
     );
 
-    const updated = this.store.updateSession(sessionId, {
-      harnessId: targetHarnessId,
-      harnessKind: targetAdapter.kind,
-      nativeSessionId: existingBinding?.nativeSessionId ?? null,
-      participatingHarnesses: participating,
-      contextSyncMode: resolvedSyncMode,
-      model: resolvedModel,
-      actualModel: existingBinding?.lastActualModel ?? null,
-      modelReroutedReason: null,
-      reasoningEffort: resolvedEffort,
-      status: current.status === 'error' ? 'idle' : current.status,
-    });
-    if (!updated) throw new Error(`Failed to switch harness for session: ${sessionId}`);
+    const updatedRes = unwrapPeerServiceResult(
+      await found.provider.service.updateSession({
+        sessionId,
+        patch: {
+          harnessId: targetHarnessId,
+          harnessKind: targetAdapter.kind,
+          nativeSessionId: existingBinding?.nativeSessionId ?? null,
+          participatingHarnesses: participating,
+          contextSyncMode: resolvedSyncMode,
+          model: resolvedModel,
+          actualModel: existingBinding?.lastActualModel ?? null,
+          modelReroutedReason: null,
+          reasoningEffort: resolvedEffort,
+          status: current.status === 'error' ? 'idle' : current.status,
+        },
+      }),
+    );
+    if (!updatedRes.session) throw new Error(`Failed to switch harness for session: ${sessionId}`);
+    const updated = sessionDtoToModel(updatedRes.session);
 
-    // Ensure binding row exists while preserving its prior syncedUpToSeq watermark!
-    this.store.upsertSessionBinding({
-      sessionId,
-      harnessId: targetHarnessId,
-      harnessKind: targetAdapter.kind,
-      nativeSessionId: existingBinding?.nativeSessionId ?? null,
-      lastModel: resolvedModel,
-      lastActualModel: existingBinding?.lastActualModel ?? null,
-      lastEffort: resolvedEffort,
-      syncedUpToSeq: existingBinding?.syncedUpToSeq ?? 0,
-      driverUsed: existingBinding?.driverUsed ?? null,
-      updatedAt: Date.now(),
-    });
+    unwrapPeerServiceResult(
+      await found.provider.service.upsertHarnessBinding({
+        binding: {
+          sessionId,
+          harnessId: targetHarnessId,
+          harnessKind: targetAdapter.kind,
+          nativeSessionId: existingBinding?.nativeSessionId ?? null,
+          lastModel: resolvedModel,
+          lastActualModel: existingBinding?.lastActualModel ?? null,
+          lastEffort: resolvedEffort,
+          syncedUpToSeq: existingBinding?.syncedUpToSeq ?? 0,
+          driverUsed: existingBinding?.driverUsed ?? null,
+          updatedAt: Date.now(),
+        },
+      }),
+    );
 
-    // Capture lightweight Git anchor for timeline switch divider
     let gitAnchor: string | null = null;
     try {
       const gitProvider = resolveOptionalGitWorkspaceProvider(this.pluginManager, {
@@ -1826,7 +1424,7 @@ export class SessionManager {
       // ignore
     }
 
-    this.emitCanonical(sessionId, 'session.harness_switched', {
+    await this.emitCanonicalAsync(sessionId, 'session.harness_switched', {
       fromHarnessId,
       fromHarnessKind,
       toHarnessId: targetHarnessId,
@@ -1842,7 +1440,6 @@ export class SessionManager {
       gitAnchor,
     });
 
-    // If a warm handle for target harness exists with stale model config, apply config now
     const warmHandle = this.runtimeController?.getLiveHandle(sessionId, targetHarnessId);
     if (warmHandle && warmHandle.updateConfig) {
       try {
@@ -1865,7 +1462,7 @@ export class SessionManager {
       timestamp: Date.now(),
     });
 
-    const refreshed = this.store.getSession(sessionId)!;
+    const refreshed = (await this.getSessionAsync(sessionId)) ?? updated;
     return {
       session: {
         ...refreshed,
@@ -1875,9 +1472,6 @@ export class SessionManager {
     };
   }
 
-  /**
-   * 1-Click Rate-Limit / Error Failover inside the SAME session.
-   */
   async failoverSession(
     sessionId: string,
     req: FailoverRequest,
@@ -1910,10 +1504,6 @@ export class SessionManager {
     return { session: switched, retriedTurnId: null };
   }
 
-  /**
-   * Fork & Switch (legacy Handoff upgraded): creates a parallel branch session
-   * on targetHarnessId seeded with full compiled Task State Ledger + Context Packet.
-   */
   async handoffSession(
     sourceSessionId: string,
     targetHarnessId: string,
@@ -1950,18 +1540,19 @@ export class SessionManager {
       permissionMode: source.permissionMode,
     });
 
-    // Copy structured Task State Ledger to forked session
-    const sourceLedger = this.getLocalLedger(source)?.getOrCreate(source) ?? this.store.getTaskState(source.id);
-    if (sourceLedger) this.getLocalLedger(newSession)?.updateManual(newSession, {
-      objective: sourceLedger.objective,
-      steps: sourceLedger.steps,
-      decisions: sourceLedger.decisions,
-      touchedFiles: sourceLedger.touchedFiles,
-      verifications: sourceLedger.verifications,
-      blockers: sourceLedger.blockers,
-      pinnedFacts: sourceLedger.pinnedFacts,
-      rollingSummary: sourceLedger.rollingSummary,
-    });
+    const sourceLedger = this.getLocalLedger(source)?.getOrCreate(source);
+    if (sourceLedger) {
+      this.getLocalLedger(newSession)?.updateManual(newSession, {
+        objective: sourceLedger.objective,
+        steps: sourceLedger.steps,
+        decisions: sourceLedger.decisions,
+        touchedFiles: sourceLedger.touchedFiles,
+        verifications: sourceLedger.verifications,
+        blockers: sourceLedger.blockers,
+        pinnedFacts: sourceLedger.pinnedFacts,
+        rollingSummary: sourceLedger.rollingSummary,
+      });
+    }
 
     const handoffPrompt = [
       `[Cross-Harness Handoff from ${source.harnessId} · Session "${source.title}"]`,
@@ -1972,113 +1563,34 @@ export class SessionManager {
     return { session: (await this.getSessionAsync(newSession.id))!, handoffPrompt };
   }
 
-  exportSessionMarkdown(sessionId: string): { filename: string; markdown: string } {
-    const session = this.store.getSession(sessionId);
-    if (!session) throw new Error(`Session not found: ${sessionId}`);
-
-    const events = this.store.iterateEvents(sessionId, 0, session.lastSeq);
-    const ledgerService = this.getLocalLedger(session);
-    const ledger = ledgerService?.getOrCreate(session) ?? this.store.getTaskState(session.id);
-    const lines: string[] = [
-      `# ${session.title}`,
-      '',
-      `- **Active Harness**: ${session.harnessId} (${session.harnessKind})`,
-      `- **Collaborating Harnesses**: ${(session.participatingHarnesses ?? [session.harnessId]).join(', ')}`,
-      `- **Model**: ${session.actualModel || session.model || 'default'}`,
-      `- **Workspace**: \`${session.cwd}\``,
-      `- **Exported**: ${new Date().toISOString()}`,
-      '',
-    ];
-
-    if (ledgerService && ledger && (ledger.objective || ledger.steps.length > 0 || ledger.pinnedFacts.length > 0)) {
-      lines.push(ledgerService.renderLedgerMarkdown(ledger, session), '---', '');
-    } else {
-      lines.push('---', '');
-    }
-
-    let assistantBuf = '';
-    let currentTurnActor = session.harnessId;
-    const flushAssistant = () => {
-      if (assistantBuf.trim()) {
-        lines.push(`### Assistant (${currentTurnActor})`, '', assistantBuf.trim(), '');
-        assistantBuf = '';
-      }
-    };
-
-    for (const ev of events) {
-      if (ev.type === 'handoff.snapshot') {
-        flushAssistant();
-        const { driver, content } = ev.payload;
-        lines.push(`### 上下文交接 · ${String(driver ?? '')}`, '',
-          typeof content === 'string' ? content : JSON.stringify(content, null, 2), '');
-        continue;
-      }
-      if (typeof ev.payload.harnessId === 'string') {
-        const m =
-          typeof ev.payload.actualModel === 'string' && ev.payload.actualModel
-            ? ev.payload.actualModel
-            : typeof ev.payload.model === 'string' && ev.payload.model
-              ? ev.payload.model
-              : '';
-        currentTurnActor = m ? `${ev.payload.harnessId} · ${m}` : ev.payload.harnessId;
-      }
-
-      if (ev.type === 'session.harness_switched') {
-        flushAssistant();
-        lines.push(
-          `> **Harness 切换**: \`${String(ev.payload.fromHarnessId)}\` → \`${String(ev.payload.toHarnessId)}\`（同步 ${String(ev.payload.unsyncedTurnCount ?? 0)} 轮增量上下文）`,
-          '',
-        );
-      } else if (ev.type === 'message.user') {
-        flushAssistant();
-        lines.push('### User', '', String(ev.payload.text ?? ''), '');
-      } else if (ev.type === 'message.assistant.delta') {
-        assistantBuf += String(ev.payload.text ?? '');
-      } else if (ev.type === 'message.assistant.completed') {
-        const t = String(ev.payload.text ?? '');
-        if (t.length >= assistantBuf.length) assistantBuf = t;
-      } else if (ev.type === 'tool.call.started') {
-        flushAssistant();
-        lines.push(`> **Tool**: \`${String(ev.payload.toolName ?? 'tool')}\` — ${String(ev.payload.summary ?? '')}`, '');
-      } else if (ev.type === 'turn.completed') {
-        flushAssistant();
-      }
-    }
-    flushAssistant();
-
-    const safeTitle = session.title.replace(/[^a-zA-Z0-9\u4e00-\u9fff_-]/g, '_').slice(0, 48);
-    return {
-      filename: `${safeTitle || session.id}.md`,
-      markdown: lines.join('\n'),
-    };
-  }
-
-  // ── Turn Execution (Unified Multi-Harness + Context Bridge) ──────────
+  // ── Turn Execution & Commands ────────────────────────────────────────
 
   private resolveAdapterForSession(session: Session): HarnessAdapter | undefined {
     try {
       return resolveDriverForScope(this.pluginManager, this.registry, {
         harnessId: session.harnessId,
+        currentHarnessId: session.harnessId,
         driverProviderInstanceId: session.driverProviderInstanceId,
         sessionId: session.id,
         workspaceId: session.workspaceId,
-        store: this.store,
+        store: this.kernelDb,
       }).adapter;
     } catch {
       return this.registry.get(session.harnessId);
     }
   }
 
-  getHarnessCommands(session: Session): HarnessCommandInfo[] {
+  async getHarnessCommandsAsync(session: Session): Promise<HarnessCommandInfo[]> {
     const service = this.pluginManager.host.get<NativeCommandsService>('native-commands');
     if (!service) return [];
-    const source = session.nativeSessionId && this.store.getNativeHistory(session.id, session.nativeSessionId)?.source;
+    const nativeHistory = session.nativeSessionId
+      ? await this.dataClient.getNativeHistory(session.id, session.nativeSessionId).catch(() => null)
+      : null;
+    const source = nativeHistory?.source;
     const adapter = this.resolveAdapterForSession(session);
-    const base: HarnessCommandInfo[] = (service.list as (kind: HarnessKind, agyDesktop: boolean, adapter?: HarnessAdapter) => HarnessCommandInfo[])(
-      session.harnessKind,
-      source === 'agy_desktop',
-      adapter,
-    ).map((cmd) => ({
+    const base: HarnessCommandInfo[] = (
+      service.list as (kind: HarnessKind, agyDesktop: boolean, adapter?: HarnessAdapter) => HarnessCommandInfo[]
+    )(session.harnessKind, source === 'agy_desktop', adapter).map((cmd) => ({
       ...cmd,
       source: cmd.source ?? ('builtin' as const),
     }));
@@ -2099,20 +1611,36 @@ export class SessionManager {
     return base;
   }
 
-  private nativeActionReason(session: Session, command: RunHarnessCommandRequest['command']): string | undefined {
+  private async nativeActionReasonAsync(
+    session: Session,
+    command: RunHarnessCommandRequest['command'],
+  ): Promise<string | undefined> {
     if (!this.resolveAdapterForSession(session)) return '当前 Harness 适配器不可用';
-    const cmdEntry = this.getHarnessCommands(session).find((entry) => entry.command === command);
+    const cmdEntry = (await this.getHarnessCommandsAsync(session)).find((entry) => entry.command === command);
     if (!cmdEntry) return '当前 Harness 或会话来源未开放此命令';
     if (cmdEntry.supported === false) return cmdEntry.reason ?? '当前驱动不支持此命令';
-    if (command === 'compact' && !session.nativeSessionId && session.harnessKind !== 'claude') return '此会话尚无可压缩的原生上下文';
+    if (command === 'compact' && !session.nativeSessionId && session.harnessKind !== 'claude') {
+      return '此会话尚无可压缩的原生上下文';
+    }
   }
 
-  listPluginActions(session: Session): SessionPluginAction[] {
-    return this.pluginCapabilities?.listActions(session).map(({ plugin, action, granted }) => ({
-      ...action, pluginId: plugin.id, pluginName: plugin.name,
-      reason: session.status === 'archived' ? '会话已归档' : !granted ? '请在插件中心授权当前工作区'
-        : action.kind === 'harness' ? this.nativeActionReason(session, action.nativeCommand) : undefined,
-    })) ?? [];
+  async listPluginActionsAsync(session: Session): Promise<SessionPluginAction[]> {
+    const raw = this.pluginCapabilities?.listActions(session) ?? [];
+    return await Promise.all(
+      raw.map(async ({ plugin, action, granted }) => ({
+        ...action,
+        pluginId: plugin.id,
+        pluginName: plugin.name,
+        reason:
+          session.status === 'archived'
+            ? '会话已归档'
+            : !granted
+              ? '请在插件中心授权当前工作区'
+              : action.kind === 'harness'
+                ? await this.nativeActionReasonAsync(session, action.nativeCommand)
+                : undefined,
+      })),
+    );
   }
 
   getModelPluginTools(session: Session) {
@@ -2125,7 +1653,7 @@ export class SessionManager {
     if (!handleInfo || handleInfo.pluginToolKey !== this.pluginToolKey(router, tools)) return { count, status: 'next_turn' as const };
     if (!handleInfo.pluginToolLease) return { count, status: 'unsupported' as const };
     if (!this.pluginCapabilities?.isLeaseActive(handleInfo.pluginToolLease)) return { count, status: 'next_turn' as const };
-    return { count, status: handleInfo.pluginToolLease.discovered ? 'connected' as const : 'configured' as const };
+    return { count, status: handleInfo.pluginToolLease.discovered ? ('connected' as const) : ('configured' as const) };
   }
 
   async runPluginAction(sessionId: string, req: RunPluginActionRequest): Promise<HarnessCommandResult> {
@@ -2142,7 +1670,7 @@ export class SessionManager {
         if (!entry.granted) throw new Error('请在插件中心授权当前工作区');
         const { action, plugin } = entry;
         if (action.kind === 'program') return { output: capabilities.executeProgramAction(plugin, action, req.args), session };
-        const unavailable = this.nativeActionReason(session, action.nativeCommand);
+        const unavailable = await this.nativeActionReasonAsync(session, action.nativeCommand);
         if (unavailable) throw new Error(unavailable);
         if (action.args !== undefined && req.args.trim()) throw new Error(`请单独发送 /${action.command}，该动作使用插件配置的参数`);
         return this.executeHarnessCommand(sessionId, { command: action.nativeCommand, args: (action.args ?? req.args).trim(), harnessId: req.harnessId }, provenance);
@@ -2155,7 +1683,7 @@ export class SessionManager {
       if (result.kind === 'compose') return { output: result.text, session };
       if (result.kind === 'native') {
         const nativeCmd = result.command as RunHarnessCommandRequest['command'];
-        const unavailable = this.nativeActionReason(session, nativeCmd);
+        const unavailable = await this.nativeActionReasonAsync(session, nativeCmd);
         if (unavailable) throw new Error(unavailable);
         return this.executeHarnessCommand(sessionId, { command: nativeCmd, args: (result.args ?? '').trim(), harnessId: req.harnessId }, provenance);
       }
@@ -2164,7 +1692,9 @@ export class SessionManager {
   }
 
   async runHarnessCommand(
-    sessionId: string, req: RunHarnessCommandRequest, provenance?: AgyDispatchProvenance,
+    sessionId: string,
+    req: RunHarnessCommandRequest,
+    provenance?: AgyDispatchProvenance,
   ): Promise<HarnessCommandResult> {
     return this.withSessionStartup(sessionId, () => this.executeHarnessCommand(sessionId, req, provenance));
   }
@@ -2176,28 +1706,35 @@ export class SessionManager {
     workspaceId?: string,
     sessionId?: string,
   ): void {
-    const resolved = workspaceId || sessionId
-      ? resolveDriverForScope(this.pluginManager, this.registry, {
-          harnessId: instanceId,
-          workspaceId,
-          sessionId,
-        })
-      : null;
+    const resolved =
+      workspaceId || sessionId
+        ? resolveDriverForScope(this.pluginManager, this.registry, {
+            harnessId: instanceId,
+            workspaceId,
+            sessionId,
+            store: this.kernelDb,
+          })
+        : null;
     const adapter = resolved?.adapter ?? this.registry.get(instanceId);
-    assertAgyConsumerProvenance({
-      instanceId,
-      driverId: adapter?.driverId ?? adapter?.kind ?? fallbackKind,
-      profile: adapter instanceof AgyAdapter ? adapter.getProfile() : null,
-    }, provenance);
+    assertAgyConsumerProvenance(
+      {
+        instanceId,
+        driverId: adapter?.driverId ?? adapter?.kind ?? fallbackKind,
+        profile: adapter instanceof AgyAdapter ? adapter.getProfile() : null,
+      },
+      provenance,
+    );
   }
 
   private async executeHarnessCommand(
-    sessionId: string, req: RunHarnessCommandRequest, provenance?: AgyDispatchProvenance,
+    sessionId: string,
+    req: RunHarnessCommandRequest,
+    provenance?: AgyDispatchProvenance,
   ): Promise<HarnessCommandResult> {
     const session = await this.getSessionAsync(sessionId);
     if (!session) throw new Error(`Session not found: ${sessionId}`);
     if (session.harnessId !== req.harnessId) throw new Error('当前引擎已切换，请重试');
-    const cmdEntry = this.getHarnessCommands(session).find((entry) => entry.command === req.command);
+    const cmdEntry = (await this.getHarnessCommandsAsync(session)).find((entry) => entry.command === req.command);
     if (!cmdEntry) {
       throw new Error('当前 Harness 或会话来源未开放此命令');
     }
@@ -2213,17 +1750,20 @@ export class SessionManager {
       };
     }
     const busy = session.status === 'running' || session.status === 'awaiting_approval';
-    const goalControl = session.harnessKind === 'codex' && req.command === 'goal'
-      && ['', 'status', 'pause', 'clear'].includes(req.args);
+    const goalControl =
+      session.harnessKind === 'codex' &&
+      req.command === 'goal' &&
+      ['', 'status', 'pause', 'clear'].includes(req.args);
     if ((busy && !goalControl) || session.status === 'archived') {
       throw new Error('请在会话空闲时运行原生命令');
     }
     const resolvedDriver = resolveDriverForScope(this.pluginManager, this.registry, {
       harnessId: session.harnessId,
+      currentHarnessId: session.harnessId,
       driverProviderInstanceId: session.driverProviderInstanceId,
       sessionId: session.id,
       workspaceId: session.workspaceId,
-      store: this.store,
+      store: this.kernelDb,
     });
     const adapter = resolvedDriver.adapter;
     this.assertDispatchTarget(session.harnessId, session.harnessKind, provenance);
@@ -2247,20 +1787,24 @@ export class SessionManager {
     const getHandle = async () => {
       const existing = this.runtimeController?.getLiveHandle(sessionId, session.harnessId);
       if (existing) return existing;
-      return (await this.ensureLiveHandle(sessionId, session.harnessId, false)).handle;
+      if (!this.runtimeController?.isActive()) {
+        throw new PluginApiError('E_SERVICE_UNAVAILABLE', '默认会话运行时插件未启用，无法打开原生句柄');
+      }
+      return await this.runtimeController.ensureLiveHandleForCommand(sessionId, session.harnessId);
     };
     const { command, args } = req;
     switch (command) {
       case 'model': {
         if (!args) {
           const catalog = selectedHarnessService<ModelCatalog>(this.pluginManager, modelCatalogContract, { sessionId: session.id });
-          const info = catalog && !resolvedDriver.providerInstanceId
-            ? await catalog.listModels({ sessionId: session.id, harnessInstanceId: session.harnessId })
-            : await this.registry.probeInstance(
-                resolvedDriver.harnessId,
-                false,
-                resolvedDriver.providerInstanceId,
-              );
+          const info =
+            catalog && !resolvedDriver.providerInstanceId
+              ? await catalog.listModels({ sessionId: session.id, harnessInstanceId: session.harnessId })
+              : await this.registry.probeInstance(
+                  resolvedDriver.harnessId,
+                  false,
+                  resolvedDriver.providerInstanceId,
+                );
           const models = info?.models.map((model) => `${model.id} · ${model.displayName}`) ?? [];
           return result(
             [`当前模型 ${session.model || session.actualModel || info?.defaultModelId || 'CLI 默认'}`, ...models].join('\n'),
@@ -2304,8 +1848,8 @@ export class SessionManager {
           return result('已退出计划模式', undefined, { command: 'plan', status: 'executed', confirmed: { permissionMode: 'manual' } });
         }
         if (
-          adapter.capabilities.permissionModes.length > 0
-          && !adapter.capabilities.permissionModes.includes('plan')
+          adapter.capabilities.permissionModes.length > 0 &&
+          !adapter.capabilities.permissionModes.includes('plan')
         ) {
           return result(
             `驱动 ${adapter.id} 不支持计划模式`,
@@ -2333,9 +1877,11 @@ export class SessionManager {
         }
         if (adapter.readUsageLimits) {
           const limits = await adapter.readUsageLimits();
-          const windows = limits.rateLimits.map((item) =>
-            `${item.label} · 剩余 ${(100 - item.usedPercent).toFixed(1)}%` +
-            (item.resetsAt ? ` · ${new Date(item.resetsAt).toLocaleString()} 重置` : ''));
+          const windows = limits.rateLimits.map(
+            (item) =>
+              `${item.label} · 剩余 ${(100 - item.usedPercent).toFixed(1)}%` +
+              (item.resetsAt ? ` · ${new Date(item.resetsAt).toLocaleString()} 重置` : ''),
+          );
           const text = [
             ...(limits.accountLabel ? [`账号 ${limits.accountLabel}`] : []),
             ...windows,
@@ -2384,14 +1930,17 @@ export class SessionManager {
       }
       case 'skills':
       case 'skill': {
-        const skills = session.harnessKind === 'agy' ? await tools.listAgySkillsForSession(session)
-          : await (await getHandle()).listSkills?.() ?? [];
+        const skills =
+          session.harnessKind === 'agy'
+            ? await tools.listAgySkillsForSession(session)
+            : (await (await getHandle()).listSkills?.()) ?? [];
         const availableSkills = skills.filter((skill) => skill.enabled !== false);
         if (command === 'skills') {
           if (args) throw new Error('用法 /skills');
           return result(
-            availableSkills.map((skill) =>
-              `${skill.name}${skill.description ? ` · ${skill.description}` : ''}`).join('\n') || '未发现可调用技能',
+            availableSkills
+              .map((skill) => `${skill.name}${skill.description ? ` · ${skill.description}` : ''}`)
+              .join('\n') || '未发现可调用技能',
             undefined,
             { command: 'skills', status: 'executed', confirmed: { count: availableSkills.length } },
           );
@@ -2415,14 +1964,16 @@ export class SessionManager {
   }
 
   withIdleNativeHandle<T>(
-    binding: RuntimeBinding, handle: AdapterSessionHandle, apply: () => Promise<T>,
+    binding: RuntimeBinding,
+    handle: AdapterSessionHandle,
+    apply: () => Promise<T>,
   ): Promise<T> {
     const runtimeProvider = resolveSessionRuntimeProvider(this.pluginManager, { sessionId: binding.sessionId });
     if (runtimeProvider.instanceId !== SESSION_RUNTIME_DEFAULT_PLUGIN_ID || !this.runtimeController?.isActive()) {
       throw new PluginApiError('E_SERVICE_UNAVAILABLE', '当前会话未绑定默认运行时插件，无法附着 AGY 原生句柄');
     }
-    return this.withSessionStartup(binding.sessionId, () => {
-      const session = this.store.getSession(binding.sessionId);
+    return this.withSessionStartup(binding.sessionId, async () => {
+      const session = await this.getSessionAsync(binding.sessionId);
       if (
         session?.status !== 'idle' ||
         session.harnessId !== binding.instanceId ||
@@ -2430,7 +1981,7 @@ export class SessionManager {
       ) {
         throw new Error('The bound AGY session is no longer idle and attached');
       }
-      return apply();
+      return await apply();
     });
   }
 
@@ -2450,9 +2001,10 @@ export class SessionManager {
     await this.pluginManager.ensureBootstrapped();
     const found = await findSessionWithProvider(this.pluginManager, sessionId);
     if (!found) throw new Error(`Session not found: ${sessionId}`);
-    const targetHarnessId = found.session.status === 'running'
-      ? found.session.harnessId
-      : turnOpts?.harnessId ?? found.session.harnessId;
+    const targetHarnessId =
+      found.session.status === 'running'
+        ? found.session.harnessId
+        : turnOpts?.harnessId ?? found.session.harnessId;
     this.assertDispatchTarget(targetHarnessId, found.session.harnessKind, turnOpts?.dispatchProvenance);
     const runtimeProvider = resolveSessionRuntimeProvider(this.pluginManager, {
       sessionId,
@@ -2507,361 +2059,13 @@ export class SessionManager {
   async previewTurnSuggestionAsync(sessionId: string, text: string, attachments?: Attachment[]) {
     const session = await this.getSessionAsync(sessionId);
     if (!session) throw new Error(`Session not found: ${sessionId}`);
-    return this.pluginManager.suggestBeforeTurn({ sessionId, harnessId: session.harnessId, cwd: session.cwd, text, attachments });
-  }
-
-  previewTurnSuggestion(sessionId: string, text: string, attachments?: Attachment[]) {
-    const session = this.getSession(sessionId);
-    if (!session) throw new Error(`Session not found: ${sessionId}`);
-    return this.pluginManager.suggestBeforeTurn({ sessionId, harnessId: session.harnessId, cwd: session.cwd, text, attachments });
-  }
-
-  private async startTurn(
-    sessionId: string,
-    text: string,
-    attachments?: Attachment[],
-    turnOpts?: TurnOptions,
-    native?: Pick<TurnInput, 'cliCommand' | 'nativeSkill'>,
-  ): Promise<{ turnId: string }> {
-    let session = this.store.getSession(sessionId);
-    if (!session) throw new Error(`Session not found: ${sessionId}`);
-
-    const targetId = session.status === 'running' ? session.harnessId : turnOpts?.harnessId ?? session.harnessId;
-    this.assertDispatchTarget(targetId, session.harnessKind, turnOpts?.dispatchProvenance);
-
-    const expectedNativeHandle = turnOpts?.expectedNativeHandle;
-    turnOpts?.verifyNativeDispatch?.();
-    if (expectedNativeHandle && (
-      session.status !== 'idle' ||
-      this.liveHandles.get(this.handleKey(sessionId, session.harnessId))?.handle !== expectedNativeHandle
-    )) {
-      throw new Error('The bound AGY session is no longer idle and attached');
-    }
-
-    if (session.status === 'awaiting_approval') {
-      throw new Error('Session already has a pending approval blocking the turn.');
-    }
-    if (session.status === 'running') {
-      const adapter = this.registry.get(session.harnessId);
-      const liveEntry = this.liveHandles.get(this.handleKey(sessionId, session.harnessId));
-      const canSteer = Boolean(
-        !native &&
-          adapter?.capabilitiesV2?.supportsActiveSteering &&
-          liveEntry?.handle.steerTurn &&
-          this.activeTurnMeta.has(sessionId),
-      );
-      if (!canSteer || !liveEntry?.handle.steerTurn) {
-        throw new Error('Session already has an active turn in progress.');
-      }
-      const turnId = this.activeTurnMeta.get(sessionId)!.turnId;
-      this.emitCanonical(
-        sessionId,
-        'message.user',
-        {
-          text,
-          steering: true,
-          harnessId: session.harnessId,
-          harnessKind: session.harnessKind,
-          model: session.model,
-          actualModel: session.actualModel ?? null,
-          attachments: (attachments ?? []).map((a) => ({
-            id: a.id,
-            kind: a.kind,
-            name: a.name,
-            relativePath: a.relativePath,
-            mimeType: a.mimeType,
-            sizeBytes: a.sizeBytes,
-            previewUrl: a.previewUrl,
-          })),
-        },
-        turnId,
-      );
-      await liveEntry.handle.steerTurn({
-        turnId,
-        text,
-        attachments,
-        model: session.model,
-        reasoningEffort: session.reasoningEffort,
-        permissionMode: session.permissionMode,
-      });
-      return { turnId };
-    }
-
-    // Optional per-turn seamless harness/model override (e.g. from Mobile or API)
-    if (turnOpts?.harnessId && turnOpts.harnessId !== session.harnessId) {
-      const switched = await this.switchHarnessInternal(sessionId, {
-        targetHarnessId: turnOpts.harnessId,
-        targetModel: turnOpts.model,
-      });
-      session = switched.session;
-    } else if (turnOpts?.model !== undefined && turnOpts.model !== session.model) {
-      session = await this.updateSession(sessionId, { model: turnOpts.model });
-    }
-
-    const turnId = `turn_${crypto.randomBytes(5).toString('hex')}`;
-    const preTurnSeq = session.lastSeq;
-
-    const { text: expandedText, expandedCommand } = native || turnOpts?.literalText || turnOpts?.mode
-      ? { text, expandedCommand: undefined } : this.pluginManager.expandSlashCommand(text);
-    const baseEffectiveText = expandedText;
-    const terminalChips = !native && turnOpts?.terminalContexts?.length
-      ? turnOpts.terminalContexts
-      : undefined;
-    const effectiveText = terminalChips
-      ? `${baseEffectiveText}\n\n${this.formatTerminalContextsBlock(terminalChips)}`
-      : baseEffectiveText;
-    const compactTerminalChips = terminalChips?.map((c) => ({
-      id: c.id,
-      terminalId: c.terminalId,
-      terminalTitle: c.terminalTitle,
-      cwd: c.cwd,
-      lineStart: c.lineStart,
-      lineEnd: c.lineEnd,
-      truncated: c.truncated,
-      exitCode: c.exitCode ?? null,
-    }));
-
-    // Auto-title session from first user prompt if still default
-    if (!native && session.lastSeq <= 2 && session.title.includes('·')) {
-      const compactTitle = text.replace(/\s+/g, ' ').trim().slice(0, 64);
-      if (compactTitle) {
-        session = this.store.updateSession(sessionId, { title: compactTitle }) ?? session;
-      }
-    }
-
-    // Track per-turn attribution and durable session run before emitting events
-    const runId = `run_${crypto.randomBytes(6).toString('hex')}`;
-    this.activeTurnMeta.set(sessionId, {
-      runId,
-      turnId,
+    return this.pluginManager.suggestBeforeTurn({
+      sessionId,
       harnessId: session.harnessId,
-      harnessKind: session.harnessKind,
-      model: session.model,
-      actualModel: session.actualModel ?? null,
-      advanceWatermark: !native?.cliCommand && !turnOpts?.omitHandoff,
-      reloadHandle: session.harnessKind === 'agy' && Boolean(native?.cliCommand),
-      maintenance: ['/compact', '/usage', '/reload-plugins'].includes(native?.cliCommand?.split(/\s+/)[0] ?? ''),
+      cwd: session.cwd,
+      text,
+      attachments,
     });
-    this.store.startSessionRun({
-      runId,
-      sessionId,
-      turnId,
-      instanceId: session.harnessId,
-      driverId: session.harnessKind,
-      model: session.model,
-      status: 'running',
-      startedAt: Date.now(),
-    });
-
-    const userEvent = this.emitCanonical(
-      sessionId,
-      'message.user',
-      {
-        text,
-        ...(effectiveText !== text ? { sentText: effectiveText } : {}),
-        ...(turnOpts?.mode ? { mode: turnOpts.mode } : {}),
-        ...(compactTerminalChips ? { terminalContexts: compactTerminalChips } : {}),
-        expandedCommand: expandedCommand ?? null,
-        harnessId: session.harnessId,
-        harnessKind: session.harnessKind,
-        model: session.model,
-        actualModel: session.actualModel ?? null,
-        attachments: (attachments ?? []).map((a) => ({
-          id: a.id,
-          kind: a.kind,
-          name: a.name,
-          relativePath: a.relativePath,
-          mimeType: a.mimeType,
-          sizeBytes: a.sizeBytes,
-          previewUrl: a.previewUrl,
-        })),
-      },
-      turnId,
-    );
-    if (compactTerminalChips) {
-      this.emitCanonical(
-        sessionId,
-        'terminal.context_attached',
-        { terminalContexts: compactTerminalChips, count: compactTerminalChips.length },
-        turnId,
-      );
-    }
-    const userItemId = `${turnId}:user`;
-    this.store.upsertTurnItem({
-      itemId: userItemId,
-      schemaVersion: 2,
-      sessionId,
-      turnId,
-      seq: userEvent.seq,
-      instanceId: session.harnessId,
-      driverId: session.harnessKind,
-      blockType: 'user_message',
-      status: 'completed',
-      title: 'User',
-      textBody: text,
-      payload: {
-        expandedCommand: expandedCommand ?? null,
-        ...(compactTerminalChips ? { terminalContexts: compactTerminalChips } : {}),
-      },
-      outputOmitted: false,
-      omittedBytes: 0,
-      createdAt: userEvent.createdAt,
-      updatedAt: userEvent.createdAt,
-    });
-    this.setSessionStatus(sessionId, 'running');
-
-    // Capture turn_pre hidden Git checkpoint (non-blocking, timeout-protected, skips non-Git)
-    if (!native?.cliCommand) {
-      const turnMeta = this.activeTurnMeta.get(sessionId);
-      if (turnMeta) {
-        turnMeta.turnSeq = userEvent.seq;
-      }
-      let ckptProvider;
-      try {
-        ckptProvider = resolveGitCheckpointProvider(this.pluginManager, {
-          sessionId,
-          workspaceId: session.workspaceId,
-        }).provider;
-      } catch {
-        ckptProvider = undefined;
-      }
-      if (ckptProvider) {
-        try {
-          const preRecord = await ckptProvider.capture({
-            sessionId,
-            cwd: session.cwd,
-            turnSeq: userEvent.seq,
-            phase: 'turn_pre',
-          });
-          if (preRecord && turnMeta) {
-            turnMeta.preTurnTreeSha = preRecord.treeSha;
-            if (preRecord.skippedLargeFiles.length > 0) {
-              this.emitCanonical(
-                sessionId,
-                'diagnostic.log',
-                {
-                  level: 'warn',
-                  stream: 'protocol',
-                  message: `[Checkpoints] 跳过 ${preRecord.skippedLargeFiles.length} 个超大未追踪文件（>10MB 或总计 >100MB）：${preRecord.skippedLargeFiles.slice(0, 5).join(', ')}`,
-                },
-                turnId,
-              );
-            }
-          }
-        } catch {
-          // Never block turn start if checkpoint capture fails
-        }
-      }
-    }
-
-    try {
-      // Compile incremental context delta if Context Bridge plugin is active
-      const compiler = this.pluginManager.host.get<ContextCompiler>('handoff');
-      const binding = this.store.getSessionBinding(sessionId, session.harnessId);
-      if (!compiler?.options.autoAttach && (session.participatingHarnesses?.length ?? 0) > 1) {
-        const meta = this.activeTurnMeta.get(sessionId);
-        if (meta) meta.advanceWatermark = false;
-      }
-      let compiled = compiler?.options.autoAttach && !turnOpts?.omitHandoff
-        ? await compiler.compile({
-            session,
-            targetHarnessId: session.harnessId,
-            targetHarnessKind: session.harnessKind,
-            binding,
-            upToSeq: preTurnSeq,
-            excludeTurnId: turnId,
-          })
-        : null;
-
-      const entry = expectedNativeHandle
-        ? this.liveHandles.get(this.handleKey(sessionId, session.harnessId))
-        : await this.ensureLiveHandle(
-            sessionId,
-            session.harnessId,
-            Boolean(compiled?.syncNeeded && !native?.cliCommand),
-            true,
-          );
-      if (!entry || (expectedNativeHandle && entry.handle !== expectedNativeHandle)) {
-        throw new Error('The bound AGY connection changed before dispatch');
-      }
-      const currentBinding = this.store.getSessionBinding(sessionId, session.harnessId);
-      if (compiler?.options.autoAttach && !turnOpts?.omitHandoff && binding?.nativeSessionId &&
-        currentBinding?.nativeSessionId !== binding.nativeSessionId) {
-        compiled = await compiler.compile({
-          session, targetHarnessId: session.harnessId, targetHarnessKind: session.harnessKind,
-          binding: currentBinding, upToSeq: preTurnSeq, excludeTurnId: turnId,
-        });
-      }
-      if (native?.cliCommand && binding?.nativeSessionId && binding.nativeSessionId === currentBinding?.nativeSessionId) {
-        const meta = this.activeTurnMeta.get(sessionId);
-        if (meta) meta.advanceWatermark = !compiled?.syncNeeded;
-      }
-
-      turnOpts?.verifyNativeDispatch?.();
-      const finalDriver = await dispatchTurn(entry.handle, { id: session.harnessId, kind: session.harnessKind }, {
-        turnId,
-        text: effectiveText,
-        attachments,
-        ...(expectedNativeHandle ? {} : {
-          model: session.model,
-          reasoningEffort: session.reasoningEffort,
-          permissionMode: session.permissionMode,
-        }),
-        ...(turnOpts?.turnOptions ? { turnOptions: turnOpts.turnOptions } : {}),
-        ...native,
-      }, compiled, (type, payload) => { this.emitCanonical(sessionId, type, payload, turnId); });
-
-      // Record that target harness has now received context up to preTurnSeq
-      if (compiled?.syncNeeded && !native?.cliCommand) {
-        this.store.upsertSessionBinding({
-          sessionId,
-          harnessId: session.harnessId,
-          harnessKind: session.harnessKind,
-          nativeSessionId: entry.handle.nativeSessionId ?? binding?.nativeSessionId ?? null,
-          lastModel: session.model,
-          lastActualModel: session.actualModel ?? null,
-          lastEffort: session.reasoningEffort,
-          syncedUpToSeq: Math.max(preTurnSeq,
-            this.store.getSessionBinding(sessionId, session.harnessId)?.syncedUpToSeq ?? 0),
-          driverUsed: finalDriver,
-          updatedAt: Date.now(),
-        });
-        this.emitCanonical(
-          sessionId,
-          'diagnostic.log',
-          {
-            level: 'info',
-            stream: 'protocol',
-            message: `[ContextBridge] Synced ${compiled.preview.unsyncedTurnCount} un-synced turns (~${compiled.preview.estimatedTokens} tokens) into ${session.harnessId} via ${finalDriver}`,
-          },
-          turnId,
-        );
-      }
-
-      return { turnId };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.deltaCoalescer.flushSession(sessionId);
-      const meta = this.activeTurnMeta.get(sessionId);
-      if (meta) {
-        this.store.finishSessionRun(meta.runId, { status: 'failed', failureClass: 'dispatch_error' });
-      }
-      this.store.settleRunningTurnItems(sessionId, 'interrupted');
-      this.activeTurnMeta.delete(sessionId);
-      this.emitCanonical(
-        sessionId,
-        'turn.failed',
-        {
-          message,
-          harnessId: meta?.harnessId ?? session.harnessId,
-          harnessKind: meta?.harnessKind ?? session.harnessKind,
-          model: meta?.model ?? session.model,
-        },
-        turnId,
-      );
-      this.setSessionStatus(sessionId, 'error');
-      throw err;
-    }
   }
 
   async interruptSession(sessionId: string): Promise<void> {
@@ -2880,19 +2084,44 @@ export class SessionManager {
     );
   }
 
-  // Compatibility facade; the selected request plugin owns all lifecycle writes.
-  async resolveRuntimeRequest(approvalId: string, req: ResolveApprovalRequest, resolvedBy: 'desktop' | 'mobile') {
+  async resolveRuntimeRequest(
+    approvalId: string,
+    req: ResolveApprovalRequest,
+    resolvedBy: 'desktop' | 'mobile',
+  ) {
     await this.pluginManager.ensureBootstrapped();
-    const result = await getRequestBroker(this.pluginManager, undefined, approvalId).resolve({ requestId: approvalId, ...req, actor: resolvedBy });
-    return { updated: result.accepted, conflict: result.conflict, approval: result.request.approval as unknown as ApprovalRequest };
+    const result = await getRequestBroker(this.pluginManager, undefined, approvalId).resolve({
+      requestId: approvalId,
+      ...req,
+      actor: resolvedBy,
+    });
+    return {
+      updated: result.accepted,
+      conflict: result.conflict,
+      approval: result.request.approval as unknown as ApprovalRequest,
+    };
   }
-  async resolveApproval(approvalId: string, decision: ApprovalDecision, resolvedBy: 'desktop' | 'mobile' | 'auto', comment?: string): Promise<ApprovalRequest> {
-    const result = await getRequestBroker(this.pluginManager, undefined, approvalId).resolve({ requestId: approvalId, decision, actor: resolvedBy, comment });
+
+  async resolveApproval(
+    approvalId: string,
+    decision: ApprovalDecision,
+    resolvedBy: 'desktop' | 'mobile' | 'auto',
+    comment?: string,
+  ): Promise<ApprovalRequest> {
+    const result = await getRequestBroker(this.pluginManager, undefined, approvalId).resolve({
+      requestId: approvalId,
+      decision,
+      actor: resolvedBy,
+      comment,
+    });
     return result.request.approval as unknown as ApprovalRequest;
   }
-  private cancelSessionApprovals(sessionId: string, reason = 'session_interrupted'): void { for (const broker of activeRequestBrokers(this.pluginManager)) broker.cancelSession(sessionId, reason); }
-  private expireSessionApprovals(sessionId?: string): void { for (const broker of activeRequestBrokers(this.pluginManager)) broker.cancelSession(sessionId, 'turn_ended'); }
 
+  private expireSessionApprovals(sessionId?: string): void {
+    for (const broker of activeRequestBrokers(this.pluginManager)) {
+      broker.cancelSession(sessionId, 'turn_ended');
+    }
+  }
 
   async shutdown(): Promise<void> {
     await this.terminalWorkspace?.disposeAll();
@@ -2906,207 +2135,22 @@ export class SessionManager {
         await svc.drainAndStop({ reason: 'daemon_shutdown' }).catch(() => {});
       }
     }
-    if (!this.pluginManager.isInstanceKnownDisabled(SESSION_DATA_DEFAULT_PLUGIN_ID)) {
-      this.store.settleRunningTurnItems(undefined, 'interrupted');
-    }
   }
-
-  // ── Warm Multi-Handle Runtime Pool ───────────────────────────────────
 
   private getModelToolRouter(sessionId: string) {
     const router = selectedHarnessService<ModelToolRouter>(this.pluginManager, modelToolsContract, { sessionId });
-    // Transport leases hold a callback to the local adapter generation.
     return typeof router?.generation === 'string' ? router : undefined;
   }
 
   private pluginToolKey(router: ModelToolRouter | undefined, tools: ReturnType<PluginCapabilities['getTools']>): string {
-    const toolKey = tools.map((tool) => tool.kind === 'isolated'
-      ? `${tool.name}:${tool.permission.digest}:${tool.runId}`
-      : `${tool.name}:${tool.permission.digest}`).join(',');
+    const toolKey = tools
+      .map((tool) =>
+        tool.kind === 'isolated'
+          ? `${tool.name}:${tool.permission.digest}:${tool.runId}`
+          : `${tool.name}:${tool.permission.digest}`,
+      )
+      .join(',');
     return router ? `${router.instanceId}:${router.generation}:${toolKey}` : '';
-  }
-
-  private async ensureLiveHandle(
-    sessionId: string,
-    harnessId: string,
-    handoffContinuity: boolean,
-    refreshPluginTools = false,
-  ): Promise<LiveHandleEntry> {
-    const key = this.handleKey(sessionId, harnessId);
-    const session = this.store.getSession(sessionId);
-    if (!session) throw new Error(`Session not found: ${sessionId}`);
-
-    const adapter = this.registry.get(harnessId);
-    if (!adapter) throw new Error(`Harness adapter not found: ${harnessId}`);
-    const router = adapter.pluginMcpTransport ? this.getModelToolRouter(sessionId) : undefined;
-    const tools = router?.list(session) ?? [];
-    const pluginToolKey = this.pluginToolKey(router, tools);
-    const existing = this.liveHandles.get(key);
-    if (existing?.adapter === adapter && (!refreshPluginTools || existing.pluginToolKey === pluginToolKey)) {
-      existing.lastUsedAt = Date.now();
-      return existing;
-    }
-    if (existing) await this.disposeLiveHandle(sessionId, harnessId);
-
-    const binding = this.store.getSessionBinding(sessionId, harnessId);
-    const nativeSessionId =
-      binding?.nativeSessionId ??
-      (session.harnessId === harnessId ? session.nativeSessionId : null);
-    const nativeHistory = nativeSessionId ? this.store.getNativeHistory(sessionId, nativeSessionId) : undefined;
-
-    // Evict oldest idle handle if warm pool is full
-    await this.evictWarmPoolIfNeeded(sessionId);
-
-    // Optional AGY Native Runtime binding + generation + DI hooks:
-    // - Strictly ZERO native DB writes or runtime hooks when feature gate is OFF (R4).
-    // - When enabled, every newly spawned handle advances generation if a prior binding existed
-    //   (covers warm-pool eviction reconnect, handle disposal, profile reload, and daemon restart - R1).
-    let nativeBinding: RuntimeBinding | undefined;
-    let nativeRuntimeHooks: AdapterSessionConfig['nativeRuntimeHooks'];
-    if (adapter.kind === 'agy' && this.nativeRegistry) {
-      const nativeFlags = this.nativeRegistry.getFeatureFlags();
-      if (nativeFlags.enabled && this.nativeRegistry.getSchemaStatus().compatible) {
-        try {
-          const storedBinding = this.nativeRegistry.ensureRuntimeBinding({
-            sessionId,
-            instanceId: adapter.id,
-            profileRef: adapter.continuationKey ?? adapter.id,
-            sourceRef: nativeHistory?.source ?? 'acp',
-            advanceGeneration: true,
-            status: 'attached',
-          });
-          nativeBinding = {
-            runtimeId: storedBinding.runtimeId,
-            sessionId: storedBinding.sessionId,
-            instanceId: storedBinding.instanceId,
-            generation: storedBinding.generation,
-          };
-          nativeRuntimeHooks = this.nativeRegistry.createAdapterRuntimeHooks(nativeBinding);
-        } catch {
-          // Never allow native runtime persistence issues to break legacy AGY session startup
-          nativeBinding = undefined;
-          nativeRuntimeHooks = undefined;
-        }
-      } else if (nativeFlags.observatoryTap) {
-        nativeRuntimeHooks = this.nativeRegistry.createObservatoryOnlyHooks(sessionId, adapter.id);
-      }
-    }
-
-    const config: AdapterSessionConfig = {
-      cwd: session.cwd,
-      model: session.model,
-      reasoningEffort: session.reasoningEffort,
-      permissionMode: session.permissionMode,
-      nativeSessionId,
-      nativeHistorySource: nativeHistory?.source,
-      nativeHistoryPath: nativeHistory?.sourcePath,
-      requireNativeResume: Boolean(nativeHistory || (existing && nativeSessionId)),
-      handoffContinuity: handoffContinuity && (adapter.kind === 'codex' || adapter.kind === 'claude'),
-      onContinuityNotice: (channel, text) => {
-        this.emitCanonical(sessionId, 'handoff.system_notice', { harnessId, channel, text },
-          this.activeTurnMeta.get(sessionId)?.turnId);
-      },
-      ...(nativeRuntimeHooks ? { nativeRuntimeHooks } : {}),
-    };
-    const shouldAttachMcpLease =
-      Boolean(adapter.pluginMcpTransport) &&
-      (tools.length > 0 || this.pluginManager.isPluginEnabled(ORCHESTRATOR_PLUGIN_ID));
-    let lease = shouldAttachMcpLease
-      ? router?.prepareLease(session, harnessId, tools, () => this.registry.get(harnessId) === adapter)
-      : undefined;
-    let handle: AdapterSessionHandle;
-    try {
-      handle = await adapter.createSession({ ...config, pluginMcp: lease?.connection });
-    } catch (error) {
-      if (!lease) throw error;
-      lease.release();
-      lease = undefined;
-      this.emitCanonical(sessionId, 'diagnostic.log', { level: 'warn', stream: 'protocol', message: '插件模型工具挂载失败，使用原会话能力重试' });
-      handle = await adapter.createSession(config);
-    }
-    if (lease && (!handle.pluginMcpAvailable || !this.pluginCapabilities?.isLeaseActive(lease))) {
-      lease.release();
-      lease = undefined;
-    }
-
-    const resolvedNativeId = handle.nativeSessionId ?? nativeSessionId;
-    if (resolvedNativeId) {
-      this.store.upsertSessionBinding({
-        sessionId,
-        harnessId: adapter.id,
-        harnessKind: adapter.kind,
-        nativeSessionId: resolvedNativeId,
-        lastModel: session.model,
-        lastActualModel: session.actualModel ?? null,
-        lastEffort: session.reasoningEffort,
-        syncedUpToSeq: resolvedNativeId === nativeSessionId ? binding?.syncedUpToSeq ?? 0 : 0,
-        driverUsed: resolvedNativeId === nativeSessionId ? binding?.driverUsed ?? null : null,
-        updatedAt: Date.now(),
-      });
-      if (session.harnessId === harnessId && resolvedNativeId !== session.nativeSessionId) {
-        this.store.updateSession(sessionId, { nativeSessionId: resolvedNativeId });
-      }
-    }
-
-    const nativeToGlobalApprovalId = new Map<string, string>();
-    const unsubscribe = handle.onEvent((ev) => {
-      this.handleAdapterEvent(sessionId, adapter.id, adapter.kind, ev, nativeToGlobalApprovalId);
-    });
-
-    const entry: LiveHandleEntry = {
-      key,
-      sessionId,
-      harnessId: adapter.id,
-      harnessKind: adapter.kind,
-      adapter,
-      handle,
-      unsubscribe,
-      nativeToGlobalApprovalId,
-      lastUsedAt: Date.now(),
-      pluginToolKey,
-      pluginToolLease: lease,
-      ...(nativeBinding ? { nativeBinding } : {}),
-    };
-    this.liveHandles.set(key, entry);
-    if (nativeBinding && this.nativeRegistry) {
-      const reconnectMode = nativeSessionId ? 'resume' : 'fresh';
-      this.nativeRegistry.notifyReconnect(nativeBinding, reconnectMode);
-    }
-    return entry;
-  }
-
-  private async evictWarmPoolIfNeeded(protectedSessionId: string): Promise<void> {
-    if (this.liveHandles.size < MAX_WARM_HANDLES) return;
-    const candidates = Array.from(this.liveHandles.values())
-      .filter((e) => {
-        if (e.sessionId === protectedSessionId) return false;
-        if (e.handle.hasActiveBackgroundWork?.()) return false;
-        if ((e.handle.listRetentionReasons?.().length ?? 0) > 0) return false;
-        const nativeEvict = this.nativeRegistry?.checkWarmPoolEvict(e.nativeBinding ?? null);
-        if (nativeEvict && !nativeEvict.allowEvict) return false;
-        const s = this.store.getSession(e.sessionId);
-        return !s || (s.status !== 'running' && s.status !== 'awaiting_approval');
-      })
-      .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
-
-    if (candidates[0]) {
-      await this.disposeLiveHandle(candidates[0].sessionId, candidates[0].harnessId);
-    }
-  }
-
-  private async disposeLiveHandle(sessionId: string, harnessId: string): Promise<void> {
-    const key = this.handleKey(sessionId, harnessId);
-    const entry = this.liveHandles.get(key);
-    if (!entry) return;
-    this.liveHandles.delete(key);
-    this.nativeRegistry?.handleTransportClosed(
-      entry.nativeBinding ?? null,
-      entry.handle.getConnectionId?.() ?? 'disposed',
-      'handle_disposed',
-    );
-    entry.unsubscribe();
-    entry.pluginToolLease?.release();
-    await entry.handle.dispose();
   }
 
   async closeSessionsForHarness(harnessId: string): Promise<void> {
@@ -3144,718 +2188,6 @@ export class SessionManager {
     }
   }
 
-  private settleHeldNativeTurn(params: {
-    readonly binding: RuntimeBinding;
-    readonly turnId: string;
-    readonly settlement: Extract<TurnSettlement, { kind: 'eligible' | 'disconnected' }>;
-  }): { readonly settled: boolean; readonly reason?: string } {
-    const { binding, turnId, settlement } = params;
-    const meta = this.activeTurnMeta.get(binding.sessionId);
-    if (!meta || meta.turnId !== turnId) {
-      return { settled: false, reason: 'already_settled_or_unknown_turn' };
-    }
-    const liveEntry = this.liveHandles.get(this.handleKey(binding.sessionId, meta.harnessId));
-    const currentBinding =
-      liveEntry?.nativeBinding ??
-      this.nativeRegistry?.getActiveBinding(binding.sessionId, meta.harnessId) ??
-      null;
-    if (
-      currentBinding &&
-      (currentBinding.runtimeId !== binding.runtimeId ||
-        currentBinding.generation !== binding.generation)
-    ) {
-      return { settled: false, reason: 'stale_binding' };
-    }
-
-    liveEntry?.handle.releaseHeldTurn?.(turnId);
-    const approvalMap = liveEntry?.nativeToGlobalApprovalId ?? new Map<string, string>();
-
-    if (settlement.kind === 'disconnected') {
-      this.handleAdapterEvent(
-        binding.sessionId,
-        meta.harnessId,
-        meta.harnessKind,
-        {
-          type: 'turn.failed',
-          turnId,
-          message: settlement.reason,
-          code: 'native_transport_disconnected',
-        },
-        approvalMap,
-        { bypassNativeHold: true },
-      );
-      return { settled: true };
-    }
-
-    if (settlement.outcome === 'completed') {
-      this.handleAdapterEvent(
-        binding.sessionId,
-        meta.harnessId,
-        meta.harnessKind,
-        {
-          type: 'turn.completed',
-          turnId,
-          stopReason: settlement.stopReason ?? 'end_turn',
-        },
-        approvalMap,
-        { bypassNativeHold: true },
-      );
-      return { settled: true };
-    }
-
-    if (settlement.outcome === 'cancelled') {
-      this.handleAdapterEvent(
-        binding.sessionId,
-        meta.harnessId,
-        meta.harnessKind,
-        {
-          type: 'turn.cancelled',
-          turnId,
-        },
-        approvalMap,
-        { bypassNativeHold: true },
-      );
-      return { settled: true };
-    }
-
-    this.handleAdapterEvent(
-      binding.sessionId,
-      meta.harnessId,
-      meta.harnessKind,
-      {
-        type: 'turn.failed',
-        turnId,
-        message: settlement.message ?? 'Native turn failed',
-        ...(settlement.code ? { code: settlement.code } : {}),
-        ...(settlement.failureClass ? { failureClass: settlement.failureClass } : {}),
-        ...(settlement.resetAt !== undefined ? { resetAt: settlement.resetAt } : {}),
-      },
-      approvalMap,
-      { bypassNativeHold: true },
-    );
-    return { settled: true };
-  }
-
-  private handleAdapterEvent(
-    sessionId: string,
-    eventHarnessId: string,
-    eventHarnessKind: HarnessKind,
-    ev: NormalizedAdapterEvent,
-    nativeToGlobalApprovalId: Map<string, string>,
-    opts?: { bypassNativeHold?: boolean },
-  ): void {
-    const session = this.store.getSession(sessionId);
-    if (!session) return;
-
-    const meta = this.activeTurnMeta.get(sessionId);
-    const activeTurnHarness = meta?.harnessId ?? eventHarnessId;
-    const activeTurnModel = meta?.model ?? session.model;
-    const activeTurnActualModel = meta?.actualModel ?? session.actualModel ?? null;
-
-    switch (ev.type) {
-      case 'native_session_ready': {
-        const existingBinding = this.store.getSessionBinding(sessionId, eventHarnessId);
-        const sameBinding = existingBinding?.nativeSessionId === ev.nativeSessionId;
-        this.store.upsertSessionBinding({
-          sessionId,
-          harnessId: eventHarnessId,
-          harnessKind: eventHarnessKind,
-          nativeSessionId: ev.nativeSessionId,
-          lastModel: existingBinding?.lastModel ?? session.model,
-          lastActualModel: existingBinding?.lastActualModel ?? session.actualModel ?? null,
-          lastEffort: existingBinding?.lastEffort ?? session.reasoningEffort,
-          syncedUpToSeq: sameBinding ? existingBinding?.syncedUpToSeq ?? 0 : 0,
-          driverUsed: sameBinding ? existingBinding?.driverUsed ?? null : null,
-          updatedAt: Date.now(),
-        });
-        if (session.harnessId === eventHarnessId) {
-          this.store.updateSession(sessionId, { nativeSessionId: ev.nativeSessionId });
-        }
-        break;
-      }
-
-      case 'model.confirmed': {
-        if (meta && meta.harnessId === eventHarnessId) {
-          meta.actualModel = ev.actualModel;
-        }
-        if (session.harnessId === eventHarnessId) {
-          this.store.updateSession(sessionId, {
-            actualModel: ev.actualModel,
-            modelReroutedReason: ev.reroutedFrom
-              ? ev.reason || `请求 ${ev.reroutedFrom}，实际使用 ${ev.actualModel}`
-              : null,
-          });
-        }
-        const existingBinding = this.store.getSessionBinding(sessionId, eventHarnessId);
-        this.store.upsertSessionBinding({
-          sessionId,
-          harnessId: eventHarnessId,
-          harnessKind: eventHarnessKind,
-          nativeSessionId: existingBinding?.nativeSessionId ?? null,
-          lastModel: existingBinding?.lastModel ?? session.model,
-          lastActualModel: ev.actualModel,
-          lastEffort: existingBinding?.lastEffort ?? session.reasoningEffort,
-          syncedUpToSeq: existingBinding?.syncedUpToSeq ?? 0,
-          driverUsed: existingBinding?.driverUsed ?? null,
-          updatedAt: Date.now(),
-        });
-        this.emitCanonical(
-          sessionId,
-          'session.model_confirmed',
-          {
-            harnessId: eventHarnessId,
-            harnessKind: eventHarnessKind,
-            actualModel: ev.actualModel,
-            reroutedFrom: ev.reroutedFrom ?? null,
-            reason: ev.reason ?? null,
-          },
-          meta?.turnId ?? null,
-        );
-        break;
-      }
-
-      case 'config.confirmed': {
-        this.emitCanonical(
-          sessionId,
-          'session.config_confirmed',
-          {
-            harnessId: eventHarnessId,
-            model: ev.model ?? null,
-            thoughtLevel: ev.thoughtLevel ?? null,
-            availableThoughtLevels: ev.availableThoughtLevels ?? [],
-            modeId: ev.modeId ?? null,
-            permissionEnforcement: ev.permissionEnforcement ?? 'native',
-            tierName: ev.tierName ?? null,
-          },
-          meta?.turnId ?? null,
-        );
-        break;
-      }
-
-      case 'commands.updated': {
-        this.emitCanonical(
-          sessionId,
-          'session.commands_updated',
-          {
-            harnessId: eventHarnessId,
-            commands: ev.commands,
-          },
-          meta?.turnId ?? null,
-        );
-        break;
-      }
-
-      case 'session.title_updated': {
-        const nextTitle = ev.title.trim().slice(0, 160);
-        if (nextTitle && session.title.includes('·')) {
-          this.store.updateSession(sessionId, { title: nextTitle });
-          this.emitCanonical(
-            sessionId,
-            'session.title_updated',
-            { title: nextTitle, harnessId: eventHarnessId },
-            meta?.turnId ?? null,
-          );
-        }
-        break;
-      }
-
-      case 'turn.started': {
-        this.deltaCoalescer.flushSession(sessionId);
-        if (ev.continuation && !meta) {
-          const contRunId = `run_${crypto.randomBytes(6).toString('hex')}`;
-          this.activeTurnMeta.set(sessionId, {
-            runId: contRunId,
-            turnId: ev.turnId, harnessId: eventHarnessId, harnessKind: eventHarnessKind,
-            model: activeTurnModel, actualModel: activeTurnActualModel,
-            advanceWatermark: false,
-          });
-          this.store.startSessionRun({
-            runId: contRunId,
-            sessionId,
-            turnId: ev.turnId,
-            instanceId: eventHarnessId,
-            driverId: eventHarnessKind,
-            model: activeTurnModel,
-            status: 'running',
-            startedAt: Date.now(),
-          });
-        }
-        this.emitCanonical(
-          sessionId,
-          'turn.started',
-          {
-            harnessId: eventHarnessId,
-            harnessKind: eventHarnessKind,
-            model: activeTurnModel,
-            actualModel: activeTurnActualModel,
-          },
-          ev.turnId,
-        );
-        this.setSessionStatus(sessionId, 'running');
-        break;
-      }
-
-      case 'turn.completed': {
-        if (!opts?.bypassNativeHold && eventHarnessKind === 'agy' && this.nativeRegistry) {
-          const liveEntry = this.liveHandles.get(this.handleKey(sessionId, eventHarnessId));
-          const settlement = this.nativeRegistry.decideTurnSettlement(
-            ev.turnId,
-            liveEntry?.nativeBinding ?? null,
-          );
-          if (settlement?.kind === 'held') {
-            // Native lifecycle holds user turn settlement until blocking native work completes.
-            // Release happens via NativeTurnSettlementSink.settleTurn(...) once blocking work settles.
-            break;
-          }
-          if (
-            this.nativeRegistry.getFeatureFlags().enabled &&
-            this.nativeRegistry.getFeatureFlags().nativeLifecycle &&
-            meta &&
-            meta.turnId !== ev.turnId
-          ) {
-            // Single-settlement guard: ignore stale completion for an already-replaced turn.
-            break;
-          }
-        }
-        this.deltaCoalescer.flushSession(sessionId);
-        this.expireSessionApprovals(sessionId);
-        if (meta) {
-          this.store.finishSessionRun(meta.runId, { status: 'completed' });
-        }
-        this.store.settleRunningTurnItems(sessionId, 'completed');
-        const completedEv = this.emitCanonical(
-          sessionId,
-          'turn.completed',
-          {
-            stopReason: ev.stopReason ?? 'end_turn',
-            harnessId: eventHarnessId,
-            harnessKind: eventHarnessKind,
-            model: activeTurnModel,
-            actualModel: activeTurnActualModel,
-          },
-          ev.turnId,
-        );
-        this.activeTurnMeta.delete(sessionId);
-        if (meta) {
-          void this.capturePostTurnCheckpoint(session, meta, ev.turnId);
-        }
-
-        // Advance this harness's exact sync watermark through its own completed turn!
-        const existingBinding = this.store.getSessionBinding(sessionId, eventHarnessId);
-        this.store.upsertSessionBinding({
-          sessionId,
-          harnessId: eventHarnessId,
-          harnessKind: eventHarnessKind,
-          nativeSessionId: existingBinding?.nativeSessionId ?? session.nativeSessionId,
-          lastModel: activeTurnModel,
-          lastActualModel: activeTurnActualModel,
-          lastEffort: session.reasoningEffort,
-          syncedUpToSeq: meta?.advanceWatermark !== false ? completedEv.seq : existingBinding?.syncedUpToSeq ?? 0,
-          driverUsed: existingBinding?.driverUsed ?? null,
-          updatedAt: Date.now(),
-        });
-
-        this.setSessionStatus(sessionId, 'idle');
-        if (meta?.reloadHandle) void this.disposeLiveHandle(sessionId, eventHarnessId);
-
-        const orchCompleted = this.getActiveOrchestrator();
-        if (orchCompleted) {
-          void orchCompleted.handleChildTurnCompleted(sessionId).catch(() => {});
-          orchCompleted.onParentSessionIdle(sessionId);
-        }
-
-        this.eventBus.publishAttention({
-          kind: 'turn_completed',
-          sessionId,
-          sessionTitle: session.title,
-          harnessId: eventHarnessId,
-          summary: `Turn completed (${eventHarnessId})`,
-          timestamp: Date.now(),
-        });
-        break;
-      }
-
-      case 'turn.cancelled': {
-        this.deltaCoalescer.flushSession(sessionId);
-        this.cancelSessionApprovals(sessionId, '轮次已取消');
-        if (meta) {
-          this.store.finishSessionRun(meta.runId, { status: 'cancelled' });
-        }
-        this.store.settleRunningTurnItems(sessionId, 'interrupted');
-        this.emitCanonical(
-          sessionId,
-          'turn.cancelled',
-          { harnessId: eventHarnessId, harnessKind: eventHarnessKind },
-          ev.turnId,
-        );
-        this.activeTurnMeta.delete(sessionId);
-        this.setSessionStatus(sessionId, 'idle');
-        if (meta?.reloadHandle) void this.disposeLiveHandle(sessionId, eventHarnessId);
-        const orchCancelled = this.getActiveOrchestrator();
-        if (orchCancelled) {
-          void orchCancelled.handleChildTurnCancelled(sessionId).catch(() => {});
-          orchCancelled.onParentSessionIdle(sessionId);
-        }
-        break;
-      }
-
-      case 'turn.failed': {
-        this.deltaCoalescer.flushSession(sessionId);
-        this.cancelSessionApprovals(sessionId, '轮次执行失败');
-        const failoverSvc = selectedHarnessService<FailoverContract>(this.pluginManager, failoverContract, { sessionId });
-        const failureClass = ev.failureClass || classifyTerminalFailure(ev.code, ev.message);
-        let cooldownResetsAt: number | null = ev.resetAt ?? null;
-        if (FAILOVER_TRIGGER_CLASSES.has(failureClass)) {
-          const receipt = failoverSvc?.recordFailure?.(eventHarnessId, failureClass, ev.resetAt);
-          if (receipt instanceof Promise) void receipt.catch(() => {});
-          else cooldownResetsAt = receipt?.resetsAt ?? cooldownResetsAt;
-        }
-        if (meta) {
-          this.store.finishSessionRun(meta.runId, {
-            status: 'failed',
-            failureClass,
-          });
-        }
-        this.store.settleRunningTurnItems(sessionId, 'interrupted');
-        this.emitCanonical(
-          sessionId,
-          'turn.failed',
-          {
-            message: ev.message,
-            code: ev.code ?? null,
-            failureClass,
-            ...(cooldownResetsAt ? { resetsAt: cooldownResetsAt } : {}),
-            harnessId: eventHarnessId,
-            harnessKind: eventHarnessKind,
-            model: activeTurnModel,
-            actualModel: activeTurnActualModel,
-          },
-          ev.turnId,
-        );
-        this.activeTurnMeta.delete(sessionId);
-        if (meta) {
-          void this.capturePostTurnCheckpoint(session, meta, ev.turnId);
-        }
-        this.setSessionStatus(sessionId, 'error');
-        if (ev.code === 'invalid_thinking_signature') {
-          if (session.harnessId === eventHarnessId) {
-            this.store.updateSession(sessionId, { nativeSessionId: null });
-          }
-          const badBinding = this.store.getSessionBinding(sessionId, eventHarnessId);
-          if (badBinding) {
-            this.store.upsertSessionBinding({
-              ...badBinding,
-              nativeSessionId: null,
-              updatedAt: Date.now(),
-            });
-          }
-          void this.disposeLiveHandle(sessionId, eventHarnessId);
-        } else if (meta?.reloadHandle) {
-          void this.disposeLiveHandle(sessionId, eventHarnessId);
-        }
-
-        const orchFailed = this.getActiveOrchestrator();
-        if (orchFailed) {
-          void orchFailed.handleChildTurnFailed(sessionId, ev.message).catch(() => {});
-        }
-
-        this.eventBus.publishAttention({
-          kind: 'turn_failed',
-          sessionId,
-          sessionTitle: session.title,
-          harnessId: eventHarnessId,
-          summary: ev.message.slice(0, 140),
-          timestamp: Date.now(),
-        });
-        void this.evaluateHandoffOffer(session, eventHarnessId, ev.message);
-        break;
-      }
-
-      case 'message.assistant.delta': {
-        this.deltaCoalescer.push({
-          sessionId,
-          turnId: ev.turnId,
-          channel: 'assistant',
-          text: ev.text,
-          messageId: ev.messageId ?? null,
-          parentToolUseId: ev.parentToolUseId ?? null,
-          harnessId: activeTurnHarness,
-          actualModel: activeTurnActualModel,
-        });
-        break;
-      }
-
-      case 'message.assistant.completed': {
-        this.deltaCoalescer.flushSession(sessionId);
-        const completed = this.emitCanonical(
-          sessionId,
-          'message.assistant.completed',
-          {
-            text: ev.text,
-            messageId: ev.messageId ?? null,
-            parentToolUseId: ev.parentToolUseId ?? null,
-            harnessId: activeTurnHarness,
-            actualModel: activeTurnActualModel,
-          },
-          ev.turnId,
-        );
-        const itemId = `${ev.turnId}:assistant:${ev.messageId ?? 'main'}`;
-        this.store.upsertTurnItem({
-          itemId,
-          schemaVersion: 2,
-          sessionId,
-          turnId: ev.turnId,
-          seq: completed.seq,
-          instanceId: activeTurnHarness,
-          driverId: eventHarnessKind,
-          blockType: 'assistant_text',
-          status: 'completed',
-          title: 'Assistant',
-          textBody: ev.text,
-          payload: {
-            messageId: ev.messageId ?? null,
-            parentToolUseId: ev.parentToolUseId ?? null,
-            actualModel: activeTurnActualModel,
-          },
-          outputOmitted: false,
-          omittedBytes: 0,
-          createdAt: completed.createdAt,
-          updatedAt: completed.createdAt,
-        });
-        break;
-      }
-
-      case 'thinking.delta': {
-        this.deltaCoalescer.push({
-          sessionId,
-          turnId: ev.turnId,
-          channel: 'thinking',
-          text: ev.text,
-          harnessId: activeTurnHarness,
-          actualModel: activeTurnActualModel,
-        });
-        break;
-      }
-
-      case 'thinking.completed': {
-        this.deltaCoalescer.flushSession(sessionId);
-        const thoughtEv = this.emitCanonical(sessionId, 'thinking.completed', { text: ev.text }, ev.turnId);
-        this.store.upsertTurnItem({
-          itemId: `${ev.turnId}:reasoning`,
-          schemaVersion: 2,
-          sessionId,
-          turnId: ev.turnId,
-          seq: thoughtEv.seq,
-          instanceId: activeTurnHarness,
-          driverId: eventHarnessKind,
-          blockType: 'reasoning',
-          status: 'completed',
-          title: 'Reasoning',
-          textBody: ev.text,
-          payload: {},
-          outputOmitted: false,
-          omittedBytes: 0,
-          createdAt: thoughtEv.createdAt,
-          updatedAt: thoughtEv.createdAt,
-        });
-        break;
-      }
-
-      case 'tool.call.started': {
-        this.deltaCoalescer.flushSession(sessionId);
-        const toolStartEv = this.emitCanonical(
-          sessionId,
-          'tool.call.started',
-          {
-            toolCallId: ev.toolCallId,
-            toolName: ev.toolName,
-            toolKind: ev.toolKind,
-            summary: ev.summary,
-            input: ev.input ?? null,
-            parentToolUseId: ev.parentToolUseId ?? null,
-            harnessId: activeTurnHarness,
-          },
-          ev.turnId,
-        );
-        this.store.upsertTurnItem({
-          itemId: `tool:${ev.toolCallId}`,
-          schemaVersion: 2,
-          sessionId,
-          turnId: ev.turnId,
-          seq: toolStartEv.seq,
-          instanceId: activeTurnHarness,
-          driverId: eventHarnessKind,
-          blockType: ev.toolKind === 'shell' ? 'command_execution' : 'tool_call',
-          status: 'running',
-          title: ev.toolName,
-          textBody: ev.summary,
-          payload: {
-            toolCallId: ev.toolCallId,
-            toolName: ev.toolName,
-            toolKind: ev.toolKind,
-            summary: ev.summary,
-            input: ev.input ?? null,
-            parentToolUseId: ev.parentToolUseId ?? null,
-          },
-          outputOmitted: false,
-          omittedBytes: 0,
-          createdAt: toolStartEv.createdAt,
-          updatedAt: toolStartEv.createdAt,
-        });
-        break;
-      }
-
-      case 'tool.call.delta': {
-        // Phase 0 side-channel: stream raw stdout/diff deltas via CommandOutputHub without bloating SQLite session_events
-        if (ev.outputDelta) {
-          this.commandOutputHub.append(sessionId, ev.toolCallId, ev.outputDelta, 'stdout');
-        }
-        if (ev.diffDelta) {
-          this.commandOutputHub.append(sessionId, ev.toolCallId, ev.diffDelta, 'stdout');
-        }
-        break;
-      }
-
-      case 'command.output.delta': {
-        this.commandOutputHub.append(sessionId, ev.toolCallId, ev.chunk, ev.stream ?? 'stdout');
-        break;
-      }
-
-      case 'tool.call.completed': {
-        this.deltaCoalescer.flushSession(sessionId);
-        this.commandOutputHub.complete(sessionId, ev.toolCallId);
-        const hubSnap = this.commandOutputHub.getSnapshot(sessionId, ev.toolCallId);
-        const rawOutput = ev.output ?? hubSnap?.text ?? null;
-        const outputBytes = rawOutput ? Buffer.byteLength(rawOutput, 'utf8') : 0;
-        const existingItem = this.store.getTurnItem(`tool:${ev.toolCallId}`);
-        const outputOmitted = Boolean(rawOutput && rawOutput.length > MAX_STORED_TOOL_OUTPUT_CHARS);
-        const storedOutput = outputOmitted && rawOutput
-          ? rawOutput.slice(0, MAX_STORED_TOOL_OUTPUT_CHARS)
-          : rawOutput;
-        const turnItemBody = rawOutput
-          ? rawOutput.slice(0, MAX_TURN_ITEM_TEXT_CHARS)
-          : existingItem?.textBody ?? '';
-
-        const toolDoneEv = this.emitCanonical(
-          sessionId,
-          'tool.call.completed',
-          {
-            toolCallId: ev.toolCallId,
-            toolName: ev.toolName,
-            status: ev.status,
-            output: storedOutput,
-            diff: ev.diff ?? null,
-            outputOmitted,
-            omittedBytes: outputOmitted ? outputBytes : 0,
-            harnessId: activeTurnHarness,
-          },
-          ev.turnId,
-        );
-        this.store.upsertTurnItem({
-          itemId: `tool:${ev.toolCallId}`,
-          schemaVersion: 2,
-          sessionId,
-          turnId: ev.turnId,
-          seq: existingItem?.seq ?? toolDoneEv.seq,
-          instanceId: activeTurnHarness,
-          driverId: eventHarnessKind,
-          blockType: existingItem?.blockType ?? 'tool_call',
-          status: ev.status === 'success' ? 'completed' : ev.status === 'cancelled' ? 'cancelled' : 'failed',
-          title: ev.toolName,
-          textBody: turnItemBody,
-          payload: {
-            ...(existingItem?.payload ?? {}),
-            toolCallId: ev.toolCallId,
-            toolName: ev.toolName,
-            status: ev.status,
-            diff: ev.diff ?? null,
-          },
-          outputOmitted,
-          omittedBytes: outputOmitted ? outputBytes : 0,
-          createdAt: existingItem?.createdAt ?? toolDoneEv.createdAt,
-          updatedAt: toolDoneEv.createdAt,
-        });
-        break;
-      }
-
-      case 'turn_block.ext': {
-        this.deltaCoalescer.flushSession(sessionId);
-        const now = Date.now();
-        this.store.upsertTurnItem({
-          itemId: ev.itemId,
-          schemaVersion: 2,
-          sessionId,
-          turnId: ev.turnId,
-          seq: session.lastSeq,
-          instanceId: activeTurnHarness,
-          driverId: eventHarnessKind,
-          blockType: ev.blockType,
-          status: ev.status ?? 'completed',
-          title: ev.title,
-          textBody: ev.fallbackSummary,
-          payload: ev.payload,
-          outputOmitted: false,
-          omittedBytes: 0,
-          createdAt: now,
-          updatedAt: now,
-        });
-        break;
-      }
-
-      case 'approval.requested': {
-        throw new Error('Approval ingress requires session.runtime.v1 and runtime.requests.v1');
-      }
-
-      case 'usage.updated': {
-        const prev = session.usage;
-        const merged = {
-          inputTokens: Math.max(ev.usage.inputTokens, (prev?.inputTokens ?? 0) + ev.usage.inputTokens),
-          outputTokens: Math.max(ev.usage.outputTokens, (prev?.outputTokens ?? 0) + ev.usage.outputTokens),
-          cachedTokens:
-            ev.usage.cachedTokens !== undefined
-              ? (prev?.cachedTokens ?? 0) + ev.usage.cachedTokens
-              : prev?.cachedTokens,
-          ...(ev.usage.contextTokens !== undefined || prev?.contextTokens !== undefined
-            ? { contextTokens: ev.usage.contextTokens ?? prev?.contextTokens }
-            : {}),
-          ...(ev.usage.modelContextWindow !== undefined || prev?.modelContextWindow !== undefined
-            ? { modelContextWindow: ev.usage.modelContextWindow ?? prev?.modelContextWindow }
-            : {}),
-          costUsd:
-            ev.usage.costUsd !== undefined
-              ? Number(((prev?.costUsd ?? 0) + ev.usage.costUsd).toFixed(6))
-              : prev?.costUsd,
-        };
-        this.store.updateSession(sessionId, { usage: merged });
-        this.emitCanonical(
-          sessionId,
-          'usage.updated',
-          { usage: merged, harnessId: eventHarnessId },
-          ev.turnId,
-        );
-        break;
-      }
-
-      case 'diagnostic.log': {
-        this.emitCanonical(sessionId, 'diagnostic.log', {
-          level: ev.level,
-          stream: ev.stream,
-          message: ev.message,
-          harnessId: eventHarnessId,
-        });
-        break;
-      }
-    }
-  }
-
-  private setSessionStatus(sessionId: string, status: SessionStatus): void {
-    this.assertDefaultDataEnabledForSyncRead();
-    const current = this.store.getSession(sessionId);
-    if (!current || current.status === status) return;
-    this.store.updateSession(sessionId, { status });
-    this.emitCanonical(sessionId, 'session.status', { status });
-  }
-
   private async setSessionStatusAsync(sessionId: string, status: SessionStatus): Promise<void> {
     const found = await findSessionWithProvider(this.pluginManager, sessionId);
     if (!found || found.session.status === status) return;
@@ -3873,12 +2205,16 @@ export class SessionManager {
     this.pluginManager?.notifyEvent(modelEv, found.session.workspaceId);
   }
 
-  async annotatePendingApproval(session: Session, approval: ApprovalRequest, extraAnnotators?: readonly ExternalApprovalAnnotator[]) {
+  async annotatePendingApproval(
+    session: Session,
+    approval: ApprovalRequest,
+    extraAnnotators?: readonly ExternalApprovalAnnotator[],
+  ) {
     return this.getRequestBroker(session.id).annotate(session, approval, extraAnnotators);
   }
 
   async evaluateHandoffOffer(session: Session, harnessId: string, message?: string | null) {
-    const reason = message && /rate.?limit|quota|429/i.test(message) ? 'rate_limit' as const : 'turn_failed' as const;
+    const reason = message && /rate.?limit|quota|429/i.test(message) ? ('rate_limit' as const) : ('turn_failed' as const);
     const hostDecision = this.pluginManager.host.events.bail('handoff.shouldOffer', []);
     if (hostDecision !== undefined) return hostDecision;
     return this.pluginManager.isolated?.shouldOfferHandoff({
@@ -3890,17 +2226,27 @@ export class SessionManager {
     });
   }
 
-  emitCanonical(
+  async emitCanonicalAsync(
     sessionId: string,
     type: CanonicalEvent['type'],
     payload: Record<string, unknown>,
     turnId: string | null = null,
-  ): CanonicalEvent {
-    this.assertDefaultDataEnabledForSyncRead();
-    const event = this.store.appendEvent(sessionId, type, payload, turnId);
+  ): Promise<CanonicalEvent> {
+    const found = await findSessionWithProvider(this.pluginManager, sessionId);
+    if (!found) {
+      throw new PluginApiError('E_INVALID_INPUT', `Session not found: ${sessionId}`);
+    }
+    const evDto = unwrapPeerServiceResult(
+      await found.provider.service.appendEvent({
+        sessionId,
+        type,
+        payload,
+        turnId,
+      }),
+    ).event;
+    const event = eventDtoToModel(evDto);
     this.eventBus.publishEvent(event);
-    const workspaceId = this.store.getSession(sessionId)?.workspaceId;
-    this.pluginManager?.notifyEvent(event, workspaceId);
+    this.pluginManager?.notifyEvent(event, found.session.workspaceId);
     return event;
   }
 }

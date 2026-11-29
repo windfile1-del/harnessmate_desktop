@@ -2836,6 +2836,21 @@ export interface SessionDataServiceV1 {
     }): Promise<ServiceMethodResult<{
         session: SessionRecordDto | null;
     }>>;
+    updateSessionForkMeta?(req: {
+        sessionId: string;
+        parentSessionId: string | null;
+        forkedFromTurnSeq: number | null;
+        forkMode: 'with_context' | 'clean_fork' | null;
+    }): Promise<ServiceMethodResult<{
+        ok: true;
+    }>>;
+    getNativeHistory?(req: {
+        sessionId: string;
+        nativeSessionId: string;
+    }): Promise<ServiceMethodResult<{
+        source: string;
+        sourcePath?: string | null;
+    } | null>>;
     deleteSession(req: {
         sessionId: string;
     }): Promise<ServiceMethodResult<{
@@ -3229,6 +3244,28 @@ export interface SessionRuntimeServiceV1 {
         dataInstanceId?: string;
     }): Promise<ServiceMethodResult<{
         recoveredCount: number;
+    }>>;
+    switchHarness?(req: {
+        sessionId: string;
+        targetHarnessId: string;
+        targetModel?: string | null;
+        reasoningEffort?: PublicReasoningEffort | null;
+        syncMode?: 'auto' | 'full_ledger' | 'delta_only';
+        forceFreshNativeSession?: boolean;
+        initiatedByPlugin?: string;
+        driverProviderInstanceId?: string;
+    }): Promise<ServiceMethodResult<{
+        session: SessionRecordDto;
+        ok: true;
+    }>>;
+    postSystemNotice?(req: {
+        sessionId: string;
+        level: 'info' | 'warn' | 'error';
+        message: string;
+        code?: string;
+        pluginId?: string;
+    }): Promise<ServiceMethodResult<{
+        ok: true;
     }>>;
     drainAndStop(req?: {
         reason?: string;

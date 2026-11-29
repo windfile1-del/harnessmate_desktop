@@ -13,7 +13,7 @@ import {
 } from '@harnessmate/protocol';
 import { FailoverCoordinator } from '../src/core/failover-service.js';
 import { OrchestratorError, OrchestratorService } from '../src/core/orchestrator-service.js';
-import { HarnessMateStore } from '../src/db/sqlite.js';
+import { HarnessMateStore } from './support/compat-store.js';
 import { AgyAdapter } from '../src/harnesses/agy/agy-driver.js';
 import { DEFAULT_AGY_APP_DATA_DIR_NAME } from '../src/harnesses/agy/agy-launch-context.js';
 import {
@@ -28,7 +28,7 @@ import {
 } from '../src/harnesses/agy/native/wiring/index.js';
 import { HarnessRegistry } from '../src/harnesses/registry.js';
 import type { HarnessAdapter, NormalizedAdapterEvent } from '../src/harnesses/types.js';
-import { createDaemon } from '../src/server/app.js';
+import { createTestDaemon as createDaemon } from './support/test-daemon.js';
 
 const dispatchProvenance = mintAgyDispatchProvenance('human_direct', 'desktop', 'AGY replay fixture');
 
@@ -503,8 +503,8 @@ rl.on('line', (line) => {
     // Turn 2 is now held by lifecycle port -> session remains 'running' with zero turn.completed yet!
     expect(heldTurnId).toBe(t2.turnId);
     expect(daemon.store.getSession(session.id)?.status).toBe('running');
-    const completedBeforeRelease = daemon.sessionManager
-      .getSessionEvents(session.id, 0)
+    const completedBeforeRelease = (await daemon.sessionManager
+      .getSessionEventsAsync(session.id, 0))
       .filter((e) => e.type === 'turn.completed' && e.turnId === t2.turnId);
     expect(completedBeforeRelease).toHaveLength(0);
 
@@ -524,8 +524,8 @@ rl.on('line', (line) => {
       settlement: { kind: 'eligible', outcome: 'completed', stopReason: 'duplicate' },
     });
     expect(release2.settled).toBe(false);
-    const completedAfterRelease = daemon.sessionManager
-      .getSessionEvents(session.id, 0)
+    const completedAfterRelease = (await daemon.sessionManager
+      .getSessionEventsAsync(session.id, 0))
       .filter((e) => e.type === 'turn.completed' && e.turnId === t2.turnId);
     expect(completedAfterRelease).toHaveLength(1);
     expect(t1.turnId).not.toBe(t2.turnId);

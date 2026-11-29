@@ -33,7 +33,6 @@ import { DaemonEventBus } from '../core/event-bus.js';
 import { perfDiagnostics } from '../core/perf-diagnostics.js';
 import { httpStatusForPluginError } from '../core/w1-service-helpers.js';
 import { KernelDatabase } from '../db/kernel-db.js';
-import { HarnessMateStoreView, type HarnessMateStoreView as HarnessMateStore } from '../db/sqlite-view.js';
 import type { AgyNativeFeatureFlags } from '../harnesses/agy/native/wiring/types.js';
 import type { AgyNativeRuntimeRegistry } from '../harnesses/agy/native/wiring/registry.js';
 import { HarnessRegistry } from '../harnesses/registry.js';
@@ -87,7 +86,6 @@ export interface DaemonAuthFacade {
 export interface DaemonInstance {
   app: FastifyInstance;
   kernelDb: KernelDatabase;
-  store: HarnessMateStore;
   registry: HarnessRegistry;
   pluginManager: PluginManager;
   pluginSecrets: PluginSecretStore;
@@ -117,7 +115,6 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
 
   // Minimal kernel database: initializes ONLY the 6 kernel tables (zero domain tables).
   const kernelDb = new KernelDatabase(paths.dbPath);
-  const storeView = HarnessMateStoreView.fromKernel(kernelDb);
   const eventBus = new DaemonEventBus();
   const registry = new HarnessRegistry();
   if (opts.customAdapters) {
@@ -126,7 +123,7 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
     }
   }
 
-  const pluginPermissions = new PluginPermissionService(storeView);
+  const pluginPermissions = new PluginPermissionService(kernelDb);
   const pluginSecrets = new PluginSecretStore();
   const authRegistry = new KernelAuthRegistry(config.localToken);
   const httpRouter = new KernelHttpRouter();
@@ -158,7 +155,6 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
         return value;
       },
       kernelDb,
-      store: storeView as unknown as import('../db/sqlite.js').HarnessMateStore,
       authRegistry,
       permissions: pluginPermissions,
       pluginSecrets,
@@ -170,7 +166,6 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
   );
 
   const pluginCapabilities = new PluginCapabilities(
-    storeView as unknown as import('../db/sqlite.js').HarnessMateStore,
     pluginManager,
     () => `http://127.0.0.1:${boundPort}/api/v1/plugin-tools`,
     pluginPermissions,
@@ -190,7 +185,6 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
     wsGateway,
     runtime: {
       kernelDb,
-      getStoreView: () => storeView,
       registry,
       pluginManager,
       config,
@@ -384,7 +378,6 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
   const workspaceExists = async (workspaceId: string): Promise<boolean> => {
     if (workspaceId === GLOBAL_WORKSPACE_SCOPE) return true;
     if (kernelDb.getResourceOwner('workspace', workspaceId, PEER_CONTRACTS.sessionData)) return true;
-    if (storeView.getWorkspace(workspaceId)) return true;
     for (const prov of pluginManager.host.listServiceProviders(PEER_CONTRACTS.sessionData)) {
       const svc = pluginManager.host.getServiceByInstance<{
         getWorkspace?: (req: { workspaceId: string }) => Promise<{ ok: boolean; value?: { workspace?: unknown } }>;
@@ -406,8 +399,6 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
     if (owner) {
       return { exists: true, ...(owner.workspaceId ? { workspaceId: owner.workspaceId } : {}) };
     }
-    const local = storeView.getSession(sessionId);
-    if (local) return { exists: true, workspaceId: local.workspaceId };
     for (const prov of pluginManager.host.listServiceProviders(PEER_CONTRACTS.sessionData)) {
       const svc = pluginManager.host.getServiceByInstance<{
         getSession?: (req: { sessionId: string }) => Promise<{ ok: boolean; value?: { session?: { workspaceId?: string } | null } }>;
@@ -1058,7 +1049,6 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
   return {
     app,
     kernelDb,
-    store: storeView,
     registry,
     pluginManager,
     pluginSecrets,

@@ -1073,6 +1073,24 @@ export function createDefaultSessionDataPlugin(
             recoveredItems: out.recoveredItems,
           });
         },
+
+        async updateSessionForkMeta(req) {
+          const denied = assertWritable();
+          if (denied) return denied;
+          repo.updateSessionForkMeta(req.sessionId, {
+            parentSessionId: req.parentSessionId,
+            forkedFromTurnSeq: req.forkedFromTurnSeq,
+            forkMode: req.forkMode === 'clean_fork' ? 'native' : req.forkMode === 'with_context' ? 'portable' : null,
+          });
+          return peerOk({ ok: true as const });
+        },
+
+        async getNativeHistory(req) {
+          const disabled = assertActive();
+          if (disabled) return disabled;
+          const row = repo.getNativeHistory(req.sessionId, req.nativeSessionId);
+          return peerOk(row?.source ? { source: row.source, sourcePath: row.sourcePath ?? null } : null);
+        },
       };
 
       const legacyCompatService: LegacySessionDataCompatServiceV1 = {

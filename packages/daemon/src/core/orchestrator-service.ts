@@ -151,6 +151,11 @@ export interface OrchestratorHooks {
   resolveTargetAdapter?(targetInstanceId: string, parentSession: Session): import('../harnesses/types.js').HarnessAdapter | undefined;
   getSession?(sessionId: string): Promise<Session | null>;
   getWorkspace?(workspaceId: string): Promise<{ id: string; rootPath: string; name: string } | null>;
+  listTurnItems?(
+    sessionId: string,
+    opts?: { blockTypes?: string[]; limit?: number },
+  ): Promise<Array<{ textBody: string }>>;
+  getEventsAfter?(sessionId: string, afterSeq: number, limit?: number): Promise<CanonicalEvent[]>;
   listPendingApprovals?(sessionId: string): ApprovalRequest[];
 }
 
@@ -565,7 +570,7 @@ export class OrchestratorService {
       throw new OrchestratorError('E_SUBAGENT_NOT_FOUND', `Subagent not found: ${subagentId}`);
     }
     const pendingApprovals = this.listPendingApprovalsForSession(run.childSessionId);
-    const recentOutput = run.summary || this.extractLatestAssistantSummary(run.childSessionId) || '';
+    const recentOutput = run.summary || this.extractLatestAssistantSummarySync(run.childSessionId) || '';
     return {
       subagent: {
         ...run,
@@ -576,6 +581,24 @@ export class OrchestratorService {
     };
   }
 
+  private async resolveSessionAsync(sessionId: string): Promise<Session | null> {
+    if (this.hooks?.getSession) {
+      const s = await this.hooks.getSession(sessionId).catch(() => null);
+      if (s) return s;
+    }
+    return this.store.getSession(sessionId);
+  }
+
+  private async resolveWorkspaceAsync(
+    workspaceId: string,
+  ): Promise<{ id: string; rootPath: string; name: string } | null> {
+    if (this.hooks?.getWorkspace) {
+      const ws = await this.hooks.getWorkspace(workspaceId).catch(() => null);
+      if (ws) return ws;
+    }
+    return this.store.getWorkspace(workspaceId);
+  }
+
   async sendToSubagent(subagentId: string, text: string): Promise<{ subagent: SubagentRunRecord; turnId: string }> {
     this.assertEnabled();
     const hooks = this.requireHooks();
@@ -583,7 +606,7 @@ export class OrchestratorService {
     if (!run) {
       throw new OrchestratorError('E_SUBAGENT_NOT_FOUND', `Subagent not found: ${subagentId}`);
     }
-    const child = this.store.getSession(run.childSessionId);
+    const child = await this.resolveSessionAsync(run.childSessionId);
     if (!child || child.status === 'archived') {
       throw new OrchestratorError('E_SESSION_NOT_FOUND', `Child session is missing or archived: ${run.childSessionId}`);
     }
@@ -632,7 +655,7 @@ export class OrchestratorService {
     try {
       await hooks.interruptSession(run.childSessionId).catch(() => {});
       const diffStat = await this.snapshotWorktreeAndDiffStat(run, `chore(subagent): snapshot before stop (${run.roleTitle})`);
-      const summary = this.extractLatestAssistantSummary(run.childSessionId) ?? run.summary ?? null;
+      const summary = (await this.extractLatestAssistantSummary(run.childSessionId)) ?? run.summary ?? null;
       const updated =
         this.store.updateSubagentRun(subagentId, {
           status: 'stopped',
@@ -682,8 +705,8 @@ export class OrchestratorService {
         `Subagent ${subagentId} is read-only and has no isolated worktree branch to merge`,
       );
     }
-    const parent = this.store.getSession(run.parentSessionId);
-    const workspace = parent ? this.store.getWorkspace(parent.workspaceId) : null;
+    const parent = await this.resolveSessionAsync(run.parentSessionId);
+    const workspace = parent ? await this.resolveWorkspaceAsync(parent.workspaceId) : null;
     if (!workspace) {
       throw new OrchestratorError('E_WORKSPACE_NOT_FOUND', 'Parent workspace not found');
     }
@@ -748,8 +771,8 @@ export class OrchestratorService {
       );
     }
 
-    const parent = this.store.getSession(run.parentSessionId);
-    const workspace = parent ? this.store.getWorkspace(parent.workspaceId) : null;
+    const parent = await this.resolveSessionAsync(run.parentSessionId);
+    const workspace = parent ? await this.resolveWorkspaceAsync(parent.workspaceId) : null;
     if (!workspace) {
       throw new OrchestratorError('E_WORKSPACE_NOT_FOUND', 'Parent workspace not found');
     }
@@ -845,8 +868,8 @@ export class OrchestratorService {
     if (!run.worktreePath) {
       return { subagent: run, worktreeCleaned: false, branchDeleted: false };
     }
-    const parent = this.store.getSession(run.parentSessionId);
-    const workspace = parent ? this.store.getWorkspace(parent.workspaceId) : null;
+    const parent = await this.resolveSessionAsync(run.parentSessionId);
+    const workspace = parent ? await this.resolveWorkspaceAsync(parent.workspaceId) : null;
     if (!workspace) {
       throw new OrchestratorError('E_WORKSPACE_NOT_FOUND', 'Parent workspace not found');
     }
@@ -930,8 +953,6 @@ export class OrchestratorService {
     const queue = this.pendingWakeupsByParent.get(parentSessionId);
     if (!queue || queue.length === 0) return;
     if (this.drainingParents.has(parentSessionId)) return;
-    const parent = this.store.getSession(parentSessionId);
-    if (!parent || parent.status !== 'idle') return;
 
     this.drainingParents.add(parentSessionId);
     // Defer to microtask so parent turn completion bookkeeping finishes first
@@ -1013,7 +1034,7 @@ export class OrchestratorService {
         run,
         `chore(subagent): ${run.roleTitle} (${terminalStatus})`,
       );
-      const summary = this.extractLatestAssistantSummary(childSessionId) ?? run.summary ?? null;
+      const summary = (await this.extractLatestAssistantSummary(childSessionId)) ?? run.summary ?? null;
       const updated =
         this.store.updateSubagentRun(run.subagentId, {
           status: terminalStatus,
@@ -1061,7 +1082,7 @@ export class OrchestratorService {
 
     this.deliveredCohorts.add(cohortId);
     const parentSessionId = runs[0]!.parentSessionId;
-    const parent = this.store.getSession(parentSessionId);
+    const parent = await this.resolveSessionAsync(parentSessionId);
     if (!parent || parent.status === 'archived') return;
 
     const summaryMarkdown = this.buildCohortSummaryMarkdown(cohortId, runs);
@@ -1070,7 +1091,7 @@ export class OrchestratorService {
     const stoppedCount = runs.filter((r) => r.status === 'stopped').length;
 
     // 1. Write structured `ext:orchestrator.cohort` block & emit `subagent.cohort_completed`
-    this.upsertCohortBlock(parentSessionId, cohortId, summaryMarkdown);
+    this.upsertCohortBlock(parentSessionId, cohortId, summaryMarkdown, parent);
     this.hooks?.emitCanonical(parentSessionId, 'subagent.cohort_completed', {
       cohortId,
       parentSessionId,
@@ -1100,7 +1121,7 @@ export class OrchestratorService {
 
     // 2. Completion Cohort Wakeup Queue:
     // If parent is currently busy (running / awaiting_approval), queue wakeup until parent is idle!
-    const freshParent = this.store.getSession(parentSessionId);
+    const freshParent = await this.resolveSessionAsync(parentSessionId);
     if (!freshParent || freshParent.status === 'archived') return;
 
     if (freshParent.status === 'running' || freshParent.status === 'awaiting_approval') {
@@ -1124,7 +1145,7 @@ export class OrchestratorService {
     const queue = this.pendingWakeupsByParent.get(parentSessionId);
     if (!queue || queue.length === 0) return;
 
-    const parent = this.store.getSession(parentSessionId);
+    const parent = await this.resolveSessionAsync(parentSessionId);
     if (!parent || parent.status !== 'idle') return;
     if (!this.hooks?.isOrchestratorEnabled()) {
       this.pendingWakeupsByParent.delete(parentSessionId);
@@ -1175,8 +1196,9 @@ export class OrchestratorService {
     parentSessionId: string,
     cohortId: string,
     summaryMarkdown?: string,
+    resolvedParent?: Session | null,
   ): void {
-    const parent = this.store.getSession(parentSessionId);
+    const parent = resolvedParent ?? this.store.getSession(parentSessionId);
     if (!parent) return;
     const runs = this.store.listSubagentRuns({ cohortId });
     if (runs.length === 0) return;
@@ -1264,8 +1286,8 @@ export class OrchestratorService {
       return run.diffStat ?? null;
     }
     const git = this.hooks?.getGitService();
-    const parent = this.store.getSession(run.parentSessionId);
-    const workspace = parent ? this.store.getWorkspace(parent.workspaceId) : null;
+    const parent = await this.resolveSessionAsync(run.parentSessionId);
+    const workspace = parent ? await this.resolveWorkspaceAsync(parent.workspaceId) : null;
     if (!git || !workspace) return run.diffStat ?? null;
 
     try {
@@ -1277,7 +1299,7 @@ export class OrchestratorService {
     }
   }
 
-  private extractLatestAssistantSummary(childSessionId: string): string | null {
+  private extractLatestAssistantSummarySync(childSessionId: string): string | null {
     const items = this.store.listTurnItems(childSessionId, {
       blockTypes: ['assistant_text'],
       limit: 50,
@@ -1287,6 +1309,30 @@ export class OrchestratorService {
       if (text) return text.slice(0, 1500);
     }
     const events = this.store.getEventsAfter(childSessionId, 0, 200);
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i]!;
+      if (ev.type === 'message.assistant.completed' && typeof ev.payload.text === 'string') {
+        const text = ev.payload.text.trim();
+        if (text) return text.slice(0, 1500);
+      }
+    }
+    return null;
+  }
+
+  private async extractLatestAssistantSummary(childSessionId: string): Promise<string | null> {
+    const items = this.hooks?.listTurnItems
+      ? await this.hooks.listTurnItems(childSessionId, { blockTypes: ['assistant_text'], limit: 50 }).catch(() => [])
+      : this.store.listTurnItems(childSessionId, {
+          blockTypes: ['assistant_text'],
+          limit: 50,
+        });
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const text = items[i]?.textBody?.trim();
+      if (text) return text.slice(0, 1500);
+    }
+    const events = this.hooks?.getEventsAfter
+      ? await this.hooks.getEventsAfter(childSessionId, 0, 200).catch(() => [])
+      : this.store.getEventsAfter(childSessionId, 0, 200);
     for (let i = events.length - 1; i >= 0; i -= 1) {
       const ev = events[i]!;
       if (ev.type === 'message.assistant.completed' && typeof ev.payload.text === 'string') {

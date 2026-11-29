@@ -269,10 +269,14 @@ export class PluginPermissionService {
     }
   }
 
-  setPermission(plugin: InstalledPluginInfo, request: SetPluginPermissionRequest): PluginPermission[] {
+  setPermission(
+    plugin: InstalledPluginInfo,
+    request: SetPluginPermissionRequest,
+    opts?: { workspaceVerified?: boolean },
+  ): PluginPermission[] {
     const workspaceExists =
-      Boolean(this.store.getResourceOwner('workspace', request.workspaceId, PEER_CONTRACTS.sessionData)) ||
-      Boolean(this.store.getWorkspace?.(request.workspaceId));
+      Boolean(opts?.workspaceVerified) ||
+      Boolean(this.store.getResourceOwner('workspace', request.workspaceId, PEER_CONTRACTS.sessionData));
     if (request.workspaceId !== GLOBAL_WORKSPACE_SCOPE && !workspaceExists) {
       throw new PluginApiError('E_INVALID_INPUT', '工作区不存在');
     }
@@ -284,15 +288,15 @@ export class PluginPermissionService {
       throw new PluginApiError('E_INVALID_INPUT', '插件未声明此权限');
     }
     const currentDeclared = declaredCapabilities(plugin);
-    const opts = { coverFuture: Boolean(request.coverFuture), declaredPermissions: currentDeclared };
+    const persistOpts = { coverFuture: Boolean(request.coverFuture), declaredPermissions: currentDeclared };
     if (isGlobalCapability(request.capability) || request.workspaceId === GLOBAL_WORKSPACE_SCOPE) {
-      this.store.setGlobalPluginPermission(plugin.id, request.digest, request.capability, request.granted, opts);
+      this.store.setGlobalPluginPermission(plugin.id, request.digest, request.capability, request.granted, persistOpts);
       // Clean up any legacy workspace-scoped duplicate if revoking
       if (!request.granted && request.workspaceId !== GLOBAL_WORKSPACE_SCOPE) {
         this.store.setPluginPermission(request.workspaceId, plugin.id, request.digest, request.capability, false);
       }
     } else {
-      this.store.setPluginPermission(request.workspaceId, plugin.id, request.digest, request.capability, request.granted, opts);
+      this.store.setPluginPermission(request.workspaceId, plugin.id, request.digest, request.capability, request.granted, persistOpts);
     }
     const event: PermissionChangeEvent = {
       pluginId: plugin.id,

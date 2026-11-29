@@ -11,7 +11,7 @@ import {
   asNativeAgentId,
   asWorkId,
 } from '@harnessmate/protocol';
-import { HarnessMateStore } from '../src/db/sqlite.js';
+import { HarnessMateStore } from './support/compat-store.js';
 import {
   AgyNativeRuntimeRegistry,
   NativePersistenceError,

@@ -24,7 +24,7 @@ import {
   readAgyConversationMaxStepIdx,
 } from '../src/harnesses/agy/agy-turn-outcome.js';
 import type { NormalizedAdapterEvent } from '../src/harnesses/types.js';
-import { createDaemon } from '../src/server/app.js';
+import { createTestDaemon as createDaemon } from './support/test-daemon.js';
 
 const dispatchProvenance = mintAgyDispatchProvenance('human_direct', 'desktop', 'AGY replay fixture');
 
@@ -329,10 +329,10 @@ rl.on('line', (line) => {
 
     // Wait for completion
     for (let i = 0; i < 160; i++) {
-      if (daemon.sessionManager.getSession(sess.id)?.status === 'idle') break;
+      if ((await daemon.sessionManager.getSessionAsync(sess.id))?.status === 'idle') break;
       await new Promise((r) => setTimeout(r, 50));
     }
-    expect(daemon.sessionManager.getSession(sess.id)?.status).toBe('idle');
+    expect((await daemon.sessionManager.getSessionAsync(sess.id))?.status).toBe('idle');
 
     const rpcCalls = fs
       .readFileSync(callsLog, 'utf8')
@@ -359,9 +359,9 @@ rl.on('line', (line) => {
     );
 
     for (let i = 0; i < 160; i++) {
-      if (daemon.sessionManager.getSession(sess.id)?.status === 'idle') break;
+      if ((await daemon.sessionManager.getSessionAsync(sess.id))?.status === 'idle') break;
       await new Promise((r) => setTimeout(r, 50));
     }
-    expect(daemon.sessionManager.getSession(sess.id)?.status).toBe('idle');
+    expect((await daemon.sessionManager.getSessionAsync(sess.id))?.status).toBe('idle');
   }, 30_000);
 });

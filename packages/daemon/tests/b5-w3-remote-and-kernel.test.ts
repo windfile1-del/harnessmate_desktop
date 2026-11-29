@@ -3,7 +3,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { KERNEL_TABLES } from '../src/db/kernel-db.js';
-import { createDaemon, type DaemonInstance } from '../src/server/app.js';
+import { createTestDaemon as createDaemon, type DaemonWithTestStore as DaemonInstance } from './support/test-daemon.js';
 
 const TEMP_ROOT = 'D:/HarnessMate/b5-tmp/w3/daemon-tests';
 const REPO_ROOT = path.resolve(__dirname, '../../..');

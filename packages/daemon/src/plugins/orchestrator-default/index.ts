@@ -248,6 +248,35 @@ export function createOrchestratorPlugin(params: {
           }
           return params.store?.getWorkspace?.(workspaceId) ?? workspaceCache.get(workspaceId) ?? null;
         },
+        listTurnItems: async (sessionId, opts) => {
+          const pm = resolvePluginManager();
+          if (pm?.host) {
+            const res = await new SessionDataClient(pm)
+              .listTurnItems({ sessionId, blockTypes: opts?.blockTypes, limit: opts?.limit })
+              .catch(() => null);
+            if (res) return res.items;
+          }
+          return params.store?.listTurnItems?.(sessionId, opts) ?? [];
+        },
+        getEventsAfter: async (sessionId, afterSeq, limit) => {
+          const pm = resolvePluginManager();
+          if (pm?.host) {
+            const res = await new SessionDataClient(pm)
+              .listEvents({ sessionId, afterSeq, limit })
+              .catch(() => null);
+            if (res) {
+              return res.events.map((ev) => ({
+                sessionId: ev.sessionId,
+                seq: ev.seq,
+                turnId: ev.turnId,
+                type: ev.type as CanonicalEvent['type'],
+                payload: ev.payload,
+                createdAt: ev.createdAt,
+              }));
+            }
+          }
+          return params.store?.getEventsAfter?.(sessionId, afterSeq, limit) ?? [];
+        },
         createChildSession: async ({
           parentSession,
           targetInstanceId,

@@ -184,6 +184,7 @@ export interface SessionRuntimeDefaultController {
   ): Promise<SendTurnRuntimeReceipt>;
   hasLiveHandle(sessionId: string, harnessId: string, expectedHandle?: AdapterSessionHandle): boolean;
   getLiveHandle(sessionId: string, harnessId: string): AdapterSessionHandle | undefined;
+  ensureLiveHandleForCommand(sessionId: string, harnessId: string): Promise<AdapterSessionHandle>;
   resolveApprovalOnLiveHandle(
     sessionId: string,
     nativeRequestId: string,
@@ -1464,7 +1465,18 @@ export function createDefaultSessionRuntimePlugin(
         const binding = bindingRes.ok ? bindingRes.value.binding : null;
         const nativeSessionId =
           binding?.nativeSessionId ?? (sessionDto.harnessId === harnessId ? sessionDto.nativeSessionId : null);
-        const nativeHistory = deps.resolveHistorySourceMetadata?.(sessionDto.id, nativeSessionId) ?? null;
+        let nativeHistory: { source?: string; sourcePath?: string } | null = null;
+        if (nativeSessionId && typeof dataService.getNativeHistory === 'function') {
+          const histRes = await dataService.getNativeHistory({ sessionId: sessionDto.id, nativeSessionId }).catch(() => null);
+          if (histRes?.ok && histRes.value) {
+            nativeHistory = {
+              source: histRes.value.source,
+              sourcePath: histRes.value.sourcePath ?? undefined,
+            };
+          }
+        } else if (deps.resolveHistorySourceMetadata) {
+          nativeHistory = deps.resolveHistorySourceMetadata(sessionDto.id, nativeSessionId) ?? null;
+        }
 
         let nativeBinding: RuntimeBinding | undefined;
         let nativeRuntimeHooks: AdapterSessionConfig['nativeRuntimeHooks'];
@@ -2523,6 +2535,133 @@ export function createDefaultSessionRuntimePlugin(
           return peerOk({ recoveredCount });
         },
 
+        async switchHarness(req) {
+          if (!active) {
+            return peerErr('plugin_disabled', `默认会话运行插件 (${runtimeInstanceId}) 已停用`);
+          }
+          const found = await findSessionWithProvider(pluginManager, req.sessionId);
+          if (!found) {
+            return peerErr('not_found', `会话不存在: ${req.sessionId}`);
+          }
+          const session = found.session;
+          if (session.status === 'running' || session.status === 'awaiting_approval') {
+            return peerErr('conflict', '会话正在运行或等待审批，无法切换实例');
+          }
+          const targetId = req.targetHarnessId.trim();
+          if (!targetId) {
+            return peerErr('invalid_request', '缺少 targetHarnessId');
+          }
+          const targetAdapter = deps.driverPort.getAdapter(targetId, {
+            sessionId: session.id,
+            workspaceId: session.workspaceId,
+            driverProviderInstanceId: req.driverProviderInstanceId,
+          });
+          if (!targetAdapter) {
+            return peerErr('invalid_request', `目标 Harness 实例不存在: ${targetId}`);
+          }
+          const forceFresh = req.forceFreshNativeSession === true;
+          const existingRes = await found.provider.service.getHarnessBinding({
+            sessionId: session.id,
+            harnessId: targetAdapter.id,
+          });
+          const existingBinding = existingRes.ok ? existingRes.value.binding : null;
+          const nextNativeSessionId = forceFresh ? null : (existingBinding?.nativeSessionId ?? null);
+          const resolvedModel = req.targetModel !== undefined ? req.targetModel : (existingBinding?.lastModel ?? null);
+          const resolvedEffort = req.reasoningEffort !== undefined ? req.reasoningEffort : (existingBinding?.lastEffort ?? null);
+          const resolvedSyncMode = req.syncMode ?? session.contextSyncMode ?? 'auto';
+          const participating = Array.from(
+            new Set([...(session.participatingHarnesses ?? []), session.harnessId, targetAdapter.id]),
+          );
+          const commitRes = await found.provider.service.commitBatch({
+            sessionId: session.id,
+            sessionPatch: {
+              harnessId: targetAdapter.id,
+              harnessKind: targetAdapter.kind,
+              nativeSessionId: nextNativeSessionId,
+              participatingHarnesses: participating,
+              contextSyncMode: resolvedSyncMode,
+              model: resolvedModel,
+              actualModel: existingBinding?.lastActualModel ?? null,
+              modelReroutedReason: null,
+              reasoningEffort: resolvedEffort,
+              status: session.status === 'error' ? 'idle' : session.status,
+            },
+            bindingUpsert: existingBinding
+              ? (forceFresh
+                  ? {
+                      ...existingBinding,
+                      nativeSessionId: null,
+                      syncedUpToSeq: 0,
+                      driverUsed: null,
+                      updatedAt: Date.now(),
+                    }
+                  : {
+                      ...existingBinding,
+                      harnessKind: targetAdapter.kind,
+                      lastModel: resolvedModel,
+                      lastEffort: resolvedEffort,
+                      updatedAt: Date.now(),
+                    })
+              : {
+                  sessionId: session.id,
+                  harnessId: targetAdapter.id,
+                  harnessKind: targetAdapter.kind,
+                  nativeSessionId: null,
+                  lastModel: resolvedModel,
+                  lastActualModel: null,
+                  lastEffort: resolvedEffort,
+                  syncedUpToSeq: 0,
+                  driverUsed: null,
+                  updatedAt: Date.now(),
+                },
+            events: [{
+              type: 'session.harness_switched',
+              payload: {
+                fromHarnessId: session.harnessId,
+                fromHarnessKind: session.harnessKind,
+                toHarnessId: targetAdapter.id,
+                toHarnessKind: targetAdapter.kind,
+                toModel: resolvedModel,
+                forceFreshNativeSession: forceFresh,
+                ...(req.initiatedByPlugin ? { initiatedByPlugin: req.initiatedByPlugin } : {}),
+              },
+            }],
+          });
+          if (!commitRes.ok) {
+            return peerErr('invalid_request', commitRes.error.message);
+          }
+          publishCommitted(commitRes.value.session, commitRes.value.committedEvents);
+          const updatedDto = commitRes.value.session ?? session;
+          return peerOk({ session: updatedDto, ok: true as const });
+        },
+
+        async postSystemNotice(req) {
+          if (!active) {
+            return peerErr('plugin_disabled', `默认会话运行插件 (${runtimeInstanceId}) 已停用`);
+          }
+          const found = await findSessionWithProvider(pluginManager, req.sessionId);
+          if (!found) {
+            return peerErr('not_found', `会话不存在: ${req.sessionId}`);
+          }
+          const commitRes = await found.provider.service.commitBatch({
+            sessionId: found.session.id,
+            events: [{
+              type: 'handoff.system_notice',
+              payload: {
+                level: req.level,
+                message: req.message,
+                ...(req.code ? { code: req.code } : {}),
+                ...(req.pluginId ? { pluginId: req.pluginId } : {}),
+              },
+            }],
+          });
+          if (!commitRes.ok) {
+            return peerErr('invalid_request', commitRes.error.message);
+          }
+          publishCommitted(commitRes.value.session, commitRes.value.committedEvents);
+          return peerOk({ ok: true as const });
+        },
+
         async drainAndStop() {
           acceptingTurns = false;
           const activeIds = [...activeTurnMeta.keys()];
@@ -2551,6 +2690,21 @@ export function createDefaultSessionRuntimePlugin(
         getLiveHandle: (sessionId, harnessId) => {
           const entry = liveHandles.get(handleKey(sessionId, harnessId));
           return entry && !entry.disposed ? entry.handle : undefined;
+        },
+        ensureLiveHandleForCommand: async (sessionId, harnessId) => {
+          const existing = liveHandles.get(handleKey(sessionId, harnessId));
+          if (existing && !existing.disposed) return existing.handle;
+          const found = await findSessionWithProvider(pluginManager, sessionId);
+          if (!found) throw new PluginApiError('E_INVALID_INPUT', `Session not found: ${sessionId}`);
+          const entry = await ensureLiveHandle(
+            found.session,
+            found.provider.service,
+            found.provider.instanceId,
+            harnessId,
+            false,
+            false,
+          );
+          return entry.handle;
         },
         resolveApprovalOnLiveHandle: async (
           sessionId,

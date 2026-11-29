@@ -39,9 +39,16 @@ import type {
   InstalledPluginInfo,
   Session,
 } from '@harnessmate/protocol';
-import { AGY_RUNTIME_CONTRACT, type AgyRuntimeServiceV1, type AuthPrincipalV1, type PluginRouteAuthMode } from '@harnessmate/plugin-api';
+import {
+  AGY_RUNTIME_CONTRACT,
+  PEER_CONTRACTS,
+  type AgyRuntimeServiceV1,
+  type AuthPrincipalV1,
+  type PluginRouteAuthMode,
+  type SessionDataServiceV1,
+} from '@harnessmate/plugin-api';
 import type { KernelAuthRegistry } from '../../server/auth.js';
-import type { HarnessMateStore } from '../../db/sqlite.js';
+import type { KernelDatabase } from '../../db/kernel-db.js';
 import type { HarnessRegistry } from '../../harnesses/registry.js';
 import type {
   AdapterSessionConfig,
@@ -144,7 +151,7 @@ export interface IsolatedManagerOptions {
   dataDirectory?: string;
   requestHost?: (request: { method?: string; path: string; body?: unknown }) => Promise<unknown>;
   authRegistry?: KernelAuthRegistry;
-  store: HarnessMateStore;
+  kernelDb: KernelDatabase;
   host: PluginHost;
   permissions: PluginPermissionService;
   pluginSecrets?: PluginSecretStore;
@@ -170,7 +177,59 @@ export class IsolatedPluginManager {
 
   constructor(private readonly opts: IsolatedManagerOptions) {
     this.nativeCommandRunner = opts.runNativeCommand;
-    this.cliProcesses = new CliProcessManager(opts.store, opts.permissions);
+    this.cliProcesses = new CliProcessManager(
+      {
+        getWorkspace: async (workspaceId) => {
+          const resolution = opts.resolveServiceSelection?.(PEER_CONTRACTS.sessionData, {
+            workspaceId,
+            allowSingleCandidate: true,
+          });
+          if (resolution && (resolution.status === 'disabled' || resolution.status === 'unavailable') && (resolution.source === 'workspace' || resolution.source === 'explicit')) {
+            throw new PluginApiError(
+              resolution.status === 'disabled' ? 'E_PLUGIN_DISABLED' : 'E_SERVICE_UNAVAILABLE',
+              `工作区 ${workspaceId} 绑定的会话数据服务不可用 (${resolution.status})`,
+            );
+          }
+          if (resolution?.status === 'ready' && resolution.instanceId) {
+            const svc = opts.host.getServiceByInstance<SessionDataServiceV1>(resolution.instanceId, PEER_CONTRACTS.sessionData);
+            if (svc) {
+              const res = await svc.getWorkspace({ workspaceId });
+              if (res.ok && res.value.workspace) {
+                return { id: res.value.workspace.id, rootPath: res.value.workspace.rootPath };
+              }
+            }
+          }
+          for (const prov of opts.host.listServiceProviders(PEER_CONTRACTS.sessionData)) {
+            const svc = opts.host.getServiceByInstance<SessionDataServiceV1>(prov.instanceId, PEER_CONTRACTS.sessionData);
+            if (!svc) continue;
+            const res = await svc.getWorkspace({ workspaceId });
+            if (res.ok && res.value.workspace) {
+              return { id: res.value.workspace.id, rootPath: res.value.workspace.rootPath };
+            }
+          }
+          return null;
+        },
+        listWorkspaces: async () => {
+          const seen = new Map<string, { id: string; rootPath: string }>();
+          for (const prov of opts.host.listServiceProviders(PEER_CONTRACTS.sessionData)) {
+            const svc = opts.host.getServiceByInstance<SessionDataServiceV1>(prov.instanceId, PEER_CONTRACTS.sessionData);
+            if (!svc) continue;
+            try {
+              const res = await svc.listWorkspaces();
+              if (res.ok) {
+                for (const ws of res.value.workspaces) {
+                  if (!seen.has(ws.id)) seen.set(ws.id, { id: ws.id, rootPath: ws.rootPath });
+                }
+              }
+            } catch {
+              // ignore individual failing provider
+            }
+          }
+          return [...seen.values()];
+        },
+      },
+      opts.permissions,
+    );
     if (opts.registry) {
       opts.host.setRegistryBridge(opts.registry);
     }
@@ -184,7 +243,7 @@ export class IsolatedPluginManager {
         if (!opts.requestHost) throw new PluginApiError('E_NOT_SUPPORTED', 'Local host transport unavailable');
         return opts.requestHost(request);
       },
-      store: opts.store,
+      kernelDb: opts.kernelDb,
       host: opts.host,
       permissions: opts.permissions,
       getPluginInfo: (pluginId) => this.active.get(pluginId)?.info ?? opts.getPluginInfo(pluginId),

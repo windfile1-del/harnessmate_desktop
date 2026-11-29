@@ -6,7 +6,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { SANDBOX_IFRAME_CSP } from '../src/plugins/plugin-ui.js';
 import type { AdapterSessionHandle, HarnessAdapter } from '../src/harnesses/types.js';
-import { createDaemon, type DaemonInstance } from '../src/server/app.js';
+import { createTestDaemon as createDaemon, type DaemonWithTestStore as DaemonInstance } from './support/test-daemon.js';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '../../..');
 const DEEPSEEK_PLUGIN_DIR = path.join(REPO_ROOT, 'plugins', 'hm-adapter-deepseek');
@@ -429,7 +429,7 @@ describe('Phase 3 Step 1: External Non-ACP Harness Adapters (DeepSeek & OpenCode
     const updatedSession = daemon.store.getSession(session.id)!;
     expect(updatedSession.usage?.modelContextWindow).toBe(64_000);
 
-    const items = daemon.sessionManager.getSessionTurnItems(session.id);
+    const items = await daemon.sessionManager.getSessionTurnItemsAsync(session.id);
     const budgetBlock = items.find((i) => i.blockType === 'ext:deepseek.reasoning_budget');
     expect(budgetBlock).toBeDefined();
     expect(budgetBlock!.payload).toMatchObject({
@@ -441,8 +441,8 @@ describe('Phase 3 Step 1: External Non-ACP Harness Adapters (DeepSeek & OpenCode
     expect(budgetBlock!.textBody).toContain('Budget=high');
 
     // Checkpoint revert guard MUST refuse native_and_files without touching disk when supportsNativeRollback === false
-    await waitFor(() => daemon.sessionManager.listSessionCheckpoints(session.id).length > 0);
-    const checkpoints = daemon.sessionManager.listSessionCheckpoints(session.id);
+    await waitFor(() => daemon.store.listCheckpointRecords(session.id).length > 0);
+    const checkpoints = await daemon.sessionManager.listSessionCheckpointsAsync(session.id);
     const preCheckpoint = checkpoints.find((c) => c.phase === 'turn_pre') ?? checkpoints[0]!;
     await expect(
       daemon.sessionManager.revertSessionCheckpoint(session.id, {
@@ -465,7 +465,7 @@ describe('Phase 3 Step 1: External Non-ACP Harness Adapters (DeepSeek & OpenCode
     // Uninstalling plugin removes driver cleanly while historical ext:deepseek.reasoning_budget remains readable
     await daemon.pluginManager.uninstallPlugin('hm.adapter.deepseek');
     expect(daemon.registry.get('deepseek')).toBeUndefined();
-    const persistedItemsAfterUninstall = daemon.sessionManager.getSessionTurnItems(session.id);
+    const persistedItemsAfterUninstall = await daemon.sessionManager.getSessionTurnItemsAsync(session.id);
     expect(persistedItemsAfterUninstall.some((i) => i.blockType === 'ext:deepseek.reasoning_budget' && i.textBody.includes('Budget=high'))).toBe(true);
   }, 60_000);
 
@@ -821,7 +821,7 @@ describe('Phase 3 Step 1: External Non-ACP Harness Adapters (DeepSeek & OpenCode
     expect(String(msgB?.payload.text)).not.toContain('ALPHA_PROMPT');
 
     // Extension image job block recorded
-    const itemsA = daemon.sessionManager.getSessionTurnItems(sessA.id);
+    const itemsA = await daemon.sessionManager.getSessionTurnItemsAsync(sessA.id);
     expect(itemsA.some((i) => i.blockType === 'ext:opencode.image_job')).toBe(true);
 
     // `readUsageLimits()` wired through isolated driver proxy
@@ -1029,9 +1029,9 @@ describe('Phase 3 Step 1: External Non-ACP Harness Adapters (DeepSeek & OpenCode
     await waitFor(() => daemon.store.getSession(biSess.id)?.status === 'idle');
 
     // Verify large TurnBlock exists with outputOmitted: true and slice retrieval works (same store used by hm_session_read)
-    const omittedBlock = daemon.sessionManager.getSessionTurnItems(biSess.id).find((i) => i.outputOmitted);
+    const omittedBlock = (await daemon.sessionManager.getSessionTurnItemsAsync(biSess.id)).find((i) => i.outputOmitted);
     expect(omittedBlock).toBeDefined();
-    const slice = daemon.sessionManager.getSessionTurnItemSlice(biSess.id, omittedBlock!.itemId, { textOffset: 24_000, maxChars: 1_000 });
+    const slice = await daemon.sessionManager.getSessionTurnItemSliceAsync(biSess.id, omittedBlock!.itemId, { textOffset: 24_000, maxChars: 1_000 });
     expect(slice?.text).toContain('OMITTED_SENTINEL_555');
 
     const swOc = await daemon.sessionManager.switchHarness(biSess.id, { targetHarnessId: 'opencode' });

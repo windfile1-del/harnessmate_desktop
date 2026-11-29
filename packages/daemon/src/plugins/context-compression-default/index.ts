@@ -116,7 +116,9 @@ export function createContextCompressionPlugin(params: {
         },
         async compressRange(request) {
           if (!active) return peerErr('plugin_disabled', '上下文压缩与符号索引插件已停用');
-          const session = params.store.getSession(request.sessionId);
+          const session = params.store.getSessionAsync
+            ? await params.store.getSessionAsync(request.sessionId)
+            : params.store.getSession(request.sessionId);
           if (!session) {
             return peerErr('not_found', `Session not found: ${request.sessionId}`);
           }

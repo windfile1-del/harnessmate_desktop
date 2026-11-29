@@ -15,11 +15,11 @@ import {
 } from '../src/core/context-compression-service.js';
 import { ContextCompiler } from '../src/core/context-compiler.js';
 import { TaskLedgerService } from '../src/core/task-ledger-service.js';
-import { HarnessMateStore } from '../src/db/sqlite.js';
+import { HarnessMateStore } from './support/compat-store.js';
 import { HarnessRegistry } from '../src/harnesses/registry.js';
 import type { AdapterSessionConfig, AdapterSessionHandle, HarnessAdapter } from '../src/harnesses/types.js';
 import { PluginEvents } from '../src/plugin-host/runtime/events.js';
-import { createDaemon, type DaemonInstance } from '../src/server/app.js';
+import { createTestDaemon as createDaemon, type DaemonWithTestStore as DaemonInstance } from './support/test-daemon.js';
 
 const tempDirs: string[] = [];
 const activeDaemons: DaemonInstance[] = [];
@@ -777,10 +777,10 @@ describe('Phase 4.1: AI Context Compression & Symbol Index', () => {
     expect(cachedPacket.deltaMarkdown).toContain('CoreKernel');
     expect(cachedPacket.deltaMarkdown).toContain('Workspace Truth Anchor');
 
-    // Original Core SQLite turn history MUST be 100% untouched (ignoring compression events)
+    // Original Core SQLite turn history MUST be 100% untouched (ignoring compression & async ledger projection events)
     const turnUserEvents = daemon.store
       .getEventsAfter(session.id, 0, 5000)
-      .filter((e: CanonicalEvent) => !e.type.startsWith('compression.'));
+      .filter((e: CanonicalEvent) => !e.type.startsWith('compression.') && e.type !== 'task.state_updated');
     expect(turnUserEvents.length).toBe(baselineEventCount);
 
     // 5. Clear cache endpoint

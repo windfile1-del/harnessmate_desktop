@@ -6,9 +6,18 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { PluginApiError, type SpawnCliSpec } from '@harnessmate/plugin-api';
 import type { InstalledPluginInfo } from '@harnessmate/protocol';
-import type { HarnessMateStore } from '../../db/sqlite.js';
 import { resolveBinary } from '../../harnesses/process.js';
 import { GLOBAL_WORKSPACE_SCOPE, type PluginPermissionService } from '../permissions/permissions.js';
+
+export interface WorkspaceDirectoryContext {
+  id: string;
+  rootPath: string;
+}
+
+export interface WorkspaceDirectoryResolver {
+  getWorkspace(workspaceId: string): Promise<WorkspaceDirectoryContext | null>;
+  listWorkspaces(): Promise<WorkspaceDirectoryContext[]>;
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -142,7 +151,7 @@ export class CliProcessManager {
   private readonly processes = new Map<string, ManagedCliEntry>();
 
   constructor(
-    private readonly store: HarnessMateStore,
+    private readonly workspaceResolver: WorkspaceDirectoryResolver,
     private readonly permissions: PluginPermissionService,
   ) {}
 
@@ -166,7 +175,7 @@ export class CliProcessManager {
     let cwd: string;
     const capability = `process:spawn:${command}`;
     if (typeof spec.cwdWorkspaceId === 'string' && spec.cwdWorkspaceId) {
-      const workspace = this.store.getWorkspace(spec.cwdWorkspaceId);
+      const workspace = await this.workspaceResolver.getWorkspace(spec.cwdWorkspaceId);
       if (!workspace) {
         throw new PluginApiError('E_INVALID_INPUT', `工作区不存在: ${spec.cwdWorkspaceId}`);
       }
@@ -174,7 +183,7 @@ export class CliProcessManager {
       cwd = resolveSafeCwd(workspace.rootPath, spec.cwdRelativePath);
     } else if (typeof spec.cwd === 'string' && spec.cwd.trim()) {
       const resolvedCwd = fs.existsSync(spec.cwd) ? fs.realpathSync(spec.cwd) : path.resolve(spec.cwd);
-      const workspaces = this.store.listWorkspaces();
+      const workspaces = await this.workspaceResolver.listWorkspaces();
       const matchedWorkspace = workspaces.find((ws) => {
         if (!fs.existsSync(ws.rootPath)) return false;
         const realRoot = fs.realpathSync(ws.rootPath);

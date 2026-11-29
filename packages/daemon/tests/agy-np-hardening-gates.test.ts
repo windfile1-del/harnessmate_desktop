@@ -13,7 +13,7 @@ import {
   type NativeWsServerFrame,
   type RuntimeBinding,
 } from '@harnessmate/protocol';
-import { HarnessMateStore } from '../src/db/sqlite.js';
+import { HarnessMateStore } from './support/compat-store.js';
 import { collectNativeEcosystemCatalogSnapshot } from '../src/harnesses/agy/agy-ecosystem.js';
 import {
   AgyNativeEcosystemService,
@@ -49,7 +49,7 @@ import { AgySwarmObserver } from '../src/harnesses/agy/native/workflows/swarm/sw
 import { DEFAULT_SWARM_OBSERVER_GATES } from '../src/harnesses/agy/native/workflows/swarm/contracts.js';
 import { AgyTeamworkWorkflowObserver } from '../src/harnesses/agy/native/workflows/teamwork/observer.js';
 import { DEFAULT_TEAMWORK_FEATURE_GATES } from '../src/harnesses/agy/native/workflows/teamwork/ports.js';
-import { createDaemon } from '../src/server/app.js';
+import { createTestDaemon as createDaemon } from './support/test-daemon.js';
 
 const tempDirs: string[] = [];
 const activeDaemons: Array<ReturnType<typeof createDaemon>> = [];

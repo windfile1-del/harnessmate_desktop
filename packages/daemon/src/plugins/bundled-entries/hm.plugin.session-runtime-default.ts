@@ -18,7 +18,6 @@ export function apply(ctx: HostPluginContext, config: Readonly<Record<string, un
     throw new PluginApiError('E_SERVICE_UNAVAILABLE', `${SESSION_RUNTIME_DEFAULT_PLUGIN_ID} requires public ctx.db`);
   }
   const kernel = requireKernelRuntime(ctx, SESSION_RUNTIME_DEFAULT_PLUGIN_ID);
-  const store = kernel.getStoreView();
   const outboxRepo = new RuntimeOutboxRepository(ctx.db);
   outboxRepo.ensureMigrated();
   outboxRepo.recoverCrashState();
@@ -28,7 +27,7 @@ export function apply(ctx: HostPluginContext, config: Readonly<Record<string, un
   let pendingController: SessionRuntimeDefaultController | null = null;
 
   const ports = createHostRuntimePorts({
-    store,
+    store: kernel.kernelDb,
     registry: kernel.registry,
     eventBus: kernel.eventBus,
     getPluginManager: () => kernel.pluginManager,
@@ -41,11 +40,6 @@ export function apply(ctx: HostPluginContext, config: Readonly<Record<string, un
     getPluginManager: () => kernel.pluginManager,
     ...ports,
     commandOutputHub,
-    resolveHistorySourceMetadata: (sessionId, nativeSessionId) => {
-      if (!nativeSessionId) return null;
-      const meta = store.getNativeHistory(sessionId, nativeSessionId);
-      return meta ? { source: meta.source, sourcePath: meta.sourcePath ?? undefined } : null;
-    },
     onControllerReady: (ctrl) => {
       pendingController = ctrl;
       sessionManager?.attachRuntimeController?.(ctrl);
@@ -54,7 +48,7 @@ export function apply(ctx: HostPluginContext, config: Readonly<Record<string, un
   plugin.apply(ctx, config);
 
   sessionManager = new SessionManager(
-    store,
+    kernel.kernelDb,
     kernel.registry,
     kernel.eventBus,
     kernel.pluginManager,

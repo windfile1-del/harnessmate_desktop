@@ -1,11 +1,13 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { DelegateSubagentRequestSchema } from '@harnessmate/protocol';
+import { PEER_CONTRACTS, type PublicTurnBlock, type SessionHandoffServiceV1 } from '@harnessmate/plugin-api';
+import { DelegateSubagentRequestSchema, type Session, type SessionHandoffRecord, type SessionRunRecord, type TurnBlockRecord } from '@harnessmate/protocol';
 import { HandoffRedactionError, HandoffRedactor } from '../core/handoff-redactor.js';
 import { ORCHESTRATOR_PLUGIN_ID, type OrchestratorService } from '../core/orchestrator-service.js';
-import type { HarnessMateStore } from '../db/sqlite.js';
+import type { SessionDataClient } from '../core/session-data-client.js';
 import { isLoopbackAddress } from '../server/auth.js';
 import type { PluginCapabilities } from './plugin-capabilities.js';
+import type { PluginManager } from './plugin-manager.js';
 
 export const pluginMcpPath = '/api/v1/plugin-tools';
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26'];
@@ -14,6 +16,131 @@ const messageSchema = z.object({
   method: z.string(), params: z.record(z.unknown()).optional(),
 });
 const callSchema = z.object({ name: z.string(), arguments: z.record(z.unknown()).default({}) });
+
+export interface PluginMcpDataPort {
+  getSession(sessionId: string): Promise<Pick<Session, 'id' | 'workspaceId' | 'harnessId' | 'harnessKind' | 'status' | 'lastSeq' | 'participatingHarnesses'> | null>
+    | Pick<Session, 'id' | 'workspaceId' | 'harnessId' | 'harnessKind' | 'status' | 'lastSeq' | 'participatingHarnesses'> | null;
+  listTurnItems(sessionId: string, opts?: { afterSeq?: number; blockTypes?: string[]; limit?: number }): Promise<Array<Pick<TurnBlockRecord, 'itemId' | 'turnId' | 'seq' | 'instanceId' | 'driverId' | 'blockType' | 'status' | 'title' | 'textBody' | 'payload' | 'outputOmitted' | 'omittedBytes'>>>
+    | Array<Pick<TurnBlockRecord, 'itemId' | 'turnId' | 'seq' | 'instanceId' | 'driverId' | 'blockType' | 'status' | 'title' | 'textBody' | 'payload' | 'outputOmitted' | 'omittedBytes'>>;
+  getTurnItem(sessionId: string, itemId: string): Promise<TurnBlockRecord | PublicTurnBlock | null> | TurnBlockRecord | PublicTurnBlock | null;
+  upsertTurnItem(item: TurnBlockRecord): Promise<unknown> | unknown;
+  listSessionRuns(sessionId: string, limit?: number): Promise<Array<Pick<SessionRunRecord, 'turnId'>>> | Array<Pick<SessionRunRecord, 'turnId'>>;
+  listHandoffRecords?(sessionId: string, limit?: number): Promise<Array<Pick<SessionHandoffRecord, 'fromInstanceId' | 'toInstanceId' | 'snapshot'>>> | Array<Pick<SessionHandoffRecord, 'fromInstanceId' | 'toInstanceId' | 'snapshot'>>;
+}
+
+function createDataPortFromClient(dataClient: SessionDataClient, pluginManager?: PluginManager): PluginMcpDataPort {
+  return {
+    getSession: async (sessionId) => {
+      const s = await dataClient.getSession(sessionId).catch(() => null);
+      if (!s) return null;
+      return {
+        id: s.id,
+        workspaceId: s.workspaceId,
+        harnessId: s.harnessId,
+        harnessKind: s.harnessKind,
+        status: s.status as Session['status'],
+        lastSeq: s.lastSeq,
+        participatingHarnesses: s.participatingHarnesses ?? [s.harnessId],
+      };
+    },
+    listTurnItems: async (sessionId, opts) => {
+      const res = await dataClient.listTurnItems({
+        sessionId,
+        afterSeq: opts?.afterSeq,
+        blockTypes: opts?.blockTypes,
+        limit: opts?.limit,
+      });
+      return res.items.map((item) => ({
+        ...item,
+        status: item.status as TurnBlockRecord['status'],
+        blockType: item.blockType as TurnBlockRecord['blockType'],
+      }));
+    },
+    getTurnItem: async (sessionId, itemId) => {
+      const res = await dataClient.getTurnItem({ sessionId, itemId });
+      return res?.item ?? null;
+    },
+    upsertTurnItem: async (item) => {
+      await dataClient.upsertTurnItem({
+        itemId: item.itemId,
+        schemaVersion: item.schemaVersion,
+        sessionId: item.sessionId,
+        turnId: item.turnId,
+        seq: item.seq,
+        instanceId: item.instanceId,
+        driverId: item.driverId,
+        blockType: item.blockType,
+        status: item.status,
+        title: item.title,
+        textBody: item.textBody,
+        payload: item.payload,
+        outputOmitted: item.outputOmitted,
+        omittedBytes: item.omittedBytes,
+        rawRef: item.rawRef ?? null,
+        createdAt: item.createdAt,
+        updatedAt: item.updatedAt,
+      });
+    },
+    listSessionRuns: async (sessionId, limit = 1) => {
+      const runs = await dataClient.listSessionRuns(sessionId, limit);
+      return runs.map((r) => ({ turnId: r.turnId }));
+    },
+    listHandoffRecords: async (sessionId, limit = 10) => {
+      if (!pluginManager) return [];
+      const sel = pluginManager.resolveServiceSelection(PEER_CONTRACTS.sessionHandoff, {
+        sessionId,
+        allowSingleCandidate: true,
+      });
+      if (sel.status === 'ready' && sel.instanceId) {
+        const svc = pluginManager.host.getServiceByInstance<
+          SessionHandoffServiceV1 & { listRecords?: (req: { sessionId: string; limit?: number }) => Promise<{ ok: boolean; value?: { records?: SessionHandoffRecord[] } }> }
+        >(sel.instanceId, PEER_CONTRACTS.sessionHandoff);
+        if (svc?.listRecords) {
+          const res = await svc.listRecords({ sessionId, limit }).catch(() => null);
+          if (res?.ok && res.value?.records) return res.value.records;
+        }
+      }
+      // Fallback: check handoff.snapshot events in session.data.v1
+      const evRes = await dataClient.listEvents({ sessionId, limit: 200 }).catch(() => null);
+      if (!evRes) return [];
+      const out: Array<Pick<SessionHandoffRecord, 'fromInstanceId' | 'toInstanceId' | 'snapshot'>> = [];
+      for (const ev of evRes.events) {
+        if (ev.type === 'handoff.snapshot') {
+          const payload = ev.payload ?? {};
+          out.push({
+            fromInstanceId: typeof payload.fromInstanceId === 'string' ? payload.fromInstanceId : null,
+            toInstanceId: typeof payload.toInstanceId === 'string' ? payload.toInstanceId : '',
+            snapshot: (payload.snapshot as SessionHandoffRecord['snapshot']) ?? null,
+          });
+        }
+      }
+      return out.slice(-limit);
+    },
+  };
+}
+
+/** Wraps a legacy unit-test compat object (with sync `getTurnItem(itemId)`) into a `PluginMcpDataPort`. */
+function adaptCompatPort(raw: unknown): PluginMcpDataPort | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const candidate = raw as Record<string, unknown>;
+  if (typeof candidate.getSession !== 'function') return undefined;
+  return {
+    getSession: (sessionId) => (candidate.getSession as (id: string) => Session | null)(sessionId),
+    listTurnItems: (sessionId, opts) =>
+      (candidate.listTurnItems as (id: string, o?: unknown) => TurnBlockRecord[])(sessionId, opts),
+    getTurnItem: (sessionId, itemId) => {
+      const fn = candidate.getTurnItem as (...args: unknown[]) => unknown;
+      return (fn.length >= 2 ? fn.call(candidate, sessionId, itemId) : fn.call(candidate, itemId)) as TurnBlockRecord | null;
+    },
+    upsertTurnItem: (item) => (candidate.upsertTurnItem as (i: TurnBlockRecord) => unknown)(item),
+    listSessionRuns: (sessionId, limit) =>
+      (candidate.listSessionRuns as (id: string, l?: number) => SessionRunRecord[])(sessionId, limit),
+    listHandoffRecords: typeof candidate.listHandoffRecords === 'function'
+      ? (sessionId, limit) =>
+          (candidate.listHandoffRecords as (id: string, l?: number) => SessionHandoffRecord[])(sessionId, limit)
+      : undefined,
+  };
+}
 
 const sessionReadArgsSchema = z
   .object({
@@ -78,13 +205,12 @@ export const hmRenderHtmlDescriptor = {
   },
 };
 
-function shouldExposeRenderHtml(
+async function shouldExposeRenderHtml(
   capabilities: PluginCapabilities,
-  store: HarnessMateStore | undefined,
+  dataPort: PluginMcpDataPort | undefined,
   sessionId: string,
-): boolean {
-  if (!store) return false;
-  // Built-in Studio supplies views. Keep the legacy tool listing tied to an explicit installation or an existing HTML block.
+): Promise<boolean> {
+  if (!dataPort) return false;
   type StudioInstallation = { id: string; enabled: boolean; builtin?: boolean };
   const cap = capabilities as unknown as {
     pluginManager?: { listInstalled?: () => StudioInstallation[] };
@@ -97,7 +223,8 @@ function shouldExposeRenderHtml(
     : cap.plugins?.isPluginEnabled?.('hm.plugin.message-studio')) {
     return true;
   }
-  return store.listTurnItems(sessionId, { blockTypes: ['html_render'], limit: 1 }).length > 0;
+  const items = await dataPort.listTurnItems(sessionId, { blockTypes: ['html_render'], limit: 1 });
+  return items.length > 0;
 }
 
 // ── Multi-Harness Parallel Orchestrator MCP Toolkit (Conditional Exposure) ──
@@ -229,21 +356,21 @@ function shouldExposeOrchestratorTools(
   );
 }
 
-function shouldExposeSessionRead(store: HarnessMateStore | undefined, sessionId: string): boolean {
-  if (!store) return false;
-  const session = store.getSession(sessionId);
+async function shouldExposeSessionRead(dataPort: PluginMcpDataPort | undefined, sessionId: string): Promise<boolean> {
+  if (!dataPort) return false;
+  const session = await dataPort.getSession(sessionId);
   if (!session || session.status === 'archived') return false;
   if ((session.participatingHarnesses?.length ?? 0) > 1) return true;
   let afterSeq: number | undefined;
   while (true) {
-    const batch = store.listTurnItems(sessionId, { afterSeq, limit: 2000 });
+    const batch = await dataPort.listTurnItems(sessionId, { afterSeq, limit: 2000 });
     if (batch.some((item) => item.outputOmitted)) return true;
     if (batch.length < 2000) break;
     const lastSeq = batch[batch.length - 1]!.seq;
     if (afterSeq !== undefined && lastSeq <= afterSeq) break;
     afterSeq = lastSeq;
   }
-  const handoffs = store.listHandoffRecords(sessionId, 10);
+  const handoffs = (await dataPort.listHandoffRecords?.(sessionId, 10)) ?? [];
   if (
     handoffs.some((rec) => {
       if (rec.fromInstanceId && rec.fromInstanceId !== rec.toInstanceId) return true;
@@ -292,18 +419,34 @@ async function redactPayloadValue(
   return { value, count: 0 };
 }
 
+export interface RegisterPluginMcpOptions {
+  dataClient?: SessionDataClient;
+  dataPort?: PluginMcpDataPort;
+  pluginManager?: PluginManager;
+  redactor?: HandoffRedactor;
+  getOrchestrator?: () => OrchestratorService | undefined;
+  isOrchestratorEnabled?: () => boolean;
+}
+
 export function registerPluginMcp(
   app: FastifyInstance,
   capabilities: PluginCapabilities,
-  store?: HarnessMateStore,
-  opts?: {
-    redactor?: HandoffRedactor;
-    getOrchestrator?: () => OrchestratorService | undefined;
-    isOrchestratorEnabled?: () => boolean;
-  },
+  optsOrCompatData?: RegisterPluginMcpOptions | PluginMcpDataPort,
+  maybeOpts?: RegisterPluginMcpOptions,
 ) {
-  const resolvedStore = store ?? (capabilities as unknown as { store?: HarnessMateStore }).store;
-  const redactor = opts?.redactor ?? new HandoffRedactor();
+  const isOptionsObj =
+    optsOrCompatData !== undefined &&
+    typeof optsOrCompatData === 'object' &&
+    optsOrCompatData !== null &&
+    !('getSession' in optsOrCompatData);
+  const opts: RegisterPluginMcpOptions = isOptionsObj
+    ? (optsOrCompatData as RegisterPluginMcpOptions)
+    : (maybeOpts ?? {});
+  const dataPort: PluginMcpDataPort | undefined =
+    opts.dataPort ??
+    (opts.dataClient ? createDataPortFromClient(opts.dataClient, opts.pluginManager) : undefined) ??
+    (!isOptionsObj ? adaptCompatPort(optsOrCompatData) : undefined);
+  const redactor = opts.redactor ?? new HandoffRedactor();
 
   app.route({ method: ['GET', 'DELETE'], url: pluginMcpPath, handler: async (_request, reply) =>
     reply.code(405).header('Allow', 'POST').send() });
@@ -326,19 +469,19 @@ export function registerPluginMcp(
       case 'ping': return respond({});
       case 'tools/list': {
         lease.discovered = true;
-        const tools = capabilities.listLeaseTools(lease).map(({ name, description, readOnly, inputSchema }) => ({
+        const tools = (await capabilities.listLeaseTools(lease)).map(({ name, description, readOnly, inputSchema }) => ({
           name,
           description,
           annotations: { readOnlyHint: readOnly },
           inputSchema,
         }));
-        if (shouldExposeSessionRead(resolvedStore, lease.sessionId)) {
+        if (await shouldExposeSessionRead(dataPort, lease.sessionId)) {
           tools.push(hmSessionReadDescriptor);
         }
-        if (shouldExposeRenderHtml(capabilities, resolvedStore, lease.sessionId)) {
+        if (await shouldExposeRenderHtml(capabilities, dataPort, lease.sessionId)) {
           tools.push(hmRenderHtmlDescriptor);
         }
-        if (shouldExposeOrchestratorTools(capabilities, opts?.isOrchestratorEnabled)) {
+        if (shouldExposeOrchestratorTools(capabilities, opts.isOrchestratorEnabled)) {
           tools.push(...ORCHESTRATOR_MCP_DESCRIPTORS);
         }
         return respond({ tools });
@@ -346,18 +489,18 @@ export function registerPluginMcp(
       case 'tools/call': {
         const call = callSchema.safeParse(params);
         if (!call.success) return failure(-32602, 'Invalid tool arguments');
-        const session = resolvedStore?.getSession(lease.sessionId);
-        if (resolvedStore && (!session || session.status === 'archived' || session.harnessId !== lease.harnessId)) {
+        const session = dataPort ? await dataPort.getSession(lease.sessionId) : null;
+        if (dataPort && (!session || session.status === 'archived' || session.harnessId !== lease.harnessId)) {
           return respond({ content: [{ type: 'text', text: 'Harness lease mismatch' }], isError: true });
         }
         if (ORCHESTRATOR_TOOL_NAMES.has(call.data.name)) {
-          if (!shouldExposeOrchestratorTools(capabilities, opts?.isOrchestratorEnabled)) {
+          if (!shouldExposeOrchestratorTools(capabilities, opts.isOrchestratorEnabled)) {
             return respond({
               content: [{ type: 'text', text: 'Multi-Harness Parallel Orchestrator plugin is disabled' }],
               isError: true,
             });
           }
-          const orchestrator = opts?.getOrchestrator?.();
+          const orchestrator = opts.getOrchestrator?.();
           if (!orchestrator) {
             return respond({
               content: [{ type: 'text', text: 'Orchestrator service is unavailable' }],
@@ -381,7 +524,7 @@ export function registerPluginMcp(
         }
         if (call.data.name === 'hm_render_html') {
           try {
-            const text = handleRenderHtml(resolvedStore, lease.sessionId, lease.harnessId, call.data.arguments);
+            const text = await handleRenderHtml(dataPort, lease.sessionId, lease.harnessId, call.data.arguments);
             return respond({ content: [{ type: 'text', text }] });
           } catch (error) {
             return respond({
@@ -392,7 +535,7 @@ export function registerPluginMcp(
         }
         if (call.data.name === 'hm_session_read') {
           try {
-            const text = await handleSessionRead(resolvedStore, redactor, lease.sessionId, lease.harnessId, call.data.arguments);
+            const text = await handleSessionRead(dataPort, redactor, lease.sessionId, lease.harnessId, call.data.arguments);
             return respond({ content: [{ type: 'text', text }] });
           } catch (error) {
             return respond({
@@ -413,14 +556,14 @@ export function registerPluginMcp(
   });
 }
 
-function handleRenderHtml(
-  store: HarnessMateStore | undefined,
+async function handleRenderHtml(
+  dataPort: PluginMcpDataPort | undefined,
   leaseSessionId: string,
   leaseHarnessId: string,
   rawArgs: Record<string, unknown>,
-): string {
-  if (!store) {
-    throw new Error('Session store unavailable for hm_render_html');
+): Promise<string> {
+  if (!dataPort) {
+    throw new Error('Session data service unavailable for hm_render_html');
   }
   const parsed = renderHtmlArgsSchema.safeParse(rawArgs);
   if (!parsed.success) {
@@ -435,15 +578,15 @@ function handleRenderHtml(
       `HTML payload (${byteLength} bytes) exceeds maximum allowed size (${HTML_RENDER_MAX_BYTES} bytes)`,
     );
   }
-  const session = store.getSession(leaseSessionId);
+  const session = await dataPort.getSession(leaseSessionId);
   if (!session || session.status === 'archived') {
     throw new Error('Session is missing or archived');
   }
-  const runs = store.listSessionRuns(leaseSessionId, 1);
+  const runs = await dataPort.listSessionRuns(leaseSessionId, 1);
   const turnId = runs[0]?.turnId ?? null;
   const now = Date.now();
   const renderId = `html_${now.toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-  store.upsertTurnItem({
+  await dataPort.upsertTurnItem({
     itemId: `html:${renderId}`,
     schemaVersion: 2,
     sessionId: leaseSessionId,
@@ -479,14 +622,14 @@ function handleRenderHtml(
 }
 
 async function handleSessionRead(
-  store: HarnessMateStore | undefined,
+  dataPort: PluginMcpDataPort | undefined,
   redactor: HandoffRedactor,
   leaseSessionId: string,
   leaseHarnessId: string,
   rawArgs: Record<string, unknown>,
 ): Promise<string> {
-  if (!store) {
-    throw new Error('Session store unavailable for hm_session_read');
+  if (!dataPort) {
+    throw new Error('Session data service unavailable for hm_session_read');
   }
   const argsParsed = sessionReadArgsSchema.safeParse(rawArgs);
   if (!argsParsed.success) {
@@ -497,7 +640,7 @@ async function handleSessionRead(
     throw new Error('Session ID mismatch');
   }
 
-  const session = store.getSession(leaseSessionId);
+  const session = await dataPort.getSession(leaseSessionId);
   if (!session || session.status === 'archived') {
     throw new Error('Session is missing or archived');
   }
@@ -519,7 +662,7 @@ async function handleSessionRead(
   };
 
   if (args.itemId) {
-    const item = store.getTurnItem(args.itemId);
+    const item = await dataPort.getTurnItem(leaseSessionId, args.itemId);
     if (!item || item.sessionId !== leaseSessionId) {
       throw new Error(`Turn item not found in session: ${args.itemId}`);
     }
@@ -564,7 +707,7 @@ async function handleSessionRead(
     });
   }
 
-  const rawItems = store.listTurnItems(leaseSessionId, {
+  const rawItems = await dataPort.listTurnItems(leaseSessionId, {
     afterSeq: args.afterSeq,
     blockTypes: args.blockTypes,
     limit: 2000,
@@ -627,7 +770,6 @@ async function handleSessionRead(
   const hasMoreItems = stoppedForMaxChars || hasAnyTruncatedItem || filtered.length > items.length;
   const nextAfterSeq = hasMoreItems ? lastFullyReadSeq : null;
 
-  // Ensure HandoffRedactionError is never swallowed silently
   if (redactedCount < 0) {
     throw new HandoffRedactionError('Invalid redaction count');
   }

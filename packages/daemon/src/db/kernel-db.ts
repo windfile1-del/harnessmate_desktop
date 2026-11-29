@@ -60,8 +60,6 @@ export interface KernelPermissionStore {
     resourceId: string,
     contract: string,
   ): ResourceOwnerRecord | null;
-  /** Optional transitional lookup for standalone unit tests that seed workspaces without resource_owners. */
-  getWorkspace?(id: string): unknown;
 }
 
 /** Narrow structural interface for kernel plugin KV storage consumers (satisfied directly by KernelDatabase). */
@@ -115,8 +113,6 @@ export interface KernelCapabilityBindingStore {
     resourceId: string,
     contract: string,
   ): ResourceOwnerRecord | null;
-  /** Optional transitional fallback for legacy sessions lacking resource_owners.workspaceId. */
-  getSession?(id: string): { workspaceId?: string } | null;
 }
 
 export interface SqlTransactionContext {

@@ -9,7 +9,7 @@ import {
   asWorkId,
   type RuntimeBinding,
 } from '@harnessmate/protocol';
-import { HarnessMateStore } from '../src/db/sqlite.js';
+import { HarnessMateStore } from './support/compat-store.js';
 import {
   listAgySubagentRecords,
   readAgySubagentDetail,

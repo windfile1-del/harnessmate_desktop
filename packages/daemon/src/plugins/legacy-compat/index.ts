@@ -49,6 +49,7 @@ import {
 import type { CommandOutputHub } from '../../core/command-output-hub.js';
 import { CONTEXT_COMPRESSION_PLUGIN_ID } from '../../core/context-compression-service.js';
 import type { HistoryImportAdapter } from '../../core/history-import-adapter.js';
+import { SessionDataClient } from '../../core/session-data-client.js';
 import type { SessionManager } from '../../core/session-manager.js';
 import type { TerminalWorkspaceService } from '../../core/terminal-workspace-service.js';
 import { httpStatusForPluginError, resolveTerminalProviderForTerminalIdAsync } from '../../core/w1-service-helpers.js';
@@ -100,8 +101,8 @@ function getErrorName(err: unknown): string | undefined {
 
 export function apply(ctx: HostPluginContext): void {
   const kernel = requireKernelRuntime(ctx, LEGACY_COMPAT_PLUGIN_ID);
-  const store = kernel.getStoreView();
-  const { registry, pluginManager, config, paths, eventBus } = kernel;
+  const { registry, pluginManager, config, paths, eventBus, kernelDb } = kernel;
+  const dataClient = new SessionDataClient(pluginManager);
   const terminalSessionOwners = new Map<string, string>();
 
   const getSessionManager = () => ctx.host?.get<SessionManager>('session.manager.internal');
@@ -139,12 +140,12 @@ export function apply(ctx: HostPluginContext): void {
           svc.subscribeStatus(({ terminal, event }) => {
             const ownerSessionId = terminalSessionOwners.get(terminal.terminalId);
             if (ownerSessionId && event === 'exited') {
-              getSessionManager()?.recordTerminalEvent(ownerSessionId, 'terminal.exited', {
+              void getSessionManager()?.recordTerminalEventAsync(ownerSessionId, 'terminal.exited', {
                 terminalId: terminal.terminalId,
                 title: terminal.title,
                 cwd: terminal.cwd,
                 exitCode: terminal.exitCode ?? null,
-              });
+              }).catch(() => {});
             }
             if (event === 'closed') {
               terminalSessionOwners.delete(terminal.terminalId);
@@ -512,7 +513,6 @@ export function apply(ctx: HostPluginContext): void {
     // ── Modularized Compat Route Groups ──────────────────────────────────
 
     registerHistoryImportCompatRoutes(app, {
-      store,
       pluginManager,
       adapter: historyImportProxy,
     });
@@ -521,27 +521,25 @@ export function apply(ctx: HostPluginContext): void {
       sessionManager: sessionManagerProxy,
       allowLegacyFallback: false,
     });
-    registerHarnessIntegrationCompat(app, pluginManager, registry, store);
-    registerSessionAssistanceCompatRoutes(app, pluginManager, store);
+    registerHarnessIntegrationCompat(app, pluginManager, registry);
+    registerSessionAssistanceCompatRoutes(app, pluginManager);
     registerFilesAttachmentsRulesCompatRoutes(app, {
-      store,
       pluginManager,
       sessionManager: sessionManagerProxy,
       attachmentsRoot: paths.attachmentsDir,
     });
     registerTerminalCompatRoutes(app, {
-      store,
       pluginManager,
       sessionManager: sessionManagerProxy,
       terminalSessionOwners,
     });
-    registerGitWorktreesCompatRoutes(app, { store, pluginManager, sessionManager: sessionManagerProxy });
-    registerCheckpointsCompatRoutes(app, { store, registry, pluginManager, sessionManager: sessionManagerProxy });
+    registerGitWorktreesCompatRoutes(app, { kernelKv: kernelDb, pluginManager, sessionManager: sessionManagerProxy });
+    registerCheckpointsCompatRoutes(app, { registry, pluginManager, sessionManager: sessionManagerProxy });
     registerAgyNativeRoutes(app, {
       sessionManager: sessionManagerProxy,
       harnessRegistry: registry,
       pluginManager,
-      store,
+      store: kernelDb,
     });
 
     app.post('/api/v1/plugins/actions/:sessionId', async (request, reply) => {
@@ -632,7 +630,7 @@ export function apply(ctx: HostPluginContext): void {
       }
       if (!session) return reply.code(404).send({ error: 'Session not found' });
       const pendingApprovals = requireSessionManager().listPendingApprovals(id);
-      const taskState = await readSessionLedger(pluginManager, store, id);
+      const taskState = await readSessionLedger(pluginManager, id);
       return { session, pendingApprovals, taskState };
     });
 
@@ -662,14 +660,14 @@ export function apply(ctx: HostPluginContext): void {
     });
 
     app.post('/api/v1/sessions/:id/turn-projection', async (request, reply) => {
-      const session = requireSessionManager().getSession((request.params as { id: string }).id);
+      const session = await requireSessionManager().getSessionAsync((request.params as { id: string }).id);
       if (!session) return reply.code(404).send({ error: '会话不存在' });
       const body = request.body as { panel: unknown; projection: unknown; query: unknown };
       try {
         const panel = PluginDataPanelSchema.parse(body.panel);
         const projection = PluginProjectionSchema.parse(body.projection);
         const query = PluginPanelQuerySchema.parse(body.query ?? {});
-        return readPluginPanel(store, session, panel, projection, query);
+        return await readPluginPanel(dataClient, session, panel, projection, query);
       } catch (error) {
         return reply.code(400).send({ error: String(error) });
       }
@@ -707,7 +705,7 @@ export function apply(ctx: HostPluginContext): void {
       if (!session || !contribution) return reply.code(404).send({ error: '会话或插件面板不存在' });
       const query = PluginPanelQuerySchema.safeParse(request.query);
       if (!query.success) return reply.code(400).send({ error: '面板筛选条件无效' });
-      return readPluginPanel(store, session, contribution.panel, contribution.projection, query.data);
+      return await readPluginPanel(dataClient, session, contribution.panel, contribution.projection, query.data);
     });
 
     app.get('/api/v1/sessions/:id/commands', async (request, reply) => {
@@ -724,8 +722,8 @@ export function apply(ctx: HostPluginContext): void {
           argumentHint,
         })) ?? [];
       return {
-        commands: sm.getHarnessCommands(session),
-        pluginActions: sm.listPluginActions(session),
+        commands: await sm.getHarnessCommandsAsync(session),
+        pluginActions: await sm.listPluginActionsAsync(session),
         pluginCommands,
         modelTools: sm.getModelPluginTools(session),
       };
@@ -934,7 +932,7 @@ export function apply(ctx: HostPluginContext): void {
       const format = q.format === 'json_bundle' ? 'json_bundle' : 'markdown';
       const redact = q.redact === '1' || q.redact === 'true';
       try {
-        return requireSessionManager().exportSession(id, format, { redact });
+        return await requireSessionManager().exportSession(id, format, { redact });
       } catch (err) {
         return sendPluginError(reply, err, 404);
       }
@@ -961,7 +959,7 @@ export function apply(ctx: HostPluginContext): void {
         return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? 'Invalid merge-back payload' });
       }
       try {
-        return requireSessionManager().mergeBackSession(id, parsed.data);
+        return await requireSessionManager().mergeBackSession(id, parsed.data);
       } catch (err) {
         return sendPluginError(reply, err, 400);
       }
@@ -971,7 +969,7 @@ export function apply(ctx: HostPluginContext): void {
 
     app.get('/api/v1/sessions/:id/subagents', async (request, reply) => {
       const { id } = request.params as { id: string };
-      if (!requireSessionManager().getSession(id)) return reply.code(404).send({ error: 'Session not found' });
+      if (!(await requireSessionManager().getSessionAsync(id))) return reply.code(404).send({ error: 'Session not found' });
       try {
         return requireSessionManager().getOrchestratorService(id).getBoard(id);
       } catch (err) {
@@ -1105,7 +1103,7 @@ export function apply(ctx: HostPluginContext): void {
 
     app.get('/api/v1/sessions/:id/compression', async (request, reply) => {
       const { id } = request.params as { id: string };
-      if (!requireSessionManager().getSession(id)) return reply.code(404).send({ error: 'Session not found' });
+      if (!(await requireSessionManager().getSessionAsync(id))) return reply.code(404).send({ error: 'Session not found' });
       try {
         return await requireSessionManager().getContextCompressionService(id).getSessionStatus(id);
       } catch (err) {
@@ -1117,7 +1115,7 @@ export function apply(ctx: HostPluginContext): void {
 
     app.post('/api/v1/sessions/:id/compression/compress', async (request, reply) => {
       const { id } = request.params as { id: string };
-      const session = requireSessionManager().getSession(id);
+      const session = await requireSessionManager().getSessionAsync(id);
       if (!session) return reply.code(404).send({ error: 'Session not found' });
       if (!pluginManager.isPluginEnabled(CONTEXT_COMPRESSION_PLUGIN_ID)) {
         return reply.code(409).send({
@@ -1149,7 +1147,7 @@ export function apply(ctx: HostPluginContext): void {
 
     app.delete('/api/v1/sessions/:id/compression/cache', async (request, reply) => {
       const { id } = request.params as { id: string };
-      if (!requireSessionManager().getSession(id)) return reply.code(404).send({ error: 'Session not found' });
+      if (!(await requireSessionManager().getSessionAsync(id))) return reply.code(404).send({ error: 'Session not found' });
       try {
         const svc = requireSessionManager().getContextCompressionService(id);
         const cleared = svc.clearSessionCache(id);
@@ -1187,7 +1185,7 @@ export function apply(ctx: HostPluginContext): void {
 
     app.get('/api/v1/sessions/:id/side-chat', async (request, reply) => {
       const { id } = request.params as { id: string };
-      if (!requireSessionManager().getSession(id)) return reply.code(404).send({ error: 'Session not found' });
+      if (!(await requireSessionManager().getSessionAsync(id))) return reply.code(404).send({ error: 'Session not found' });
       try {
         return { messages: requireSessionManager().getSideChat(id) };
       } catch (err) {
@@ -1210,7 +1208,7 @@ export function apply(ctx: HostPluginContext): void {
 
     app.delete('/api/v1/sessions/:id/side-chat', async (request, reply) => {
       const { id } = request.params as { id: string };
-      if (!requireSessionManager().getSession(id)) return reply.code(404).send({ error: 'Session not found' });
+      if (!(await requireSessionManager().getSessionAsync(id))) return reply.code(404).send({ error: 'Session not found' });
       try {
         requireSessionManager().clearSideChat(id);
         return { ok: true };
@@ -1381,7 +1379,7 @@ export function apply(ctx: HostPluginContext): void {
 
     app.get('/api/v1/sessions/:id/agy/subagents', async (request, reply) => {
       const { id } = request.params as { id: string };
-      const session = requireSessionManager().getSession(id);
+      const session = await requireSessionManager().getSessionAsync(id);
       if (!session) return reply.code(404).send({ error: 'Session not found' });
       if (session.harnessKind !== 'agy') return reply.code(400).send({ error: 'Session is not bound to an AGY adapter' });
       try {
@@ -1389,7 +1387,7 @@ export function apply(ctx: HostPluginContext): void {
           sessionId: session.id,
           workspaceId: session.workspaceId,
           driverProviderInstanceId: registry.get(session.harnessId)?.providerInstanceId,
-          store,
+          store: kernelDb,
           allowSingleCandidate: true,
         });
         if (!provider.service.listSubagents) return { subagents: [] };
@@ -1403,7 +1401,7 @@ export function apply(ctx: HostPluginContext): void {
 
     app.get('/api/v1/sessions/:id/agy/subagents/:subagentId', async (request, reply) => {
       const { id, subagentId } = request.params as { id: string; subagentId: string };
-      const session = requireSessionManager().getSession(id);
+      const session = await requireSessionManager().getSessionAsync(id);
       if (!session) return reply.code(404).send({ error: 'Session not found' });
       if (session.harnessKind !== 'agy') return reply.code(400).send({ error: 'Session is not bound to an AGY adapter' });
       try {
@@ -1411,7 +1409,7 @@ export function apply(ctx: HostPluginContext): void {
           sessionId: session.id,
           workspaceId: session.workspaceId,
           driverProviderInstanceId: registry.get(session.harnessId)?.providerInstanceId,
-          store,
+          store: kernelDb,
           allowSingleCandidate: true,
         });
         if (!provider.service.readSubagentDetail) return reply.code(404).send({ error: 'Subagent trace not found' });
@@ -1425,7 +1423,7 @@ export function apply(ctx: HostPluginContext): void {
 
     app.get('/api/v1/sessions/:id/agy/artifacts', async (request, reply) => {
       const { id } = request.params as { id: string };
-      const session = requireSessionManager().getSession(id);
+      const session = await requireSessionManager().getSessionAsync(id);
       if (!session) return reply.code(404).send({ error: 'Session not found' });
       if (session.harnessKind !== 'agy') return reply.code(400).send({ error: 'Session is not bound to an AGY adapter' });
       try {
@@ -1433,7 +1431,7 @@ export function apply(ctx: HostPluginContext): void {
           sessionId: session.id,
           workspaceId: session.workspaceId,
           driverProviderInstanceId: registry.get(session.harnessId)?.providerInstanceId,
-          store,
+          store: kernelDb,
           allowSingleCandidate: true,
         });
         if (!provider.service.listArtifacts) return { artifacts: [] };
@@ -1447,7 +1445,7 @@ export function apply(ctx: HostPluginContext): void {
 
     app.get('/api/v1/sessions/:id/agy/artifacts/:name', async (request, reply) => {
       const { id, name } = request.params as { id: string; name: string };
-      const session = requireSessionManager().getSession(id);
+      const session = await requireSessionManager().getSessionAsync(id);
       if (!session) return reply.code(404).send({ error: 'Session not found' });
       if (session.harnessKind !== 'agy') return reply.code(400).send({ error: 'Session is not bound to an AGY adapter' });
       try {
@@ -1455,7 +1453,7 @@ export function apply(ctx: HostPluginContext): void {
           sessionId: session.id,
           workspaceId: session.workspaceId,
           driverProviderInstanceId: registry.get(session.harnessId)?.providerInstanceId,
-          store,
+          store: kernelDb,
           allowSingleCandidate: true,
         });
         if (!provider.service.readArtifact) return reply.code(404).send({ error: 'Artifact not found' });
@@ -1469,7 +1467,7 @@ export function apply(ctx: HostPluginContext): void {
 
     app.get('/api/v1/sessions/:id/agy/ecosystem', async (request, reply) => {
       const { id } = request.params as { id: string };
-      const session = requireSessionManager().getSession(id);
+      const session = await requireSessionManager().getSessionAsync(id);
       if (!session) return reply.code(404).send({ error: 'Session not found' });
       if (session.harnessKind !== 'agy') return reply.code(400).send({ error: 'Session is not bound to an AGY adapter' });
       try {
@@ -1477,7 +1475,7 @@ export function apply(ctx: HostPluginContext): void {
           sessionId: session.id,
           workspaceId: session.workspaceId,
           driverProviderInstanceId: registry.get(session.harnessId)?.providerInstanceId,
-          store,
+          store: kernelDb,
           allowSingleCandidate: true,
         });
         if (!provider.service.getEcosystem) return reply.code(404).send({ error: 'AGY ecosystem snapshot unavailable' });

@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
-import { HarnessMateStore } from '../src/db/sqlite.js';
+import { HarnessMateStore } from './support/compat-store.js';
 import { AcpAdapter } from '../src/harnesses/acp-adapter.js';
 import { ClaudeStreamJsonAdapter } from '../src/harnesses/claude-adapter.js';
 import { CodexAppServerAdapter } from '../src/harnesses/codex-adapter.js';

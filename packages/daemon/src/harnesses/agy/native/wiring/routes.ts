@@ -143,13 +143,17 @@ function sendPeerNativePayload(reply: FastifyReply, payload: Record<string, unkn
   return payload;
 }
 
-function resolvePeerRuntimeForRoute(
+async function resolvePeerRuntimeForRoute(
   deps: NativeRoutesDeps,
   sessionId: string,
   reply: FastifyReply,
 ) {
   if (!deps.pluginManager) return null;
-  const session = deps.sessionManager.getSession(sessionId);
+  const sm = deps.sessionManager as SessionManager & { getSession?: (id: string) => import('@harnessmate/protocol').Session | null };
+  const session =
+    typeof sm.getSessionAsync === 'function'
+      ? await sm.getSessionAsync(sessionId)
+      : sm.getSession?.(sessionId) ?? null;
   if (!session) {
     sendNativeError(reply, 404, 'NOT_FOUND', 'Session not found');
     return { handled: true as const };
@@ -188,7 +192,7 @@ function resolvePeerRuntimeForRoute(
   }
 }
 
-function resolveAgySessionContext(
+async function resolveAgySessionContext(
   deps: NativeRoutesDeps,
   sessionId: string,
   reply: FastifyReply,
@@ -198,7 +202,11 @@ function resolveAgySessionContext(
     return null;
   }
   if (!checkSchemaGate(deps.nativeRegistry, reply)) return null;
-  const session = deps.sessionManager.getSession(sessionId);
+  const sm = deps.sessionManager as SessionManager & { getSession?: (id: string) => import('@harnessmate/protocol').Session | null };
+  const session =
+    typeof sm.getSessionAsync === 'function'
+      ? await sm.getSessionAsync(sessionId)
+      : sm.getSession?.(sessionId) ?? null;
   if (!session) {
     sendNativeError(reply, 404, 'NOT_FOUND', 'Session not found');
     return null;
@@ -272,7 +280,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
   // ── GET /api/v1/sessions/:id/native/snapshot ─────────────────────────
   app.get('/api/v1/sessions/:id/native/snapshot', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const peer = resolvePeerRuntimeForRoute(deps, id, reply);
+    const peer = await resolvePeerRuntimeForRoute(deps, id, reply);
     if (peer) {
       if (peer.handled) return;
       const res = await peer.provider.service.getSnapshot({
@@ -282,7 +290,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
       if (!res.ok) return mapPeerErrorToNativeReply(reply, res.error);
       return res.value.snapshot;
     }
-    const ctx = resolveAgySessionContext(deps, id, reply);
+    const ctx = await resolveAgySessionContext(deps, id, reply);
     if (!ctx) return;
 
     const projection = ctx.nativeRegistry.getProjectionForSession(
@@ -300,7 +308,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
   // ── GET /api/v1/sessions/:id/native/capabilities ─────────────────────
   app.get('/api/v1/sessions/:id/native/capabilities', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const peer = resolvePeerRuntimeForRoute(deps, id, reply);
+    const peer = await resolvePeerRuntimeForRoute(deps, id, reply);
     if (peer) {
       if (peer.handled) return;
       const res = await peer.provider.service.getCapabilities({
@@ -310,7 +318,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
       if (!res.ok) return mapPeerErrorToNativeReply(reply, res.error);
       return res.value.capabilities;
     }
-    const ctx = resolveAgySessionContext(deps, id, reply);
+    const ctx = await resolveAgySessionContext(deps, id, reply);
     if (!ctx) return;
 
     return ctx.nativeRegistry.getCapabilitiesForSession(ctx.session.id, ctx.session.harnessId);
@@ -320,7 +328,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
   app.get('/api/v1/sessions/:id/native/events', async (request, reply) => {
     const { id } = request.params as { id: string };
     const query = NativeEventsQuerySchema.safeParse(request.query ?? {});
-    const peer = resolvePeerRuntimeForRoute(deps, id, reply);
+    const peer = await resolvePeerRuntimeForRoute(deps, id, reply);
     if (peer) {
       if (peer.handled) return;
       if (!query.success) {
@@ -365,7 +373,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
       const { stream: _stream, ...rest } = res.value;
       return rest;
     }
-    const ctx = resolveAgySessionContext(deps, id, reply);
+    const ctx = await resolveAgySessionContext(deps, id, reply);
     if (!ctx) return;
 
     if (!query.success) {
@@ -418,7 +426,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
   app.get('/api/v1/sessions/:id/native/activity/:activityId/timeline', async (request, reply) => {
     const { id, activityId } = request.params as { id: string; activityId: string };
     const query = NativeTimelineQuerySchema.safeParse(request.query ?? {});
-    const peer = resolvePeerRuntimeForRoute(deps, id, reply);
+    const peer = await resolvePeerRuntimeForRoute(deps, id, reply);
     if (peer) {
       if (peer.handled) return;
       if (!query.success) {
@@ -434,7 +442,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
       if (!res.ok) return mapPeerErrorToNativeReply(reply, res.error);
       return res.value;
     }
-    const ctx = resolveAgySessionContext(deps, id, reply);
+    const ctx = await resolveAgySessionContext(deps, id, reply);
     if (!ctx) return;
 
     if (!query.success) {
@@ -489,7 +497,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
   app.get('/api/v1/sessions/:id/native/agents/:agentId/timeline', async (request, reply) => {
     const { id, agentId } = request.params as { id: string; agentId: string };
     const query = NativeTimelineQuerySchema.safeParse(request.query ?? {});
-    const peer = resolvePeerRuntimeForRoute(deps, id, reply);
+    const peer = await resolvePeerRuntimeForRoute(deps, id, reply);
     if (peer) {
       if (peer.handled) return;
       if (!query.success) {
@@ -505,7 +513,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
       if (!res.ok) return mapPeerErrorToNativeReply(reply, res.error);
       return res.value;
     }
-    const ctx = resolveAgySessionContext(deps, id, reply);
+    const ctx = await resolveAgySessionContext(deps, id, reply);
     if (!ctx) return;
 
     if (!query.success) {
@@ -567,7 +575,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
       };
       const parsedResource = NativeWorkflowResourceKindSchema.safeParse(resource);
       const query = NativeTimelineQuerySchema.safeParse(request.query ?? {});
-      const peer = resolvePeerRuntimeForRoute(deps, id, reply);
+      const peer = await resolvePeerRuntimeForRoute(deps, id, reply);
       if (peer) {
         if (peer.handled) return;
         if (!parsedResource.success) {
@@ -586,7 +594,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
         if (!res.ok) return mapPeerErrorToNativeReply(reply, res.error);
         return sendPeerNativePayload(reply, res.value);
       }
-      const ctx = resolveAgySessionContext(deps, id, reply);
+      const ctx = await resolveAgySessionContext(deps, id, reply);
       if (!ctx) return;
 
       if (!parsedResource.success) {
@@ -663,7 +671,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
   app.post('/api/v1/sessions/:id/native/commands', async (request, reply) => {
     if (!requireLocalWriteBoundary(request, reply)) return;
     const { id } = request.params as { id: string };
-    const peer = resolvePeerRuntimeForRoute(deps, id, reply);
+    const peer = await resolvePeerRuntimeForRoute(deps, id, reply);
     if (peer) {
       if (peer.handled) return;
       const res = await peer.provider.service.submitCommand({
@@ -680,7 +688,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
       if (!res.ok) return mapPeerErrorToNativeReply(reply, res.error);
       return sendPeerNativePayload(reply, res.value);
     }
-    const ctx = resolveAgySessionContext(deps, id, reply);
+    const ctx = await resolveAgySessionContext(deps, id, reply);
     if (!ctx) return;
 
     const flags = ctx.nativeRegistry.getFeatureFlags();
@@ -880,7 +888,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
   app.post('/api/v1/sessions/:id/native/control', async (request, reply) => {
     if (!requireLocalWriteBoundary(request, reply)) return;
     const { id } = request.params as { id: string };
-    const peer = resolvePeerRuntimeForRoute(deps, id, reply);
+    const peer = await resolvePeerRuntimeForRoute(deps, id, reply);
     if (peer) {
       if (peer.handled) return;
       const res = await peer.provider.service.dispatchControl({
@@ -890,7 +898,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
       if (!res.ok) return mapPeerErrorToNativeReply(reply, res.error);
       return sendPeerNativePayload(reply, res.value);
     }
-    const ctx = resolveAgySessionContext(deps, id, reply);
+    const ctx = await resolveAgySessionContext(deps, id, reply);
     if (!ctx) return;
 
     const flags = ctx.nativeRegistry.getFeatureFlags();
@@ -1109,7 +1117,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
       return sendNativeError(reply, 403, 'FORBIDDEN', 'Native request details require local desktop access');
     }
     const { id } = request.params as { id: string };
-    const peer = resolvePeerRuntimeForRoute(deps, id, reply);
+    const peer = await resolvePeerRuntimeForRoute(deps, id, reply);
     if (peer) {
       if (peer.handled) return;
       const res = await peer.provider.service.getRequestDetails({
@@ -1119,7 +1127,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
       if (!res.ok) return mapPeerErrorToNativeReply(reply, res.error);
       return res.value;
     }
-    const ctx = resolveAgySessionContext(deps, id, reply);
+    const ctx = await resolveAgySessionContext(deps, id, reply);
     if (!ctx) return;
     const flags = ctx.nativeRegistry.getFeatureFlags();
     if (!flags.enabled || !flags.nativePermissions) {
@@ -1140,7 +1148,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
     async (request, reply) => {
       if (!requireLocalWriteBoundary(request, reply)) return;
       const { id, approvalId } = request.params as { id: string; approvalId: string };
-      const peer = resolvePeerRuntimeForRoute(deps, id, reply);
+      const peer = await resolvePeerRuntimeForRoute(deps, id, reply);
       if (peer) {
         if (peer.handled) return;
         const res = await peer.provider.service.resolveNativeRequest({
@@ -1151,7 +1159,7 @@ export function registerAgyNativeRoutes(app: FastifyInstance, deps: NativeRoutes
         if (!res.ok) return mapPeerErrorToNativeReply(reply, res.error);
         return sendPeerNativePayload(reply, res.value);
       }
-      const ctx = resolveAgySessionContext(deps, id, reply);
+      const ctx = await resolveAgySessionContext(deps, id, reply);
       if (!ctx) return;
 
       const flags = ctx.nativeRegistry.getFeatureFlags();

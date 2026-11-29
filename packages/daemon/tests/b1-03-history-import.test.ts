@@ -5,7 +5,7 @@ import path from 'node:path';
 import Fastify from 'fastify';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import type { PortableSessionBundleV2 } from '@harnessmate/protocol';
-import { HarnessMateStore } from '../src/db/sqlite.js';
+import { HarnessMateStore } from './support/compat-store.js';
 import { HarnessRegistry } from '../src/harnesses/registry.js';
 import type { HarnessAdapter } from '../src/harnesses/types.js';
 import { BUILTIN_PLUGINS } from '../src/plugin-host/builtin/manifests.js';
@@ -147,7 +147,7 @@ async function setupImportHarness(opts?: {
       'hm.plugin.session-search-fts',
     ],
     {
-      store,
+      kernelDb: store.kernelDb,
       bundledPluginsDir: bundledFallback,
     },
   );
@@ -970,7 +970,7 @@ export function apply(ctx) {
 
     // 5. Bundle import compat endpoint + duplicate bundle semantics
     const explorer = new SessionExplorerService(store, registry);
-    const exported = explorer.exportSession(importedSessionId, 'json_bundle');
+    const exported = await explorer.exportSession(importedSessionId, 'json_bundle');
     if (exported.format !== 'json_bundle') throw new Error('expected bundle');
     const bundle: PortableSessionBundleV2 = exported.bundle;
 
@@ -1015,7 +1015,7 @@ export function apply(ctx) {
     expect(store.getSession(importedSessionId)?.title).toBe('Compat 原生会话');
     expect(store.getEventsAfter(importedSessionId, 0, 100)).toHaveLength(3);
     expect(store.listTurnItems(importedSessionId, { limit: 100 })).toHaveLength(2);
-    const exportedAfterDisable = explorer.exportSession(bundleSid1, 'markdown');
+    const exportedAfterDisable = await explorer.exportSession(bundleSid1, 'markdown');
     expect(exportedAfterDisable.format).toBe('markdown');
     if (exportedAfterDisable.format === 'markdown') {
       expect(exportedAfterDisable.markdown).toContain('你好兼容路由');
@@ -1210,7 +1210,7 @@ export async function apply(ctx) {
     expect(changesAfterNative.changes.some((c) => c.kind === 'upsert_item' && c.sessionId === nativeSessionId)).toBe(true);
 
     // Bundle import via slot onMessage also writes to session_change_log
-    const exported = new SessionExplorerService(store, registry).exportSession(nativeSessionId, 'json_bundle');
+    const exported = await new SessionExplorerService(store, registry).exportSession(nativeSessionId, 'json_bundle');
     expect(exported.format).toBe('json_bundle');
     if (exported.format !== 'json_bundle') throw new Error('expected json_bundle');
     const seqBeforeBundle = changesAfterNative.latestSeq;

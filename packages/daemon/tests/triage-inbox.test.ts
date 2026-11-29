@@ -9,7 +9,7 @@ import WebSocket from 'ws';
 import type { TriageInboxService } from '../src/core/triage-inbox-service.js';
 import type { HarnessAdapter, NormalizedAdapterEvent } from '../src/harnesses/types.js';
 import { GLOBAL_WORKSPACE_SCOPE } from '../src/plugin-host/permissions/permissions.js';
-import { createDaemon, type DaemonInstance } from '../src/server/app.js';
+import { createTestDaemon as createDaemon, type DaemonWithTestStore as DaemonInstance } from './support/test-daemon.js';
 
 const pluginId = TRIAGE_INBOX_PLUGIN_ID;
 const scope = GLOBAL_WORKSPACE_SCOPE;

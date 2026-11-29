@@ -12,7 +12,6 @@ import {
   findSessionWithProvider,
   listActiveSessionDataProviders,
 } from '../../core/session-peer-router.js';
-import type { HarnessMateStore } from '../../db/sqlite.js';
 import { INBOX, LEDGER, NOTIFICATIONS, SNOOZE, SUMMARY } from '../../plugin-host/builtin/session-assistance.js';
 import type { PluginManager } from '../../plugins/plugin-manager.js';
 
@@ -22,18 +21,18 @@ function explicitInstanceId(request: FastifyRequest): string | undefined {
 }
 
 export async function readSessionLedger(
-  plugins: PluginManager, store: HarnessMateStore, sessionId: string,
+  plugins: PluginManager, sessionId: string,
 ): Promise<SessionTaskState | null> {
   const options = { sessionId, allowSingleCandidate: true };
   try {
     return (await plugins.invokeServiceSelection<SessionTaskState>(LEDGER, 'get', [sessionId], options)).value;
   } catch {
-    return store.getTaskState(sessionId) ?? null;
+    return null;
   }
 }
 
 export function registerSessionAssistanceCompatRoutes(
-  app: FastifyInstance, plugins: PluginManager, store: HarnessMateStore,
+  app: FastifyInstance, plugins: PluginManager,
 ) {
   const sessionIdOf = (request: FastifyRequest) => (request.params as { id: string }).id;
   const notFound = (reply: FastifyReply) => reply.code(404).send({ error: 'Session not found' });
@@ -47,7 +46,7 @@ export function registerSessionAssistanceCompatRoutes(
     return async (request: FastifyRequest, reply: FastifyReply) => {
       const id = sessionIdOf(request);
       const found = await findSessionWithProvider(plugins, id);
-      if (!found && !store.getSession(id)) return notFound(reply);
+      if (!found) return notFound(reply);
       const args: unknown[] = [id];
       if (method === 'update') {
         const patch = UpdateTaskStateRequestSchema.safeParse(request.body);
@@ -73,7 +72,7 @@ export function registerSessionAssistanceCompatRoutes(
     const instances = new Set<string>();
     if (selection.status === 'ready') instances.add(selection.instanceId);
     if (!explicitInstanceId(request)) {
-      const allSessionIds = new Set<string>(store.listSessionIds());
+      const allSessionIds = new Set<string>();
       for (const dp of listActiveSessionDataProviders(plugins)) {
         try {
           const res = await dp.service.listSessions({ includeArchived: true });
@@ -132,7 +131,7 @@ export function registerSessionAssistanceCompatRoutes(
     const parsed = notificationIntent.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: 'Invalid notification intent' });
     const found = await findSessionWithProvider(plugins, parsed.data.sessionId);
-    const session = found?.session ?? store.getSession(parsed.data.sessionId);
+    const session = found?.session;
     if (!session) return { notice: null };
     const selection = plugins.resolveServiceSelection(NOTIFICATIONS, {
       sessionId: session.id, workspaceId: session.workspaceId, allowSingleCandidate: true,

@@ -81,11 +81,14 @@ export function wireAgyNativeRuntime(
     return scope;
   }
 
-  function requireSession(binding: RuntimeBinding): Session {
-    const session = sessions.getSession(binding.sessionId);
+  const sessionContextCache = new Map<string, Session>();
+
+  async function requireSession(binding: RuntimeBinding): Promise<Session> {
+    const session = await sessions.getSessionAsync(binding.sessionId);
     if (!session || session.harnessKind !== 'agy' || session.harnessId !== binding.instanceId) {
       throw new NativeCommandRouterError('STALE_BINDING', 409, 'The AGY profile has changed');
     }
+    sessionContextCache.set(session.id, session);
     return session;
   }
 
@@ -111,6 +114,11 @@ export function wireAgyNativeRuntime(
   function refresh(binding: RuntimeBinding, handle: AcpSessionHandle): void {
     const scope = getConnection(binding);
     if (!scope || scope.handle !== handle) return;
+    if (!sessionContextCache.has(binding.sessionId)) {
+      void sessions.getSessionAsync(binding.sessionId).then((s) => {
+        if (s) sessionContextCache.set(s.id, s);
+      }).catch(() => {});
+    }
     const adapter = adapters.get(binding.instanceId);
     const profile = adapter instanceof AgyAdapter ? adapter.getProfile() : null;
     const signals = handle.getNativeSessionSignals();
@@ -310,7 +318,7 @@ export function wireAgyNativeRuntime(
     },
     requestAuthority: sessionId => sessions.getRequestBroker(sessionId),
     providerInstanceId,
-    getSessionContext: id => sessions.getSession(id),
+    getSessionContext: id => sessionContextCache.get(id) ?? null,
   });
 
   async function applySessionConfig(input: NativeConfigApplyInput) {
@@ -357,8 +365,8 @@ export function wireAgyNativeRuntime(
         profile: adapter instanceof AgyAdapter ? adapter.getProfile() : null,
       };
     },
-    queryUsage: async (binding) => ({ output: await tools.getUsage(requireSession(binding)) }),
-    querySkills: async (binding) => ({ skills: await tools.listAgySkillsForSession(requireSession(binding)) }),
+    queryUsage: async (binding) => ({ output: await tools.getUsage(await requireSession(binding)) }),
+    querySkills: async (binding) => ({ skills: await tools.listAgySkillsForSession(await requireSession(binding)) }),
     applySessionConfig,
     // Additional workflow modes need their own evidence and adapters.
     isNativeWorkflowRoutingEnabled: () => false,

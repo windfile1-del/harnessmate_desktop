@@ -1,22 +1,155 @@
+import { randomBytes } from 'node:crypto';
+import { PEER_CONTRACTS, PluginApiError } from '@harnessmate/plugin-api';
 import { ORCHESTRATOR_PLUGIN_ID } from '../../core/orchestrator-service.js';
+import { SessionDataClient } from '../../core/session-data-client.js';
 import type { SessionManager } from '../../core/session-manager.js';
 import { modelToolsContract } from '../../plugin-host/builtin/harness-integration.js';
 import type { HostPluginContext } from '../../plugin-host/runtime/lifecycle.js';
 import { createDynamicFastifyAdapter } from '../../server/kernel-http-router.js';
+import type { PluginToolLease } from '../plugin-capabilities.js';
 import { registerPluginMcp } from '../plugin-mcp.js';
+import type { PluginManager } from '../plugin-manager.js';
 import { requireKernelRuntime } from './_kernel-runtime.js';
+
+interface RequestBrokerFacade {
+  cancelSession(sessionId: string, reason?: string, generation?: string): void;
+  register(
+    input: Record<string, unknown>,
+    delivery: {
+      deliver: (input: { decision: string; comment?: string | null }) => Promise<string>;
+      release?: () => void;
+    },
+  ): unknown;
+  recordExecution(id: string, outcome: 'succeeded' | 'failed'): void;
+}
+
+function listActiveRequestBrokers(plugins: PluginManager): RequestBrokerFacade[] {
+  return plugins.host
+    .listServiceProviders('runtime.requests.internal')
+    .map((p) => plugins.host.getServiceByInstance<RequestBrokerFacade>(p.instanceId, 'runtime.requests.internal'))
+    .filter((b): b is RequestBrokerFacade => Boolean(b));
+}
+
+function resolveRequestBroker(plugins: PluginManager, sessionId?: string): RequestBrokerFacade {
+  const res = plugins.resolveServiceSelection(PEER_CONTRACTS.runtimeRequests, {
+    sessionId,
+    allowSingleCandidate: true,
+  });
+  if (res.status !== 'ready' || !res.instanceId) {
+    throw new PluginApiError('E_SERVICE_UNAVAILABLE', `请求审批服务不可用 (${res.status})`);
+  }
+  const broker = plugins.host.getServiceByInstance<RequestBrokerFacade>(res.instanceId, 'runtime.requests.internal');
+  if (!broker) {
+    throw new PluginApiError('E_SERVICE_UNAVAILABLE', '请求审批服务未就绪');
+  }
+  return broker;
+}
 
 export function apply(ctx: HostPluginContext): void {
   const kernel = requireKernelRuntime(ctx, 'core.session-model-tools');
   if (!kernel.pluginCapabilities || !ctx.instanceId) return;
-  const router = kernel.pluginCapabilities.createToolRouter(ctx.instanceId);
+  const capabilities = kernel.pluginCapabilities;
+  const dataClient = new SessionDataClient(kernel.pluginManager);
+
+  const router = capabilities.createToolRouter(ctx.instanceId, {
+    listLeaseTools: async (lease: PluginToolLease) => {
+      if (!capabilities.isLeaseActive(lease)) return [];
+      const session = await dataClient.getSession(lease.sessionId).catch(() => null);
+      if (!session || session.harnessId !== lease.harnessId || session.status === 'archived') return [];
+      return capabilities.filterAuthorizedLeaseTools(lease, { workspaceId: session.workspaceId });
+    },
+    invoke: async (lease: PluginToolLease, name: string, args: Record<string, unknown>) => {
+      const session = await dataClient.getSession(lease.sessionId).catch(() => null);
+      if (session?.status !== 'running' && session?.status !== 'awaiting_approval') {
+        throw new Error('插件模型工具只在当前会话轮次中可用');
+      }
+      if (session.harnessId !== lease.harnessId) {
+        throw new Error('插件工具未授权或版本已变更');
+      }
+      const allowedTools = capabilities.filterAuthorizedLeaseTools(lease, { workspaceId: session.workspaceId });
+      const tool = allowedTools.find((entry) => entry.name === name);
+      if (!tool) throw new Error('插件工具未授权或版本已变更');
+
+      const broker = resolveRequestBroker(kernel.pluginManager, session.id);
+      return await new Promise<string>((resolve, reject) => {
+        const id = `appr_model_${randomBytes(8).toString('hex')}`;
+        broker.register({
+          workspaceId: session.workspaceId,
+          approval: {
+            id,
+            sessionId: session.id,
+            nativeRequestId: id,
+            kind: 'mcp_tool_approval',
+            toolName: tool.kind === 'isolated' ? tool.toolName : name,
+            toolKind: tool.readOnly ? 'file_read' : 'mcp',
+            summary: name,
+            input: args,
+            riskLevel: tool.readOnly ? 'low' : 'medium',
+            supportedDecisions: ['allow_once', 'deny'],
+            status: 'pending',
+            createdAt: Date.now(),
+            resolvedAt: null,
+            decision: null,
+            resolvedBy: null,
+            comment: null,
+          },
+          origin: {
+            providerInstanceId: lease.ownerInstanceId ?? session.harnessId,
+            driverGeneration: lease.generation ?? 'local',
+            nativeRequestId: id,
+            turnId: null,
+            connectionId: 'model_tool',
+          },
+          deadlineAtMs: Date.now() + 120_000,
+          idempotencyKey: id,
+        }, {
+          deliver: async (input) => {
+            if (input.decision === 'deny') {
+              reject(new PluginApiError('E_PERMISSION_DENIED', input.comment ?? '策略或用户拒绝工具请求'));
+              return 'acknowledged';
+            }
+            const stillAllowed = capabilities
+              .filterAuthorizedLeaseTools(lease, { workspaceId: session.workspaceId })
+              .some((entry) => entry.name === tool.name);
+            if (!capabilities.isLeaseActive(lease) || !stillAllowed) {
+              reject(new PluginApiError('E_STALE_RUN', '会话工具授权已变更'));
+              return 'unavailable';
+            }
+            try {
+              const result = await capabilities.executeAuthorizedTool(tool, args, {
+                sessionId: session.id,
+                workspaceId: session.workspaceId,
+              });
+              broker.recordExecution(id, 'succeeded');
+              resolve(result);
+            } catch (error) {
+              broker.recordExecution(id, 'failed');
+              reject(error);
+            }
+            return 'acknowledged';
+          },
+          release: () => reject(new PluginApiError('E_STALE_RUN', '工具请求资源已释放')),
+        });
+      });
+    },
+    onLeaseReleased: (lease: PluginToolLease) => {
+      if (lease.ownerInstanceId) {
+        for (const broker of listActiveRequestBrokers(kernel.pluginManager)) {
+          broker.cancelSession(lease.sessionId, 'model_tool_lease_released', lease.generation);
+        }
+      }
+    },
+  });
+
   ctx.provide(modelToolsContract, router);
   ctx.effect(() => () => router.stop());
 
   if (ctx.http) {
     // MCP endpoint authenticates via its own per-turn lease bearer token and loopback check
     const dynamicApp = createDynamicFastifyAdapter(ctx.http, 'public');
-    registerPluginMcp(dynamicApp, kernel.pluginCapabilities, kernel.getStoreView(), {
+    registerPluginMcp(dynamicApp, capabilities, {
+      dataClient,
+      pluginManager: kernel.pluginManager,
       getOrchestrator: () => ctx.host?.get<SessionManager>('session.manager.internal')?.getOrchestratorIfEnabled(),
       isOrchestratorEnabled: () => kernel.pluginManager.isPluginEnabled(ORCHESTRATOR_PLUGIN_ID),
     });

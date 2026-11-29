@@ -7,7 +7,7 @@ import { AcpAdapter } from '../src/harnesses/acp-adapter.js';
 import { ClaudeStreamJsonAdapter } from '../src/harnesses/claude-adapter.js';
 import { CodexAppServerAdapter } from '../src/harnesses/codex-adapter.js';
 import { ResilientJsonLineParser } from '../src/harnesses/process.js';
-import { createDaemon, type DaemonInstance } from '../src/server/app.js';
+import { createTestDaemon as createDaemon, type DaemonWithTestStore as DaemonInstance } from './support/test-daemon.js';
 import { ApprovalRepository } from '../src/plugins/requests-default/persistence.js';
 
 const tempDirs: string[] = [];
@@ -90,9 +90,9 @@ it('replays a resolution for legacy expired approvals on startup', async () => {
   const recovered = createDaemon({ dataDir, port: 0, hostOverride: '127.0.0.1' });
   daemons.push(recovered);
   await recovered.pluginManager.ensureBootstrapped();
-  expect(recovered.sessionManager.getSession(sessionId)?.status).toBe('idle');
+  expect((await recovered.sessionManager.getSessionAsync(sessionId))?.status).toBe('idle');
   expect(recovered.sessionManager.listPendingApprovals(sessionId)).toHaveLength(0);
-  const events = recovered.sessionManager.getSessionEvents(sessionId);
+  const events = await recovered.sessionManager.getSessionEventsAsync(sessionId);
   expect(events.filter(({ type }) => type === 'approval.resolved')).toMatchObject([
     { payload: { approvalId: 'appr_legacy', status: 'expired' } },
   ]);

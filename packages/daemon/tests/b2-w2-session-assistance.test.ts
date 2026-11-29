@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, expect, it, vi } from 'vitest';
 import { GLOBAL_WORKSPACE_SCOPE } from '../src/plugin-host/permissions/permissions.js';
-import { createDaemon, type DaemonInstance } from '../src/server/app.js';
+import { createTestDaemon as createDaemon, type DaemonWithTestStore as DaemonInstance } from './support/test-daemon.js';
 
 const dirs: string[] = [];
 let daemon: DaemonInstance | undefined;
@@ -45,10 +45,13 @@ it('commits replay position with the projected ledger and preserves manual field
   app.store.appendEvent(session.id, 'message.assistant.completed', { text: '- [x] Completed while disabled' }, turnId);
   const complete = app.store.appendEvent(session.id, 'turn.completed', {}, turnId);
   expect((await app.app.inject({ url })).statusCode).toBe(404);
-  expect((await app.app.inject({ url: `/api/v1/sessions/${session.id}` })).json().taskState).toMatchObject(manual);
+  // In Batch 6, core.task-ledger owns session_task_state exclusively: while disabled, session GET returns null (no kernel SQLite fallback),
+  // while raw persisted rows remain untouched on disk and resume once core.task-ledger is re-enabled.
+  expect((await app.app.inject({ url: `/api/v1/sessions/${session.id}` })).json().taskState).toBeNull();
+  expect(app.store.getTaskState(session.id)).toMatchObject(manual);
 
-  const persist = app.store.setPluginStorageValue.bind(app.store);
-  const failedWrite = vi.spyOn(app.store, 'setPluginStorageValue').mockImplementation((scope, instanceId, key, value) => {
+  const persist = app.kernelDb.setPluginStorageValue.bind(app.kernelDb);
+  const failedWrite = vi.spyOn(app.kernelDb, 'setPluginStorageValue').mockImplementation((scope, instanceId, key, value) => {
     if (key === cursorKey && value === complete.seq) throw new Error('Injected cursor write failure');
     persist(scope, instanceId, key, value);
   });

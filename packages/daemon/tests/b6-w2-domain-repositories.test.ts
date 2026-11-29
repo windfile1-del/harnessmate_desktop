@@ -11,7 +11,7 @@ import {
   SessionSearchEngineInstance,
 } from '../src/core/session-search-engine.js';
 import { KernelDatabase } from '../src/db/kernel-db.js';
-import { HarnessMateStoreView } from '../src/db/sqlite-view.js';
+import { HarnessMateStoreView } from './support/compat-store.js';
 import { CheckpointRepository } from '../src/plugins/git-inspector/persistence.js';
 import {
   agyNativeMigration,

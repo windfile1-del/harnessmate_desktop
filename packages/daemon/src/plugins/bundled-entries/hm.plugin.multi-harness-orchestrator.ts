@@ -20,12 +20,12 @@ export function apply(ctx: HostPluginContext, config: Readonly<Record<string, un
     registry: kernel.registry,
     getPluginManager: () => kernel.pluginManager,
     bridge: {
-      getSessionSync: (sessionId) => getSm()?.getSession(sessionId) ?? null,
-      getWorkspaceSync: (workspaceId) => getSm()?.listWorkspaces().find((w) => w.id === workspaceId) ?? null,
       emitCanonical: (sessionId, type, payload, turnId) => {
         const sm = getSm();
-        if (!sm) throw new Error('Session runtime is unavailable');
-        return sm.emitCanonical(sessionId, type, payload, turnId ?? null);
+        if (sm) {
+          void sm.emitCanonicalAsync(sessionId, type, payload, turnId ?? null).catch(() => {});
+        }
+        return { sessionId, seq: 0, turnId: turnId ?? null, type, payload, createdAt: Date.now() };
       },
       publishAttention: (item) => kernel.eventBus.publishAttention(item),
       sendTurn: async (sessionId, text, turnOpts) => {

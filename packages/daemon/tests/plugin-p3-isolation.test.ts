@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
 import type { AdapterSessionConfig, NormalizedAdapterEvent } from '../src/harnesses/types.js';
-import { createDaemon } from '../src/server/app.js';
+import { createTestDaemon as createDaemon } from './support/test-daemon.js';
 
 function writePluginDir(
   parent: string,

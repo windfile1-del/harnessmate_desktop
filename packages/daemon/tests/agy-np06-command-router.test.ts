@@ -31,7 +31,7 @@ import {
 } from '../src/harnesses/agy/native/commands/index.js';
 import { mintAgyDispatchProvenance } from '../src/harnesses/agy/native/wiring/provenance.js';
 import { HarnessRegistry } from '../src/harnesses/registry.js';
-import { createDaemon } from '../src/server/app.js';
+import { createTestDaemon as createDaemon } from './support/test-daemon.js';
 
 const tempDirs: string[] = [];
 const activeDaemons: Array<ReturnType<typeof createDaemon>> = [];

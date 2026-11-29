@@ -123,6 +123,14 @@ export class TaskLedgerService {
     }
   }
 
+  get(sessionId: string): SessionTaskState | null {
+    return this.store.getTaskState(sessionId);
+  }
+
+  upsertRaw(state: SessionTaskState): SessionTaskState {
+    return this.store.upsertTaskState(state);
+  }
+
   getOrCreate(session: Session): SessionTaskState {
     const existing = this.usesLegacyData
       ? this.store.getTaskState(session.id)

@@ -11,16 +11,21 @@ import type {
   ImportSessionBundleRequest,
   MergeBackRequest,
   MergeBackResult,
+  PermissionMode,
   PortableSessionBundleV2,
+  ReasoningEffort,
   Session,
   SessionSearchResponse,
+  SessionStatus,
+  SessionTaskState,
   SideChatMessage,
   SideChatPromoteRequest,
   SideChatRequest,
   TurnBlockRecord,
+  Workspace,
 } from '@harnessmate/protocol';
 import { PortableSessionBundleV2Schema } from '@harnessmate/protocol';
-import type { HarnessMateStore } from '../db/sqlite.js';
+import type { PublicTurnBlock, SessionCanonicalEventDto, SessionRecordDto, SessionWorkspaceDto } from '@harnessmate/plugin-api';
 import type { SearchFtsRepository } from '../plugins/session-search-fts/persistence.js';
 import type { SessionDataClient } from './session-data-client.js';
 import {
@@ -36,6 +41,377 @@ import {
 import type { HarnessRegistry } from '../harnesses/registry.js';
 import { redactHandoffTextSync } from './handoff-redactor.js';
 import type { TaskLedgerService } from './task-ledger-service.js';
+
+export interface SessionExplorerDataPort {
+  getSession(sessionId: string): Promise<Session | null>;
+  listWorkspaces(): Promise<Workspace[]>;
+  getWorkspace(workspaceId: string): Promise<Workspace | null>;
+  getWorkspaceByPath(rootPath: string): Promise<Workspace | null>;
+  createWorkspace(ws: Workspace): Promise<Workspace>;
+  createSession(session: Session): Promise<Session>;
+  updateSessionForkMeta(
+    sessionId: string,
+    meta: { parentSessionId: string | null; forkedFromTurnSeq: number | null; forkMode: 'native' | 'portable' | null },
+  ): Promise<void>;
+  getEventsAfter(sessionId: string, afterSeq: number, limit?: number): Promise<CanonicalEvent[]>;
+  appendEvent(
+    sessionId: string,
+    type: CanonicalEvent['type'],
+    payload: Record<string, unknown>,
+    turnId?: string | null,
+  ): Promise<CanonicalEvent>;
+  listTurnItems(sessionId: string, opts?: { turnId?: string; limit?: number }): Promise<TurnBlockRecord[]>;
+  upsertTurnItem(item: TurnBlockRecord): Promise<void>;
+  commitBatch?(
+    sessionId: string,
+    batch: {
+      events?: Array<{ type: CanonicalEvent['type']; turnId?: string | null; payload: Record<string, unknown>; createdAt?: number }>;
+      turnItems?: TurnBlockRecord[];
+    },
+  ): Promise<void>;
+  getImportedSession?(
+    source: NonNullable<DiscoveredCliSession['source']>,
+    nativeSessionId: string,
+  ): Promise<Session | null>;
+  importSession?(
+    session: Session,
+    source: NonNullable<DiscoveredCliSession['source']>,
+    sourcePath: string | undefined,
+    events: Array<Omit<CanonicalEvent, 'sessionId' | 'seq'>>,
+  ): Promise<Session>;
+  getTaskState(sessionId: string): Promise<SessionTaskState | null>;
+  upsertTaskState(state: SessionTaskState): Promise<void>;
+  searchSessionFtsV2?(opts: SessionExplorerQueryOptions): { hits: SessionSearchResponse['hits']; fallbackUsed: boolean };
+  indexSearchItem?(entry: {
+    sessionId: string;
+    itemId: string;
+    turnId: string | null;
+    driverId: string;
+    title: string;
+    body: string;
+  }): void;
+  listUnindexedTurnItems?(limit?: number): Array<{
+    sessionId: string;
+    itemId: string;
+    turnId: string | null;
+    driverId: string;
+    sessionTitle: string;
+    textBody: string;
+  }>;
+}
+
+/** Narrow structural shape matching standalone unit-test compat stores without importing db/sqlite. */
+export interface SessionExplorerCompatStore {
+  getSession(sessionId: string): Session | null;
+  listWorkspaces(): Workspace[];
+  getWorkspace(workspaceId: string): Workspace | null;
+  getWorkspaceByPath(rootPath: string): Workspace | null;
+  createWorkspace(ws: Workspace): Workspace;
+  createSession(session: Session): Session;
+  updateSessionForkMeta(
+    sessionId: string,
+    meta: { parentSessionId: string | null; forkedFromTurnSeq: number | null; forkMode: 'native' | 'portable' | null },
+  ): void;
+  getEventsAfter(sessionId: string, afterSeq: number, limit?: number): CanonicalEvent[];
+  appendEvent(
+    sessionId: string,
+    type: CanonicalEvent['type'],
+    payload: Record<string, unknown>,
+    turnId?: string | null,
+  ): CanonicalEvent;
+  listTurnItems(sessionId: string, opts?: { turnId?: string; limit?: number }): TurnBlockRecord[];
+  upsertTurnItem(item: TurnBlockRecord): void;
+  getImportedSession?(
+    source: NonNullable<DiscoveredCliSession['source']>,
+    nativeSessionId: string,
+  ): Session | null;
+  importSession?(
+    session: Session,
+    source: NonNullable<DiscoveredCliSession['source']>,
+    sourcePath: string | undefined,
+    events: Array<Omit<CanonicalEvent, 'sessionId' | 'seq'>>,
+  ): Session;
+  getTaskState(sessionId: string): SessionTaskState | null;
+  upsertTaskState(state: SessionTaskState): void;
+  searchSessionFtsV2?(opts: SessionExplorerQueryOptions): { hits: SessionSearchResponse['hits']; fallbackUsed: boolean };
+  indexSearchItem?(entry: {
+    sessionId: string;
+    itemId: string;
+    turnId: string | null;
+    driverId: string;
+    title: string;
+    body: string;
+  }): void;
+  listUnindexedTurnItems?(limit?: number): Array<{
+    sessionId: string;
+    itemId: string;
+    turnId: string | null;
+    driverId: string;
+    sessionTitle: string;
+    textBody: string;
+  }>;
+}
+
+function dtoToWorkspace(dto: SessionWorkspaceDto): Workspace {
+  return {
+    id: dto.id,
+    name: dto.name,
+    rootPath: dto.rootPath,
+    isGitRepo: dto.isGitRepo,
+    gitBranch: dto.gitBranch ?? null,
+    createdAt: dto.createdAt,
+  };
+}
+
+function dtoToSession(dto: SessionRecordDto): Session {
+  return {
+    id: dto.id,
+    workspaceId: dto.workspaceId,
+    harnessId: dto.harnessId,
+    harnessKind: dto.harnessKind,
+    nativeSessionId: dto.nativeSessionId,
+    parentSessionId: dto.parentSessionId ?? null,
+    forkedFromTurnSeq: dto.forkedFromTurnSeq ?? null,
+    forkMode: dto.forkMode === 'clean_fork' ? 'native' : dto.forkMode === 'with_context' ? 'portable' : null,
+    importMode: dto.importMode ?? null,
+    importSource: dto.importSource ?? null,
+    participatingHarnesses: dto.participatingHarnesses ?? [dto.harnessId],
+    contextSyncMode: dto.contextSyncMode ?? 'auto',
+    cwd: dto.cwd,
+    worktreeBranch: dto.worktreeBranch ?? null,
+    title: dto.title,
+    status: dto.status as SessionStatus,
+    model: dto.model,
+    actualModel: dto.actualModel ?? null,
+    modelReroutedReason: dto.modelReroutedReason ?? null,
+    reasoningEffort: (dto.reasoningEffort as ReasoningEffort | null) ?? null,
+    permissionMode: dto.permissionMode as PermissionMode,
+    lastSeq: dto.lastSeq,
+    usage: dto.usage ?? null,
+    pendingApprovalCount: dto.pendingApprovalCount,
+    createdAt: dto.createdAt,
+    updatedAt: dto.updatedAt,
+  };
+}
+
+function dtoToEvent(dto: SessionCanonicalEventDto): CanonicalEvent {
+  return {
+    sessionId: dto.sessionId,
+    seq: dto.seq,
+    turnId: dto.turnId,
+    type: dto.type as CanonicalEvent['type'],
+    payload: dto.payload,
+    createdAt: dto.createdAt,
+  };
+}
+
+function dtoToTurnBlock(dto: PublicTurnBlock): TurnBlockRecord {
+  return {
+    itemId: dto.itemId,
+    schemaVersion: 2,
+    sessionId: dto.sessionId,
+    turnId: dto.turnId,
+    seq: dto.seq,
+    instanceId: dto.instanceId,
+    driverId: dto.driverId,
+    blockType: dto.blockType as TurnBlockRecord['blockType'],
+    status: dto.status as TurnBlockRecord['status'],
+    title: dto.title,
+    textBody: dto.textBody,
+    payload: dto.payload,
+    outputOmitted: dto.outputOmitted,
+    omittedBytes: dto.omittedBytes,
+    createdAt: dto.createdAt,
+    updatedAt: dto.updatedAt,
+  };
+}
+
+function turnBlockToDto(item: TurnBlockRecord): PublicTurnBlock {
+  return {
+    itemId: item.itemId,
+    schemaVersion: item.schemaVersion,
+    sessionId: item.sessionId,
+    turnId: item.turnId,
+    seq: item.seq,
+    instanceId: item.instanceId,
+    driverId: item.driverId,
+    blockType: item.blockType,
+    status: item.status,
+    title: item.title,
+    textBody: item.textBody,
+    payload: item.payload,
+    outputOmitted: item.outputOmitted,
+    omittedBytes: item.omittedBytes,
+    createdAt: item.createdAt,
+    updatedAt: item.updatedAt,
+  };
+}
+
+export function createSessionExplorerDataPortFromClient(
+  dataClient: SessionDataClient,
+  getTaskLedger?: () => TaskLedgerService | undefined,
+): SessionExplorerDataPort {
+  return {
+    async getSession(sessionId) {
+      const dto = await dataClient.getSession(sessionId);
+      return dto ? dtoToSession(dto) : null;
+    },
+    async listWorkspaces() {
+      const list = await dataClient.listAllWorkspaces();
+      return list.map(dtoToWorkspace);
+    },
+    async getWorkspace(workspaceId) {
+      const dto = await dataClient.getWorkspace(workspaceId);
+      return dto ? dtoToWorkspace(dto) : null;
+    },
+    async getWorkspaceByPath(rootPath) {
+      const dto = await dataClient.getWorkspaceByPath(rootPath).catch(() => null);
+      return dto ? dtoToWorkspace(dto) : null;
+    },
+    async createWorkspace(ws) {
+      const res = await dataClient.createWorkspace({
+        id: ws.id,
+        name: ws.name,
+        rootPath: ws.rootPath,
+        isGitRepo: ws.isGitRepo,
+        gitBranch: ws.gitBranch ?? null,
+        createdAt: ws.createdAt,
+      });
+      return dtoToWorkspace(res.workspace);
+    },
+    async createSession(session) {
+      const res = await dataClient.createSession({
+        session: {
+          id: session.id,
+          workspaceId: session.workspaceId,
+          harnessId: session.harnessId,
+          harnessKind: session.harnessKind,
+          nativeSessionId: session.nativeSessionId,
+          parentSessionId: session.parentSessionId ?? null,
+          forkedFromTurnSeq: session.forkedFromTurnSeq ?? null,
+          forkMode:
+            session.forkMode === 'native'
+              ? 'clean_fork'
+              : session.forkMode === 'portable'
+                ? 'with_context'
+                : null,
+          importMode: session.importMode ?? null,
+          importSource: session.importSource ?? null,
+          participatingHarnesses: session.participatingHarnesses,
+          contextSyncMode: session.contextSyncMode,
+          cwd: session.cwd,
+          worktreeBranch: session.worktreeBranch ?? null,
+          title: session.title,
+          status: session.status,
+          model: session.model,
+          actualModel: session.actualModel ?? null,
+          modelReroutedReason: session.modelReroutedReason ?? null,
+          reasoningEffort: session.reasoningEffort ?? null,
+          permissionMode: session.permissionMode,
+          createdAt: session.createdAt,
+          updatedAt: session.updatedAt,
+        },
+      });
+      return dtoToSession(res.session);
+    },
+    async updateSessionForkMeta(sessionId, meta) {
+      await dataClient.updateSessionForkMeta({
+        sessionId,
+        parentSessionId: meta.parentSessionId,
+        forkedFromTurnSeq: meta.forkedFromTurnSeq,
+        forkMode:
+          meta.forkMode === 'native'
+            ? 'clean_fork'
+            : meta.forkMode === 'portable'
+              ? 'with_context'
+              : null,
+      });
+    },
+    async getEventsAfter(sessionId, afterSeq, limit = 2000) {
+      const out: CanonicalEvent[] = [];
+      let cursor = afterSeq;
+      while (out.length < limit) {
+        const pageLimit = Math.min(1000, limit - out.length);
+        const page = await dataClient.listEvents({ sessionId, afterSeq: cursor, limit: pageLimit });
+        if (page.events.length === 0) break;
+        for (const ev of page.events) {
+          out.push(dtoToEvent(ev));
+        }
+        const lastSeq = page.events[page.events.length - 1]!.seq;
+        if (!page.hasMore || lastSeq <= cursor) break;
+        cursor = lastSeq;
+      }
+      return out;
+    },
+    async appendEvent(sessionId, type, payload, turnId = null) {
+      const ev = await dataClient.appendEvent({ sessionId, type, payload, turnId });
+      return dtoToEvent(ev);
+    },
+    async listTurnItems(sessionId, opts) {
+      const res = await dataClient.listTurnItems({ sessionId, turnId: opts?.turnId, limit: opts?.limit });
+      return res.items.map(dtoToTurnBlock);
+    },
+    async upsertTurnItem(item) {
+      await dataClient.upsertTurnItem(turnBlockToDto(item));
+    },
+    async commitBatch(sessionId, batch) {
+      await dataClient.commitBatch({
+        sessionId,
+        events: batch.events?.map((ev) => ({
+          type: ev.type,
+          turnId: ev.turnId ?? null,
+          payload: ev.payload,
+          createdAt: ev.createdAt,
+        })),
+        turnItems: batch.turnItems?.map(turnBlockToDto),
+      });
+    },
+    async getImportedSession(source, nativeSessionId) {
+      const all = await dataClient.listAllSessions({ includeArchived: true }).catch(() => []);
+      const hit = all.find((s) => s.importSource === source && s.nativeSessionId === nativeSessionId);
+      return hit ? dtoToSession(hit) : null;
+    },
+    async getTaskState(sessionId) {
+      return getTaskLedger?.()?.get(sessionId) ?? null;
+    },
+    async upsertTaskState(state) {
+      const ledger = getTaskLedger?.();
+      if (!ledger) return;
+      ledger.upsertRaw(state);
+    },
+  };
+}
+
+function normalizeExplorerDataPort(
+  input: SessionExplorerDataPort | SessionExplorerCompatStore,
+): SessionExplorerDataPort {
+  const probe = input as SessionExplorerDataPort & SessionExplorerCompatStore;
+  return {
+    getSession: async (id) => await probe.getSession(id),
+    listWorkspaces: async () => await probe.listWorkspaces(),
+    getWorkspace: async (id) => await probe.getWorkspace(id),
+    getWorkspaceByPath: async (p) => await probe.getWorkspaceByPath(p),
+    createWorkspace: async (ws) => await probe.createWorkspace(ws),
+    createSession: async (s) => await probe.createSession(s),
+    updateSessionForkMeta: async (id, meta) => { await probe.updateSessionForkMeta(id, meta); },
+    getEventsAfter: async (id, afterSeq, limit) => await probe.getEventsAfter(id, afterSeq, limit),
+    appendEvent: async (id, type, payload, turnId) => await probe.appendEvent(id, type, payload, turnId),
+    listTurnItems: async (id, opts) => await probe.listTurnItems(id, opts),
+    upsertTurnItem: async (item) => { await probe.upsertTurnItem(item); },
+    commitBatch: probe.commitBatch ? (id, batch) => probe.commitBatch!(id, batch) : undefined,
+    getImportedSession: probe.getImportedSession
+      ? async (source, nativeSessionId) => await probe.getImportedSession!(source, nativeSessionId)
+      : undefined,
+    importSession: probe.importSession
+      ? async (session, source, sourcePath, events) => await probe.importSession!(session, source, sourcePath, events)
+      : undefined,
+    getTaskState: async (id) => await probe.getTaskState(id),
+    upsertTaskState: async (state) => { await probe.upsertTaskState(state); },
+    searchSessionFtsV2: probe.searchSessionFtsV2?.bind(probe),
+    indexSearchItem: probe.indexSearchItem?.bind(probe),
+    listUnindexedTurnItems: probe.listUnindexedTurnItems?.bind(probe),
+  };
+}
 
 export interface SessionExplorerQueryOptions {
   q: string;
@@ -54,7 +430,7 @@ export interface SessionExplorerHooks {
     type: CanonicalEvent['type'],
     payload: Record<string, unknown>,
     turnId?: string | null,
-  ): CanonicalEvent;
+  ): CanonicalEvent | Promise<CanonicalEvent>;
   createSession(req: {
     workspaceId: string;
     harnessId?: string;
@@ -181,11 +557,15 @@ export class SessionExplorerService {
   private backfillRunning = false;
   private disposed = false;
 
+  private readonly data: SessionExplorerDataPort;
+
   constructor(
-    private readonly store: HarnessMateStore,
+    dataPort: SessionExplorerDataPort | SessionExplorerCompatStore,
     private readonly registry: HarnessRegistry,
     private hooks?: SessionExplorerHooks,
-  ) {}
+  ) {
+    this.data = normalizeExplorerDataPort(dataPort);
+  }
 
   attachHooks(hooks: SessionExplorerHooks): void {
     this.hooks = hooks;
@@ -212,11 +592,10 @@ export class SessionExplorerService {
       const { hits, fallbackUsed } = this.searchRepo.searchSessionFtsV2(opts);
       return { hits, fallbackUsed, tookMs: Math.max(0, Date.now() - start) };
     }
-    const searchFn = (this.store as { searchSessionFtsV2?: (o: SessionExplorerQueryOptions) => { hits: SessionSearchResponse['hits']; fallbackUsed: boolean } }).searchSessionFtsV2;
-    if (!searchFn) {
+    if (!this.data.searchSessionFtsV2) {
       return { hits: [], fallbackUsed: false, tookMs: Math.max(0, Date.now() - start) };
     }
-    const { hits, fallbackUsed } = searchFn.call(this.store, opts);
+    const { hits, fallbackUsed } = this.data.searchSessionFtsV2(opts);
     return {
       hits,
       fallbackUsed,
@@ -250,7 +629,7 @@ export class SessionExplorerService {
     const indexFn = this.searchRepo
       ? (entry: { sessionId: string; itemId: string; turnId: string | null; driverId: string; title: string; body: string }) =>
           this.searchRepo!.indexSearchItem(entry)
-      : (this.store as { indexSearchItem?: (entry: { sessionId: string; itemId: string; turnId: string | null; driverId: string; title: string; body: string }) => void }).indexSearchItem?.bind(this.store);
+      : this.data.indexSearchItem;
     if (!indexFn) {
       this.indexQueue.length = 0;
       return 0;
@@ -274,10 +653,10 @@ export class SessionExplorerService {
     return indexed;
   }
 
-  indexSessionTurn(sessionId: string, turnId: string): number {
-    const session = this.store.getSession(sessionId);
+  async indexSessionTurn(sessionId: string, turnId: string): Promise<number> {
+    const session = await this.data.getSession(sessionId);
     if (!session) return 0;
-    const items = this.store.listTurnItems(sessionId, { turnId, limit: 100 });
+    const items = await this.data.listTurnItems(sessionId, { turnId, limit: 100 });
     let queued = 0;
     for (const item of items) {
       if (item.blockType === 'secret_request') continue;
@@ -350,8 +729,8 @@ export class SessionExplorerService {
       }
       return { indexedCount: totalIndexed };
     }
-    const listUnindexed = (this.store as { listUnindexedTurnItems?: (limit?: number) => Array<{ sessionId: string; itemId: string; turnId: string | null; driverId: string; sessionTitle: string; textBody: string }> }).listUnindexedTurnItems;
-    const indexFn = (this.store as { indexSearchItem?: (entry: { sessionId: string; itemId: string; turnId: string | null; driverId: string; title: string; body: string }) => void }).indexSearchItem;
+    const listUnindexed = this.data.listUnindexedTurnItems;
+    const indexFn = this.data.indexSearchItem;
     if (!listUnindexed || !indexFn) {
       return { indexedCount: 0 };
     }
@@ -359,11 +738,11 @@ export class SessionExplorerService {
     let totalIndexed = 0;
     try {
       while (!this.disposed) {
-        const missing = listUnindexed.call(this.store, batchSize);
+        const missing = listUnindexed(batchSize);
         if (missing.length === 0) break;
         for (const item of missing) {
           try {
-            indexFn.call(this.store, {
+            indexFn({
               sessionId: item.sessionId,
               itemId: item.itemId,
               turnId: item.turnId,
@@ -407,22 +786,24 @@ export class SessionExplorerService {
     if (opts?.forceRefresh) clearScannerCache();
     const found = await scanLocalCliSessions(limit + 1, { forceRefresh: opts?.forceRefresh });
     const counts = new Map<string, number>();
-    const sessions = found
-      .filter((item) => {
-        const source = item.scannerId ?? item.source ?? item.harnessKind;
-        const count = (counts.get(source) ?? 0) + 1;
-        counts.set(source, count);
-        return count <= limit;
-      })
-      .map((item) => {
-        const imported = item.source
-          ? this.store.getImportedSession(item.source, item.nativeSessionId)
-          : null;
+    const filtered = found.filter((item) => {
+      const source = item.scannerId ?? item.source ?? item.harnessKind;
+      const count = (counts.get(source) ?? 0) + 1;
+      counts.set(source, count);
+      return count <= limit;
+    });
+    const sessions = await Promise.all(
+      filtered.map(async (item) => {
+        const imported =
+          item.source && this.data.getImportedSession
+            ? await this.data.getImportedSession(item.source, item.nativeSessionId)
+            : null;
         return {
           ...item,
           alreadyImportedSessionId: imported?.id ?? null,
         };
-      });
+      }),
+    );
     return {
       sessions,
       hasMore: limit < 1000 && found.length > sessions.length,
@@ -439,8 +820,8 @@ export class SessionExplorerService {
     mode: 'mirror' | 'attach';
   }> {
     const mode = req.mode ?? 'attach';
-    if (mode === 'attach') {
-      const existing = this.store.getImportedSession(req.source, req.nativeSessionId);
+    if (mode === 'attach' && this.data.getImportedSession) {
+      const existing = await this.data.getImportedSession(req.source, req.nativeSessionId);
       if (existing) {
         return { session: existing, partial: false, mode };
       }
@@ -462,7 +843,7 @@ export class SessionExplorerService {
       throw new Error('找不到此原生会话');
     }
 
-    const fallbackWs = req.workspaceId ? this.store.getWorkspace(req.workspaceId) : null;
+    const fallbackWs = req.workspaceId ? await this.data.getWorkspace(req.workspaceId) : null;
     let hasLocalCwd = false;
     if (native.cwd && path.isAbsolute(native.cwd)) {
       try {
@@ -485,14 +866,16 @@ export class SessionExplorerService {
     const workspace = hasLocalCwd
       ? await (this.hooks
           ? this.hooks.addWorkspace(cwd)
-          : Promise.resolve(this.store.getWorkspaceByPath(cwd) ?? this.store.createWorkspace({
-              id: `ws_${crypto.randomBytes(6).toString('hex')}`,
-              name: path.basename(cwd) || cwd,
-              rootPath: cwd,
-              isGitRepo: false,
-              gitBranch: null,
-              createdAt: Date.now(),
-            })))
+          : (async () =>
+              (await this.data.getWorkspaceByPath(cwd)) ??
+              (await this.data.createWorkspace({
+                id: `ws_${crypto.randomBytes(6).toString('hex')}`,
+                name: path.basename(cwd) || cwd,
+                rootPath: cwd,
+                isGitRepo: false,
+                gitBranch: null,
+                createdAt: Date.now(),
+              })))())
       : fallbackWs!;
 
     const now = Date.now();
@@ -621,25 +1004,32 @@ export class SessionExplorerService {
     flush();
 
     let created: Session;
-    if (mode === 'attach') {
-      created = this.store.importSession(sessionDraft, req.source, native.sourcePath, events);
+    if (mode === 'attach' && this.data.importSession) {
+      created = await this.data.importSession(sessionDraft, req.source, native.sourcePath, events);
     } else {
-      created = this.store.createSession(sessionDraft);
-      for (const ev of events) {
-        this.store.appendEvent(created.id, ev.type, ev.payload, ev.turnId);
+      created = await this.data.createSession(sessionDraft);
+      if (this.data.commitBatch) {
+        if (events.length > 0) {
+          await this.data.commitBatch(created.id, { events });
+        }
+      } else {
+        for (const ev of events) {
+          await this.data.appendEvent(created.id, ev.type, ev.payload, ev.turnId);
+        }
       }
-      created = this.store.getSession(created.id)!;
+      created = (await this.data.getSession(created.id)) ?? created;
     }
 
     // Materialize TurnBlocks + FTS5 index
     let seqCursor = 1;
+    const materializedRecords: TurnBlockRecord[] = [];
     for (const item of itemsToPersist) {
       const record: TurnBlockRecord = {
         ...item,
         sessionId: created.id,
         seq: seqCursor++,
       };
-      this.store.upsertTurnItem(record);
+      materializedRecords.push(record);
       this.enqueueIndexItem({
         sessionId: created.id,
         itemId: record.itemId,
@@ -659,7 +1049,7 @@ export class SessionExplorerService {
       }
       if (lockWarning) noticeParts.push(lockWarning);
       const noticeText = noticeParts.join(' ');
-      this.store.upsertTurnItem({
+      materializedRecords.push({
         itemId: `${created.id}:import_notice`,
         schemaVersion: 2,
         sessionId: created.id,
@@ -679,6 +1069,16 @@ export class SessionExplorerService {
       });
     }
 
+    if (materializedRecords.length > 0) {
+      if (this.data.commitBatch) {
+        await this.data.commitBatch(created.id, { turnItems: materializedRecords });
+      } else {
+        for (const record of materializedRecords) {
+          await this.data.upsertTurnItem(record);
+        }
+      }
+    }
+
     this.hooks?.onSessionImported?.(created, {
       source: req.source,
       scannerId: native.scannerId ?? req.scannerId ?? req.source,
@@ -689,7 +1089,7 @@ export class SessionExplorerService {
     });
 
     return {
-      session: this.store.getSession(created.id)!,
+      session: (await this.data.getSession(created.id)) ?? created,
       partial: readRes.partial,
       lockWarning,
       mode,
@@ -699,7 +1099,7 @@ export class SessionExplorerService {
   // ── Session Fork & Merge Back ────────────────────────────────────────
 
   async forkSession(sessionId: string, req: ForkSessionRequest): Promise<ForkSessionResult> {
-    const source = this.store.getSession(sessionId);
+    const source = await this.data.getSession(sessionId);
     if (!source) throw new Error(`Session not found: ${sessionId}`);
 
     const targetHarnessId = req.targetHarnessId || source.harnessId;
@@ -748,7 +1148,7 @@ export class SessionExplorerService {
           worktreeBranch: req.worktreeBranch,
           contextSyncMode: source.contextSyncMode,
         })
-      : this.store.createSession({
+      : await this.data.createSession({
           id: `sess_${crypto.randomBytes(6).toString('hex')}`,
           workspaceId: source.workspaceId,
           harnessId: targetAdapter.id,
@@ -776,27 +1176,44 @@ export class SessionExplorerService {
         });
 
     // Persist parent linkage metadata on the child session
-    this.store.updateSessionForkMeta(createdBase.id, {
+    await this.data.updateSessionForkMeta(createdBase.id, {
       parentSessionId: source.id,
       forkedFromTurnSeq: cutoffSeq,
       forkMode: modeUsed,
     });
 
     // Clone events & turn items up to cutoffSeq (excluding any secret payloads)
-    const sourceEvents = this.store.getEventsAfter(source.id, 0, 2000).filter((e) => e.seq <= cutoffSeq);
-    for (const ev of sourceEvents) {
-      if (ev.type === 'session.status') continue;
-      this.store.appendEvent(createdBase.id, ev.type, scrubSecretPayload(ev.payload), ev.turnId);
-    }
+    const sourceEvents = (await this.data.getEventsAfter(source.id, 0, 2000))
+      .filter((e) => e.seq <= cutoffSeq && e.type !== 'session.status');
+    const sourceItems = (await this.data.listTurnItems(source.id, { limit: 2000 }))
+      .filter((it) => it.seq <= cutoffSeq);
+    const clonedItems: TurnBlockRecord[] = sourceItems.map((it) => ({
+      ...it,
+      itemId: `${createdBase.id}:fork:${it.itemId}`,
+      sessionId: createdBase.id,
+    }));
 
-    const sourceItems = this.store.listTurnItems(source.id, { limit: 2000 }).filter((it) => it.seq <= cutoffSeq);
-    for (const it of sourceItems) {
-      const clonedItem: TurnBlockRecord = {
-        ...it,
-        itemId: `${createdBase.id}:fork:${it.itemId}`,
-        sessionId: createdBase.id,
-      };
-      this.store.upsertTurnItem(clonedItem);
+    if (this.data.commitBatch) {
+      if (sourceEvents.length > 0 || clonedItems.length > 0) {
+        await this.data.commitBatch(createdBase.id, {
+          events: sourceEvents.map((ev) => ({
+            type: ev.type,
+            turnId: ev.turnId,
+            payload: scrubSecretPayload(ev.payload),
+            createdAt: ev.createdAt,
+          })),
+          turnItems: clonedItems,
+        });
+      }
+    } else {
+      for (const ev of sourceEvents) {
+        await this.data.appendEvent(createdBase.id, ev.type, scrubSecretPayload(ev.payload), ev.turnId);
+      }
+      for (const clonedItem of clonedItems) {
+        await this.data.upsertTurnItem(clonedItem);
+      }
+    }
+    for (const clonedItem of clonedItems) {
       if (clonedItem.textBody.trim() && clonedItem.blockType !== 'secret_request') {
         this.enqueueIndexItem({
           sessionId: createdBase.id,
@@ -810,9 +1227,9 @@ export class SessionExplorerService {
     }
 
     // Clone Task State Ledger
-    const sourceLedger = this.store.getTaskState(source.id);
+    const sourceLedger = await this.data.getTaskState(source.id);
     if (sourceLedger) {
-      this.store.upsertTaskState({
+      await this.data.upsertTaskState({
         ...sourceLedger,
         sessionId: createdBase.id,
         updatedAt: Date.now(),
@@ -821,14 +1238,14 @@ export class SessionExplorerService {
 
     // Inject fork provenance system notice
     const forkEv = this.hooks
-      ? this.hooks.emitCanonical(createdBase.id, 'session.forked', {
+      ? await this.hooks.emitCanonical(createdBase.id, 'session.forked', {
           parentSessionId: source.id,
           forkedFromTurnSeq: cutoffSeq,
           modeUsed,
           notice,
           worktreeBranch: createdBase.worktreeBranch ?? null,
         })
-      : this.store.appendEvent(createdBase.id, 'session.forked', {
+      : await this.data.appendEvent(createdBase.id, 'session.forked', {
           parentSessionId: source.id,
           forkedFromTurnSeq: cutoffSeq,
           modeUsed,
@@ -836,7 +1253,7 @@ export class SessionExplorerService {
           worktreeBranch: createdBase.worktreeBranch ?? null,
         });
 
-    this.store.upsertTurnItem({
+    await this.data.upsertTurnItem({
       itemId: `${createdBase.id}:fork_notice`,
       schemaVersion: 2,
       sessionId: createdBase.id,
@@ -859,7 +1276,7 @@ export class SessionExplorerService {
       updatedAt: forkEv.createdAt,
     });
 
-    const finalChild = this.store.getSession(createdBase.id)!;
+    const finalChild = (await this.data.getSession(createdBase.id)) ?? createdBase;
     return {
       session: finalChild,
       modeUsed,
@@ -868,26 +1285,26 @@ export class SessionExplorerService {
     };
   }
 
-  mergeBack(childSessionId: string, req: MergeBackRequest): MergeBackResult {
-    const child = this.store.getSession(childSessionId);
+  async mergeBack(childSessionId: string, req: MergeBackRequest): Promise<MergeBackResult> {
+    const child = await this.data.getSession(childSessionId);
     if (!child) throw new Error(`Child session not found: ${childSessionId}`);
     if (!child.parentSessionId) {
       throw new Error('该会话不是分叉子会话，无法执行合并回父会话 (merge_back)');
     }
-    const parent = this.store.getSession(child.parentSessionId);
+    const parent = await this.data.getSession(child.parentSessionId);
     if (!parent) {
       throw new Error(`Parent session not found: ${child.parentSessionId}`);
     }
 
     const forkCutoff = child.forkedFromTurnSeq ?? 0;
-    const childItems = this.store.listTurnItems(child.id, { limit: 2000 });
+    const childItems = await this.data.listTurnItems(child.id, { limit: 2000 });
     const deltaItems = childItems.filter(
       (it) =>
         !it.itemId.includes(':fork:') &&
         it.itemId !== `${child.id}:fork_notice` &&
         it.blockType !== 'system_notice',
     );
-    const childEvents = this.store.getEventsAfter(child.id, 0, 2000);
+    const childEvents = await this.data.getEventsAfter(child.id, 0, 2000);
 
     const userPrompts: string[] = [];
     const conclusions: string[] = [];
@@ -911,8 +1328,8 @@ export class SessionExplorerService {
       }
     }
 
-    const childLedger = this.store.getTaskState(child.id);
-    const parentLedger = this.store.getTaskState(parent.id);
+    const childLedger = await this.data.getTaskState(child.id);
+    const parentLedger = await this.data.getTaskState(parent.id);
     const parentFiles = new Set(parentLedger?.touchedFiles ?? []);
     const deltaTouchedFiles = (childLedger?.touchedFiles ?? []).filter((f) => !parentFiles.has(f));
     const deltaDecisions = (childLedger?.decisions ?? []).filter(
@@ -954,14 +1371,14 @@ export class SessionExplorerService {
     const forkDeltaSummary = lines.join('\n');
 
     const mergeEv = this.hooks
-      ? this.hooks.emitCanonical(parent.id, 'session.merged_back', {
+      ? await this.hooks.emitCanonical(parent.id, 'session.merged_back', {
           parentSessionId: parent.id,
           childSessionId: child.id,
           childTitle: child.title,
           forkDeltaSummary,
           touchedFiles: deltaTouchedFiles,
         })
-      : this.store.appendEvent(parent.id, 'session.merged_back', {
+      : await this.data.appendEvent(parent.id, 'session.merged_back', {
           parentSessionId: parent.id,
           childSessionId: child.id,
           childTitle: child.title,
@@ -970,7 +1387,7 @@ export class SessionExplorerService {
         });
 
     const itemId = `${parent.id}:merge_back:${child.id}:${mergeEv.seq}`;
-    this.store.upsertTurnItem({
+    await this.data.upsertTurnItem({
       itemId,
       schemaVersion: 2,
       sessionId: parent.id,
@@ -1009,7 +1426,7 @@ export class SessionExplorerService {
 
     // Also update parent task ledger with newly touched files & decisions
     if (parentLedger && (deltaTouchedFiles.length > 0 || deltaDecisions.length > 0)) {
-      this.store.upsertTaskState({
+      await this.data.upsertTaskState({
         ...parentLedger,
         touchedFiles: [...new Set([...parentLedger.touchedFiles, ...deltaTouchedFiles])],
         decisions: [...new Set([...parentLedger.decisions, ...deltaDecisions])],
@@ -1042,7 +1459,7 @@ export class SessionExplorerService {
     sessionId: string,
     req: SideChatRequest,
   ): Promise<{ messages: SideChatMessage[]; reply: SideChatMessage }> {
-    const session = this.store.getSession(sessionId);
+    const session = await this.data.getSession(sessionId);
     if (!session) throw new Error(`Session not found: ${sessionId}`);
 
     const list = this.sideChats.get(sessionId) ?? [];
@@ -1058,7 +1475,7 @@ export class SessionExplorerService {
     };
     list.push(userMsg);
 
-    const ledger = this.store.getTaskState(sessionId);
+    const ledger = await this.data.getTaskState(sessionId);
     const contextLines = [
       `[Side Chat Read-Only Context]`,
       `Workspace: ${session.cwd}`,
@@ -1110,7 +1527,7 @@ export class SessionExplorerService {
     sessionId: string,
     req?: SideChatPromoteRequest,
   ): Promise<ForkSessionResult> {
-    const source = this.store.getSession(sessionId);
+    const source = await this.data.getSession(sessionId);
     if (!source) throw new Error(`Session not found: ${sessionId}`);
     const history = this.getSideChat(sessionId);
 
@@ -1124,7 +1541,7 @@ export class SessionExplorerService {
     let idx = 0;
     for (const msg of history) {
       const turnId = `sidechat_${++idx}`;
-      const ev = this.store.appendEvent(
+      const ev = await this.data.appendEvent(
         forked.session.id,
         msg.role === 'user' ? 'message.user' : 'message.assistant.completed',
         {
@@ -1134,7 +1551,7 @@ export class SessionExplorerService {
         },
         turnId,
       );
-      this.store.upsertTurnItem({
+      await this.data.upsertTurnItem({
         itemId: `${forked.session.id}:sidechat:${msg.id}`,
         schemaVersion: 2,
         sessionId: forked.session.id,
@@ -1157,27 +1574,28 @@ export class SessionExplorerService {
     this.clearSideChat(sessionId);
     return {
       ...forked,
-      session: this.store.getSession(forked.session.id)!,
+      session: (await this.data.getSession(forked.session.id)) ?? forked.session,
     };
   }
 
   // ── Multi-Format Export (Markdown + Portable JSON Bundle v2) & Import ─
 
-  exportSession(
+  async exportSession(
     sessionId: string,
     format: 'markdown' | 'json_bundle',
     opts?: { redact?: boolean },
-  ):
+  ): Promise<
     | { format: 'markdown'; filename: string; markdown: string; redacted: boolean; redactedCount: number; redactionCategories: string[] }
-    | { format: 'json_bundle'; filename: string; bundle: PortableSessionBundleV2 } {
-    const session = this.store.getSession(sessionId);
+    | { format: 'json_bundle'; filename: string; bundle: PortableSessionBundleV2 }
+  > {
+    const session = await this.data.getSession(sessionId);
     if (!session) throw new Error(`Session not found: ${sessionId}`);
 
     const redact = Boolean(opts?.redact);
     const safeTitle = session.title.replace(/[^a-zA-Z0-9\u4e00-\u9fff_-]/g, '_').slice(0, 48) || session.id;
-    const events = this.store.getEventsAfter(sessionId, 0, 5000);
-    const items = this.store.listTurnItems(sessionId, { limit: 5000 });
-    const ledger = this.store.getTaskState(sessionId);
+    const events = await this.data.getEventsAfter(sessionId, 0, 5000);
+    const items = await this.data.listTurnItems(sessionId, { limit: 5000 });
+    const ledger = await this.data.getTaskState(sessionId);
 
     if (format === 'markdown') {
       const stats = { count: 0, categories: new Set<string>() };
@@ -1356,9 +1774,9 @@ export class SessionExplorerService {
 
   async importSessionBundle(req: ImportSessionBundleRequest): Promise<Session> {
     const parsed = PortableSessionBundleV2Schema.parse(req.bundle);
-    let workspace = req.workspaceId ? this.store.getWorkspace(req.workspaceId) : null;
+    let workspace = req.workspaceId ? await this.data.getWorkspace(req.workspaceId) : null;
     if (!workspace) {
-      const existingList = this.store.listWorkspaces();
+      const existingList = await this.data.listWorkspaces();
       workspace = existingList[0] ?? null;
     }
     if (!workspace) {
@@ -1368,7 +1786,7 @@ export class SessionExplorerService {
         fs.existsSync(parsed.session.cwd)
           ? parsed.session.cwd
           : os.tmpdir();
-      workspace = this.store.createWorkspace({
+      workspace = await this.data.createWorkspace({
         id: `ws_${crypto.randomBytes(6).toString('hex')}`,
         name: path.basename(fallbackDir) || 'imported-workspace',
         rootPath: fallbackDir,
@@ -1388,7 +1806,7 @@ export class SessionExplorerService {
     const newSessionId = `sess_${crypto.randomBytes(6).toString('hex')}`;
     const title = req.titleOverride?.trim() || parsed.session.title;
 
-    const created = this.store.createSession({
+    const created = await this.data.createSession({
       id: newSessionId,
       workspaceId: workspace.id,
       harnessId,
@@ -1416,22 +1834,37 @@ export class SessionExplorerService {
       updatedAt: now,
     });
 
-    // Restore events in exact order
+    // Restore events and TurnBlocks in exact order (batched when provider supports commitBatch)
     const sortedEvents = [...parsed.events].sort((a, b) => a.seq - b.seq);
-    for (const ev of sortedEvents) {
-      this.store.appendEvent(created.id, ev.type, scrubSecretPayload(ev.payload), ev.turnId);
+    const sortedItems = [...parsed.items].sort((a, b) => a.seq - b.seq);
+    const restoredItems: TurnBlockRecord[] = sortedItems.map((item) => ({
+      ...item,
+      itemId: `${created.id}:restored:${item.itemId}`,
+      sessionId: created.id,
+    }));
+
+    if (this.data.commitBatch) {
+      if (sortedEvents.length > 0 || restoredItems.length > 0) {
+        await this.data.commitBatch(created.id, {
+          events: sortedEvents.map((ev) => ({
+            type: ev.type,
+            turnId: ev.turnId,
+            payload: scrubSecretPayload(ev.payload),
+            createdAt: ev.createdAt,
+          })),
+          turnItems: restoredItems,
+        });
+      }
+    } else {
+      for (const ev of sortedEvents) {
+        await this.data.appendEvent(created.id, ev.type, scrubSecretPayload(ev.payload), ev.turnId);
+      }
+      for (const record of restoredItems) {
+        await this.data.upsertTurnItem(record);
+      }
     }
 
-    // Restore TurnBlocks in exact order + index into FTS5
-    const sortedItems = [...parsed.items].sort((a, b) => a.seq - b.seq);
-    for (const item of sortedItems) {
-      const restoredId = `${created.id}:restored:${item.itemId}`;
-      const record: TurnBlockRecord = {
-        ...item,
-        itemId: restoredId,
-        sessionId: created.id,
-      };
-      this.store.upsertTurnItem(record);
+    for (const record of restoredItems) {
       if (record.textBody.trim() && record.blockType !== 'secret_request') {
         this.enqueueIndexItem({
           sessionId: created.id,
@@ -1445,20 +1878,22 @@ export class SessionExplorerService {
     }
 
     if (parsed.taskState) {
-      this.store.upsertTaskState({
+      await this.data.upsertTaskState({
         ...parsed.taskState,
         sessionId: created.id,
         updatedAt: Date.now(),
       });
     }
 
-    this.hooks?.emitCanonical(created.id, 'session.imported', {
-      source: 'json_bundle_v2',
-      originalSessionId: parsed.session.originalId,
-      redacted: parsed.redacted,
-      itemCount: sortedItems.length,
-    });
+    if (this.hooks) {
+      await this.hooks.emitCanonical(created.id, 'session.imported', {
+        source: 'json_bundle_v2',
+        originalSessionId: parsed.session.originalId,
+        redacted: parsed.redacted,
+        itemCount: sortedItems.length,
+      });
+    }
 
-    return this.store.getSession(created.id)!;
+    return (await this.data.getSession(created.id)) ?? created;
   }
 }

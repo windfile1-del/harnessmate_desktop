@@ -83,10 +83,11 @@ export function resolveDriverForScope(
   registry: HarnessRegistry,
   opts: {
     harnessId: string;
+    currentHarnessId?: string;
     driverProviderInstanceId?: string | null;
     sessionId?: string;
     workspaceId?: string;
-    store?: KernelResourceOwnerStore & { getSession?(id: string): { harnessId: string } | null };
+    store?: KernelResourceOwnerStore;
   },
 ): ResolvedDriverSelection {
   const harnessId = opts.harnessId.trim();
@@ -126,8 +127,7 @@ export function resolveDriverForScope(
     );
     if (pluginManager.isInstanceKnownDisabled(recordedProvider)) {
       // Only fail if the session is still using that provider's harnessId or category
-      const existingSession = opts.store?.getSession && opts.sessionId ? opts.store.getSession(opts.sessionId) : null;
-      if (!existingSession || existingSession.harnessId === harnessId) {
+      if (!opts.currentHarnessId || opts.currentHarnessId === harnessId) {
         throw new PluginApiError('E_PLUGIN_DISABLED', `会话绑定的驱动插件 (${recordedProvider}) 已停用`);
       }
     }

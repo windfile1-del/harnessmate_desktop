@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { SessionDataClient } from '../../core/session-data-client.js';
 import type { SessionManager } from '../../core/session-manager.js';
 import type { HostPluginContext } from '../../plugin-host/runtime/lifecycle.js';
 import {
@@ -10,17 +11,29 @@ import { requireKernelRuntime } from './_kernel-runtime.js';
 
 export function apply(ctx: HostPluginContext, config: Readonly<Record<string, unknown>>): void {
   const kernel = requireKernelRuntime(ctx, SESSION_COLLABORATION_DEFAULT_PLUGIN_ID);
-  const store = kernel.getStoreView();
+  const dataClient = new SessionDataClient(kernel.pluginManager);
   const getSm = () => ctx.host?.get<SessionManager>('session.manager.internal');
   const plugin = createSessionCollaborationPlugin({
-    store,
     registry: kernel.registry,
     getPluginManager: () => kernel.pluginManager,
     bridge: {
-      emitCanonical: (sessionId, type, payload, turnId) => {
+      emitCanonical: async (sessionId, type, payload, turnId) => {
         const sm = getSm();
-        if (!sm) throw new Error('Session runtime is unavailable');
-        return sm.emitCanonical(sessionId, type, payload, turnId ?? null);
+        if (sm) return await sm.emitCanonicalAsync(sessionId, type, payload, turnId ?? null);
+        const ev = await dataClient.appendEvent({
+          sessionId,
+          type,
+          payload,
+          turnId: turnId ?? null,
+        });
+        return {
+          sessionId: ev.sessionId,
+          seq: ev.seq,
+          type: ev.type as import('@harnessmate/protocol').CanonicalEventType,
+          turnId: ev.turnId,
+          payload: ev.payload,
+          createdAt: ev.createdAt,
+        };
       },
       createSession: async (req) => {
         const sm = getSm();
@@ -31,15 +44,32 @@ export function apply(ctx: HostPluginContext, config: Readonly<Record<string, un
         const sm = getSm();
         if (sm) return sm.addWorkspace(rootPath, name);
         const resolved = path.resolve(rootPath);
-        const existing = store.getWorkspaceByPath(resolved);
-        if (existing) return existing;
-        return store.createWorkspace({
+        const existing = await dataClient.getWorkspaceByPath(resolved).catch(() => null);
+        if (existing) {
+          return {
+            id: existing.id,
+            name: existing.name,
+            rootPath: existing.rootPath,
+            isGitRepo: existing.isGitRepo,
+            gitBranch: existing.gitBranch ?? null,
+            createdAt: existing.createdAt,
+          };
+        }
+        const created = await dataClient.createWorkspace({
           id: `ws_${crypto.randomBytes(6).toString('hex')}`,
           name: name?.trim() || path.basename(resolved) || resolved,
           rootPath: resolved,
           isGitRepo: false,
           createdAt: Date.now(),
         });
+        return {
+          id: created.workspace.id,
+          name: created.workspace.name,
+          rootPath: created.workspace.rootPath,
+          isGitRepo: created.workspace.isGitRepo,
+          gitBranch: created.workspace.gitBranch ?? null,
+          createdAt: created.workspace.createdAt,
+        };
       },
       tryNativeFork: async (source) => {
         const sm = getSm();

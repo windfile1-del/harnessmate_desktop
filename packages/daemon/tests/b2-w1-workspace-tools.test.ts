@@ -436,9 +436,10 @@ describe('Batch 2 W1 · Workspace Tools Backend Integration & Decoupling', () =>
         status: null,
       });
 
-      const histCheckpointsRes = await daemon.app.inject(`/api/v1/sessions/${sessMain.id}/checkpoints`);
-      expect(histCheckpointsRes.statusCode).toBe(200);
-      expect(histCheckpointsRes.json().checkpoints.length).toBeGreaterThanOrEqual(1);
+      // In Batch 6, core.git-inspector owns session_checkpoints exclusively: disabled plugin fails closed (409) without default SQLite bypass,
+      // while historical checkpoints stay preserved on disk and read back once re-enabled.
+      const histCheckpointsDisabledRes = await daemon.app.inject(`/api/v1/sessions/${sessMain.id}/checkpoints`);
+      expect(histCheckpointsDisabledRes.statusCode).toBe(409);
 
       const histAttachmentRes = await daemon.app.inject(savedAttachmentUrl);
       expect(histAttachmentRes.statusCode).toBe(200);
@@ -452,8 +453,11 @@ describe('Batch 2 W1 · Workspace Tools Backend Integration & Decoupling', () =>
       });
       expect(turnRes.statusCode, turnRes.body).toBe(202);
 
-      // Re-enabling core.git-inspector preserves historical .harnessmate/setup trust hash
+      // Re-enabling core.git-inspector preserves historical .harnessmate/setup trust hash and checkpoints
       expect((await daemon.app.inject({ method: 'PATCH', url: '/api/v1/plugins/core.git-inspector', payload: { enabled: true } })).statusCode).toBe(200);
+      const histCheckpointsRes = await daemon.app.inject(`/api/v1/sessions/${sessMain.id}/checkpoints`);
+      expect(histCheckpointsRes.statusCode).toBe(200);
+      expect(histCheckpointsRes.json().checkpoints.length).toBeGreaterThanOrEqual(1);
       const setupInfoAfter = (await daemon.app.inject(`/api/v1/workspaces/${ws1.id}/setup-script`)).json().setupScript;
       expect(setupInfoAfter.trusted).toBe(true);
       expect(setupInfoAfter.sha256).toBe(setupInfoBefore.sha256);

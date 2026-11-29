@@ -13,7 +13,7 @@ import {
 import { composeSnapshot } from '../src/core/handoff-snapshot.js';
 import { dispatchTurn } from '../src/core/outbound-gate.js';
 import { readRecordedTurnEvidence, TaskLedgerService } from '../src/core/task-ledger-service.js';
-import { HarnessMateStore } from '../src/db/sqlite.js';
+import { HarnessMateStore } from './support/compat-store.js';
 import { HarnessRegistry } from '../src/harnesses/registry.js';
 import type { AdapterSessionHandle } from '../src/harnesses/types.js';
 import { PluginEvents } from '../src/plugin-host/runtime/events.js';
@@ -923,10 +923,10 @@ describe('Handoff Protocol v2 & Task Ledger Enhancements', () => {
         path.join(dir, 'plugins'),
         new HarnessRegistry(),
         () => [],
-        { store },
+        { kernelDb: store.kernelDb },
       );
       let mcpPort = 0;
-      const capabilities = new PluginCapabilities(store, plugins, () => `http://127.0.0.1:${mcpPort}/api/v1/plugin-tools`);
+      const capabilities = new PluginCapabilities(plugins, () => `http://127.0.0.1:${mcpPort}/api/v1/plugin-tools`);
 
       const redactor = new HandoffRedactor({ hookTimeoutMs: 50 });
       const app = Fastify();

@@ -34,7 +34,7 @@ import type {
   WorkspaceSetupScriptInfo,
 } from '@harnessmate/protocol';
 import type { PluginManager } from '../plugins/plugin-manager.js';
-import type { HarnessMateStore } from '../db/sqlite.js';
+import type { KernelKvStore } from '../db/kernel-db.js';
 import type { GitService } from '../plugins/git-inspector/git-service-facade.js';
 import type { CheckpointDiffResult, CheckpointRevertHooks, CheckpointService } from './checkpoint-service.js';
 import type { ProjectInstructionInfo, readWorkspaceFilePreview } from './attachment-service.js';
@@ -153,9 +153,9 @@ export interface AdaptedGitWorkspaceProvider {
   createWorktree(repoRoot: string, branchName: string, opts?: { baseBranch?: string }): Promise<{ worktreePath: string; branch: string }>;
   removeWorktree(repoRoot: string, worktreePath: string, opts?: { force?: boolean }): Promise<GitActionResult>;
   dryRunMerge(repoRoot: string, baseBranch: string, headBranch: string): Promise<GitDryRunMergeResult>;
-  inspectSetupScript(repoRoot: string, store: HarnessMateStore): Promise<WorkspaceSetupScriptInfo>;
-  setSetupScriptTrust(repoRoot: string, store: HarnessMateStore, expectedSha256: string, trusted: boolean): Promise<WorkspaceSetupScriptInfo>;
-  executeTrustedSetupScript(repoRoot: string, targetDir: string, store: HarnessMateStore): Promise<GitActionResult>;
+  inspectSetupScript(repoRoot: string, store: KernelKvStore): Promise<WorkspaceSetupScriptInfo>;
+  setSetupScriptTrust(repoRoot: string, store: KernelKvStore, expectedSha256: string, trusted: boolean): Promise<WorkspaceSetupScriptInfo>;
+  executeTrustedSetupScript(repoRoot: string, targetDir: string, store: KernelKvStore): Promise<GitActionResult>;
   commitWorktreeChangesIfDirty(worktreePath: string, message: string): Promise<{ committed: boolean; commitSha: string | null }>;
   computeBranchDiffStat(repoRoot: string, baseBranch: string, headBranch: string): Promise<SubagentDiffStat>;
   mergeBranchExplicit(
@@ -171,7 +171,7 @@ export function adaptGitWorkspaceService(
   instanceId: string,
   peerService: Partial<GitWorkspaceServiceV1> | undefined,
   legacyService: GitService | undefined,
-  store?: HarnessMateStore,
+  store?: KernelKvStore,
 ): AdaptedGitWorkspaceProvider {
   if (legacyService && !peerService) {
     return {

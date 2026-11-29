@@ -77,10 +77,10 @@ export const LEGACY_DIRECT_SEARCH_INDEX_CALL_SITES = [
     replacement: 'Retire kernel session-search service in favor of bundled hm.plugin.session-search-fts peer plugin.',
   },
   {
-    file: 'packages/daemon/src/db/sqlite.ts',
-    lines: '553-560, 1230-1234, 2786-3000',
+    file: 'packages/daemon/tests/support/compat-store.ts',
+    lines: 'retired from src/db/sqlite.ts',
     symbol: 'session_search_fts / indexSearchItem / deleteSessionSearchIndex / listUnindexedTurnItems / searchSessionFts*',
-    replacement: 'Search FTS index moves to per-instance storage owned by B1-04; keep read-only legacy methods only if fallback enabled.',
+    replacement: 'Search FTS index moved to per-instance storage owned by hm.plugin.session-search-fts; compat assembler lives only in tests/support.',
   },
   {
     file: 'packages/daemon/src/server/app.ts',

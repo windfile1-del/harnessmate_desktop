@@ -38,7 +38,6 @@ import {
 } from '@harnessmate/protocol';
 import { DaemonEventBus } from '../core/event-bus.js';
 import type { KernelDatabase } from '../db/kernel-db.js';
-import type { HarnessMateStore } from '../db/sqlite.js';
 import type { HarnessRegistry } from '../harnesses/registry.js';
 import type { HarnessAdapter } from '../harnesses/types.js';
 import { MANIFEST_FILE, manifestPluginPackage, readPluginPackage, readRevisionPointer, requiresPluginTrust, revisionDirectory, writeRevision,
@@ -88,8 +87,6 @@ export interface PluginManagerOptions {
   requestHost?: (request: { method?: string; path: string; body?: unknown }) => Promise<unknown>;
   safeMode?: boolean;
   kernelDb?: KernelDatabase;
-  /** Transitional W1/W2 store view; W3 removes this in favor of kernelDb + public services. */
-  store?: HarnessMateStore;
   authRegistry?: import('../server/auth.js').KernelAuthRegistry;
   permissions?: PluginPermissionService;
   pluginSecrets?: PluginSecretStore;
@@ -134,7 +131,6 @@ export class PluginManager {
   private readonly dataDir: string;
   private readonly getInstanceConfig?: PluginManagerOptions['getInstanceConfig'];
   private readonly kernelDb?: KernelDatabase;
-  private readonly store?: HarnessMateStore;
   private readonly bundledPluginsDir?: string;
   readonly host = new PluginHost((error) => console.error('插件生命周期错误', error));
   readonly permissions?: PluginPermissionService;
@@ -152,8 +148,7 @@ export class PluginManager {
     fs.mkdirSync(this.pluginsDir, { recursive: true });
     this.pluginsDir = fs.realpathSync(this.pluginsDir);
     this.dataDir = path.dirname(this.pluginsDir);
-    this.store = options?.store;
-    this.kernelDb = options?.kernelDb ?? options?.store?.kernelDb;
+    this.kernelDb = options?.kernelDb;
     this.getInstanceConfig = options?.getInstanceConfig;
     this.bundledPluginsDir = resolveBundledPluginsDir(options?.bundledPluginsDir);
     const bundledIds = discoverBundledPluginIds(this.bundledPluginsDir);
@@ -167,33 +162,30 @@ export class PluginManager {
       }).finally(() => options?.onDevReload?.());
     });
     if (this.kernelDb) {
-      this.permissions = options?.permissions ?? new PluginPermissionService(options?.store ?? this.kernelDb);
+      this.permissions = options?.permissions ?? new PluginPermissionService(this.kernelDb);
       this.pluginSecrets = options?.pluginSecrets ?? new PluginSecretStore();
       this.host.setKernelResources({
         kernelDb: this.kernelDb,
         runtime: {
           kernelDb: this.kernelDb,
-          ...(options?.store ? { getStoreView: () => options.store! } : {}),
           registry: this.registry,
           pluginManager: this,
           eventBus: new DaemonEventBus(),
         },
       });
-      if (options?.store) {
-        this.isolated = new IsolatedPluginManager({
-          dataDirectory: this.dataDir,
-          requestHost: options.requestHost,
-          authRegistry: options.authRegistry,
-          store: options.store,
-          host: this.host,
-          permissions: this.permissions,
-          pluginSecrets: this.pluginSecrets,
-          getPluginInfo: (id) => this.instances.get(id)?.info ?? this.plugins.get(id)?.info,
-          requestRestart: (instanceId) => this.restartIsolatedPlugin(instanceId),
-          crashPolicy: options.crashPolicy,
-          resolveServiceSelection: (contract, resolveOpts) => this.resolveServiceSelection(contract, resolveOpts),
-        });
-      }
+      this.isolated = new IsolatedPluginManager({
+        dataDirectory: this.dataDir,
+        requestHost: options?.requestHost,
+        authRegistry: options?.authRegistry,
+        kernelDb: this.kernelDb,
+        host: this.host,
+        permissions: this.permissions,
+        pluginSecrets: this.pluginSecrets,
+        getPluginInfo: (id) => this.instances.get(id)?.info ?? this.plugins.get(id)?.info,
+        requestRestart: (instanceId) => this.restartIsolatedPlugin(instanceId),
+        crashPolicy: options?.crashPolicy,
+        resolveServiceSelection: (contract, resolveOpts) => this.resolveServiceSelection(contract, resolveOpts),
+      });
     }
   }
 
@@ -315,7 +307,7 @@ export class PluginManager {
       contract,
       sessionId: scope?.sessionId,
       workspaceId: scope?.workspaceId,
-      store: this.store ?? this.kernelDb,
+      store: this.kernelDb,
       composition: this.safeComposition ?? this.composition,
       isEntryInComposition: (instanceId) => this.isEntryInComposition(instanceId),
     });
@@ -351,7 +343,7 @@ export class PluginManager {
       options,
       host: this.host,
       composition: this.safeComposition ?? this.composition,
-      store: this.store ?? this.kernelDb,
+      store: this.kernelDb,
       isInstanceActive: (instanceId) => this.isInstanceServiceActive(instanceId),
       isInstanceDisabled: (instanceId) => this.isInstanceKnownDisabled(instanceId),
     });
@@ -426,8 +418,7 @@ export class PluginManager {
   setWorkspaceBinding(workspaceId: string, contract: string, instanceId: string | null): Promise<void> {
     return this.serialize(async () => {
       if (!this.kernelDb) throw new PluginApiError('E_NOT_SUPPORTED', '未启用持久化存储');
-      const existsInOwner = Boolean(this.kernelDb.getResourceOwner('workspace', workspaceId, 'session.data.v1'));
-      let exists = existsInOwner || Boolean(this.store?.getWorkspace(workspaceId));
+      let exists = Boolean(this.kernelDb.getResourceOwner('workspace', workspaceId, 'session.data.v1'));
       if (!exists) {
         for (const prov of this.host.listServiceProviders('session.data.v1')) {
           const svc = this.host.getServiceByInstance<{
@@ -453,8 +444,7 @@ export class PluginManager {
   setSessionBinding(sessionId: string, contract: string, instanceId: string | null): Promise<void> {
     return this.serialize(async () => {
       if (!this.kernelDb) throw new PluginApiError('E_NOT_SUPPORTED', '未启用持久化存储');
-      const existsInOwner = Boolean(this.kernelDb.getResourceOwner('session', sessionId, 'session.data.v1'));
-      let exists = existsInOwner || Boolean(this.store?.getSession(sessionId));
+      let exists = Boolean(this.kernelDb.getResourceOwner('session', sessionId, 'session.data.v1'));
       if (!exists) {
         for (const prov of this.host.listServiceProviders('session.data.v1')) {
           const svc = this.host.getServiceByInstance<{

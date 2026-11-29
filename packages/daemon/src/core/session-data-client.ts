@@ -86,6 +86,19 @@ export class SessionDataClient {
     return val.workspaces;
   }
 
+  async listAllWorkspaces(): Promise<SessionWorkspaceDto[]> {
+    const providers = this.listActiveProviders();
+    const seen = new Map<string, SessionWorkspaceDto>();
+    for (const provider of providers) {
+      const res = await provider.service.listWorkspaces().catch(() => null);
+      if (!res?.ok) continue;
+      for (const ws of res.value.workspaces) {
+        if (!seen.has(ws.id)) seen.set(ws.id, ws);
+      }
+    }
+    return [...seen.values()].sort((a, b) => b.createdAt - a.createdAt);
+  }
+
   async getWorkspace(workspaceId: string, scope?: SessionDataScopeOptions): Promise<SessionWorkspaceDto | null> {
     if (scope?.explicitInstanceId) {
       const { service } = this.resolveProvider(scope);
@@ -96,6 +109,12 @@ export class SessionDataClient {
     return found?.workspace ?? null;
   }
 
+  async getWorkspaceByPath(rootPath: string, scope?: SessionDataScopeOptions): Promise<SessionWorkspaceDto | null> {
+    const { service } = this.resolveProvider(scope);
+    const val = unwrapPeerResult(await service.getWorkspaceByPath({ rootPath }), 'session.data.v1.getWorkspaceByPath');
+    return val.workspace;
+  }
+
   async createWorkspace(
     req: Parameters<SessionDataServiceV1['createWorkspace']>[0],
     scope?: SessionDataScopeOptions,
@@ -103,6 +122,42 @@ export class SessionDataClient {
     const { instanceId, service } = this.resolveProvider(scope);
     const val = unwrapPeerResult(await service.createWorkspace(req), 'session.data.v1.createWorkspace');
     return { ...val, instanceId };
+  }
+
+  async updateWorkspaceGit(
+    req: Parameters<SessionDataServiceV1['updateWorkspaceGit']>[0],
+    scope?: SessionDataScopeOptions,
+  ): Promise<SessionWorkspaceDto | null> {
+    const { service } = this.resolveProvider({ ...scope, workspaceId: scope?.workspaceId ?? req.workspaceId });
+    const val = unwrapPeerResult(await service.updateWorkspaceGit(req), 'session.data.v1.updateWorkspaceGit');
+    return val.workspace;
+  }
+
+  async deleteWorkspace(workspaceId: string, scope?: SessionDataScopeOptions): Promise<boolean> {
+    const { service } = this.resolveProvider({ ...scope, workspaceId });
+    const val = unwrapPeerResult(await service.deleteWorkspace({ workspaceId }), 'session.data.v1.deleteWorkspace');
+    return val.deleted;
+  }
+
+  async listAllSessions(
+    filter?: { workspaceId?: string; harnessId?: string; includeArchived?: boolean },
+  ): Promise<SessionRecordDto[]> {
+    if (filter?.workspaceId) {
+      const found = await findWorkspaceWithProvider(this.pluginManager, filter.workspaceId);
+      if (!found) return [];
+      const val = unwrapPeerResult(await found.provider.service.listSessions(filter), 'session.data.v1.listSessions');
+      return val.sessions;
+    }
+    const providers = this.listActiveProviders();
+    const seen = new Map<string, SessionRecordDto>();
+    for (const provider of providers) {
+      const res = await provider.service.listSessions(filter ?? {}).catch(() => null);
+      if (!res?.ok) continue;
+      for (const s of res.value.sessions) {
+        if (!seen.has(s.id)) seen.set(s.id, s);
+      }
+    }
+    return [...seen.values()].sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
   async listSessions(
@@ -148,6 +203,56 @@ export class SessionDataClient {
     const { service } = this.resolveProvider({ ...scope, sessionId });
     const val = unwrapPeerResult(await service.deleteSession({ sessionId }), 'session.data.v1.deleteSession');
     return val.deleted;
+  }
+
+  async updateSessionForkMeta(
+    req: {
+      sessionId: string;
+      parentSessionId: string | null;
+      forkedFromTurnSeq: number | null;
+      forkMode: 'with_context' | 'clean_fork' | null;
+    },
+    scope?: SessionDataScopeOptions,
+  ): Promise<void> {
+    const { service } = this.resolveProvider({ ...scope, sessionId: req.sessionId });
+    if (typeof service.updateSessionForkMeta === 'function') {
+      unwrapPeerResult(await service.updateSessionForkMeta(req), 'session.data.v1.updateSessionForkMeta');
+    }
+  }
+
+  async getNativeHistory(
+    sessionId: string,
+    nativeSessionId: string,
+    scope?: SessionDataScopeOptions,
+  ): Promise<{ source: string; sourcePath?: string | null } | null> {
+    const { service } = this.resolveProvider({ ...scope, sessionId });
+    if (typeof service.getNativeHistory !== 'function') return null;
+    return unwrapPeerResult(
+      await service.getNativeHistory({ sessionId, nativeSessionId }),
+      'session.data.v1.getNativeHistory',
+    );
+  }
+
+  async upsertTurnItem(
+    item: PublicTurnBlock,
+    scope?: SessionDataScopeOptions,
+  ): Promise<PublicTurnBlock> {
+    const { service } = this.resolveProvider({ ...scope, sessionId: item.sessionId });
+    const val = unwrapPeerResult(await service.upsertTurnItem({ item }), 'session.data.v1.upsertTurnItem');
+    return val.item;
+  }
+
+  async getHarnessBinding(
+    sessionId: string,
+    harnessId: string,
+    scope?: SessionDataScopeOptions,
+  ): Promise<SessionHarnessBindingDto | null> {
+    const { service } = this.resolveProvider({ ...scope, sessionId });
+    const val = unwrapPeerResult(
+      await service.getHarnessBinding({ sessionId, harnessId }),
+      'session.data.v1.getHarnessBinding',
+    );
+    return val.binding;
   }
 
   async listEvents(

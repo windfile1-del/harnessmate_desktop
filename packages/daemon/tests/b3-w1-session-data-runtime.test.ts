@@ -24,7 +24,7 @@ import type {
 import { auditPluginPackage } from '../src/plugins/plugin-static-audit.js';
 import { SESSION_DATA_DEFAULT_PLUGIN_ID } from '../src/plugins/session-data-default/index.js';
 import { SESSION_RUNTIME_DEFAULT_PLUGIN_ID } from '../src/plugins/session-runtime-default/index.js';
-import { createDaemon, type DaemonInstance } from '../src/server/app.js';
+import { createTestDaemon as createDaemon, type DaemonWithTestStore as DaemonInstance } from './support/test-daemon.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..', '..', '..');
@@ -579,7 +579,7 @@ describe('B3-W1 Acceptance: peer-owned session data & runtime', () => {
       return s.json().session.status;
     }).toBe('idle');
 
-    const events = daemon.sessionManager.getSessionEvents(sess.id);
+    const events = await daemon.sessionManager.getSessionEventsAsync(sess.id);
     expect(events.some((e) => JSON.stringify(e.payload).includes('STALE_POLLUTION_FROM_TURN_1'))).toBe(false);
 
     // 4. Config receipt separates requested values vs driver-confirmed values

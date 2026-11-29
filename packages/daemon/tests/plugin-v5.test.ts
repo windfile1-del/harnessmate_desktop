@@ -17,7 +17,7 @@ import {
 import { PLUGIN_SDK_VERSION } from '@harnessmate/plugin-sdk';
 import { PluginHost } from '../src/plugin-host/runtime/lifecycle.js';
 import { toPluginEvent } from '../src/plugin-host/runtime/map-event.js';
-import { createDaemon } from '../src/server/app.js';
+import { createTestDaemon as createDaemon } from './support/test-daemon.js';
 
 function safeRmSync(target: string): void {
   try {

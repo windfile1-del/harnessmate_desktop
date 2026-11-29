@@ -1,46 +1,11 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { PEER_CONTRACTS, PluginApiError } from '@harnessmate/plugin-api';
+import { PEER_CONTRACTS, PluginApiError, type SessionDataServiceV1 } from '@harnessmate/plugin-api';
 import type { InstalledPluginInfo, PluginAction, PluginPermission, PluginProgram, Session, SetPluginPermissionRequest } from '@harnessmate/protocol';
-import type { HarnessMateStore } from '../db/sqlite.js';
 import type { PluginMcpConnection } from '../harnesses/types.js';
-import { PluginPermissionService } from '../plugin-host/permissions/permissions.js';
+import { GLOBAL_WORKSPACE_SCOPE, PluginPermissionService } from '../plugin-host/permissions/permissions.js';
 import type { ModelToolRouter } from '../plugin-host/builtin/harness-integration.js';
 import type { PluginManager } from './plugin-manager.js';
 import { pluginTextLimit, runPluginProgram } from './plugin-program.js';
-
-interface RequestBrokerFacade {
-  cancelSession(sessionId: string, reason?: string, generation?: string): void;
-  register(
-    input: Record<string, unknown>,
-    delivery: {
-      deliver: (input: { decision: string; comment?: string | null }) => Promise<string>;
-      release?: () => void;
-    },
-  ): unknown;
-  recordExecution(id: string, outcome: 'succeeded' | 'failed'): void;
-}
-
-function listActiveRequestBrokers(plugins: PluginManager): RequestBrokerFacade[] {
-  return plugins.host
-    .listServiceProviders('runtime.requests.internal')
-    .map((p) => plugins.host.getServiceByInstance<RequestBrokerFacade>(p.instanceId, 'runtime.requests.internal'))
-    .filter((b): b is RequestBrokerFacade => Boolean(b));
-}
-
-function resolveRequestBroker(plugins: PluginManager, sessionId?: string): RequestBrokerFacade {
-  const res = plugins.resolveServiceSelection(PEER_CONTRACTS.runtimeRequests, {
-    sessionId,
-    allowSingleCandidate: true,
-  });
-  if (res.status !== 'ready' || !res.instanceId) {
-    throw new PluginApiError('E_SERVICE_UNAVAILABLE', `请求审批服务不可用 (${res.status})`);
-  }
-  const broker = plugins.host.getServiceByInstance<RequestBrokerFacade>(res.instanceId, 'runtime.requests.internal');
-  if (!broker) {
-    throw new PluginApiError('E_SERVICE_UNAVAILABLE', '请求审批服务未就绪');
-  }
-  return broker;
-}
 
 export type ToolDescriptor =
   | {
@@ -68,6 +33,7 @@ export type ToolDescriptor =
 
 export interface PluginToolLease {
   readonly sessionId: string;
+  readonly workspaceId: string;
   readonly harnessId: string;
   readonly connection: PluginMcpConnection;
   readonly tools: ToolDescriptor[];
@@ -76,6 +42,12 @@ export interface PluginToolLease {
   readonly isHarnessCurrent?: () => boolean;
   discovered?: boolean;
   release(): void;
+}
+
+export interface ModelToolRouterOrchestrator {
+  listLeaseTools?(lease: PluginToolLease): Promise<ToolDescriptor[]> | ToolDescriptor[];
+  invoke(lease: PluginToolLease, name: string, args: Record<string, unknown>): Promise<string>;
+  onLeaseReleased?(lease: PluginToolLease): void;
 }
 
 function makeMcpToolName(pluginId: string, toolId: string): string {
@@ -92,28 +64,49 @@ export class PluginCapabilities {
   readonly permissions: PluginPermissionService;
 
   constructor(
-    private readonly store: HarnessMateStore,
     private readonly plugins: PluginManager,
     private readonly getMcpUrl: () => string,
     permissions?: PluginPermissionService,
   ) {
-    this.permissions = permissions ?? plugins.permissions ?? new PluginPermissionService(store);
+    const resolved = permissions ?? plugins.permissions;
+    if (!resolved) {
+      throw new PluginApiError('E_SERVICE_UNAVAILABLE', 'PluginPermissionService unavailable');
+    }
+    this.permissions = resolved;
   }
 
-  createToolRouter(instanceId: string) {
+  /**
+   * Generic kernel tool-router registration & lease lifecycle binding.
+   * Session/driver/approval orchestration is supplied by the owning plugin (e.g. `core.session-model-tools`).
+   */
+  createToolRouter(instanceId: string, orchestrator?: ModelToolRouterOrchestrator): ModelToolRouter & { stop(): void } {
     const generation = randomBytes(16).toString('hex');
     this.routerGenerations.set(instanceId, generation);
     return {
       instanceId,
       generation,
       list: this.getTools.bind(this),
+      listLeaseTools: (lease: PluginToolLease) =>
+        orchestrator?.listLeaseTools
+          ? orchestrator.listLeaseTools(lease)
+          : this.filterAuthorizedLeaseTools(lease, { workspaceId: lease.workspaceId }),
       prepareLease: (session: Session, harnessId: string, tools: ToolDescriptor[], isHarnessCurrent: () => boolean) =>
-        this.openLease(session, harnessId, tools, { instanceId, generation, isHarnessCurrent }),
-      invoke: this.invokeTool.bind(this),
+        this.openLease(session, harnessId, tools, {
+          instanceId,
+          generation,
+          isHarnessCurrent,
+          onRelease: orchestrator?.onLeaseReleased,
+        }),
+      invoke: (lease: PluginToolLease, name: string, args: Record<string, unknown>) => {
+        if (orchestrator) {
+          return orchestrator.invoke(lease, name, args);
+        }
+        return this.invokeDirectAuthorizedTool(lease, name, args);
+      },
       release: (lease: PluginToolLease) => lease.release(),
       stop: () => {
         if (this.routerGenerations.get(instanceId) === generation) this.routerGenerations.delete(instanceId);
-        for (const lease of this.leases.values()) {
+        for (const lease of [...this.leases.values()]) {
           if (lease.ownerInstanceId === instanceId && lease.generation === generation) lease.release();
         }
       },
@@ -129,14 +122,30 @@ export class PluginCapabilities {
   async setPermission(pluginId: string, request: SetPluginPermissionRequest): Promise<PluginPermission[]> {
     const plugin = this.plugins.listInstalled().find(({ id }) => id === pluginId);
     if (!plugin) throw new Error('插件不存在');
-    const updated = this.permissions.setPermission(plugin, request);
+    let workspaceVerified = request.workspaceId === GLOBAL_WORKSPACE_SCOPE;
+    if (!workspaceVerified) {
+      for (const prov of this.plugins.host.listServiceProviders(PEER_CONTRACTS.sessionData)) {
+        const svc = this.plugins.host.getServiceByInstance<SessionDataServiceV1>(prov.instanceId, PEER_CONTRACTS.sessionData);
+        if (!svc?.getWorkspace) continue;
+        try {
+          const res = await svc.getWorkspace({ workspaceId: request.workspaceId });
+          if (res.ok && res.value.workspace) {
+            workspaceVerified = true;
+            break;
+          }
+        } catch {
+          // ignore provider lookup failure
+        }
+      }
+    }
+    const updated = this.permissions.setPermission(plugin, request, { workspaceVerified });
     if (request.capability.startsWith('service:provide:')) {
       await this.plugins.reconcilePermissionsChange(pluginId);
     }
     return updated;
   }
 
-  listActions(session: Session) {
+  listActions(session: Pick<Session, 'workspaceId'>) {
     return this.plugins.listInstalled().filter((plugin) => this.plugins.isPluginEnabled(plugin.id) && plugin.packageDigest)
       .flatMap((plugin) => (plugin.contributes.actions ?? []).map((action) => ({
         plugin,
@@ -151,7 +160,7 @@ export class PluginCapabilities {
     return runPluginProgram(program, text);
   }
 
-  getTools(session: Session): ToolDescriptor[] {
+  getTools(session: Pick<Session, 'workspaceId'>): ToolDescriptor[] {
     const descriptors: ToolDescriptor[] = [];
     const approved = this.listPermissions(session.workspaceId);
 
@@ -202,19 +211,35 @@ export class PluginCapabilities {
     return descriptors.sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  openLease(session: Session, harnessId: string, tools: ToolDescriptor[], owner?: {
-    instanceId: string; generation: string; isHarnessCurrent: () => boolean;
-  }): PluginToolLease {
+  openLease(
+    session: Pick<Session, 'id' | 'workspaceId'>,
+    harnessId: string,
+    tools: ToolDescriptor[],
+    owner?: {
+      instanceId: string;
+      generation: string;
+      isHarnessCurrent: () => boolean;
+      onRelease?: (lease: PluginToolLease) => void;
+    },
+  ): PluginToolLease {
     if (owner && this.routerGenerations.get(owner.instanceId) !== owner.generation) {
       throw new PluginApiError('E_STALE_RUN', '会话工具实例已停止');
     }
     const token = randomBytes(32).toString('base64url');
-    const lease: PluginToolLease = { sessionId: session.id, harnessId, tools, connection: { url: this.getMcpUrl(), token },
-      ownerInstanceId: owner?.instanceId, generation: owner?.generation, isHarnessCurrent: owner?.isHarnessCurrent,
+    const lease: PluginToolLease = {
+      sessionId: session.id,
+      workspaceId: session.workspaceId,
+      harnessId,
+      tools,
+      connection: { url: this.getMcpUrl(), token },
+      ownerInstanceId: owner?.instanceId,
+      generation: owner?.generation,
+      isHarnessCurrent: owner?.isHarnessCurrent,
       release: () => {
-        this.leases.delete(token);
-        if (owner) for (const broker of listActiveRequestBrokers(this.plugins)) broker.cancelSession(session.id, 'model_tool_lease_released', owner.generation);
-      } };
+        if (!this.leases.delete(token)) return;
+        owner?.onRelease?.(lease);
+      },
+    };
     this.leases.set(token, lease);
     return lease;
   }
@@ -234,13 +259,16 @@ export class PluginCapabilities {
     return selection.status === 'ready' && selection.instanceId === lease.ownerInstanceId;
   }
 
-  listLeaseTools(lease: PluginToolLease): ToolDescriptor[] {
+  /**
+   * Generic lease tool authorization filter (checks active lease + current permissions/digests/runId).
+   */
+  filterAuthorizedLeaseTools(
+    lease: PluginToolLease,
+    scope: Pick<Session, 'workspaceId'>,
+    currentTools?: readonly ToolDescriptor[],
+  ): ToolDescriptor[] {
     if (!this.isLeaseActive(lease)) return [];
-    const session = this.store.getSession(lease.sessionId);
-    if (!session || session.harnessId !== lease.harnessId || session.status === 'archived') return [];
-    const current = lease.ownerInstanceId
-      ? this.getLeaseRouter(lease)?.list(session) ?? []
-      : this.getTools(session);
+    const current = currentTools ?? this.getTools(scope);
     return lease.tools.filter((tool) => current.some((candidate) => {
       if (candidate.kind !== tool.kind) return false;
       if (candidate.permission.pluginId !== tool.permission.pluginId ||
@@ -253,6 +281,39 @@ export class PluginCapabilities {
     }));
   }
 
+  /**
+   * Generic execution primitive for an already-authorized tool descriptor.
+   */
+  async executeAuthorizedTool(
+    tool: ToolDescriptor,
+    args: Record<string, unknown>,
+    context: { sessionId: string; workspaceId: string },
+  ): Promise<string> {
+    if (tool.kind === 'program') {
+      const text = typeof args.text === 'string' && args.text.length <= pluginTextLimit ? args.text : null;
+      if (text === null) throw new Error('Invalid tool arguments');
+      return await runPluginProgram(tool.program, text);
+    }
+    if (!this.plugins.isolated) throw new Error('隔离插件运行时不可用');
+    return await this.plugins.isolated.invokeTool(
+      tool.pluginId,
+      tool.runId,
+      tool.toolName,
+      args,
+      context,
+      tool.instanceId,
+    );
+  }
+
+  async listLeaseTools(lease: PluginToolLease): Promise<ToolDescriptor[]> {
+    if (!this.isLeaseActive(lease)) return [];
+    const router = this.getLeaseRouter(lease);
+    if (router?.listLeaseTools) {
+      return await router.listLeaseTools(lease);
+    }
+    return this.filterAuthorizedLeaseTools(lease, { workspaceId: lease.workspaceId });
+  }
+
   private getLeaseRouter(lease: PluginToolLease): ModelToolRouter | undefined {
     if (!lease.ownerInstanceId) return undefined;
     return this.plugins.host.getServiceByInstance<ModelToolRouter>(lease.ownerInstanceId, PEER_CONTRACTS.sessionModelTools);
@@ -260,7 +321,7 @@ export class PluginCapabilities {
 
   async dispatchLeaseTool(lease: PluginToolLease, name: string, args: Record<string, unknown>): Promise<string> {
     if (!this.isLeaseActive(lease)) throw new PluginApiError('E_STALE_RUN', '会话工具租约已失效');
-    if (!lease.ownerInstanceId) return this.invokeTool(lease, name, args);
+    if (!lease.ownerInstanceId) return this.invokeDirectAuthorizedTool(lease, name, args);
     const router = this.getLeaseRouter(lease);
     if (!router || router.generation !== lease.generation) {
       throw new PluginApiError('E_STALE_RUN', '会话工具实例已换代');
@@ -268,52 +329,18 @@ export class PluginCapabilities {
     return router.invoke(lease, name, args);
   }
 
-  async invokeTool(lease: PluginToolLease, name: string, args: Record<string, unknown>): Promise<string> {
-    const session = this.store.getSession(lease.sessionId);
-    if (session?.status !== 'running' && session?.status !== 'awaiting_approval') {
-      throw new Error('插件模型工具只在当前会话轮次中可用');
-    }
-    const tool = this.listLeaseTools(lease).find((entry) => entry.name === name);
+  private async invokeDirectAuthorizedTool(
+    lease: PluginToolLease,
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<string> {
+    const tool = this.filterAuthorizedLeaseTools(lease, { workspaceId: lease.workspaceId }).find(
+      (entry) => entry.name === name,
+    );
     if (!tool) throw new Error('插件工具未授权或版本已变更');
-
-    const broker = resolveRequestBroker(this.plugins, session.id);
-    // Every tool request, including policy allow/deny, has the same persisted CAS fact.
-    return await new Promise<string>((resolve, reject) => {
-      const id = `appr_model_${randomBytes(8).toString('hex')}`;
-      broker.register({ workspaceId: session.workspaceId,
-        approval: { id, sessionId: session.id, nativeRequestId: id, kind: 'mcp_tool_approval',
-          toolName: tool.kind === 'isolated' ? tool.toolName : name,
-          toolKind: tool.readOnly ? 'file_read' : 'mcp', summary: name, input: args,
-          riskLevel: tool.readOnly ? 'low' : 'medium', supportedDecisions: ['allow_once','deny'],
-          status: 'pending', createdAt: Date.now(), resolvedAt: null, decision: null, resolvedBy: null, comment: null },
-        origin: { providerInstanceId: lease.ownerInstanceId ?? session.harnessId, driverGeneration: lease.generation ?? 'local',
-          nativeRequestId: id, turnId: null, connectionId: 'model_tool' },
-        deadlineAtMs: Date.now() + 120000, idempotencyKey: id }, {
-        deliver: async input => {
-          if (input.decision === 'deny') {
-            reject(new PluginApiError('E_PERMISSION_DENIED', input.comment ?? '策略或用户拒绝工具请求'));
-            return 'acknowledged';
-          }
-          if (!this.isLeaseActive(lease) || !this.listLeaseTools(lease).includes(tool)) {
-            reject(new PluginApiError('E_STALE_RUN', '会话工具授权已变更')); return 'unavailable';
-          }
-          try {
-            let result: string;
-            if (tool.kind === 'program') {
-              const text = typeof args.text === 'string' && args.text.length <= pluginTextLimit ? args.text : null;
-              if (text === null) throw new Error('Invalid tool arguments');
-              result = await runPluginProgram(tool.program, text);
-            } else {
-              if (!this.plugins.isolated) throw new Error('隔离插件运行时不可用');
-              result = await this.plugins.isolated.invokeTool(tool.pluginId, tool.runId, tool.toolName, args,
-                { sessionId: session.id, workspaceId: session.workspaceId }, tool.instanceId);
-            }
-            broker.recordExecution(id, 'succeeded'); resolve(result);
-          } catch (error) { broker.recordExecution(id, 'failed'); reject(error); }
-          return 'acknowledged'; // Authorization delivery and tool outcome are separate facts.
-        },
-        release: () => reject(new PluginApiError('E_STALE_RUN', '工具请求资源已释放')),
-      });
+    return this.executeAuthorizedTool(tool, args, {
+      sessionId: lease.sessionId,
+      workspaceId: lease.workspaceId,
     });
   }
 }

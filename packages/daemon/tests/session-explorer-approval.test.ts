@@ -10,7 +10,7 @@ import {
   SECRET_RECEIPT_LABEL,
   type ExternalApprovalAnnotator,
 } from '../src/core/approval-center-service.js';
-import { HarnessMateStore, escapeFts5Query } from '../src/db/sqlite.js';
+import { HarnessMateStore, escapeFts5Query } from './support/compat-store.js';
 import {
   clearScannerCache,
   readJsonlHistoryDetailed,
@@ -24,7 +24,7 @@ import type {
   NormalizedAdapterEvent,
   TurnInput,
 } from '../src/harnesses/types.js';
-import { createDaemon, type DaemonInstance } from '../src/server/app.js';
+import { createTestDaemon as createDaemon, type DaemonWithTestStore as DaemonInstance } from './support/test-daemon.js';
 
 const tempDirs: string[] = [];
 const activeDaemons: DaemonInstance[] = [];
@@ -463,7 +463,7 @@ describe('Phase 2.3 · Session Explorer (FTS5, Streaming Import, Fork/MergeBack,
 
     // Run 1 turn in parent so a warm handle & nativeSessionId exist
     await daemon.sessionManager.sendTurn(parent.id, 'Initial architecture setup');
-    const parentAfterTurn1 = daemon.sessionManager.getSession(parent.id)!;
+    const parentAfterTurn1 = (await daemon.sessionManager.getSessionAsync(parent.id))!;
     expect(parentAfterTurn1.lastSeq).toBeGreaterThan(0);
 
     // 1. Native Fork on supporting driver
@@ -493,22 +493,22 @@ describe('Phase 2.3 · Session Explorer (FTS5, Streaming Import, Fork/MergeBack,
     expect(ledgerUpdate.statusCode).toBe(200);
 
     // 3. Execute merge_back -> parent receives fork_delta_summary
-    const merged = daemon.sessionManager.mergeBackSession(portableFork.session.id, {});
+    const merged = await daemon.sessionManager.mergeBackSession(portableFork.session.id, {});
     expect(merged.parentSessionId).toBe(parent.id);
     expect(merged.forkDeltaSummary).toContain('fork_delta_summary');
     expect(merged.forkDeltaSummary).toContain('src/worker.ts');
     expect(merged.forkDeltaSummary).toContain('Mock reply for: Fix memory leak in worker');
 
-    const parentEvents = daemon.sessionManager.getSessionEvents(parent.id);
+    const parentEvents = await daemon.sessionManager.getSessionEventsAsync(parent.id);
     expect(parentEvents.some((e) => e.type === 'session.merged_back')).toBe(true);
-    const parentItems = daemon.sessionManager.getSessionTurnItems(parent.id);
+    const parentItems = await daemon.sessionManager.getSessionTurnItemsAsync(parent.id);
     expect(parentItems.some((it) => it.itemId === merged.itemId && it.textBody.includes('fork_delta_summary'))).toBe(true);
 
     // 4. Side Chat does NOT pollute parent main timeline, and can be promoted to fork
-    const parentSeqBeforeSide = daemon.sessionManager.getSession(parent.id)!.lastSeq;
+    const parentSeqBeforeSide = (await daemon.sessionManager.getSessionAsync(parent.id))!.lastSeq;
     const sideRes = await daemon.sessionManager.sendSideChat(parent.id, { text: 'Quick question about worker.ts' });
     expect(sideRes.messages.length).toBe(2);
-    expect(daemon.sessionManager.getSession(parent.id)!.lastSeq).toBe(parentSeqBeforeSide);
+    expect((await daemon.sessionManager.getSessionAsync(parent.id))!.lastSeq).toBe(parentSeqBeforeSide);
     const promoted = await daemon.sessionManager.promoteSideChatToFork(parent.id, { title: 'Promoted Side Chat' });
     expect(promoted.session.parentSessionId).toBe(parent.id);
     expect(daemon.sessionManager.getSideChat(parent.id).length).toBe(0);
@@ -518,7 +518,7 @@ describe('Phase 2.3 · Session Explorer (FTS5, Streaming Import, Fork/MergeBack,
       parent.id,
       `Using key sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 at ${path.join(os.homedir(), 'secret-repo')}`,
     );
-    const exported = daemon.sessionManager.exportSession(parent.id, 'json_bundle', { redact: true });
+    const exported = await daemon.sessionManager.exportSession(parent.id, 'json_bundle', { redact: true });
     expect(exported.format).toBe('json_bundle');
     if (exported.format !== 'json_bundle') throw new Error('expected json_bundle');
     const serialized = JSON.stringify(exported.bundle);
@@ -533,7 +533,7 @@ describe('Phase 2.3 · Session Explorer (FTS5, Streaming Import, Fork/MergeBack,
       bundle: exported.bundle,
     });
     expect(restored.title).toBe(exported.bundle.session.title);
-    const restoredItems = cleanDaemon.sessionManager.getSessionTurnItems(restored.id);
+    const restoredItems = await cleanDaemon.sessionManager.getSessionTurnItemsAsync(restored.id);
     expect(restoredItems.length).toBe(exported.bundle.items.length);
     expect(restoredItems.map((i) => i.blockType)).toEqual(exported.bundle.items.map((i) => i.blockType));
   });
@@ -765,12 +765,12 @@ describe('Phase 2.3 · Approval, Question & Secret Center (Security & Concurrenc
     expect(adapter.secretCalls[0]!.secretValue).toBe(SUPER_SECRET);
 
     // 2. ZERO plaintext in canonical events
-    const eventsJson = JSON.stringify(daemon.sessionManager.getSessionEvents(session.id));
+    const eventsJson = JSON.stringify(await daemon.sessionManager.getSessionEventsAsync(session.id));
     expect(eventsJson).not.toContain(SUPER_SECRET);
     expect(eventsJson).toContain(SECRET_RECEIPT_LABEL);
 
     // 3. ZERO plaintext in materialized TurnBlocks
-    const itemsJson = JSON.stringify(daemon.sessionManager.getSessionTurnItems(session.id));
+    const itemsJson = JSON.stringify(await daemon.sessionManager.getSessionTurnItemsAsync(session.id));
     expect(itemsJson).not.toContain(SUPER_SECRET);
     expect(itemsJson).toContain(SECRET_RECEIPT_LABEL);
 
@@ -784,9 +784,9 @@ describe('Phase 2.3 · Approval, Question & Secret Center (Security & Concurrenc
     }
 
     // 5. ZERO plaintext in Markdown export & Portable JSON Bundle v2 (even with redact=false!)
-    const mdExport = daemon.sessionManager.exportSession(session.id, 'markdown', { redact: false });
+    const mdExport = await daemon.sessionManager.exportSession(session.id, 'markdown', { redact: false });
     expect(JSON.stringify(mdExport)).not.toContain(SUPER_SECRET);
-    const bundleExport = daemon.sessionManager.exportSession(session.id, 'json_bundle', { redact: false });
+    const bundleExport = await daemon.sessionManager.exportSession(session.id, 'json_bundle', { redact: false });
     expect(JSON.stringify(bundleExport)).not.toContain(SUPER_SECRET);
 
     // 6. Verify user_question structured answer + interrupt cancellation of pending request

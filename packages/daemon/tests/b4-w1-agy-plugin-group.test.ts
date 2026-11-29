@@ -24,7 +24,7 @@ import type {
 } from '../src/harnesses/types.js';
 import { readPluginPackage } from '../src/plugins/plugin-package.js';
 import { auditPluginPackage } from '../src/plugins/plugin-static-audit.js';
-import { createDaemon } from '../src/server/app.js';
+import { createTestDaemon as createDaemon } from './support/test-daemon.js';
 
 const USER_PROVENANCE = () => mintAgyDispatchProvenance('human_direct', 'desktop', 'b4_w1_test');
 

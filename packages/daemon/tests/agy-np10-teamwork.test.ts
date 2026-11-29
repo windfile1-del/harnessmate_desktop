@@ -12,7 +12,7 @@ import {
   type AgentIdentity,
 } from '@harnessmate/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
-import { HarnessMateStore } from '../src/db/sqlite.js';
+import { HarnessMateStore } from './support/compat-store.js';
 import { AgyNativeCommandCatalogService } from '../src/harnesses/agy/native/commands/catalog.js';
 import { AgyNativeRuntimeRegistry } from '../src/harnesses/agy/native/wiring/registry.js';
 import {

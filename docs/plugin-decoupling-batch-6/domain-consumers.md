@@ -1,8 +1,8 @@
 # HarnessMate Batch 6 领域仓库与跨插件消费者清单 (`domain-consumers.md`)
 
-> 维护人：B6-W2 建立并关闭所有领域仓库与跨插件业务消费者；B6-W3 在清除 `app.ts` / `_kernel-runtime.ts` / `rpc-router.ts` 后收口最终 4 处宿主/兼容入口。
+> 维护人：B6-W2 建立并关闭所有领域仓库与跨插件业务消费者；B6-W3 已彻底清除 `app.ts` / `_kernel-runtime.ts` / `rpc-router.ts` 与最后 4 处宿主/兼容入口，**全部归零关闭（剩余 0 处）**。
 >
-> 前置完整 W1 SHA：`b222ab46ec3b876d13161d8bdd6d045d1301802e`。
+> 前置锁定 SHA：W1 `b222ab46ec3b876d13161d8bdd6d045d1301802e`；W2 `4085b136927830a8cb5c083ab90be0cbf7d4a3be`。
 
 ---
 
@@ -42,11 +42,14 @@
 
 ---
 
-## 3. 交给 B6-W3 收口的剩余过渡入口（共 4 处）
+## 3. B6-W3 已收口的最后 4 处过渡入口与宿主/隔离清理（**当前剩余 0 处**）
 
-以下 4 处仍保留对 `getStoreView` 或过渡 `HarnessMateStoreView` 的引用，按 Batch 6 方案第 8 节归 **B6-W3** 清除：
+以下 4 处过渡入口及宿主/隔离/RPC 层已全部在 **B6-W3** 收口关闭，零 `getStoreView` / `HarnessMateStoreView` / `db/sqlite*` 残留：
 
-1. `packages/daemon/src/plugins/bundled-entries/hm.plugin.session-runtime-default.ts`：`RuntimeOutboxRepository` 与 `EffectOutboxWorker` 已在 W2 迁出 `getStoreView()`；剩余 `SessionManager` 构造与 `storeView` 耦合随 W3 清除 `app.ts` 中的 `storeView` 一并解耦。
-2. `packages/daemon/src/plugins/bundled-entries/hm.plugin.session-explorer.ts`：搜索 FTS 已改走 `SearchFtsRepository(ctx.db)` + `SessionDataClient.readSearchSnapshot`；剩余导入/分叉会话读写随 W3 清除 `storeView`。
-3. `packages/daemon/src/plugins/bundled-entries/core.session-model-tools.ts`：`registerPluginMcp` 与 `PluginCapabilities` 归 W3（方案第 8.1 节第 3 条）。
-4. `packages/daemon/src/plugins/legacy-compat/index.ts`：已移除 `store.getApproval`；剩余 B1–B4 `*-compat.ts` 路由透传与 `plugin-panels` 随 W3 收口。
+1. **`packages/daemon/src/plugins/bundled-entries/hm.plugin.session-runtime-default.ts`** — **已关闭**：`SessionManager` 已彻底移除 `HarnessMateStore` 依赖，改为 `KernelDatabase` + `SessionDataClient`；`session.runtime.v1` 新增公开 `switchHarness` / `postSystemNotice` 方法；`session-runtime-default` 不再读取任何旧 storeView。
+2. **`packages/daemon/src/plugins/bundled-entries/hm.plugin.session-explorer.ts`** — **已关闭**：`SessionExplorerService` 与 `session-collaboration-default` 改用 `SessionExplorerDataPort`（由 `SessionDataClient` + `TaskLedgerService.upsertRaw` 驱动，分页 `getEventsAfter` + `commitBatch` 批量导入/分叉），不再依赖 `HarnessMateStore` 或 `getStoreView`。
+3. **`packages/daemon/src/plugins/bundled-entries/core.session-model-tools.ts`** — **已关闭**：通用工具注册/租约留内核（`PluginCapabilities` 仅用 `KernelDatabase`）；会话/驱动/审批编排（`plugin-mcp.ts`）改为消费 `SessionDataClient`、公开 `session.handoff.v1` 与请求协调端口。
+4. **`packages/daemon/src/plugins/legacy-compat/index.ts` 及宿主/隔离层** — **已关闭**：
+   - `legacy-compat/index.ts`、`plugin-panels.ts` 与所有 `routes/*-compat.ts` 全部改为消费 `SessionDataClient` 与公开领域服务；插件停用时按 Batch 6 归属返回 `409 E_PLUGIN_DISABLED` / 空视图，零默认 SQLite 旁路。
+   - `server/app.ts`、`plugins/bundled-entries/_kernel-runtime.ts`、`plugin-host/isolation/{rpc-router,isolated-manager,cli-process-manager,isolated-process}.ts`、`plugins/plugin-manager.ts` 全部解除 `HarnessMateStoreView` 依赖；隔离 SDK 的 `sessions.*`/`workspaces.*`/`fork`/`switch`/`postNotice`/`events.query`/`runtime.spawnCli` 统一按资源归属委托所选 `session.data.v1` / `session.runtime.v1` / `session.collaboration.v1` 提供者，缺服务明确返回 `E_PLUGIN_DISABLED` / `E_SERVICE_UNAVAILABLE`。
+   - `isolated-process.ts` 为隔离插件提供受 Node `--permission` 沙箱约束的实例私有 `dataDirectory`（`<dataDir>/plugin-data/<instanceId>`），使外部独立数据提供者（如 `hm.plugin.session-data-json`）可独立读写而不触碰宿主 SQLite。

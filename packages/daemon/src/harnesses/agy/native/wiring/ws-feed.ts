@@ -100,7 +100,7 @@ export class NativeWsFeedGateway {
     void Promise.resolve(
       this.deps.auth.authenticate(request.socket.remoteAddress, headerToken ?? queryToken),
     )
-      .then((principal) => {
+      .then(async (principal) => {
         if (!principal) {
           socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
           socket.destroy();
@@ -113,7 +113,7 @@ export class NativeWsFeedGateway {
         }
 
         const sm = this.deps.sessionManager ?? this.deps.getSessionManager?.();
-        const session = sm?.getSession(sessionId);
+        const session = sm ? await sm.getSessionAsync(sessionId) : null;
         if (!session) {
           socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
           socket.destroy();

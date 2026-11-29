@@ -21,7 +21,9 @@ import type { KernelKvStore } from '../db/kernel-db.js';
 export interface ContextCompressionStorePort extends KernelKvStore {
   listWorkspaces(): Workspace[];
   getSession(sessionId: string): Session | null;
+  getSessionAsync?(sessionId: string): Promise<Session | null>;
   iterateEvents(sessionId: string, afterSeq?: number, throughSeq?: number): Iterable<CanonicalEvent>;
+  listEventsAsync?(sessionId: string, afterSeq?: number, throughSeq?: number): Promise<CanonicalEvent[]>;
 }
 import type { HarnessRegistry } from '../harnesses/registry.js';
 import type { NormalizedAdapterEvent } from '../harnesses/types.js';
@@ -1048,7 +1050,9 @@ export class ContextCompressionService implements ContextCompressorProvider {
     budgetChars: number,
     opts: CompressRangeOptions = {},
   ): Promise<CompressRangeResult> {
-    const session = this.store.getSession(sessionId);
+    const session = this.store.getSessionAsync
+      ? await this.store.getSessionAsync(sessionId)
+      : this.store.getSession(sessionId);
     if (!session) {
       throw new ContextCompressionError('E_SESSION_NOT_FOUND', `Session not found: ${sessionId}`);
     }
@@ -1058,9 +1062,10 @@ export class ContextCompressionService implements ContextCompressorProvider {
     const endSeq = Math.max(startSeq, Math.floor(toSeq));
     const totalBudget = Math.max(300, Math.floor(budgetChars));
 
-    const rawEvents = [
-      ...this.store.iterateEvents(sessionId, Math.max(0, startSeq - 1), endSeq),
-    ].filter((ev) => ev.seq >= startSeq && ev.seq <= endSeq);
+    const allEvents = this.store.listEventsAsync
+      ? await this.store.listEventsAsync(sessionId, Math.max(0, startSeq - 1), endSeq)
+      : [...this.store.iterateEvents(sessionId, Math.max(0, startSeq - 1), endSeq)];
+    const rawEvents = allEvents.filter((ev) => ev.seq >= startSeq && ev.seq <= endSeq);
 
     const turns = collectTurnsForCompression(
       rawEvents,
@@ -1328,10 +1333,14 @@ export class ContextCompressionService implements ContextCompressorProvider {
     if (!config.backgroundRollupEnabled) return false;
     if (this.rollingSessions.has(sessionId)) return false;
 
-    const session = this.store.getSession(sessionId);
+    const session = this.store.getSessionAsync
+      ? await this.store.getSessionAsync(sessionId)
+      : this.store.getSession(sessionId);
     if (!session || session.lastSeq < 2) return false;
 
-    const events = [...this.store.iterateEvents(sessionId, 0, session.lastSeq)];
+    const events = this.store.listEventsAsync
+      ? await this.store.listEventsAsync(sessionId, 0, session.lastSeq)
+      : [...this.store.iterateEvents(sessionId, 0, session.lastSeq)];
     const turns = collectTurnsForCompression(events, session.harnessId);
     if (turns.length < config.rollupTurnThreshold) return false;
 
@@ -1435,7 +1444,9 @@ export class ContextCompressionService implements ContextCompressorProvider {
   }
 
   async getSessionStatus(sessionId: string): Promise<SessionCompressionStatus> {
-    const session = this.store.getSession(sessionId);
+    const session = this.store.getSessionAsync
+      ? await this.store.getSessionAsync(sessionId)
+      : this.store.getSession(sessionId);
     if (!session) {
       throw new ContextCompressionError('E_SESSION_NOT_FOUND', `Session not found: ${sessionId}`);
     }

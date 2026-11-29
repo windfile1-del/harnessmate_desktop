@@ -3,15 +3,13 @@ import {
   GcCheckpointsRequestSchema,
   RevertCheckpointRequestSchema,
 } from '@harnessmate/protocol';
-import { CheckpointError, CheckpointService } from '../../core/checkpoint-service.js';
+import { CheckpointError } from '../../core/checkpoint-service.js';
 import type { SessionManager } from '../../core/session-manager.js';
-import type { HarnessMateStore } from '../../db/sqlite.js';
 import type { HarnessRegistry } from '../../harnesses/registry.js';
 import type { PluginManager } from '../../plugins/plugin-manager.js';
 import { httpStatusForPluginError, resolveGitCheckpointProvider } from '../../core/w1-service-helpers.js';
 
 export interface CheckpointsCompatDeps {
-  store: HarnessMateStore;
   registry: HarnessRegistry;
   pluginManager: PluginManager;
   sessionManager: SessionManager;
@@ -21,11 +19,11 @@ export function registerCheckpointsCompatRoutes(
   app: FastifyInstance,
   deps: CheckpointsCompatDeps,
 ): void {
-  const { store, registry, pluginManager, sessionManager } = deps;
+  const { registry, pluginManager, sessionManager } = deps;
 
   app.get('/api/v1/sessions/:id/checkpoints', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = sessionManager.getSession(id);
+    const session = await sessionManager.getSessionAsync(id);
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     const adapter = registry.get(session.harnessId);
     const supportsNativeRollback = Boolean(adapter?.capabilitiesV2?.supportsNativeRollback);
@@ -36,16 +34,15 @@ export function registerCheckpointsCompatRoutes(
       });
       const checkpoints = await provider.list(id, 100);
       return { checkpoints, supportsNativeRollback, instanceId: provider.instanceId, readOnly: false };
-    } catch {
-      // Preserve read-only historical checkpoints when checkpoint plugin is disabled
-      const checkpoints = store.listCheckpointRecords(id, 100);
-      return { checkpoints, supportsNativeRollback, instanceId: null, readOnly: true };
+    } catch (err) {
+      const mapped = httpStatusForPluginError(err, 409);
+      return reply.code(mapped.status).send({ error: mapped.message, code: mapped.code });
     }
   });
 
   app.post('/api/v1/sessions/:id/checkpoints', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = sessionManager.getSession(id);
+    const session = await sessionManager.getSessionAsync(id);
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     try {
       const checkpoint = await sessionManager.captureManualCheckpoint(id);
@@ -62,7 +59,7 @@ export function registerCheckpointsCompatRoutes(
 
   app.get('/api/v1/sessions/:id/checkpoints/diff', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = sessionManager.getSession(id);
+    const session = await sessionManager.getSessionAsync(id);
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     const q = request.query as {
       fromCheckpointId?: string;
@@ -80,25 +77,7 @@ export function registerCheckpointsCompatRoutes(
       const diff = await sessionManager.diffSessionCheckpoints(id, diffOpts);
       return diff;
     } catch (err) {
-      // Allow read-only historical diff inspection if checkpoint provider is disabled
       const mapped = httpStatusForPluginError(err, 400);
-      if (mapped.code === 'E_PLUGIN_DISABLED' || mapped.code === 'E_SERVICE_UNAVAILABLE') {
-        try {
-          const readOnlyReader = new CheckpointService(store);
-          return await readOnlyReader.diff({
-            sessionId: id,
-            cwd: session.cwd,
-            ...diffOpts,
-          });
-        } catch (readErr) {
-          const code = readErr instanceof CheckpointError ? readErr.code : 'E_CHECKPOINT_DIFF_FAILED';
-          const status = code === 'E_CHECKPOINT_MISSING' || code === 'E_CHECKPOINT_NOT_FOUND' ? 404 : 400;
-          return reply.code(status).send({
-            error: readErr instanceof Error ? readErr.message : String(readErr),
-            code,
-          });
-        }
-      }
       const code = err instanceof CheckpointError ? err.code : undefined;
       return reply.code(mapped.status).send({
         error: mapped.message,
@@ -109,7 +88,7 @@ export function registerCheckpointsCompatRoutes(
 
   app.post('/api/v1/sessions/:id/checkpoints/revert', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = sessionManager.getSession(id);
+    const session = await sessionManager.getSessionAsync(id);
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     const parsed = RevertCheckpointRequestSchema.safeParse(request.body);
     if (!parsed.success) {
@@ -119,7 +98,7 @@ export function registerCheckpointsCompatRoutes(
       const result = await sessionManager.revertSessionCheckpoint(id, parsed.data);
       return {
         result,
-        session: sessionManager.getSession(id),
+        session: await sessionManager.getSessionAsync(id),
         checkpoints: await sessionManager.listSessionCheckpointsAsync(id),
       };
     } catch (err) {
@@ -134,7 +113,7 @@ export function registerCheckpointsCompatRoutes(
 
   app.post('/api/v1/sessions/:id/checkpoints/gc', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = sessionManager.getSession(id);
+    const session = await sessionManager.getSessionAsync(id);
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     const parsed = GcCheckpointsRequestSchema.safeParse(request.body ?? {});
     if (!parsed.success) return reply.code(400).send({ error: 'Invalid GC payload' });

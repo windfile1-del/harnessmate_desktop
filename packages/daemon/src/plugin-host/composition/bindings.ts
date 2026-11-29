@@ -102,7 +102,6 @@ export function resolveServiceSelection(params: ResolveServiceSelectionParams): 
     : undefined;
   const effectiveWorkspaceId = explicitWorkspaceId
     ?? ownerWorkspaceRecord?.workspaceId
-    ?? (sessionId && store?.getSession ? store.getSession(sessionId)?.workspaceId : undefined)
     ?? undefined;
 
   let selected: { instanceId: string; source: Exclude<SelectionSource, 'none' | 'single'> } | undefined;

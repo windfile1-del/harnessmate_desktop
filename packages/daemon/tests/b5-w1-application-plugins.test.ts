@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { APPLICATION_VIEW_CONTRACT } from '@harnessmate/plugin-api';
-import { HarnessMateStore } from '../src/db/sqlite.js';
+import { HarnessMateStore } from './support/compat-store.js';
 import { HarnessRegistry } from '../src/harnesses/registry.js';
 import { PluginManager } from '../src/plugins/plugin-manager.js';
 
@@ -19,7 +19,7 @@ function makeTempEnv(tag: string) {
   const store = new HarnessMateStore(dbPath);
   const registry = new HarnessRegistry();
   const manager = new PluginManager(pluginsDir, registry, () => [], {
-    store,
+    kernelDb: store.kernelDb,
     bundledPluginsDir: BUNDLED_DIR,
   });
   return { dir, pluginsDir, store, registry, manager };

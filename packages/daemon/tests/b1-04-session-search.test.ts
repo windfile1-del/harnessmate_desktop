@@ -13,7 +13,7 @@ import {
   buildSafeFts5Query,
 } from '../src/core/session-search-engine.js';
 import type { HarnessAdapter } from '../src/harnesses/types.js';
-import { createDaemon, type DaemonInstance } from '../src/server/app.js';
+import { createTestDaemon as createDaemon, type DaemonWithTestStore as DaemonInstance } from './support/test-daemon.js';
 import {
   LEGACY_DIRECT_SEARCH_INDEX_CALL_SITES,
   registerSessionSearchCompatRoutes,

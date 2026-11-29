@@ -37,7 +37,7 @@ import {
   loadDynamicWorkflowNdjsonFixture,
   replayDynamicWorkflowNdjson,
 } from '../src/harnesses/agy/native/workflows/dynamic/index.js';
-import { createDaemon } from '../src/server/app.js';
+import { createTestDaemon as createDaemon } from './support/test-daemon.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = path.join(__dirname, 'fixtures', 'agy-np11');

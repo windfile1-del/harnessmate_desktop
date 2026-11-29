@@ -27,7 +27,7 @@ import type {
   PromptContext,
   TurnSettlement,
 } from '../src/harnesses/agy/native/wiring/types.js';
-import { createDaemon } from '../src/server/app.js';
+import { createTestDaemon as createDaemon } from './support/test-daemon.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const NP01_FIXTURES_DIR = path.join(__dirname, 'fixtures', 'agy-np');
@@ -1373,8 +1373,8 @@ rl.on('line', (line) => {
     await new Promise((r) => setTimeout(r, 120));
     expect(daemon.store.getSession(session.id)?.status).toBe('running');
     expect(
-      daemon.sessionManager
-        .getSessionEvents(session.id, 0)
+      (await daemon.sessionManager
+        .getSessionEventsAsync(session.id, 0))
         .filter((e) => e.type === 'turn.completed' && e.turnId === turn.turnId),
     ).toHaveLength(0);
 
@@ -1387,8 +1387,8 @@ rl.on('line', (line) => {
 
     expect(daemon.store.getSession(session.id)?.status).toBe('idle');
     // Guaranteed SINGLE settlement of held user turn!
-    const turnCompletedEvents = daemon.sessionManager
-      .getSessionEvents(session.id, 0)
+    const turnCompletedEvents = (await daemon.sessionManager
+      .getSessionEventsAsync(session.id, 0))
       .filter((e) => e.type === 'turn.completed' && e.turnId === turn.turnId);
     expect(turnCompletedEvents).toHaveLength(1);
 

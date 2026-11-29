@@ -10,7 +10,7 @@ import {
 import { CommandOutputHub } from '../src/core/command-output-hub.js';
 import { EffectOutboxWorker } from '../src/core/effect-outbox.js';
 import { TextDeltaCoalescer } from '../src/core/text-delta-coalescer.js';
-import { HarnessMateStore } from '../src/db/sqlite.js';
+import { HarnessMateStore } from './support/compat-store.js';
 import { HarnessRegistry, sanitizeInstanceEnv } from '../src/harnesses/registry.js';
 import type {
   AdapterSessionConfig,
@@ -266,7 +266,7 @@ describe('Phase 0 Core Foundation', () => {
     await daemon.sessionManager.sendTurn(session.id, 'Run verification build and inspect budget');
     unsubHub();
 
-    const events = daemon.sessionManager.getSessionEvents(session.id);
+    const events = await daemon.sessionManager.getSessionEventsAsync(session.id);
     const deltaEvents = events.filter((e) => e.type === 'message.assistant.delta');
     const toolDeltaEvents = events.filter((e) => e.type === 'tool.call.delta');
 
@@ -280,7 +280,7 @@ describe('Phase 0 Core Foundation', () => {
     expect(daemon.commandOutputHub.getSnapshot(session.id, 'tc_build_1')?.completed).toBe(true);
 
     // Materialized TurnItems & SessionRuns persisted and queryable via REST + store
-    const items = daemon.sessionManager.getSessionTurnItems(session.id);
+    const items = await daemon.sessionManager.getSessionTurnItemsAsync(session.id);
     expect(items.map((i) => i.blockType)).toEqual([
       'user_message',
       'command_execution',
@@ -289,7 +289,7 @@ describe('Phase 0 Core Foundation', () => {
     ]);
     expect(items.every((i) => i.status === 'completed')).toBe(true);
 
-    const runs = daemon.sessionManager.getSessionRuns(session.id);
+    const runs = await daemon.sessionManager.getSessionRunsAsync(session.id);
     expect(runs.length).toBe(1);
     expect(runs[0]?.status).toBe('completed');
     expect(runs[0]?.driverId).toBe('deepseek');

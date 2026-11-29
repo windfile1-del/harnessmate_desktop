@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
@@ -111,8 +112,20 @@ export class IsolatedPluginProcess {
     this.exitedPromise = new Promise<void>((resolve) => { this.resolveExited = resolve; });
     const entryFile = path.join(opts.packageRoot, opts.entryRelativePath.replace(/\\/g, '/'));
     const entryUrl = pathToFileURL(entryFile).href;
+    if (opts.dataDirectory) {
+      fs.mkdirSync(opts.dataDirectory, { recursive: true });
+    }
+    const sandboxArgs = opts.trustedLocal
+      ? []
+      : [
+          '--permission',
+          `--allow-fs-read=${opts.packageRoot}`,
+          ...(opts.dataDirectory
+            ? [`--allow-fs-read=${opts.dataDirectory}`, `--allow-fs-write=${opts.dataDirectory}`]
+            : []),
+        ];
     const args = [
-      ...(opts.trustedLocal ? [] : ['--permission', `--allow-fs-read=${opts.packageRoot}`]),
+      ...sandboxArgs,
       '--max-old-space-size=128',
       '-e',
       ISOLATED_BOOTSTRAP_STUB,
@@ -161,7 +174,7 @@ export class IsolatedPluginProcess {
       pluginApi: PLUGIN_API_VERSION,
       features: HOST_SUPPORTED_FEATURES,
       trustedLocal: this.opts.trustedLocal === true,
-      dataDirectory: this.opts.trustedLocal ? this.opts.dataDirectory : undefined,
+      dataDirectory: this.opts.dataDirectory,
       pluginId: this.opts.pluginId,
       instanceId: this.instanceId,
       ...(this.opts.bindings ? { bindings: this.opts.bindings } : {}),

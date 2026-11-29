@@ -24,7 +24,7 @@ import {
   parseIncomingWireRequest,
   validateElicitationFormPayload,
 } from '../src/harnesses/agy/native/requests/index.js';
-import { createDaemon } from '../src/server/app.js';
+import { createTestDaemon as createDaemon } from './support/test-daemon.js';
 
 const dispatchProvenance = mintAgyDispatchProvenance('human_direct', 'desktop', 'AGY replay fixture');
 

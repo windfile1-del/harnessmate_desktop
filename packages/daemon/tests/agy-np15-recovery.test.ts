@@ -17,7 +17,7 @@ import {
 } from '@harnessmate/protocol';
 import { ContextCompiler } from '../src/core/context-compiler.js';
 import { TaskLedgerService } from '../src/core/task-ledger-service.js';
-import { HarnessMateStore } from '../src/db/sqlite.js';
+import { HarnessMateStore } from './support/compat-store.js';
 import {
   readAgyIndexedHistoryDetailedFromRoot,
   readAgyIndexedHistoryFromRoot,

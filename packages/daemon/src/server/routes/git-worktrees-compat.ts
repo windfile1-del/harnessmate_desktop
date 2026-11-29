@@ -12,7 +12,7 @@ import {
 } from '@harnessmate/protocol';
 import { GitOperationError } from '../../core/git-service.js';
 import type { SessionManager } from '../../core/session-manager.js';
-import type { HarnessMateStore } from '../../db/sqlite.js';
+import type { KernelKvStore } from '../../db/kernel-db.js';
 import type { PluginManager } from '../../plugins/plugin-manager.js';
 import {
   httpStatusForPluginError,
@@ -23,7 +23,7 @@ import {
 } from '../../core/w1-service-helpers.js';
 
 export interface GitWorktreesCompatDeps {
-  store: HarnessMateStore;
+  kernelKv: KernelKvStore;
   pluginManager: PluginManager;
   sessionManager: SessionManager;
 }
@@ -32,15 +32,15 @@ export function registerGitWorktreesCompatRoutes(
   app: FastifyInstance,
   deps: GitWorktreesCompatDeps,
 ): void {
-  const { store, pluginManager, sessionManager } = deps;
+  const { kernelKv, pluginManager, sessionManager } = deps;
 
   // Optional W2-consumable Git status lookup DTO (never throws when Git plugin disabled)
   app.get('/api/v1/workspaces/:id/git/status', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const workspace = store.getWorkspace(id);
+    const workspace = await sessionManager.getWorkspaceAsync(id);
     if (!workspace) return reply.code(404).send({ error: 'Workspace not found' });
     const q = (request.query ?? {}) as { sessionId?: string };
-    const session = q.sessionId ? sessionManager.getSession(q.sessionId) : undefined;
+    const session = q.sessionId ? await sessionManager.getSessionAsync(q.sessionId) : undefined;
     return lookupOptionalGitStatus(pluginManager, {
       workspaceId: workspace.id,
       sessionId: session?.id,
@@ -50,7 +50,7 @@ export function registerGitWorktreesCompatRoutes(
 
   app.get('/api/v1/sessions/:id/git', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = sessionManager.getSession(id);
+    const session = await sessionManager.getSessionAsync(id);
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     const q = (request.query ?? {}) as { instanceId?: string };
     try {
@@ -72,7 +72,7 @@ export function registerGitWorktreesCompatRoutes(
 
   app.get('/api/v1/sessions/:id/git/file-diff', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = sessionManager.getSession(id);
+    const session = await sessionManager.getSessionAsync(id);
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     const q = request.query as { path?: string; staged?: string; instanceId?: string };
     if (!q.path) return reply.code(400).send({ error: 'Missing path parameter' });
@@ -95,7 +95,7 @@ export function registerGitWorktreesCompatRoutes(
 
   app.get('/api/v1/sessions/:id/git/truth', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = sessionManager.getSession(id);
+    const session = await sessionManager.getSessionAsync(id);
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     const q = (request.query ?? {}) as { instanceId?: string };
     try {
@@ -114,7 +114,7 @@ export function registerGitWorktreesCompatRoutes(
 
   app.post('/api/v1/sessions/:id/git/init', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = sessionManager.getSession(id);
+    const session = await sessionManager.getSessionAsync(id);
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     const q = (request.query ?? {}) as { instanceId?: string };
     try {
@@ -141,7 +141,7 @@ export function registerGitWorktreesCompatRoutes(
 
   app.post('/api/v1/sessions/:id/git/discard', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = sessionManager.getSession(id);
+    const session = await sessionManager.getSessionAsync(id);
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     const parsed = GitDiscardFileRequestSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: 'Invalid filePath' });
@@ -170,7 +170,7 @@ export function registerGitWorktreesCompatRoutes(
 
   app.post('/api/v1/sessions/:id/git/commit', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = sessionManager.getSession(id);
+    const session = await sessionManager.getSessionAsync(id);
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     let provider;
     try {
@@ -201,7 +201,7 @@ export function registerGitWorktreesCompatRoutes(
 
   app.post('/api/v1/sessions/:id/git/push', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = sessionManager.getSession(id);
+    const session = await sessionManager.getSessionAsync(id);
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     let provider;
     try {
@@ -230,7 +230,7 @@ export function registerGitWorktreesCompatRoutes(
 
   app.post('/api/v1/sessions/:id/git/pull', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = sessionManager.getSession(id);
+    const session = await sessionManager.getSessionAsync(id);
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     let provider;
     try {
@@ -259,7 +259,7 @@ export function registerGitWorktreesCompatRoutes(
 
   app.post('/api/v1/sessions/:id/git/pr', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = sessionManager.getSession(id);
+    const session = await sessionManager.getSessionAsync(id);
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     let provider;
     try {
@@ -288,7 +288,7 @@ export function registerGitWorktreesCompatRoutes(
 
   app.get('/api/v1/workspaces/:id/worktrees', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const workspace = store.getWorkspace(id);
+    const workspace = await sessionManager.getWorkspaceAsync(id);
     if (!workspace) return reply.code(404).send({ error: 'Workspace not found' });
     const q = (request.query ?? {}) as { instanceId?: string };
     try {
@@ -296,12 +296,12 @@ export function registerGitWorktreesCompatRoutes(
         workspaceId: workspace.id,
         explicitInstanceId: q.instanceId || undefined,
       });
-      const sessions = sessionManager.listSessions({ workspaceId: id, includeArchived: true });
+      const sessions = await sessionManager.listSessionsAsync({ workspaceId: id, includeArchived: true });
       const worktrees = await provider.listWorktrees(
         workspace.rootPath,
         sessions.map((s) => ({ sessionId: s.id, cwd: s.cwd })),
       );
-      const setupScript = await provider.inspectSetupScript(workspace.rootPath, store);
+      const setupScript = await provider.inspectSetupScript(workspace.rootPath, kernelKv);
       const blockingTerminalsByPath: Record<string, Array<{
         terminalId: string;
         title: string;
@@ -324,7 +324,7 @@ export function registerGitWorktreesCompatRoutes(
 
   app.post('/api/v1/workspaces/:id/worktrees', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const workspace = store.getWorkspace(id);
+    const workspace = await sessionManager.getWorkspaceAsync(id);
     if (!workspace) return reply.code(404).send({ error: 'Workspace not found' });
     let provider;
     try {
@@ -341,7 +341,7 @@ export function registerGitWorktreesCompatRoutes(
       const created = await provider.createWorktree(workspace.rootPath, parsed.data.branchName, {
         baseBranch: parsed.data.baseBranch,
       });
-      const sessions = sessionManager.listSessions({ workspaceId: id, includeArchived: true });
+      const sessions = await sessionManager.listSessionsAsync({ workspaceId: id, includeArchived: true });
       const worktrees = await provider.listWorktrees(
         workspace.rootPath,
         sessions.map((s) => ({ sessionId: s.id, cwd: s.cwd })),
@@ -355,7 +355,7 @@ export function registerGitWorktreesCompatRoutes(
 
   app.delete('/api/v1/workspaces/:id/worktrees', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const workspace = store.getWorkspace(id);
+    const workspace = await sessionManager.getWorkspaceAsync(id);
     if (!workspace) return reply.code(404).send({ error: 'Workspace not found' });
     let provider;
     try {
@@ -397,7 +397,7 @@ export function registerGitWorktreesCompatRoutes(
       const result = await provider.removeWorktree(workspace.rootPath, parsed.data.worktreePath, {
         force: parsed.data.force,
       });
-      const sessions = sessionManager.listSessions({ workspaceId: id, includeArchived: true });
+      const sessions = await sessionManager.listSessionsAsync({ workspaceId: id, includeArchived: true });
       const worktrees = await provider.listWorktrees(
         workspace.rootPath,
         sessions.map((s) => ({ sessionId: s.id, cwd: s.cwd })),
@@ -412,7 +412,7 @@ export function registerGitWorktreesCompatRoutes(
 
   app.post('/api/v1/workspaces/:id/worktrees/dry-run-merge', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const workspace = store.getWorkspace(id);
+    const workspace = await sessionManager.getWorkspaceAsync(id);
     if (!workspace) return reply.code(404).send({ error: 'Workspace not found' });
     let provider;
     try {
@@ -435,11 +435,11 @@ export function registerGitWorktreesCompatRoutes(
 
   app.get('/api/v1/workspaces/:id/setup-script', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const workspace = store.getWorkspace(id);
+    const workspace = await sessionManager.getWorkspaceAsync(id);
     if (!workspace) return reply.code(404).send({ error: 'Workspace not found' });
     try {
       const { provider } = resolveGitWorkspaceProvider(pluginManager, { workspaceId: workspace.id });
-      return { setupScript: await provider.inspectSetupScript(workspace.rootPath, store) };
+      return { setupScript: await provider.inspectSetupScript(workspace.rootPath, kernelKv) };
     } catch (err) {
       const mapped = httpStatusForPluginError(err, 409);
       return reply.code(409).send({ error: mapped.message, code: mapped.code });
@@ -448,7 +448,7 @@ export function registerGitWorktreesCompatRoutes(
 
   app.put('/api/v1/workspaces/:id/setup-script/trust', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const workspace = store.getWorkspace(id);
+    const workspace = await sessionManager.getWorkspaceAsync(id);
     if (!workspace) return reply.code(404).send({ error: 'Workspace not found' });
     let provider;
     try {
@@ -462,7 +462,7 @@ export function registerGitWorktreesCompatRoutes(
     try {
       const setupScript = await provider.setSetupScriptTrust(
         workspace.rootPath,
-        store,
+        kernelKv,
         parsed.data.sha256,
         parsed.data.trusted,
       );
@@ -475,7 +475,7 @@ export function registerGitWorktreesCompatRoutes(
 
   app.post('/api/v1/workspaces/:id/setup-script/run', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const workspace = store.getWorkspace(id);
+    const workspace = await sessionManager.getWorkspaceAsync(id);
     if (!workspace) return reply.code(404).send({ error: 'Workspace not found' });
     let provider;
     try {
@@ -487,7 +487,7 @@ export function registerGitWorktreesCompatRoutes(
     const body = (request.body ?? {}) as { worktreePath?: string };
     const targetDir = body.worktreePath?.trim() || workspace.rootPath;
     try {
-      const result = await provider.executeTrustedSetupScript(workspace.rootPath, targetDir, store);
+      const result = await provider.executeTrustedSetupScript(workspace.rootPath, targetDir, kernelKv);
       return { result };
     } catch (err) {
       const code = err instanceof GitOperationError ? err.code : 'E_SETUP_EXEC_FAILED';

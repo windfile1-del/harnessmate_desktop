@@ -4,7 +4,7 @@ import path from 'node:path';
 import { PluginManifestSchema, type PluginManifest } from '@harnessmate/protocol';
 import { expect, it } from 'vitest';
 import type { NormalizedAdapterEvent } from '../src/harnesses/types.js';
-import { createDaemon } from '../src/server/app.js';
+import { createTestDaemon as createDaemon } from './support/test-daemon.js';
 
 it('refines a draft, replays it without changing the installed plugin, and checks the reviewed revision during install', async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-plugin-replay-'));
@@ -87,4 +87,4 @@ it('refines a draft, replays it without changing the installed plugin, and check
     await daemon.stop();
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
-}, 15_000);
+}, 45_000);

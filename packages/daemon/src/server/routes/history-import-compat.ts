@@ -8,7 +8,7 @@ import {
   type Session,
 } from '@harnessmate/protocol';
 import type { HistoryImportAdapter } from '../../core/history-import-adapter.js';
-import type { HarnessMateStore } from '../../db/sqlite.js';
+import { findSessionWithProvider } from '../../core/session-peer-router.js';
 import type { HostPlugin } from '../../plugin-host/runtime/lifecycle.js';
 import type { PluginManager } from '../../plugins/plugin-manager.js';
 import { isLoopbackAddress } from '../auth.js';
@@ -43,7 +43,6 @@ export function createHistorySessionDataHostPlugin(
 }
 
 export interface HistoryImportCompatDeps {
-  store: HarnessMateStore;
   pluginManager: PluginManager;
   adapter: HistoryImportAdapter;
 }
@@ -457,7 +456,8 @@ export async function handleImportNativeSessionCompat(
       });
     }
 
-    const session = deps.store.getSession(callRes.value.sessionId);
+    const found = await findSessionWithProvider(deps.pluginManager, callRes.value.sessionId);
+    const session = found?.session ?? null;
     if (!session) {
       return reply.code(500).send({ error: '导入事务已提交但未找到会话记录' });
     }
@@ -543,7 +543,8 @@ export async function handleImportSessionBundleCompat(
       });
     }
 
-    const session: Session | null = deps.store.getSession(callRes.value.sessionId);
+    const found = await findSessionWithProvider(deps.pluginManager, callRes.value.sessionId);
+    const session = found?.session ?? null;
     if (!session) {
       return reply.code(500).send({ error: '归档包导入已提交但未找到会话记录' });
     }

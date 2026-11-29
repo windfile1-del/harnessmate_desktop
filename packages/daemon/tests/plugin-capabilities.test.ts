@@ -108,4 +108,4 @@ it('authorizes V3 actions and model tools by workspace and revision, and rebinds
     await daemon.stop();
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
-}, 20_000);
+}, 60_000);

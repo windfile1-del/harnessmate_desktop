@@ -9,7 +9,6 @@ import {
 import { PEER_CONTRACTS } from '@harnessmate/plugin-api';
 import type { SessionManager } from '../../core/session-manager.js';
 import { TerminalWorkspaceError } from '../../core/terminal-workspace-service.js';
-import type { HarnessMateStore } from '../../db/sqlite.js';
 import type { PluginManager } from '../../plugins/plugin-manager.js';
 import {
   httpStatusForPluginError,
@@ -21,7 +20,6 @@ import {
 } from '../../core/w1-service-helpers.js';
 
 export interface TerminalCompatDeps {
-  store: HarnessMateStore;
   pluginManager: PluginManager;
   sessionManager: SessionManager;
   terminalSessionOwners: Map<string, string>;
@@ -31,11 +29,11 @@ export function registerTerminalCompatRoutes(
   app: FastifyInstance,
   deps: TerminalCompatDeps,
 ): void {
-  const { store, pluginManager, sessionManager, terminalSessionOwners } = deps;
+  const { pluginManager, sessionManager, terminalSessionOwners } = deps;
 
   app.post('/api/v1/sessions/:id/terminal', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = sessionManager.getSession(id);
+    const session = await sessionManager.getSessionAsync(id);
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     const body = request.body as { command?: string; instanceId?: string; timeoutMs?: number };
     if (!body?.command?.trim()) {
@@ -90,7 +88,7 @@ export function registerTerminalCompatRoutes(
 
   app.get('/api/v1/workspaces/:id/terminals', async (request, reply) => {
     const { id } = request.params as { id: string };
-    if (!store.getWorkspace(id)) return reply.code(404).send({ error: 'Workspace not found' });
+    if (!(await sessionManager.getWorkspaceAsync(id))) return reply.code(404).send({ error: 'Workspace not found' });
     const q = request.query as { cwd?: string; instanceId?: string };
     const resolution = pluginManager.resolveServiceSelection(PEER_CONTRACTS.terminalWorkspace, {
       workspaceId: id,
@@ -140,7 +138,8 @@ export function registerTerminalCompatRoutes(
 
   app.post('/api/v1/workspaces/:id/terminals', async (request, reply) => {
     const { id } = request.params as { id: string };
-    if (!store.getWorkspace(id)) return reply.code(404).send({ error: 'Workspace not found' });
+    const workspace = await sessionManager.getWorkspaceAsync(id);
+    if (!workspace) return reply.code(404).send({ error: 'Workspace not found' });
 
     const parsed = OpenTerminalRequestSchema.safeParse(request.body ?? {});
     if (!parsed.success) {
@@ -173,7 +172,7 @@ export function registerTerminalCompatRoutes(
         const res = unwrapPeerServiceResult(
           await resolved.peer.openTerminal({
             workspaceId: id,
-            cwd: parsed.data.cwd ?? store.getWorkspace(id)!.rootPath,
+            cwd: parsed.data.cwd ?? workspace.rootPath,
             sessionId: parsed.data.sessionId,
             cols: parsed.data.cols,
             rows: parsed.data.rows,
@@ -190,9 +189,9 @@ export function registerTerminalCompatRoutes(
         return reply.code(409).send({ error: '终端服务不可用', code: 'E_SERVICE_UNAVAILABLE' });
       }
 
-      if (parsed.data.sessionId && sessionManager.getSession(parsed.data.sessionId)) {
+      if (parsed.data.sessionId && (await sessionManager.getSessionAsync(parsed.data.sessionId))) {
         terminalSessionOwners.set(created.terminal.terminalId, parsed.data.sessionId);
-        sessionManager.recordTerminalEvent(parsed.data.sessionId, 'terminal.opened', {
+        await sessionManager.recordTerminalEventAsync(parsed.data.sessionId, 'terminal.opened', {
           terminalId: created.terminal.terminalId,
           title: created.terminal.title,
           cwd: created.terminal.cwd,

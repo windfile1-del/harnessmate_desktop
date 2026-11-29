@@ -175,6 +175,43 @@ export function startTaskLedgerProjection(options: {
       startupMirrors.delete(id);
       return;
     }
+    let latestPublishedState: SessionTaskState | undefined;
+    let shouldPublish = false;
+    // Batch-read all events in (cursor, session.lastSeq] once when projecting multiple turns
+    // to avoid O(N^2) rescanning from seq=0 on large histories (e.g. 10k-event sessions).
+    const eventsByTurnId = new Map<string, CanonicalEvent[]>();
+    if (records.length > 1) {
+      let scanCursor = cursor;
+      while (scanCursor < session.lastSeq) {
+        const page = await dataClient.listEvents({
+          sessionId: id,
+          afterSeq: scanCursor,
+          limit: 1000,
+        });
+        if (!page.events.length) break;
+        for (const ev of page.events) {
+          if (ev.seq > session.lastSeq) break;
+          if (ev.turnId) {
+            let bucket = eventsByTurnId.get(ev.turnId);
+            if (!bucket) {
+              bucket = [];
+              eventsByTurnId.set(ev.turnId, bucket);
+            }
+            bucket.push({
+              sessionId: ev.sessionId,
+              seq: ev.seq,
+              turnId: ev.turnId,
+              type: ev.type as CanonicalEventType,
+              payload: ev.payload,
+              createdAt: ev.createdAt,
+            });
+          }
+          scanCursor = ev.seq;
+        }
+        if (!page.hasMore || page.events[page.events.length - 1]!.seq >= session.lastSeq) break;
+      }
+    }
+
     for (const event of records) {
       const git = event.turnId && terminalEvents.has(event.type) ? await ledger.readGitChanges(session) : [];
       if (!active || !kernelDb.isOpen()) return;
@@ -184,7 +221,8 @@ export function startTaskLedgerProjection(options: {
       if (!owns(current) || current.lastSeq < event.seq) return;
       const turnEvents =
         event.turnId && terminalEvents.has(event.type)
-          ? await readEventsFromClient(dataClient, id, 0, event.seq, event.turnId)
+          ? (eventsByTurnId.get(event.turnId)?.filter((ev) => ev.seq <= event.seq) ??
+            (await readEventsFromClient(dataClient, id, 0, event.seq, event.turnId)))
           : [];
       if (!active || !kernelDb.isOpen()) return;
       const state = kernelDb.runInImmediateTransaction(() => {
@@ -201,8 +239,14 @@ export function startTaskLedgerProjection(options: {
       });
       if (state) {
         ledger.syncSession(current);
-        if (event.payload.imported !== true) publish(ledger.getOrCreate(current));
+        if (event.payload.imported !== true) {
+          latestPublishedState = ledger.getOrCreate(current);
+          shouldPublish = true;
+        }
       }
+    }
+    if (shouldPublish && latestPublishedState) {
+      publish(latestPublishedState);
     }
     startupMirrors.delete(id);
   }

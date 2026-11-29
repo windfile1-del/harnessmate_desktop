@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import type { HarnessInfo, Session } from '@harnessmate/protocol';
 import { FailoverCoordinator } from '../src/core/failover-service.js';
 import { UsageService } from '../src/core/usage-service.js';
-import { HarnessMateStore } from '../src/db/sqlite.js';
+import { HarnessMateStore } from './support/compat-store.js';
 import { HarnessRegistry } from '../src/harnesses/registry.js';
 import type {
   AdapterSessionConfig,
@@ -547,7 +547,7 @@ describe('Multi-Instance UsageService & FailoverCoordinator', () => {
       expect(foBody.session.harnessId).toBe('vendor-backup');
       expect(foBody.retriedTurnId).toBeTruthy();
 
-      const events = daemon.sessionManager.getSessionEvents(session.id, 0);
+      const events = await daemon.sessionManager.getSessionEventsAsync(session.id, 0);
       expect(
         events.some(
           (e) =>
@@ -561,7 +561,7 @@ describe('Multi-Instance UsageService & FailoverCoordinator', () => {
         pluginCapabilities: { issueLease: (s: Session, h: string) => { token: string } };
       }).pluginCapabilities;
       if (lease && typeof lease.issueLease === 'function') {
-        const refreshed = daemon.sessionManager.getSession(session.id)!;
+        const refreshed = (await daemon.sessionManager.getSessionAsync(session.id))!;
         const issued = lease.issueLease(refreshed, refreshed.harnessId);
 
         const renderOkRes = await daemon.app.inject({
@@ -579,7 +579,7 @@ describe('Multi-Instance UsageService & FailoverCoordinator', () => {
           },
         });
         expect(renderOkRes.statusCode).toBe(200);
-        const renderItems = daemon.sessionManager.getSessionTurnItems(session.id, {
+        const renderItems = await daemon.sessionManager.getSessionTurnItemsAsync(session.id, {
           blockTypes: ['html_render'],
         });
         expect(renderItems).toHaveLength(1);

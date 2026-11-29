@@ -6,7 +6,6 @@ import {
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { PluginApiError } from '@harnessmate/plugin-api';
 import { findSessionWithProvider } from '../../core/session-peer-router.js';
-import type { HarnessMateStore } from '../../db/sqlite.js';
 import type { HarnessRegistry } from '../../harnesses/registry.js';
 import {
   failoverContract,
@@ -31,7 +30,6 @@ export function registerHarnessIntegrationCompat(
   app: FastifyInstance,
   plugins: PluginManager,
   registry: HarnessRegistry,
-  store: HarnessMateStore,
 ): void {
   const mcp = (scope?: ServiceScope) =>
     selectedHarnessService<McpConfigContract>(plugins, mcpConfigContract, scope);
@@ -51,7 +49,7 @@ export function registerHarnessIntegrationCompat(
     const service = mcp(scope);
     if (!service) return unavailable(reply, 'MCP 配置');
     const session = scope.sessionId
-      ? (await findSessionWithProvider(plugins, scope.sessionId))?.session ?? store.getSession(scope.sessionId)
+      ? (await findSessionWithProvider(plugins, scope.sessionId))?.session
       : undefined;
     if (scope.sessionId && !session) return reply.code(404).send({ error: 'Session not found' });
     const instanceId = scope.harnessInstanceId;
@@ -121,7 +119,7 @@ export function registerHarnessIntegrationCompat(
 
   app.get('/api/v1/sessions/:id/failover-recommendation', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = (await findSessionWithProvider(plugins, id))?.session ?? store.getSession(id);
+    const session = (await findSessionWithProvider(plugins, id))?.session;
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     const service = failover({ sessionId: id });
     if (!service) return unavailable(reply, 'Failover ');
@@ -137,7 +135,7 @@ export function registerHarnessIntegrationCompat(
 
   app.get('/api/v1/sessions/:id/model-candidates', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = (await findSessionWithProvider(plugins, id))?.session ?? store.getSession(id);
+    const session = (await findSessionWithProvider(plugins, id))?.session;
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     const { refresh } = request.query as { refresh?: string };
     const scope = { sessionId: id };
