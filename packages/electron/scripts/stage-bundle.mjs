@@ -8,24 +8,29 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const electronRoot = path.resolve(__dirname, '..');
 const repoDesktopRoot = path.resolve(electronRoot, '../..');
 
+const args = process.argv.slice(2);
+const kernelAuditOnly = args[0] === '--kernel-audit';
+if (args.length && (!kernelAuditOnly || args.length !== 3 || !args[1] || !args[2])) {
+  throw new Error('Usage: node stage-bundle.mjs [--kernel-audit <daemon entry> <output directory>]');
+}
+
 const resourcesDir = path.join(electronRoot, 'resources');
-const daemonOutDir = path.join(resourcesDir, 'daemon');
+const daemonOutDir = kernelAuditOnly ? path.resolve(args[2]) : path.join(resourcesDir, 'daemon');
 const webOutDir = path.join(resourcesDir, 'web-dist');
 const bundledPluginsOutDir = path.join(resourcesDir, 'bundled-plugins');
 const buildAssetsDir = path.join(electronRoot, 'build');
 
-fs.rmSync(resourcesDir, { recursive: true, force: true });
-fs.mkdirSync(daemonOutDir, { recursive: true });
-fs.mkdirSync(webOutDir, { recursive: true });
-fs.mkdirSync(bundledPluginsOutDir, { recursive: true });
-fs.mkdirSync(buildAssetsDir, { recursive: true });
-
-// 1. Bundle @harnessmate/daemon into a single self-contained CommonJS file
-//    so the packaged app has zero pnpm symlink or external node_modules issues.
-const daemonEntry = path.join(repoDesktopRoot, 'packages/daemon/dist/index.js');
+// Bundle @harnessmate/daemon into one self-contained CommonJS file so the packaged app
+// has no pnpm symlinks or external node_modules. The audit-only entry uses this exact
+// release bundler but lets tests supply a freshly compiled entry and a private output.
+const daemonEntry = kernelAuditOnly
+  ? path.resolve(args[1])
+  : path.join(repoDesktopRoot, 'packages/daemon/dist/index.js');
 if (!fs.existsSync(daemonEntry)) {
   throw new Error(`Missing daemon build at ${daemonEntry}. Run pnpm build first.`);
 }
+if (!kernelAuditOnly) fs.rmSync(resourcesDir, { recursive: true, force: true });
+fs.mkdirSync(daemonOutDir, { recursive: true });
 
 const FORBIDDEN_DAEMON_KERNEL_MODULES = [
   '/db/sqlite.',
@@ -95,6 +100,10 @@ const FORBIDDEN_DAEMON_KERNEL_CONTENT_PATTERNS = [
 
 const daemonOutPath = path.join(daemonOutDir, 'daemon.cjs');
 const daemonBuild = await esbuild.build({
+  absWorkingDir: repoDesktopRoot,
+  // An isolated TypeScript build lives outside the workspace package. Resolve its
+  // imports from the same package dependencies used by the real staged build.
+  ...(kernelAuditOnly ? { nodePaths: [path.join(repoDesktopRoot, 'packages/daemon/node_modules')] } : {}),
   entryPoints: [daemonEntry],
   bundle: true,
   metafile: true,
@@ -109,6 +118,7 @@ const daemonBuild = await esbuild.build({
 });
 
 const daemonInputs = Object.keys(daemonBuild.metafile?.inputs ?? {}).map((p) => p.replaceAll('\\', '/'));
+if (daemonInputs.length === 0) throw new Error('Daemon kernel bundle returned no esbuild inputs');
 const violations = [];
 for (const input of daemonInputs) {
   for (const forbidden of FORBIDDEN_DAEMON_KERNEL_MODULES) {
@@ -157,57 +167,69 @@ fs.writeFileSync(
   ),
 );
 
-// 1b. Stage AI Plugin Builder v2 runtime assets & distribution bundle alongside daemon.cjs
-const builderContextSrc = path.join(repoDesktopRoot, 'docs/plugin-api/ai-builder-context.md');
-if (fs.existsSync(builderContextSrc)) {
-  fs.copyFileSync(builderContextSrc, path.join(daemonOutDir, 'ai-builder-context.md'));
+if (kernelAuditOnly) {
+  console.log('Built and audited daemon.cjs.');
+} else {
+  await stageApplicationAssets();
 }
 
-const distBundleSrc = path.join(repoDesktopRoot, 'packages/daemon/dist/plugin-host/composition/harnessmate-core.json');
-if (!fs.existsSync(distBundleSrc)) {
-  throw new Error(`Missing built distribution composition bundle at ${distBundleSrc}. Run pnpm build first.`);
+async function stageApplicationAssets() {
+  fs.mkdirSync(webOutDir, { recursive: true });
+  fs.mkdirSync(bundledPluginsOutDir, { recursive: true });
+  fs.mkdirSync(buildAssetsDir, { recursive: true });
+
+  // 1b. Stage AI Plugin Builder v2 runtime assets & distribution bundle alongside daemon.cjs
+  const builderContextSrc = path.join(repoDesktopRoot, 'docs/plugin-api/ai-builder-context.md');
+  if (fs.existsSync(builderContextSrc)) {
+    fs.copyFileSync(builderContextSrc, path.join(daemonOutDir, 'ai-builder-context.md'));
+  }
+
+  const distBundleSrc = path.join(repoDesktopRoot, 'packages/daemon/dist/plugin-host/composition/harnessmate-core.json');
+  if (!fs.existsSync(distBundleSrc)) {
+    throw new Error(`Missing built distribution composition bundle at ${distBundleSrc}. Run pnpm build first.`);
+  }
+  fs.copyFileSync(distBundleSrc, path.join(daemonOutDir, 'harnessmate-core.json'));
+  const bundlesOutDir = path.join(resourcesDir, 'bundles');
+  fs.mkdirSync(bundlesOutDir, { recursive: true });
+  fs.copyFileSync(distBundleSrc, path.join(bundlesOutDir, 'harnessmate-core.json'));
+
+  const sdkTestingSrc = path.join(repoDesktopRoot, 'packages/plugin-sdk/dist/testing.js');
+  if (fs.existsSync(sdkTestingSrc)) {
+    await esbuild.build({
+      entryPoints: [sdkTestingSrc],
+      bundle: true,
+      platform: 'node',
+      target: 'node22',
+      format: 'esm',
+      outfile: path.join(daemonOutDir, 'plugin-sdk-testing.mjs'),
+      external: ['node:*'],
+      sourcemap: false,
+      minify: false,
+      logLevel: 'info',
+    });
+  }
+
+  // 2. Copy built React frontend assets into resources/web-dist
+  const webDistSrc = path.join(repoDesktopRoot, 'packages/web/dist');
+  if (!fs.existsSync(webDistSrc)) {
+    throw new Error(`Missing web build at ${webDistSrc}. Run pnpm build first.`);
+  }
+  fs.cpSync(webDistSrc, webOutDir, { recursive: true });
+
+  // 2b. Copy bundled peer plugins into resources/bundled-plugins
+  const bundledPluginsSrc = path.join(repoDesktopRoot, 'plugins/bundled');
+  if (fs.existsSync(bundledPluginsSrc)) {
+    fs.cpSync(bundledPluginsSrc, bundledPluginsOutDir, { recursive: true });
+  }
+
+  // 3. Generate Star Loom Atelier application icon (PNG + multi-size Windows ICO)
+  const sizes = [256, 64, 48, 32, 16];
+  const pngBuffers = sizes.map((size) => renderStarLoomPng(size));
+  fs.writeFileSync(path.join(buildAssetsDir, 'icon.png'), pngBuffers[0]);
+  fs.writeFileSync(path.join(buildAssetsDir, 'icon.ico'), packIco(sizes, pngBuffers));
+
+  console.log('Staged daemon.cjs, web-dist/, and build/icon.ico successfully.');
 }
-fs.copyFileSync(distBundleSrc, path.join(daemonOutDir, 'harnessmate-core.json'));
-const bundlesOutDir = path.join(resourcesDir, 'bundles');
-fs.mkdirSync(bundlesOutDir, { recursive: true });
-fs.copyFileSync(distBundleSrc, path.join(bundlesOutDir, 'harnessmate-core.json'));
-
-const sdkTestingSrc = path.join(repoDesktopRoot, 'packages/plugin-sdk/dist/testing.js');
-if (fs.existsSync(sdkTestingSrc)) {
-  await esbuild.build({
-    entryPoints: [sdkTestingSrc],
-    bundle: true,
-    platform: 'node',
-    target: 'node22',
-    format: 'esm',
-    outfile: path.join(daemonOutDir, 'plugin-sdk-testing.mjs'),
-    external: ['node:*'],
-    sourcemap: false,
-    minify: false,
-    logLevel: 'info',
-  });
-}
-
-// 2. Copy built React frontend assets into resources/web-dist
-const webDistSrc = path.join(repoDesktopRoot, 'packages/web/dist');
-if (!fs.existsSync(webDistSrc)) {
-  throw new Error(`Missing web build at ${webDistSrc}. Run pnpm build first.`);
-}
-fs.cpSync(webDistSrc, webOutDir, { recursive: true });
-
-// 2b. Copy bundled peer plugins into resources/bundled-plugins
-const bundledPluginsSrc = path.join(repoDesktopRoot, 'plugins/bundled');
-if (fs.existsSync(bundledPluginsSrc)) {
-  fs.cpSync(bundledPluginsSrc, bundledPluginsOutDir, { recursive: true });
-}
-
-// 3. Generate Star Loom Atelier application icon (PNG + multi-size Windows ICO)
-const sizes = [256, 64, 48, 32, 16];
-const pngBuffers = sizes.map((size) => renderStarLoomPng(size));
-fs.writeFileSync(path.join(buildAssetsDir, 'icon.png'), pngBuffers[0]);
-fs.writeFileSync(path.join(buildAssetsDir, 'icon.ico'), packIco(sizes, pngBuffers));
-
-console.log('Staged daemon.cjs, web-dist/, and build/icon.ico successfully.');
 
 // ── Pure-Node Star Loom Icon Rasterizer + PNG/ICO Encoder ──────────────
 

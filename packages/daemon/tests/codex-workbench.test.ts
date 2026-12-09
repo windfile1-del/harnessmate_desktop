@@ -136,13 +136,24 @@ it('manages Codex accounts on the owning local driver and fences warm connection
     expect((await call('read', { harnessId: 'unregistered' })).statusCode).toBe(404);
     expect((await daemon.app.inject(url)).statusCode).toBe(405);
     const pairing = (await daemon.app.inject({ method: 'POST', url: '/api/v1/pair/create' })).json().activePairing.code;
-    const device = await daemon.app.inject({ method: 'POST', url: '/api/v1/pair/exchange',
-      remoteAddress: '192.168.1.50', payload: { pairingCode: pairing, deviceName: 'fixture', platform: 'android' } });
+    const exchangeDevice = (remoteAddress: string) => daemon.app.inject({
+      method: 'POST', url: '/api/v1/pair/exchange', remoteAddress,
+      headers: { host: '127.0.0.1' },
+      payload: { pairingCode: pairing, deviceName: 'fixture', platform: 'android' },
+    });
+    const plaintext = await exchangeDevice('192.0.2.50');
+    expect(plaintext.statusCode).toBe(403);
+    expect(plaintext.json()).toMatchObject({ code: 'SECURE_TRANSPORT_REQUIRED' });
+    const device = await exchangeDevice('127.0.0.1');
     expect(device.statusCode, device.body).toBe(201);
-    const remote = await daemon.app.inject({ method: 'POST', url, remoteAddress: '192.168.1.50',
-      headers: { authorization: `Bearer ${device.json().token}` },
+
+    // An authenticated device retains its device identity on the local test transport.
+    // The account endpoint must deny its principal, not merely the network transport.
+    const remote = await daemon.app.inject({ method: 'POST', url, remoteAddress: '127.0.0.1',
+      headers: { host: '127.0.0.1', authorization: `Bearer ${device.json().token}` },
       payload: { action: 'read', harnessId: harness.id, runId: harness.providerRunId } });
     expect(remote.statusCode).toBe(403);
+    expect(remote.json()).toMatchObject({ code: 'E_PERMISSION_DENIED' });
 
     const busy = await adapter.createSession(sessionConfig);
     handles.add(busy);

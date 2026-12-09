@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import { AcpAdapter } from '../src/harnesses/acp-adapter.js';
@@ -138,7 +139,7 @@ it('imports a desktop rollout with large metadata and reads every event page', a
     const imported = await fetch(`${base}/harnesses/import-session`, importRequest);
     expect(imported.status).toBe(200);
     const { session } = await imported.json();
-    expect(session.lastSeq).toBe(4200);
+    expect(session).toMatchObject({ nativeSessionId, harnessKind: 'codex', importMode: 'attach', lastSeq: 4200 });
     const again = await (await fetch(`${base}/harnesses/import-session`, importRequest)).json();
     expect(again.session.id).toBe(session.id);
 
@@ -157,10 +158,35 @@ it('imports a desktop rollout with large metadata and reads every event page', a
     const context = await daemon.sessionManager.getContextPreview(session.id, 'claude');
     expect(context.unsyncedTurnCount).toBe(1400);
 
+    const sameOrigin = new URL(eventUrl).origin;
+    const sameOriginResponse = await fetch(eventUrl, { headers: { Origin: sameOrigin } });
+    expect(sameOriginResponse.status).toBe(200);
+    expect(sameOriginResponse.headers.get('access-control-allow-origin')).toBe(sameOrigin);
+
     const corsBlocked = await fetch(eventUrl, { headers: { Origin: 'https://example.invalid' } });
     expect(corsBlocked.status).toBe(403);
-    const devAllowed = await fetch(eventUrl, { headers: { Origin: 'http://localhost:5173' } });
-    expect(devAllowed.status).toBe(200);
+    expect(corsBlocked.headers.get('access-control-allow-origin')).toBeNull();
+
+    const oldDev = process.env.HARNESSMATE_DEV;
+    const oldDevUrl = process.env.HARNESSMATE_DEV_URL;
+    const devOrigin = 'http://localhost:5173';
+    try {
+      process.env.HARNESSMATE_DEV = '0';
+      delete process.env.HARNESSMATE_DEV_URL;
+      const productionBlocked = await fetch(eventUrl, { headers: { Origin: devOrigin } });
+      expect(productionBlocked.status).toBe(403);
+      expect(productionBlocked.headers.get('access-control-allow-origin')).toBeNull();
+
+      process.env.HARNESSMATE_DEV = '1';
+      const devAllowed = await fetch(eventUrl, { headers: { Origin: devOrigin } });
+      expect(devAllowed.status).toBe(200);
+      expect(devAllowed.headers.get('access-control-allow-origin')).toBe(devOrigin);
+    } finally {
+      if (oldDev === undefined) delete process.env.HARNESSMATE_DEV;
+      else process.env.HARNESSMATE_DEV = oldDev;
+      if (oldDevUrl === undefined) delete process.env.HARNESSMATE_DEV_URL;
+      else process.env.HARNESSMATE_DEV_URL = oldDevUrl;
+    }
   } finally {
     if (oldCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = oldCodexHome;
@@ -324,8 +350,22 @@ describe('Real stdio Mock CLI Adapters + Daemon + HM-Remote v1', () => {
     });
 
     expect(frames[0]?.op).toBe('hello');
-    const replayedEvents = frames.filter((f) => f.op === 'event');
-    expect(replayedEvents.length).toBe(events.filter((e) => e.seq > 2).length);
+    const completed = frames.find((frame) => frame.op === 'replay_complete');
+    expect(completed).toMatchObject({ sessionId, lastSeq: expect.any(Number) });
+    const lastSeq = completed!.lastSeq as number;
+    expect(lastSeq).toBeGreaterThanOrEqual(events.at(-1)?.seq ?? 2);
+
+    // Turn completion can be observed in HTTP before later diagnostic/projection
+    // events commit. The replay marker names the snapshot we should compare.
+    const persisted = await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/events?afterSeq=2`);
+    expect(persisted.status).toBe(200);
+    const page = await persisted.json();
+    expect(page.hasMore).toBe(false);
+    expect(page.stream).toEqual(completed!.stream);
+    const replayedEvents = frames.filter((frame) => frame.op === 'event').map((frame) => frame.event);
+    const expectedEvents = (page.events as typeof events).filter((event) => event.seq <= lastSeq);
+    expect(replayedEvents).toEqual(expectedEvents);
+    expect(expectedEvents.at(-1)?.seq).toBe(lastSeq);
   });
 
   it('runs ACP (AGY) and Claude stream-json mock adapters into identical canonical events', async () => {
@@ -535,11 +575,19 @@ describe('Real stdio Mock CLI Adapters + Daemon + HM-Remote v1', () => {
       args: [mockAgyModelScript],
     });
 
+    const codexHome = path.join(dataDir, 'codex-home');
+    fs.mkdirSync(codexHome);
+    const mockCodex = new CodexAppServerAdapter(process.execPath, [
+      fileURLToPath(new URL('./fixtures/codex-workbench-app-server.mjs', import.meta.url)),
+      path.join(dataDir, 'codex-rpc.jsonl'),
+      path.join(dataDir, 'codex-thread.json'),
+    ], { codexHome });
+
     const daemon = createDaemon({
       dataDir,
       port: 0,
       hostOverride: '127.0.0.1',
-      customAdapters: [mockAgy],
+      customAdapters: [mockAgy, mockCodex],
     });
     daemons.push(daemon);
     const { port } = await daemon.start();
@@ -598,10 +646,17 @@ describe('Real stdio Mock CLI Adapters + Daemon + HM-Remote v1', () => {
     expect(preview.status).toBe(200);
     expect(Buffer.from(await preview.arrayBuffer()).toString('base64')).toBe(tinyPngBase64);
 
-    const previewWithoutRemoteAuth = await daemon.app.inject({
+    const plaintextPreview = await daemon.app.inject({
       method: 'GET', url: previewUrl, remoteAddress: '192.0.2.10',
     });
-    expect(previewWithoutRemoteAuth.statusCode).toBe(401);
+    expect(plaintextPreview.statusCode).toBe(403);
+    expect(plaintextPreview.json()).toMatchObject({ code: 'SECURE_TRANSPORT_REQUIRED' });
+    const previewWithInvalidBearer = await daemon.app.inject({
+      method: 'GET', url: previewUrl, remoteAddress: '127.0.0.1',
+      headers: { host: '127.0.0.1', authorization: 'Bearer fixture-invalid' },
+    });
+    expect(previewWithInvalidBearer.statusCode).toBe(401);
+    expect(previewWithInvalidBearer.json()).toMatchObject({ code: 'AUTH_REQUIRED' });
     const previewFromOtherSite = await daemon.app.inject({
       method: 'GET', url: previewUrl, remoteAddress: '127.0.0.1',
       headers: { host: '127.0.0.1', 'sec-fetch-site': 'cross-site' },
@@ -641,14 +696,17 @@ describe('Real stdio Mock CLI Adapters + Daemon + HM-Remote v1', () => {
     expect(sessAfter.session.actualModel).toBe('gpt-oss-120b-medium');
 
     // 5. Cross-Harness Handoff + Markdown Export
-    const handoffRes = await (
-      await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/handoff`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ targetHarnessId: 'codex' }),
-      })
-    ).json();
-    expect(handoffRes.session.harnessId).toBe('codex');
+    const handoff = await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/handoff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetHarnessId: 'codex' }),
+    });
+    const handoffRes = await handoff.json();
+    expect(handoff.status, JSON.stringify(handoffRes)).toBe(201);
+    expect(handoffRes.session).toMatchObject({
+      harnessId: 'codex', harnessKind: 'codex', driverProviderInstanceId: 'harness-codex',
+    });
+    expect(handoffRes.session.id).not.toBe(sessionId);
     expect(handoffRes.handoffPrompt).toContain('Cross-Harness Handoff');
 
     const exportRes = await (await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/export`)).json();

@@ -221,9 +221,14 @@ describe('AgyProfileManager', () => {
       '# Global Agents v1',
     );
 
-    // Local edit to AGENTS.md must not be overwritten on subsequent prepare
-    fs.writeFileSync(path.join(prepared.geminiDir, 'AGENTS.md'), '# Profile Custom Edit', 'utf8');
-    fs.writeFileSync(path.join(globalGemini, 'AGENTS.md'), '# Global Agents v2', 'utf8');
+    // Editing a profile rule must neither overwrite the global file nor be lost on the next prepare.
+    const profileAgents = path.join(prepared.geminiDir, 'AGENTS.md');
+    const globalAgents = path.join(globalGemini, 'AGENTS.md');
+    expect(fs.lstatSync(profileAgents).isSymbolicLink()).toBe(false);
+    fs.writeFileSync(profileAgents, '# Profile Custom Edit', 'utf8');
+    expect(fs.readFileSync(globalAgents, 'utf8')).toBe('# Global Agents v1');
+    fs.writeFileSync(globalAgents, '# Global Agents v2', 'utf8');
+    fs.writeFileSync(path.join(globalGemini, 'GEMINI.md'), '# Global Gemini v2', 'utf8');
     prepareAgyProfile(profileCfg, {
       profilesRootDir: profilesRoot,
       userHome,
@@ -232,6 +237,7 @@ describe('AgyProfileManager', () => {
     expect(fs.readFileSync(path.join(prepared.geminiDir, 'AGENTS.md'), 'utf8')).toBe(
       '# Profile Custom Edit',
     );
+    expect(fs.readFileSync(path.join(prepared.geminiDir, 'GEMINI.md'), 'utf8')).toBe('# Global Gemini v2');
 
     // Path traversal & symlink safety checks
     expect(
@@ -245,6 +251,106 @@ describe('AgyProfileManager', () => {
       )?.path,
     ).toBe(fs.realpathSync(settingsPath));
   });
+  function ownProfile(instanceId: string, syncGlobalRules = true) {
+    return {
+      instanceId,
+      displayName: instanceId,
+      isolationMode: 'profile_isolated' as const,
+      authMethod: 'oauth-personal' as const,
+      enabled: true,
+      defaults: { linkGlobalSkills: false, syncGlobalRules, additionalDirectories: [] },
+    };
+  }
+
+  it('upgrades a previous Windows text manifest without resynchronizing local edits', () => {
+    const tmp = makeTempDir('hm-agy-rule-manifest-');
+    const profilesRootDir = path.join(tmp, 'profiles');
+    const userHome = path.join(tmp, 'home');
+    const profile = ownProfile('legacy-copied');
+    const { geminiDir } = resolveAgyProfileDirectories(profilesRootDir, profile.instanceId);
+    const global = path.join(userHome, '.gemini');
+    const manifest = path.join(geminiDir, '.hm-rule-copies.json');
+    fs.mkdirSync(geminiDir, { recursive: true });
+    fs.mkdirSync(global, { recursive: true });
+    fs.writeFileSync(path.join(geminiDir, 'AGENTS.md'), 'local edit');
+    fs.writeFileSync(path.join(geminiDir, 'GEMINI.md'), 'old global rule');
+    fs.writeFileSync(path.join(global, 'AGENTS.md'), 'new global agents');
+    fs.writeFileSync(path.join(global, 'GEMINI.md'), 'new global gemini');
+    fs.writeFileSync(manifest, JSON.stringify({ 'AGENTS.md': 'old global agents', 'GEMINI.md': 'old global rule' }));
+
+    prepareAgyProfile(profile, { profilesRootDir, userHome, applyWindowsAcl: false });
+
+    expect(fs.readFileSync(path.join(geminiDir, 'AGENTS.md'), 'utf8')).toBe('local edit');
+    expect(fs.readFileSync(path.join(geminiDir, 'GEMINI.md'), 'utf8')).toBe('new global gemini');
+    const contents = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+    expect(contents.version).toBe(2);
+    expect(contents.hashes['GEMINI.md']).toMatch(/^[0-9a-f]{64}$/);
+    expect(contents.hashes['AGENTS.md']).toBeUndefined();
+  });
+
+  it.skipIf(process.platform === 'win32')('detaches legacy global-rule links without following unrelated links or mutating global files', () => {
+    const tmp = makeTempDir('hm-agy-rule-links-');
+    const profilesRootDir = path.join(tmp, 'profiles');
+    const userHome = path.join(tmp, 'home');
+    const profile = ownProfile('legacy-linked');
+    const { geminiDir } = resolveAgyProfileDirectories(profilesRootDir, profile.instanceId);
+    const global = path.join(userHome, '.gemini');
+    fs.mkdirSync(geminiDir, { recursive: true });
+    fs.mkdirSync(global, { recursive: true });
+    const source = path.join(global, 'AGENTS.md');
+    const destination = path.join(geminiDir, 'AGENTS.md');
+    const sideFile = path.join(tmp, 'not-a-global-rule.md');
+    const unrelatedLink = path.join(geminiDir, 'GEMINI.md');
+    fs.writeFileSync(source, 'global source');
+    fs.writeFileSync(sideFile, 'untouched fixture');
+    fs.symlinkSync(source, destination);
+    fs.symlinkSync(sideFile, unrelatedLink);
+
+    const result = prepareAgyProfile(profile, { profilesRootDir, userHome, applyWindowsAcl: false });
+
+    expect(fs.lstatSync(destination).isSymbolicLink()).toBe(false);
+    expect(fs.readFileSync(destination, 'utf8')).toBe('global source');
+    expect(fs.lstatSync(unrelatedLink).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(sideFile, 'utf8')).toBe('untouched fixture');
+    expect(result.warnings.some((warning) => warning.includes('非全局规则'))).toBe(true);
+    fs.writeFileSync(destination, 'isolated edit');
+    expect(fs.readFileSync(source, 'utf8')).toBe('global source');
+
+    // Disabling synchronization preserves an already-inherited rule as a local copy;
+    // it does not add new global rules to the disabled profile.
+    const disabled = ownProfile('legacy-disabled', false);
+    const disabledDir = resolveAgyProfileDirectories(profilesRootDir, disabled.instanceId).geminiDir;
+    fs.mkdirSync(disabledDir, { recursive: true });
+    fs.symlinkSync(source, path.join(disabledDir, 'AGENTS.md'));
+    fs.writeFileSync(path.join(global, 'GEMINI.md'), 'do not inherit');
+    prepareAgyProfile(disabled, { profilesRootDir, userHome, applyWindowsAcl: false });
+    expect(fs.lstatSync(path.join(disabledDir, 'AGENTS.md')).isSymbolicLink()).toBe(false);
+    expect(fs.existsSync(path.join(disabledDir, 'GEMINI.md'))).toBe(false);
+    expect(fs.existsSync(path.join(disabledDir, '.hm-rule-copies.json'))).toBe(false);
+    fs.writeFileSync(source, 'global v2');
+    prepareAgyProfile(disabled, { profilesRootDir, userHome, applyWindowsAcl: false });
+    expect(fs.readFileSync(path.join(disabledDir, 'AGENTS.md'), 'utf8')).toBe('global source');
+  });
+
+  it('does not read or write rules through an unexpected config directory link', () => {
+    const tmp = makeTempDir('hm-agy-rule-dir-');
+    const profilesRootDir = path.join(tmp, 'profiles');
+    const userHome = path.join(tmp, 'home');
+    const profile = ownProfile('linked-config');
+    const { geminiDir } = resolveAgyProfileDirectories(profilesRootDir, profile.instanceId);
+    const global = path.join(userHome, '.gemini', 'config');
+    const outside = path.join(tmp, 'other-config');
+    for (const dir of [geminiDir, global, outside]) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(global, 'skills.json'), '{"global":true}');
+    fs.symlinkSync(outside, path.join(geminiDir, 'config'), process.platform === 'win32' ? 'junction' : 'dir');
+
+    const result = prepareAgyProfile(profile, { profilesRootDir, userHome, applyWindowsAcl: false });
+
+    expect(fs.existsSync(path.join(outside, 'skills.json'))).toBe(false);
+    expect(fs.readFileSync(path.join(global, 'skills.json'), 'utf8')).toBe('{"global":true}');
+    expect(result.warnings.some((warning) => warning.includes('规则目录不是受管目录'))).toBe(true);
+  });
+
 });
 
 describe('inspectAgyCommand auth pre-check and stderr fast-abort', () => {

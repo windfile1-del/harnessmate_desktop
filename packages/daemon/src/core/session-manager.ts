@@ -1392,8 +1392,21 @@ export class SessionManager {
       new Set([...(current.participatingHarnesses ?? []), fromHarnessId, targetHarnessId]),
     );
 
-    if (!bindingTrusted || changingProviderForSameId) {
-      await this.disposeSessionHandles(sessionId);
+    if (!bindingTrusted) {
+      const runtime = this.pluginManager.resolveServiceSelection(PEER_CONTRACTS.sessionRuntime, {
+        sessionId,
+        workspaceId: current.workspaceId,
+        allowSingleCandidate: true,
+      });
+      if (runtime.status === 'ready' && runtime.instanceId === SESSION_RUNTIME_DEFAULT_PLUGIN_ID &&
+          this.runtimeController?.isActive()) {
+        // A stale target binding must never carry its handle across provider
+        // changes, but unrelated providers' valid handles remain warm.
+        await this.runtimeController.disposeLiveHandle(sessionId, targetHarnessId);
+      } else {
+        // External runtimes expose session-wide close only; preserve their fence.
+        await this.disposeSessionHandles(sessionId);
+      }
     }
     // Switch the visible harness and its persisted binding together. A failed
     // data mutation must not change which provider owns the session.
@@ -1546,11 +1559,13 @@ export class SessionManager {
     const source = await this.getSessionAsync(sourceSessionId);
     if (!source) throw new Error(`Source session not found: ${sourceSessionId}`);
 
-    const targetAdapter = this.resolveAdapterForSession({
-      ...source,
+    // The destination is a new session. Resolve it in the workspace's target
+    // scope, not against the source session's pinned driver or its native handle.
+    const target = resolveDriverForScope(this.pluginManager, this.registry, {
       harnessId: targetHarnessId,
+      workspaceId: source.workspaceId,
+      store: this.kernelDb,
     });
-    if (!targetAdapter) throw new Error(`Target harness not registered: ${targetHarnessId}`);
 
     const handoffSvc = resolveSessionHandoffProvider(this.pluginManager, {
       sessionId: sourceSessionId,
@@ -1559,8 +1574,8 @@ export class SessionManager {
     const { packet } = unwrapPeerServiceResult(
       await handoffSvc.compile({
         sessionId: sourceSessionId,
-        targetHarnessId,
-        targetHarnessKind: targetAdapter.kind,
+        targetHarnessId: target.harnessId,
+        targetHarnessKind: target.adapter.kind,
         binding: null,
         syncMode: 'full_ledger',
       }),
@@ -1568,7 +1583,8 @@ export class SessionManager {
 
     const newSession = await this.createSession({
       workspaceId: source.workspaceId,
-      harnessId: targetHarnessId,
+      harnessId: target.harnessId,
+      driverProviderInstanceId: target.providerInstanceId,
       title: `分支 · ${source.title}`,
       model: targetModel ?? null,
       permissionMode: source.permissionMode,

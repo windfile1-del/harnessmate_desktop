@@ -24,6 +24,14 @@ function writeScript(dir: string, name: string, source: string): string {
   return filePath;
 }
 
+async function fixtureFetch(url: string, init?: RequestInit): Promise<Response> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    throw new Error(`${init?.method ?? 'GET'} ${new URL(url).pathname}: HTTP ${res.status}: ${await res.text()}`);
+  }
+  return res;
+}
+
 async function waitForSessionIdle(
   baseUrl: string,
   sessionId: string,
@@ -32,7 +40,7 @@ async function waitForSessionIdle(
 ): Promise<Array<{ seq: number; type: string; turnId: string | null; payload: Record<string, unknown> }>> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const res = await (await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/events`)).json();
+    const res = await (await fixtureFetch(`${baseUrl}/api/v1/sessions/${sessionId}/events`)).json();
     const events = res.events as Array<{
       seq: number;
       type: string;
@@ -46,7 +54,7 @@ async function waitForSessionIdle(
     }
     await new Promise((r) => setTimeout(r, 50));
   }
-  throw new Error(`Timed out waiting for ${expectedCompletedCount} completed turns`);
+  throw new Error(`Timed out waiting for ${expectedCompletedCount} completed turns and their ledger updates in ${sessionId}`);
 }
 
 afterEach(async () => {
@@ -171,6 +179,9 @@ describe('v0.3.0 Unified Multi-Harness Session & Lossless Context Bridge', () =>
             params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply } } },
           }) + '\\n');
           process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');
+        } else if (msg.id !== undefined) {
+          log({ harness: 'agy', method: msg.method, unexpected: true });
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Unexpected mock AGY request: ' + msg.method } }) + '\\n');
         }
       });
       `,
@@ -319,14 +330,14 @@ describe('v0.3.0 Unified Multi-Harness Session & Lossless Context Bridge', () =>
 
     // 1. Create workspace + unified session starting on AGY
     const wsRes = await (
-      await fetch(`${baseUrl}/api/v1/workspaces`, {
+      await fixtureFetch(`${baseUrl}/api/v1/workspaces`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ rootPath: wsDir, name: 'UnifiedRepo' }),
       })
     ).json();
     const sessRes = await (
-      await fetch(`${baseUrl}/api/v1/sessions`, {
+      await fixtureFetch(`${baseUrl}/api/v1/sessions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ workspaceId: wsRes.workspace.id, harnessId: 'agy' }),
@@ -335,7 +346,7 @@ describe('v0.3.0 Unified Multi-Harness Session & Lossless Context Bridge', () =>
     const sessionId = sessRes.session.id as string;
 
     // 2. Turn 1 on AGY
-    await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/turns`, {
+    await fixtureFetch(`${baseUrl}/api/v1/sessions/${sessionId}/turns`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: 'Remember secret code STAR-LOOM-77 and draft our 2-step plan.' }),
@@ -350,7 +361,7 @@ describe('v0.3.0 Unified Multi-Harness Session & Lossless Context Bridge', () =>
     expect(ledgerDiskContent).toContain('Step 1 analyzed architecture');
 
     // Pin a must-follow constraint via Task State API
-    await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/task-state`, {
+    await fixtureFetch(`${baseUrl}/api/v1/sessions/${sessionId}/task-state`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ pinnedFacts: ['NEVER use npm; strictly use pnpm'] }),
@@ -359,7 +370,7 @@ describe('v0.3.0 Unified Multi-Harness Session & Lossless Context Bridge', () =>
 
     // 3. Switch SAME session in-place to Codex
     const swCodex = await (
-      await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/switch-harness`, {
+      await fixtureFetch(`${baseUrl}/api/v1/sessions/${sessionId}/switch-harness`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ targetHarnessId: 'codex', targetModel: 'gpt-6.2-sol' }),
@@ -371,14 +382,14 @@ describe('v0.3.0 Unified Multi-Harness Session & Lossless Context Bridge', () =>
     expect(swCodex.contextPreview.unsyncedTurnCount).toBe(1);
 
     // 4. Turn 2 on Codex (WITHOUT repeating secret code!)
-    await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/turns`, {
+    await fixtureFetch(`${baseUrl}/api/v1/sessions/${sessionId}/turns`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: 'Now execute Step 2 and confirm our secret code.' }),
     });
     await waitForSessionIdle(baseUrl, sessionId, 2);
 
-    const goalResponse = await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/commands`, {
+    const goalResponse = await fixtureFetch(`${baseUrl}/api/v1/sessions/${sessionId}/commands`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ command: 'goal', args: 'Finish the verified bridge', harnessId: 'codex' }),
@@ -387,12 +398,12 @@ describe('v0.3.0 Unified Multi-Harness Session & Lossless Context Bridge', () =>
     expect((await goalResponse.json()).output).toContain('Finish the verified bridge');
 
     // 5. Switch SAME session to Claude & run Turn 3
-    await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/switch-harness`, {
+    await fixtureFetch(`${baseUrl}/api/v1/sessions/${sessionId}/switch-harness`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ targetHarnessId: 'claude' }),
     });
-    await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/turns`, {
+    await fixtureFetch(`${baseUrl}/api/v1/sessions/${sessionId}/turns`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: 'Audit what AGY and Codex did.' }),
@@ -401,7 +412,7 @@ describe('v0.3.0 Unified Multi-Harness Session & Lossless Context Bridge', () =>
 
     // 6. Round-Trip Switch BACK to AGY! Verify incremental delta ONLY covers Codex+Claude (2 turns, NOT Turn 1!)
     const swBackAgy = await (
-      await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/switch-harness`, {
+      await fixtureFetch(`${baseUrl}/api/v1/sessions/${sessionId}/switch-harness`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ targetHarnessId: 'agy' }),
@@ -411,7 +422,7 @@ describe('v0.3.0 Unified Multi-Harness Session & Lossless Context Bridge', () =>
     expect(swBackAgy.contextPreview.unsyncedTurnCount).toBe(2); // Only Turn 2 (Codex) & Turn 3 (Claude)!
     expect(swBackAgy.contextPreview.driverPlanned).toBe('acp_embedded_context');
 
-    await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/turns`, {
+    await fixtureFetch(`${baseUrl}/api/v1/sessions/${sessionId}/turns`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: 'Final round-trip summary.' }),
@@ -433,7 +444,8 @@ describe('v0.3.0 Unified Multi-Harness Session & Lossless Context Bridge', () =>
     const developerInstructions = (codexStart?.params as { developerInstructions?: string })?.developerInstructions;
     expect(developerInstructions).toContain('recorded workspace activity');
     expect(developerInstructions).not.toContain('NEVER use npm; strictly use pnpm');
-    expect(captures.filter((capture) => capture.harness === 'agy' && capture.method === 'session/new')).not.toHaveLength(0);
+    expect(captures.filter((capture) => capture.harness === 'agy' && capture.method === 'session/new')).toHaveLength(1);
+    expect(captures.some((capture) => capture.harness === 'agy' && capture.unexpected)).toBe(false);
     for (const capture of captures.filter((entry) => entry.harness === 'agy' && entry.method === 'session/new')) {
       expect(capture.params).not.toHaveProperty('_meta');
     }
@@ -483,6 +495,8 @@ describe('v0.3.0 Unified Multi-Harness Session & Lossless Context Bridge', () =>
     const userMsgs = allEvents.filter((e) => e.type === 'message.user');
     expect(userMsgs).toHaveLength(4);
     expect(userMsgs.map((e) => e.payload.harnessId)).toEqual(['agy', 'codex', 'claude', 'agy']);
+    expect(allEvents.filter((e) => e.type === 'message.assistant.completed').at(-1)?.payload.text)
+      .toBe('AGY round-trip complete with incremental delta!');
     expect(userMsgs.every((e) => !String(e.payload.text).includes('<harnessmate_context_sync'))).toBe(true);
     expect(allEvents.filter((e) => e.type === 'session.harness_switched')).toHaveLength(3);
   }, 20_000);
@@ -535,13 +549,17 @@ describe('v0.3.0 Unified Multi-Harness Session & Lossless Context Bridge', () =>
         if (msg.method === 'initialize') {
           process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');
         } else if (msg.method === 'session/new') {
+          log({ harness: 'agy', method: msg.method });
           process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy_ok_1' } }) + '\\n');
         } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_config_option') {
           process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');
         } else if (msg.method === 'session/prompt') {
-          log({ harness: 'agy', prompt: msg.params.prompt });
+          log({ harness: 'agy', method: msg.method, sessionId: msg.params.sessionId, prompt: msg.params.prompt });
           process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'AGY failover succeeded!' } } } }) + '\\n');
           process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');
+        } else if (msg.id !== undefined) {
+          log({ harness: 'agy', method: msg.method, unexpected: true });
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Unexpected mock AGY request: ' + msg.method } }) + '\\n');
         }
       });
       `,
@@ -568,14 +586,14 @@ describe('v0.3.0 Unified Multi-Harness Session & Lossless Context Bridge', () =>
     const baseUrl = `http://127.0.0.1:${port}`;
 
     const wsRes = await (
-      await fetch(`${baseUrl}/api/v1/workspaces`, {
+      await fixtureFetch(`${baseUrl}/api/v1/workspaces`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ rootPath: wsDir }),
       })
     ).json();
     const sessRes = await (
-      await fetch(`${baseUrl}/api/v1/sessions`, {
+      await fixtureFetch(`${baseUrl}/api/v1/sessions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ workspaceId: wsRes.workspace.id, harnessId: 'agy' }),
@@ -584,7 +602,7 @@ describe('v0.3.0 Unified Multi-Harness Session & Lossless Context Bridge', () =>
     const sessionId = sessRes.session.id as string;
 
     // Turn 1 succeeds on AGY
-    await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/turns`, {
+    await fixtureFetch(`${baseUrl}/api/v1/sessions/${sessionId}/turns`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: 'Seed context ALPHA-9' }),
@@ -592,23 +610,25 @@ describe('v0.3.0 Unified Multi-Harness Session & Lossless Context Bridge', () =>
     await waitForSessionIdle(baseUrl, sessionId, 1);
 
     // Switch to Codex (whose thread/inject_items fails -> must fallback to envelope, then fails with 429)
-    await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/switch-harness`, {
+    await fixtureFetch(`${baseUrl}/api/v1/sessions/${sessionId}/switch-harness`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ targetHarnessId: 'codex' }),
     });
-    await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/turns`, {
+    const { turnId: failedTurnId } = await (await fixtureFetch(`${baseUrl}/api/v1/sessions/${sessionId}/turns`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: 'Deploy step BETA-2' }),
-    });
+    })).json();
+    expect(failedTurnId).toBeTruthy();
 
-    // Wait for turn.failed
-    for (let i = 0; i < 40; i++) {
-      const evs = (await (await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/events`)).json()).events;
-      if (evs.some((e: { type: string }) => e.type === 'turn.failed')) break;
-      await new Promise((r) => setTimeout(r, 50));
-    }
+    // Retry only after this precise Codex attempt has settled with a usage limit.
+    await expect.poll(async () => {
+      const { events } = await (await fixtureFetch(`${baseUrl}/api/v1/sessions/${sessionId}/events`)).json() as {
+        events: Array<{ type: string; turnId: string | null; payload: Record<string, unknown> }>;
+      };
+      return events.find((event) => event.type === 'turn.failed' && event.turnId === failedTurnId)?.payload;
+    }, { interval: 50, timeout: 2000 }).toMatchObject({ harnessId: 'codex', failureClass: 'usage_limit' });
 
     // Verify Codex received fallback envelope containing ALPHA-9!
     const captures = fs
@@ -622,7 +642,7 @@ describe('v0.3.0 Unified Multi-Harness Session & Lossless Context Bridge', () =>
 
     // Trigger 1-Click Failover back to AGY with auto-retry of failed turn!
     const failRes = await (
-      await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/failover`, {
+      await fixtureFetch(`${baseUrl}/api/v1/sessions/${sessionId}/failover`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ targetHarnessId: 'agy', retryLastFailedTurn: true }),
@@ -632,6 +652,16 @@ describe('v0.3.0 Unified Multi-Harness Session & Lossless Context Bridge', () =>
     expect(failRes.retriedTurnId).toBeTruthy();
 
     const finalEvents = await waitForSessionIdle(baseUrl, sessionId, 2);
+    const finalCaptures = fs.readFileSync(captureFile, 'utf8').trim().split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const agyCaptures = finalCaptures.filter((entry) => entry.harness === 'agy');
+    expect(agyCaptures.filter((entry) => entry.method === 'session/new')).toHaveLength(1);
+    expect(agyCaptures.some((entry) => entry.unexpected)).toBe(false);
+    const agyPrompts = agyCaptures.filter((entry) => entry.method === 'session/prompt');
+    expect(agyPrompts.map((entry) => entry.sessionId)).toEqual(['agy_ok_1', 'agy_ok_1']);
+    expect(JSON.stringify(agyPrompts.at(-1)?.prompt)).toContain('Deploy step BETA-2');
+    expect(finalEvents.find((event) => event.turnId === failRes.retriedTurnId && event.type === 'turn.completed'))
+      .toBeDefined();
     const attemptedCodex = finalEvents.filter((event) =>
       event.type === 'handoff.snapshot' && event.payload.targetHarnessId === 'codex');
     expect(attemptedCodex.map(({ payload }) => payload.driver)).toEqual(['codex_inject_items', 'prompt_envelope']);

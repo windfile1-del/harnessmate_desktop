@@ -7,6 +7,14 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(path.join(root, 'packages/electron/package.json'));
 const { build } = require('esbuild');
 
+// Mirror the release output layout in a private directory for fresh packaging tests.
+const args = process.argv.slice(2);
+if (args.length && (args.length !== 2 || args[0] !== '--output-root' || !args[1])) {
+  throw new Error('Usage: node build-bundled-plugins.mjs [--output-root <directory>]');
+}
+const outputRoot = args.length ? path.resolve(args[1]) : root;
+const bundledOutDir = path.join(outputRoot, 'plugins/bundled');
+
 const banner = {
   js: 'import { createRequire as __createRequire } from "node:module"; const require = __createRequire(import.meta.url);',
 };
@@ -26,9 +34,10 @@ const FORBIDDEN_PLUGIN_CONTENT_PATTERNS = [
 ];
 
 // 1. Build developer-tools (isolated bundled plugin) + testing helper + UI copies
-const devToolsOut = path.join(root, 'plugins/bundled/hm.plugin.developer-tools/runtime');
+const devToolsOut = path.join(bundledOutDir, 'hm.plugin.developer-tools/runtime');
 fs.mkdirSync(devToolsOut, { recursive: true });
 const devToolsBuild = await build({
+  absWorkingDir: root,
   entryPoints: [path.join(root, 'packages/daemon/src/plugins/developer-tools/index.ts')],
   outfile: path.join(devToolsOut, 'index.mjs'),
   platform: 'node',
@@ -41,6 +50,7 @@ const devToolsBuild = await build({
   logLevel: 'warning',
 });
 await build({
+  absWorkingDir: root,
   entryPoints: [path.join(root, 'packages/plugin-sdk/src/testing.ts')],
   outfile: path.join(devToolsOut, 'plugin-sdk-testing.mjs'),
   platform: 'node',
@@ -56,9 +66,10 @@ fs.copyFileSync(
   path.join(devToolsOut, 'ai-builder-context.md'),
 );
 for (const id of ['management-default', 'developer-tools']) {
-  const dir = path.join(root, 'plugins/bundled/hm.plugin.' + id);
-  fs.mkdirSync(path.join(dir, 'ui'), { recursive: true });
-  fs.copyFileSync(path.join(dir, 'view.html'), path.join(dir, 'ui/index.html'));
+  const source = path.join(root, 'plugins/bundled/hm.plugin.' + id, 'view.html');
+  const output = path.join(bundledOutDir, 'hm.plugin.' + id, 'ui');
+  fs.mkdirSync(output, { recursive: true });
+  fs.copyFileSync(source, path.join(output, 'index.html'));
 }
 
 // 2. Build all ordinary bundled in-process plugin runtime entries -> plugins/bundled/<id>/runtime/index.mjs
@@ -71,14 +82,15 @@ const entryFiles = fs
 const entryPoints = {};
 for (const file of entryFiles) {
   const pluginId = file.replace(/\.ts$/, '');
-  const outDir = path.join(root, 'plugins/bundled', pluginId, 'runtime');
+  const outDir = path.join(bundledOutDir, pluginId, 'runtime');
   fs.mkdirSync(outDir, { recursive: true });
   entryPoints[path.join(pluginId, 'runtime', 'index')] = path.join(entriesDir, file);
 }
 
 const bundledBuild = await build({
+  absWorkingDir: root,
   entryPoints,
-  outdir: path.join(root, 'plugins/bundled'),
+  outdir: bundledOutDir,
   outExtension: { '.js': '.mjs' },
   platform: 'node',
   target: 'node22',
@@ -95,11 +107,14 @@ const pluginAuditViolations = [];
 const pluginBundleReports = {};
 
 function auditBuildOutputs(metafile) {
-  for (const [outRel, info] of Object.entries(metafile?.outputs ?? {})) {
-    const normalizedOut = outRel.replaceAll('\\', '/');
-    const inputs = Object.keys(info.inputs ?? {}).map((p) => p.replaceAll('\\', '/'));
+  const outputs = Object.entries(metafile?.outputs ?? {});
+  if (outputs.length === 0) throw new Error('Bundled plugins build returned no esbuild outputs');
+  for (const [outRel, info] of outputs) {
     const fullOutPath = path.resolve(root, outRel);
-    const code = fs.existsSync(fullOutPath) ? fs.readFileSync(fullOutPath, 'utf8') : '';
+    const normalizedOut = path.relative(outputRoot, fullOutPath).replaceAll('\\', '/');
+    const inputs = Object.keys(info.inputs ?? {}).map((p) => p.replaceAll('\\', '/'));
+    // Missing output is an audit failure, never a reason to silently scan an empty string.
+    const code = fs.readFileSync(fullOutPath, 'utf8');
     const bundleViolations = [];
     for (const inp of inputs) {
       for (const forbidden of FORBIDDEN_PLUGIN_MODULES) {
@@ -146,7 +161,7 @@ if (pluginAuditViolations.length > 0) {
   );
 }
 
-const metaOutDir = path.join(root, 'packages/daemon/dist');
+const metaOutDir = path.join(outputRoot, 'packages/daemon/dist');
 fs.mkdirSync(metaOutDir, { recursive: true });
 fs.writeFileSync(
   path.join(metaOutDir, 'bundled-plugins-metafile.json'),

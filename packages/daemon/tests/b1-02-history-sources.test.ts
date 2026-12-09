@@ -125,6 +125,23 @@ describe('B1-02 history.source.v1 sources & plugins', () => {
     expect(customA.compatLegacySources).toEqual([]);
   });
 
+  it('extracts and filters workspace labels from Windows and POSIX recorded paths', async () => {
+    const cases = [
+      { nativeSessionId: 'windows-back', cwd: 'D:\\Fixtures\\旧工程\\反斜杠项目', label: '反斜杠项目' },
+      { nativeSessionId: 'windows-mixed', cwd: 'D:/Fixtures\\旧工程/混合斜杠项目', label: '混合斜杠项目' },
+      { nativeSessionId: 'windows-unc', cwd: '\\\\server\\share\\共享项目', label: '共享项目' },
+      { nativeSessionId: 'posix', cwd: '/fixtures/旧工程/正斜杠项目', label: '正斜杠项目' },
+    ];
+    const source = createCustomHistorySource('portable-paths', {
+      records: cases.map(({ nativeSessionId, cwd }) => ({ nativeSessionId, cwd, title: '中文检索样本', items: [] })),
+    });
+    for (const { nativeSessionId, cwd, label } of cases) {
+      const result = await source.discover({ query: '中文检索', workspaceId: label });
+      if (!result.ok) throw new Error(result.error.message);
+      expect(result.value.sessions).toMatchObject([{ ref: { nativeSessionId }, workspaceHint: { cwd, label } }]);
+    }
+  });
+
   it('discovers and reads all 5 source types strictly read-only with deduplication, isolation, pagination, and diagnostics', async () => {
     const fixtureBase = makeTempDir('hm-b102-fix-');
     const fx = buildB102Fixtures(fixtureBase);
@@ -465,6 +482,17 @@ describe('B1-02 history.source.v1 sources & plugins', () => {
     const refA = codexA.json().value.sessions.find((s: { ref: { nativeSessionId: string } }) => s.ref.nativeSessionId === fx.ids.codexCliId).ref;
     const refB = codexB.json().value.sessions.find((s: { ref: { nativeSessionId: string } }) => s.ref.nativeSessionId === fx.ids.codexCliId).ref;
     expect(refA.sourceId).not.toBe(refB.sourceId);
+
+    const filteredCodex = await daemon.app.inject({
+      method: 'POST',
+      url: '/api/v1/plugin-instances/codex.primary/routes/discover',
+      payload: { query: '中文检索', workspaceId: 'repo-codex-cli' },
+    });
+    expect(filteredCodex.statusCode).toBe(200);
+    expect(filteredCodex.json()).toMatchObject({
+      ok: true,
+      value: { sessions: [{ ref: refA, workspaceHint: { label: 'repo-codex-cli' } }] },
+    });
 
     // Verify disabling codex.primary isolates only codex.primary, then re-enabling restores it
     await daemon.pluginManager.togglePlugin('codex.primary', false);

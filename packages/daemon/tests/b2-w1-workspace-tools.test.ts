@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { PEER_CONTRACTS } from '@harnessmate/plugin-api';
@@ -383,23 +384,39 @@ describe('Batch 2 W1 · Workspace Tools Backend Integration & Decoupling', () =>
       expect(attRes.statusCode).toBe(201);
       const savedAttachmentUrl = attRes.json().attachment.previewUrl as string;
 
-      // Verify independent repos execute concurrently while same-common-dir ops serialize
-      let releaseFirst!: () => void;
-      const firstEntered = new Promise<void>((res) => {
-        const task1 = sharedGitRepoCoordinator.runExclusive(repo1, async () => {
-          res();
-          await new Promise<void>((r) => {
-            releaseFirst = r;
-          });
-          return 'repo1-done';
-        });
-        const task2 = sharedGitRepoCoordinator.runExclusive(repo2, async () => {
-          releaseFirst();
-          return 'repo2-done';
-        });
-        void Promise.all([task1, task2]);
+      // Start the independent operation only once the first callback holds its
+      // lock. Process scheduling can otherwise complete repo2's git lookup first.
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const task1 = sharedGitRepoCoordinator.runExclusive(repo1, async () => {
+        entered.resolve();
+        await release.promise;
+        return 'repo1-done';
       });
-      await firstEntered;
+      const task2 = entered.promise.then(() => sharedGitRepoCoordinator.runExclusive(repo2, async () => {
+        // The first lock is still held, so the second must be independent.
+        expect(sharedGitRepoCoordinator.getActiveKeys()).toHaveLength(2);
+        return 'repo2-done';
+      }));
+      const results = Promise.allSettled([task1, task2]);
+      const deadline = new AbortController();
+      try {
+        await Promise.race([
+          task2,
+          delay(10_000, undefined, { signal: deadline.signal }).then(() => {
+            throw new Error('Independent repository must acquire its lock while the first is held');
+          }),
+        ]);
+      } finally {
+        deadline.abort();
+        release.resolve();
+        // Wait for both owners before proceeding to teardown, even if the lock assertion fails.
+        await results;
+      }
+      expect(await results).toEqual([
+        { status: 'fulfilled', value: 'repo1-done' },
+        { status: 'fulfilled', value: 'repo2-done' },
+      ]);
 
       // Trust .harnessmate/setup script and verify trust persists across git plugin disable -> re-enable
       fs.mkdirSync(path.join(repo1, '.harnessmate'), { recursive: true });

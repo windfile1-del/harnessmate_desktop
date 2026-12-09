@@ -449,7 +449,7 @@ describe('Phase 3 Step 1: External Non-ACP Harness Adapters (DeepSeek & OpenCode
         checkpointId: preCheckpoint.checkpointId,
         mode: 'native_and_files',
       }),
-    ).rejects.toThrow(/不支持原生对话回滚|E_NATIVE_ROLLBACK_UNSUPPORTED/);
+    ).rejects.toMatchObject({ code: 'E_NATIVE_ROLLBACK_UNSUPPORTED' });
     expect(fs.readFileSync(path.join(wsDir, 'tracked.txt'), 'utf8')).toContain('MODIFIED_BY_DEEPSEEK');
 
     // Explicit files_only revert restores disk safely

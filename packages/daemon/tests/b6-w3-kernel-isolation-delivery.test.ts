@@ -1,4 +1,7 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { PEER_CONTRACTS } from '@harnessmate/plugin-api';
@@ -17,10 +20,26 @@ import { openTestStore } from './support/test-daemon.js';
 
 const TEMP_ROOT = 'D:/HarnessMate/b6-tmp/w3/b6-w3-tests';
 const REPO_ROOT = path.resolve(__dirname, '../../..');
+const DAEMON_ROOT = path.join(REPO_ROOT, 'packages/daemon');
 const BUNDLED_DIR = path.join(REPO_ROOT, 'plugins', 'bundled');
 const JSON_DATA_PLUGIN_DIR = path.join(REPO_ROOT, 'plugins', 'examples', 'hm.plugin.session-data-json');
-const KERNEL_METAFILE_PATH = path.join(REPO_ROOT, 'packages', 'electron', 'resources', 'daemon', 'daemon-kernel-metafile.json');
-const BUNDLED_METAFILE_PATH = path.join(REPO_ROOT, 'packages', 'daemon', 'dist', 'bundled-plugins-metafile.json');
+
+function runBuildStep(script: string, ...args: string[]): void {
+  try {
+    execFileSync(process.execPath, [script, ...args], {
+      // Deliberately run from the daemon package, just like its normal build script.
+      cwd: DAEMON_ROOT,
+      timeout: 45_000,
+      encoding: 'utf8',
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (error) {
+    const result = error as Error & { stdout?: string; stderr?: string };
+    throw new Error(`Build failed (${path.basename(script)}): ${result.message}
+${result.stdout ?? ''}`, { cause: error });
+  }
+}
 
 function makeTempDir(tag: string): string {
   fs.mkdirSync(TEMP_ROOT, { recursive: true });
@@ -169,16 +188,37 @@ describe('B6-W3: Kernel Decoupling, Dual Data Providers, Build Reachability & Em
     expect(runtimeExports).not.toContain('getStoreView');
     expect(runtimeExports).not.toContain('getStoreViewFromKernelDb');
 
-    // 2. Real daemon.cjs kernel metafile (produced by packages/electron/scripts/stage-bundle.mjs)
-    expect(fs.existsSync(KERNEL_METAFILE_PATH)).toBe(true);
-    const kernelMeta = JSON.parse(fs.readFileSync(KERNEL_METAFILE_PATH, 'utf8')) as {
+    // 2. Compile the current source and run the actual release audits in a fresh
+    // directory; neither a previous pack:exe nor an old metafile can satisfy this test.
+    const auditRoot = process.platform === 'win32'
+      ? makeTempDir('bundle-audit')
+      : fs.mkdtempSync(path.join(os.tmpdir(), 'hm-b6-bundle-audit-'));
+    tempDirs.push(auditRoot);
+    const compiled = path.join(auditRoot, 'compiled-daemon');
+    fs.mkdirSync(compiled);
+    fs.writeFileSync(path.join(compiled, 'package.json'), JSON.stringify({ type: 'module' }));
+    const tsc = createRequire(path.join(DAEMON_ROOT, 'package.json')).resolve('typescript/bin/tsc');
+    runBuildStep(tsc, '-p', path.join(DAEMON_ROOT, 'tsconfig.json'), '--outDir', compiled);
+    const kernelOut = path.join(auditRoot, 'daemon');
+    runBuildStep(
+      path.join(REPO_ROOT, 'packages/electron/scripts/stage-bundle.mjs'),
+      '--kernel-audit', path.join(compiled, 'index.js'), kernelOut,
+    );
+    const kernelMeta = JSON.parse(fs.readFileSync(path.join(kernelOut, 'daemon-kernel-metafile.json'), 'utf8')) as {
       inputCount: number;
       bundleBytes: number;
+      forbiddenPatternsChecked: number;
+      contentPatternsChecked: number;
       violations: unknown[];
       contentViolations: unknown[];
       inputs: string[];
     };
     expect(kernelMeta.inputCount).toBeGreaterThan(0);
+    expect(kernelMeta.inputCount).toBe(kernelMeta.inputs.length);
+    expect(kernelMeta.bundleBytes).toBeGreaterThan(0);
+    expect(kernelMeta.bundleBytes).toBe(fs.statSync(path.join(kernelOut, 'daemon.cjs')).size);
+    expect(kernelMeta.forbiddenPatternsChecked).toBeGreaterThanOrEqual(41);
+    expect(kernelMeta.contentPatternsChecked).toBeGreaterThanOrEqual(16);
     expect(kernelMeta.violations).toEqual([]);
     expect(kernelMeta.contentViolations).toEqual([]);
     expect(kernelMeta.inputs.some((p) => p.includes('/db/sqlite'))).toBe(false);
@@ -186,20 +226,30 @@ describe('B6-W3: Kernel Decoupling, Dual Data Providers, Build Reachability & Em
     expect(kernelMeta.inputs.some((p) => p.includes('/plugins/session-data-default/'))).toBe(false);
     expect(kernelMeta.inputs.some((p) => p.includes('/plugins/requests-default/'))).toBe(false);
 
-    // 3. Real bundled plugins metafile (produced by scripts/build-bundled-plugins.mjs)
-    expect(fs.existsSync(BUNDLED_METAFILE_PATH)).toBe(true);
-    const bundledMeta = JSON.parse(fs.readFileSync(BUNDLED_METAFILE_PATH, 'utf8')) as {
+    // 3. The production plugin builder also generates and audits all runtime bundles in the fixture.
+    runBuildStep(path.join(REPO_ROOT, 'scripts/build-bundled-plugins.mjs'), '--output-root', auditRoot);
+    const bundledMeta = JSON.parse(fs.readFileSync(path.join(auditRoot, 'packages/daemon/dist/bundled-plugins-metafile.json'), 'utf8')) as {
       pluginCount: number;
       violations: unknown[];
       bundles: Record<string, { bytes: number; inputs: string[] }>;
     };
     expect(bundledMeta.pluginCount).toBeGreaterThanOrEqual(30);
+    const entryDir = path.join(DAEMON_ROOT, 'src/plugins/bundled-entries');
+    const expectedIds = [
+      ...fs.readdirSync(entryDir).filter((name) => name.endsWith('.ts') && !name.startsWith('_')).map((name) => name.slice(0, -3)),
+      'hm.plugin.developer-tools',
+    ];
+    expect(Object.keys(bundledMeta.bundles).sort()).toEqual(expectedIds
+      .map((id) => `plugins/bundled/${id}/runtime/index.mjs`).sort());
     expect(bundledMeta.violations).toEqual([]);
     for (const [bundlePath, info] of Object.entries(bundledMeta.bundles)) {
+      expect(info.bytes).toBeGreaterThan(0);
+      expect(info.bytes, bundlePath).toBe(fs.statSync(path.join(auditRoot, bundlePath)).size);
+      expect(info.inputs.length).toBeGreaterThan(0);
       expect(info.inputs.some((p) => p.includes('/tests/support/')), `${bundlePath} pulled tests/support`).toBe(false);
       expect(info.inputs.some((p) => p.includes('/db/sqlite')), `${bundlePath} pulled db/sqlite`).toBe(false);
     }
-  });
+  }, 60_000);
 
   it('B6-A8: fresh empty composition creates ONLY 6 kernel tables, old DB empty composition preserves data, restore default & bad plugin recovery work', async () => {
     // 1. Fresh DB with empty composition (profile.json: { bundles: [] })
