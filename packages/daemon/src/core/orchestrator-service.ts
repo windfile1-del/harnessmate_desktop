@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type { KernelResourceOwnerStore } from '../db/kernel-db.js';
 import type {
   ApprovalRequest,
   AttentionItem,
@@ -46,6 +47,21 @@ import type { GitService } from '../plugins/git-inspector/git-service-facade.js'
 import type { TaskLedgerService } from './task-ledger-service.js';
 
 export const ORCHESTRATOR_PLUGIN_ID = 'hm.plugin.multi-harness-orchestrator';
+export const ORCHESTRATOR_READ_ONLY_CONTRACT = 'harnessmate.orchestrator.read-only';
+export function recordReadOnlySubagent(store: KernelResourceOwnerStore, sessionId: string, workspaceId: string): void {
+  store.upsertResourceOwner({
+    resourceType: 'session',
+    resourceId: sessionId,
+    contract: ORCHESTRATOR_READ_ONLY_CONTRACT,
+    instanceId: ORCHESTRATOR_PLUGIN_ID,
+    workspaceId,
+  });
+}
+
+export function isReadOnlySubagent(store: KernelResourceOwnerStore, sessionId: string): boolean {
+  return Boolean(store.getResourceOwner('session', sessionId, ORCHESTRATOR_READ_ONLY_CONTRACT));
+}
+
 export const DEFAULT_MAX_DEPTH = 1;
 export const HARD_MAX_DEPTH_CAP = 2;
 export const DEFAULT_MAX_CONCURRENT = 4;
@@ -129,6 +145,8 @@ export interface OrchestratorHooks {
     cwd: string;
     worktreeBranch: string | null;
     permissionMode: PermissionMode;
+    strictReadOnly?: boolean;
+    driverProviderInstanceId?: string;
     model?: string | null;
   }): Promise<Session>;
   sendTurn(
@@ -175,6 +193,7 @@ export class OrchestratorService {
   private maxConcurrent: number;
   private defaultTimeoutMs: number;
   private worktreePolicy: OrchestratorWorktreePolicy;
+  private readonly reservedStarts = new Map<string, number>();
   private readonly subagentTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly pendingWakeupsByParent = new Map<string, PendingWakeupEntry[]>();
   private readonly deliveredCohorts = new Set<string>();
@@ -298,18 +317,6 @@ export class OrchestratorService {
       );
     }
 
-    // Plugin-configured per-parent concurrency cap (default: maxConcurrent = 4)
-    const activeRuns = this.store.listSubagentRuns({
-      parentSessionId,
-      statuses: ACTIVE_SUBAGENT_STATUSES,
-    });
-    if (activeRuns.length >= this.maxConcurrent) {
-      throw new OrchestratorError(
-        'E_MAX_CONCURRENT_EXCEEDED',
-        `Maximum concurrent subagents reached (${activeRuns.length}/${this.maxConcurrent}) for parent session ${parentSessionId}. Please wait for active subagents to finish or stop one before delegating another task.`,
-      );
-    }
-
     // Validate target harness instance (prefer scoped driver lookup when provided)
     const adapter = hooks.resolveTargetAdapter?.(req.targetInstanceId, parent) ?? this.registry.get(req.targetInstanceId);
     if (!adapter) {
@@ -338,7 +345,16 @@ export class OrchestratorService {
 
     // Guardrail 2: No Privilege Escalation Ceiling
     const normalizedRequested = normalizeApprovalPolicy(req.requestedApprovalPolicy);
-    const effectiveApprovalPolicy = capApprovalPolicy(parent.permissionMode, req.requestedApprovalPolicy);
+    const strictReadOnly = req.isolation === 'read_only';
+    if (strictReadOnly && adapter.supportsStrictReadOnly !== true) {
+      throw new OrchestratorError(
+        'E_READ_ONLY_UNSUPPORTED',
+        `Harness ${adapter.id} does not enforce a read-only sandbox. Choose a supported driver for read-only delegation.`,
+      );
+    }
+    const effectiveApprovalPolicy = strictReadOnly
+      ? 'plan'
+      : capApprovalPolicy(parent.permissionMode, req.requestedApprovalPolicy);
 
     const workspace = (await hooks.getWorkspace?.(parent.workspaceId)) ?? this.store.getWorkspace(parent.workspaceId);
     if (!workspace) {
@@ -363,23 +379,26 @@ export class OrchestratorService {
     const wantsWorktree =
       this.worktreePolicy === 'always' ||
       req.isolation === 'worktree_write';
-    if (wantsWorktree) {
-      const repoInfo = await git.inspect(workspace.rootPath);
-      if (repoInfo.isGitRepo) {
-        baseBranch = req.baseBranch?.trim() || repoInfo.branch || 'main';
-        const targetBranch = `hm/sub/${subagentId}`;
-        const wt = await git.createWorktree(workspace.rootPath, targetBranch, { baseBranch });
-        childCwd = wt.worktreePath;
-        worktreePath = wt.worktreePath;
-        branchName = wt.branch;
-      } else if (req.isolation === 'worktree_write' && this.worktreePolicy !== 'optional') {
-        throw new OrchestratorError('E_GIT_REPO_REQUIRED', 'Write delegation requires a Git repository');
-      }
-    }
-
-    // Create first-class Core child session linked via parentSessionId
+    const releaseStart = this.reserveStart(parentSessionId);
+    let record: SubagentRunRecord;
     let childSession: Session;
+    let now: number;
     try {
+      if (wantsWorktree) {
+        const repoInfo = await git.inspect(workspace.rootPath);
+        if (repoInfo.isGitRepo) {
+          baseBranch = req.baseBranch?.trim() || repoInfo.branch || 'main';
+          const targetBranch = `hm/sub/${subagentId}`;
+          const wt = await git.createWorktree(workspace.rootPath, targetBranch, { baseBranch });
+          childCwd = wt.worktreePath;
+          worktreePath = wt.worktreePath;
+          branchName = wt.branch;
+        } else if (req.isolation === 'worktree_write' && this.worktreePolicy !== 'optional') {
+          throw new OrchestratorError('E_GIT_REPO_REQUIRED', 'Write delegation requires a Git repository');
+        }
+      }
+
+      this.assertEnabled();
       childSession = await hooks.createChildSession({
         parentSession: parent,
         targetInstanceId: adapter.id,
@@ -387,42 +406,60 @@ export class OrchestratorService {
         cwd: childCwd,
         worktreeBranch: branchName,
         permissionMode: effectiveApprovalPolicy,
+        strictReadOnly,
+        driverProviderInstanceId: adapter.providerInstanceId,
         model: req.model ?? null,
       });
-    } catch (err) {
-      // If session creation fails after worktree allocation, leave no broken state
-      throw err;
+      now = Date.now();
+      record = this.store.createSubagentRun({
+        subagentId,
+        cohortId,
+        parentSessionId: parent.id,
+        childSessionId: childSession.id,
+        targetInstanceId: adapter.id,
+        targetDriverId: adapter.kind,
+        roleTitle: req.roleTitle,
+        prompt: req.prompt,
+        isolation: req.isolation,
+        worktreePath,
+        branchName,
+        baseBranch,
+        effectiveApprovalPolicy,
+        requestedApprovalPolicy: normalizedRequested,
+        depth: nextDepth,
+        timeoutMs,
+        failFast,
+        status: 'running',
+        diffStat: null,
+        summary: null,
+        error: null,
+        mergedAt: null,
+        mergedIntoBranch: null,
+        worktreeCleaned: false,
+        createdAt: now,
+        finishedAt: null,
+      });
+    } catch (error) {
+      if (worktreePath && branchName) {
+        try {
+          // Only compensate for this operation's newly created worktree. Never
+          // force-remove an unexpected change or a concurrently modified branch.
+          await git.removeWorktree(workspace.rootPath, worktreePath, { force: false });
+          const deleted = await git.deleteLocalBranch(workspace.rootPath, branchName);
+          if (!deleted) throw new Error('new branch could not be removed safely');
+        } catch (cleanupError) {
+          const message = error instanceof Error ? error.message : String(error);
+          const cleanup = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+          throw new OrchestratorError(
+            'E_WORKTREE_CLEANUP_FAILED',
+            `${message}; preserved worktree/branch for review (${worktreePath}, ${branchName}): ${cleanup}`,
+          );
+        }
+      }
+      throw error;
+    } finally {
+      releaseStart();
     }
-
-    const now = Date.now();
-    const record = this.store.createSubagentRun({
-      subagentId,
-      cohortId,
-      parentSessionId: parent.id,
-      childSessionId: childSession.id,
-      targetInstanceId: adapter.id,
-      targetDriverId: adapter.kind,
-      roleTitle: req.roleTitle,
-      prompt: req.prompt,
-      isolation: req.isolation,
-      worktreePath,
-      branchName,
-      baseBranch,
-      effectiveApprovalPolicy,
-      requestedApprovalPolicy: normalizedRequested,
-      depth: nextDepth,
-      timeoutMs,
-      failFast,
-      status: 'running',
-      diffStat: null,
-      summary: null,
-      error: null,
-      mergedAt: null,
-      mergedIntoBranch: null,
-      worktreeCleaned: false,
-      createdAt: now,
-      finishedAt: null,
-    });
 
     // Reset cohort delivery tracking if a new subagent joins an existing cohort
     this.deliveredCohorts.delete(cohortId);
@@ -470,6 +507,23 @@ export class OrchestratorService {
     }
 
     return this.store.getSubagentRun(subagentId) ?? record;
+  }
+
+  private reserveStart(parentSessionId: string): () => void {
+    const active = this.store.listSubagentRuns({ parentSessionId, statuses: ACTIVE_SUBAGENT_STATUSES }).length;
+    const reserved = this.reservedStarts.get(parentSessionId) ?? 0;
+    if (active + reserved >= this.maxConcurrent) {
+      throw new OrchestratorError(
+        'E_MAX_CONCURRENT_EXCEEDED',
+        `Maximum concurrent subagents reached (${active + reserved}/${this.maxConcurrent}) for parent session ${parentSessionId}.`,
+      );
+    }
+    this.reservedStarts.set(parentSessionId, reserved + 1);
+    return () => {
+      const remaining = (this.reservedStarts.get(parentSessionId) ?? 1) - 1;
+      if (remaining > 0) this.reservedStarts.set(parentSessionId, remaining);
+      else this.reservedStarts.delete(parentSessionId);
+    };
   }
 
   // ── Inspection, Follow-up & Stop Controls ────────────────────────────
@@ -614,25 +668,42 @@ export class OrchestratorService {
       throw new OrchestratorError('E_SUBAGENT_BUSY', `Subagent ${subagentId} is currently busy (${child.status})`);
     }
 
+    // The session read awaited above, so check the run again before taking a
+    // concurrency slot. Two follow-ups must not both restart the same child.
+    const latest = this.store.getSubagentRun(subagentId);
+    if (!latest || ACTIVE_SUBAGENT_STATUSES.includes(latest.status)) {
+      throw new OrchestratorError('E_SUBAGENT_BUSY', `Subagent ${subagentId} is currently busy`);
+    }
+    const releaseStart = this.reserveStart(run.parentSessionId);
+    let updatedRunning: SubagentRunRecord;
+    try {
+      const updated = this.store.updateSubagentRun(subagentId, {
+        status: 'running',
+        error: null,
+        finishedAt: null,
+      });
+      if (!updated) throw new OrchestratorError('E_SUBAGENT_NOT_FOUND', `Subagent not found: ${subagentId}`);
+      updatedRunning = updated;
+    } finally {
+      releaseStart();
+    }
     this.deliveredCohorts.delete(run.cohortId);
-    this.store.updateSubagentRun(subagentId, {
-      status: 'running',
-      error: null,
-      finishedAt: null,
-    });
     this.armSubagentTimer(subagentId, run.timeoutMs);
-
-    const updatedRunning = this.store.getSubagentRun(subagentId)!;
     hooks.emitCanonical(run.parentSessionId, 'subagent.updated', { subagent: updatedRunning });
 
-    const { turnId } = await hooks.sendTurn(run.childSessionId, text, {
-      omitHandoff: true,
-      literalText: true,
-    });
-    return {
-      subagent: this.store.getSubagentRun(subagentId) ?? updatedRunning,
-      turnId,
-    };
+    try {
+      const { turnId } = await hooks.sendTurn(run.childSessionId, text, {
+        omitHandoff: true,
+        literalText: true,
+      });
+      return {
+        subagent: this.store.getSubagentRun(subagentId) ?? updatedRunning,
+        turnId,
+      };
+    } catch (error) {
+      await this.handleChildTerminal(run.childSessionId, 'failed', error instanceof Error ? error.message : String(error));
+      throw error;
+    }
   }
 
   async stopSubagent(

@@ -32,9 +32,13 @@ export interface SlotPropsMap {
   'composer.actions': {
     session: Session;
     isRunning: boolean;
+    hasNativeContext?: boolean;
+    hasDraft?: boolean;
+    nativeCommandsEnabled?: boolean;
   };
   'inspector.tabs': {
     session: Session;
+    harness?: Pick<HarnessInfo, 'id' | 'providerInstanceId'>;
   };
   'statusbar.items': {
     session: Session | null;
@@ -162,6 +166,13 @@ export class SlotRegistry {
         this.bump();
       }
     };
+  }
+
+  getItem<K extends AnyPluginSlotKey>(slot: K, instanceId: string, itemId: string, hasSession: boolean): RegisteredSlotItem<K> | undefined {
+    const canonical = normalizeAnyPluginSlotKey(slot);
+    const contract = ALL_PLUGIN_UI_SLOTS[canonical];
+    if (!contract || (contract.scope === 'session' && !hasSession)) return undefined;
+    return this.itemsBySlot.get(canonical)?.get(`${instanceId}:${itemId}`) as RegisteredSlotItem<K> | undefined;
   }
 
   getItems<K extends AnyPluginSlotKey>(

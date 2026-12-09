@@ -85,8 +85,9 @@ export function resolveHarnessMeta(
       return getHarnessMeta(byId.driverId ?? byId.kind, byId.presentation);
     }
     if (byId) {
+      const label = byId.displayName || byId.id || target.harnessId || 'Agent';
       return {
-        shortLabel: byId.displayName.slice(0, 16),
+        shortLabel: label.slice(0, 16),
         accentColor: DEFAULT_HARNESS_VISUAL_META.accentColor,
         softBg: DEFAULT_HARNESS_VISUAL_META.softBg,
         tagline: byId.protocolLabel || byId.description,
@@ -100,8 +101,9 @@ export function resolveHarnessMeta(
     }
   }
   if (direct) {
+    const label = direct.displayName || direct.id || target.harnessId || 'Agent';
     return {
-      shortLabel: direct.displayName.slice(0, 16),
+      shortLabel: label.slice(0, 16),
       accentColor: DEFAULT_HARNESS_VISUAL_META.accentColor,
       softBg: DEFAULT_HARNESS_VISUAL_META.softBg,
       tagline: direct.protocolLabel || direct.description,
@@ -152,11 +154,11 @@ export function resolveHarnessOptionDescriptors(
   }
 
   // Legacy fallback: synthesize reasoningEffort select from model/capabilities without vendor branching
-  const modelMeta = selectedModelId ? harness.models.find((m) => m.id === selectedModelId) : null;
+  const modelMeta = selectedModelId ? harness.models?.find((m) => m.id === selectedModelId) : null;
   const efforts =
     modelMeta?.supportedEfforts && modelMeta.supportedEfforts.length > 0
       ? modelMeta.supportedEfforts
-      : harness.capabilities.reasoningEfforts ?? [];
+      : harness.capabilities?.reasoningEfforts ?? [];
   if (efforts.length === 0) return [];
   return [
     {

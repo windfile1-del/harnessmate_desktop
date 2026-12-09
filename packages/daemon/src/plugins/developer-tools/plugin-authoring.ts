@@ -29,7 +29,16 @@ export class PluginAuthoring {
     this.active?.abort(new Error('插件生成已取消'));
   }
 
-  async generate(req: GeneratePluginDraftRequest, cwd: string, requestSignal: AbortSignal, installed?: PluginManifest): Promise<PluginManifest> {
+  async generate(
+    req: GeneratePluginDraftRequest,
+    cwd: string,
+    requestSignal: AbortSignal,
+    installed?: PluginManifest,
+    turnOpts?: {
+      reasoningEffort?: import('@harnessmate/protocol').ReasoningEffort;
+      turnOptions?: Record<string, string | boolean | number>;
+    },
+  ): Promise<PluginManifest> {
     if (this.active) throw new Error('已有插件正在生成');
     const adapter = this.registry.get(req.harnessId);
     if (!adapter) throw new Error('所选 Harness 不可用');
@@ -43,7 +52,12 @@ export class PluginAuthoring {
     let unsubscribe: (() => void) | undefined;
     let abort: (() => void) | undefined;
     try {
-      handle = await adapter.createSession({ cwd, model: req.model, permissionMode: 'plan' });
+      handle = await adapter.createSession({
+        cwd,
+        model: req.model,
+        reasoningEffort: turnOpts?.reasoningEffort ?? null,
+        permissionMode: 'plan',
+      });
       signal.throwIfAborted();
       const session = handle;
       const turnId = randomUUID();
@@ -71,7 +85,11 @@ export class PluginAuthoring {
       const draft = await Promise.race([
         response,
         session.sendTurn({
-          turnId, permissionMode: 'plan', model: req.model,
+          turnId,
+          permissionMode: 'plan',
+          model: req.model,
+          reasoningEffort: turnOpts?.reasoningEffort ?? null,
+          ...(turnOpts?.turnOptions ? { turnOptions: turnOpts.turnOptions } : {}),
           text: `${schemaGuide}\n\nUser requirements:\n${req.description}` +
             (installed ? `\nInstalled baseline:\n${JSON.stringify(installed)}` : '') +
             (previous ? `\nCurrent draft:\n${JSON.stringify(previous)}` : ''),

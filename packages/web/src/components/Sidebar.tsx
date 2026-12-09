@@ -2,10 +2,10 @@ import { useShallow } from 'zustand/react/shallow';
 import { useMemo, useState } from 'react';
 import {
   Activity,
-  Command,
   Cpu,
   FolderGit2,
   FolderPlus,
+  GitFork,
   LayoutGrid,
   Moon,
   Plug,
@@ -13,9 +13,11 @@ import {
   Puzzle,
   Search,
   Smartphone,
+  StickyNote,
   Sun,
   Trash2,
 } from 'lucide-react';
+import { dispatchHmUiEvent } from '../lib/atmosphere';
 import {
   APPLICATION_VIEW_CONTRACT,
   GIT_WORKSPACE_CONTRACT,
@@ -52,7 +54,9 @@ export function Sidebar() {
     setSearchQuery,
     selectSession,
     deleteSession,
+    forkSession,
     openModal,
+    openCommandPalette,
     openSessionSearchPage,
     openHistoryImportPage,
     isPluginEnabled,
@@ -77,7 +81,9 @@ export function Sidebar() {
     setSearchQuery: state.setSearchQuery,
     selectSession: state.selectSession,
     deleteSession: state.deleteSession,
+    forkSession: state.forkSession,
     openModal: state.openModal,
+    openCommandPalette: state.openCommandPalette,
     openSessionSearchPage: state.openSessionSearchPage,
     openHistoryImportPage: state.openHistoryImportPage,
     isPluginEnabled: state.isPluginEnabled,
@@ -112,6 +118,10 @@ export function Sidebar() {
   const readyCount = harnesses.filter((h) => h.health === 'ready').length;
   const enabledPluginsCount = plugins.filter((p) => p.enabled).length;
   const triageEnabled = isTriageEnabled(plugins);
+  const hasSearchPage = plugins.some((plugin) => isPluginInstanceReady(plugin) && pluginProvidesContract(plugin, SESSION_SEARCH_CONTRACT));
+  const hasImportPage = plugins.some((plugin) => isPluginInstanceReady(plugin) && pluginProvidesContract(plugin, HISTORY_IMPORT_CONTRACT));
+  const hasExplorer = isPluginEnabled('hm.plugin.session-explorer');
+  const paletteShortcut = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform) ? '⌘ K' : 'Ctrl+K';
   const [triageFilter, setTriageFilter] = useState<TriageFilter>('all');
   const [showDeferred, setShowDeferred] = useState(false);
 
@@ -140,45 +150,47 @@ export function Sidebar() {
   const sidebarToolSlots = useSlotItems('sidebar.tools');
   const panelSession = filteredSessions.find(({ id }) => id === selectedSessionId)
     ?? sessions.find(({ workspaceId }) => !selectedWorkspaceId || workspaceId === selectedWorkspaceId);
+  const sidebarSlotProps = { session: panelSession ?? null, sessions, harnesses, plugins,
+    selectedSessionId, workspaceId: selectedWorkspaceId };
 
   const workspaceMap = new Map(workspaces.map((w) => [w.id, w]));
 
   return (
     <aside
-      className="flex h-full w-[268px] shrink-0 flex-col select-none"
+      className="hm-sidebar flex h-full shrink-0 flex-col select-none"
       style={{
         backgroundColor: 'var(--bg-rail)',
         borderRight: '1px solid var(--border-hairline)',
       }}
     >
       {/* Top Brand Header */}
-      <div className="app-drag flex items-center justify-between px-4 pt-4 pb-3">
+      <div className="hm-sidebar-brand app-drag flex items-center justify-between gap-1.5 px-3.5 pt-4 pb-3">
         <button
           type="button"
           onClick={() => void selectSession(null)}
-          className="app-no-drag flex cursor-pointer items-center gap-2.5 text-left"
+          className="app-no-drag flex min-w-0 cursor-pointer items-center gap-2 text-left"
         >
           <StarLoomCrest size={28} />
-          <div>
+          <div className="min-w-0">
             <div className="flex items-center gap-1.5">
-              <span className="text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">
+              <span className="truncate text-[13px] font-semibold tracking-tight text-[var(--text-primary)]">
                 HarnessMate
               </span>
               <span
-                className="h-1.5 w-1.5 rounded-full"
+                className="h-1.5 w-1.5 shrink-0 rounded-full"
                 title={connected ? '本地守护服务已连接' : '重连中...'}
                 style={{
                   backgroundColor: connected ? 'var(--accent-emerald)' : 'var(--accent-rose)',
                 }}
               />
             </div>
-            <p className="text-[10px] tracking-widest text-[var(--text-muted)]">
-              MODULAR HARNESS ATELIER
+            <p className="text-[10px] text-[var(--text-muted)]">
+              桌面工作台
             </p>
           </div>
         </button>
 
-        <div className="app-no-drag flex items-center gap-1">
+        <div className="app-no-drag flex shrink-0 items-center gap-0.5">
           <button
             type="button"
             onClick={() => openModal('harnesses')}
@@ -195,7 +207,8 @@ export function Sidebar() {
           <button
             type="button"
             onClick={toggleTheme}
-            title={theme === 'dark' ? '切换暖宣浅色主题' : '切换夜织深色主题'}
+            title={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
+            aria-label={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
             className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
@@ -208,7 +221,7 @@ export function Sidebar() {
         <button
           type="button"
           onClick={() => openModal('new_session')}
-          className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl px-3 py-2 text-[12.8px] font-medium text-white transition-all active:scale-[0.99]"
+          className="hm-sidebar-new flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl px-3 py-2 text-[12.8px] font-medium text-white transition-all active:scale-[0.99]"
           style={{
             background:
               'linear-gradient(135deg, var(--accent-indigo) 0%, color-mix(in srgb, var(--accent-indigo) 78%, #9b7bff) 100%)',
@@ -219,26 +232,26 @@ export function Sidebar() {
           <span>新建会话</span>
         </button>
 
-        {triageEnabled && <button
+        <button
           type="button"
-          onClick={() => openModal('command_palette')}
-          title="全局命令面板 (Ctrl+K)"
+          onClick={() => openCommandPalette()}
+          title={`全局命令面板 (${paletteShortcut})`}
+          aria-label="全局命令面板"
           className="flex h-[36px] cursor-pointer items-center gap-1 rounded-xl px-2.5 text-[11px] font-mono-code text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           style={{
             backgroundColor: 'var(--bg-surface)',
             border: '1px solid var(--border-hairline)',
           }}
         >
-          <Command size={12} />
-          <span>K</span>
-        </button>}
+          <kbd>{paletteShortcut}</kbd>
+        </button>
       </div>
 
       {sidebarToolSlots.length > 0 && (
         <div className="max-h-36 space-y-1 overflow-y-auto px-3.5 pb-2">
           <Slot
             name="sidebar.tools"
-            slotProps={{ session: panelSession ?? null }}
+            slotProps={sidebarSlotProps}
             compactErrors
             className="space-y-1"
           />
@@ -347,31 +360,23 @@ export function Sidebar() {
           <input
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="搜索共享任务会话..."
-            className="w-full bg-transparent text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+            aria-label="筛选会话标题或引擎"
+            placeholder="筛选会话"
+            className="min-w-0 flex-1 bg-transparent text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
           />
-          {(isPluginEnabled('hm.plugin.session-explorer') ||
-            plugins.some(
-              (p) =>
-                pluginProvidesContract(p, SESSION_SEARCH_CONTRACT) ||
-                pluginProvidesContract(p, HISTORY_IMPORT_CONTRACT),
-            )) && (
+          {(hasSearchPage || hasExplorer) && (
             <button
               type="button"
-              onClick={() => {
-                if (plugins.some((p) => pluginProvidesContract(p, SESSION_SEARCH_CONTRACT))) {
-                  openSessionSearchPage({ query: searchQuery });
-                } else if (plugins.some((p) => pluginProvidesContract(p, HISTORY_IMPORT_CONTRACT))) {
-                  openHistoryImportPage();
-                } else {
-                  openModal('session_explorer');
-                }
-              }}
-              title="打开全文检索 / 历史导入工作页"
-              className="shrink-0 cursor-pointer rounded-md px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-indigo)] hover:bg-[var(--bg-hover)]"
-              style={{ border: '1px solid var(--border-focus)' }}
+              onClick={() => hasSearchPage ? openSessionSearchPage({ query: searchQuery }) : openModal('session_explorer')}
+              title="全文检索"
+              className="hm-sidebar-search-action"
             >
-              全文/导入
+              全文
+            </button>
+          )}
+          {hasImportPage && (
+            <button type="button" onClick={() => openHistoryImportPage()} title="历史会话导入" className="hm-sidebar-search-action">
+              导入
             </button>
           )}
         </div>
@@ -389,7 +394,7 @@ export function Sidebar() {
       </div>
 
       {/* Sessions List */}
-      <div className="flex-1 overflow-y-auto px-2.5 py-1">
+      <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-2.5 py-1">
         {orderedSessions.length === 0 ? (
           <div className="px-3 py-10 text-center">
             <p className="text-[12.5px] text-[var(--text-muted)]">暂无匹配的会话</p>
@@ -427,14 +432,15 @@ export function Sidebar() {
                       void selectSession(session.id);
                     }
                   }}
-                  className="group relative flex cursor-pointer flex-col gap-1 rounded-xl px-3 py-2.5 transition-all"
+                  data-running={isRunning ? 'true' : undefined}
+                  className="hm-session-row hm-glint group relative flex cursor-pointer flex-col gap-1 rounded-xl px-3 py-2.5 transition-all"
                   style={{
-                    backgroundColor: selected ? 'var(--bg-surface)' : 'transparent',
+                    background: selected ? 'var(--lg-active-grad)' : 'transparent',
                     border: `1px solid ${
                       needsApproval
-                        ? 'color-mix(in srgb, var(--accent-star) 48%, transparent)'
+                        ? 'color-mix(in srgb, var(--accent-star) 52%, transparent)'
                         : selected
-                          ? 'var(--border-strong)'
+                          ? 'var(--lg-border-strong)'
                           : 'transparent'
                     }`,
                     boxShadow: selected ? 'var(--shadow-card)' : 'none',
@@ -458,11 +464,24 @@ export function Sidebar() {
                         {session.title}
                       </span>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1">
+                    <div className="flex min-w-0 max-w-[46%] items-center gap-1">
                       <SlotSessionProvider session={session}>
                         <Slot name="session.sidebar.badge" slotProps={{ session }} compactErrors
-                          className="inline-flex shrink-0 items-center gap-1" />
+                          className="hm-sidebar-session-badges inline-flex min-w-0 items-center gap-1" />
                       </SlotSessionProvider>
+                      {!isRunning && (
+                        <button
+                          type="button"
+                          title="分叉此会话"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void forkSession(session.id, {});
+                          }}
+                          className="shrink-0 rounded p-0.5 text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-hover)] hover:text-[var(--accent-indigo)] focus-visible:opacity-100 group-hover:opacity-100"
+                        >
+                          <GitFork size={12} />
+                        </button>
+                      )}
                       <button
                         type="button"
                         title="删除会话"
@@ -470,7 +489,7 @@ export function Sidebar() {
                           e.stopPropagation();
                           void deleteSession(session.id);
                         }}
-                        className="opacity-0 transition-opacity group-hover:opacity-100 rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-rose)]"
+                        className="shrink-0 rounded p-0.5 text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-hover)] hover:text-[var(--accent-rose)] focus-visible:opacity-100 group-hover:opacity-100"
                       >
                         <Trash2 size={12.5} />
                       </button>
@@ -542,7 +561,7 @@ export function Sidebar() {
 
       {/* Bottom 2x2 Modular Plugin Dock */}
       <div
-        className="grid grid-cols-2 gap-1.5 p-2.5"
+        className="hm-sidebar-tool-grid grid grid-cols-2 gap-1.5 p-2.5"
         style={{ borderTop: '1px solid var(--border-hairline)' }}
       >
         <DockTile
@@ -592,6 +611,13 @@ export function Sidebar() {
             onClick={() => openModal('remote_pairing')}
           />
         )}
+
+        <DockTile
+          icon={<StickyNote size={13.5} style={{ color: 'var(--accent-cyan, var(--accent-indigo))' }} />}
+          title="灵感便签"
+          subtitle="悬浮草稿与片段"
+          onClick={() => dispatchHmUiEvent('hm:toggle-widget', { id: 'note' })}
+        />
       </div>
     </aside>
   );
@@ -614,7 +640,7 @@ function DockTile({
     <button
       type="button"
       onClick={onClick}
-      className="flex cursor-pointer items-center gap-2 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
+      className="hm-sidebar-tool flex cursor-pointer items-center gap-2 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
       style={{
         backgroundColor: 'var(--bg-surface)',
         border: `1px solid ${
@@ -627,7 +653,7 @@ function DockTile({
       <span className="shrink-0">{icon}</span>
       <div className="min-w-0">
         <div className="truncate text-[11.5px] font-medium text-[var(--text-primary)]">{title}</div>
-        <div className="truncate text-[10px] text-[var(--text-muted)]">{subtitle}</div>
+        <div className="hm-sidebar-tool-detail truncate text-[10px] text-[var(--text-muted)]">{subtitle}</div>
       </div>
     </button>
   );

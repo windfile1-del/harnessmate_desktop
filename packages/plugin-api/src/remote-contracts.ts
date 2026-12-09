@@ -17,6 +17,7 @@ export interface RemoteDeviceDto {
 export interface RemotePairingCodeDto {
   code: string;
   expiresAt: number;
+  /** Empty when a legacy QR invitation is not safe to issue. */
   qrUri: string;
 }
 
@@ -26,6 +27,10 @@ export interface RemoteAccessStatusDto {
   desktopName: string;
   port: number;
   lanEnabled: boolean;
+  /** True when a usable HTTPS identity and advertised origin were configured. */
+  remoteTlsConfigured?: boolean;
+  /** HTTPS origin for remote pairing; absent until the listener is active. */
+  remoteUrl?: string;
   lanAddresses: string[];
   tailscaleAddresses: string[];
   activePairing: RemotePairingCodeDto | null;

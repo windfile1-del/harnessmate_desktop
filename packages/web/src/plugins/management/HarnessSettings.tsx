@@ -36,20 +36,73 @@ function ModalHeader({
   );
 }
 
+const DEFAULT_ACP_ARGS = ['acp', '--stdio'];
+
+export function CustomHarnessArguments({
+  args,
+  onChange,
+}: {
+  args: string[];
+  onChange: (args: string[]) => void;
+}) {
+  return (
+    <fieldset className="space-y-1.5">
+      <legend className="text-[12px] text-[var(--text-primary)]">ACP 参数</legend>
+      <p className="text-[11px] text-[var(--text-muted)]">
+        每项对应一个参数。带空格的路径直接填在同一项，不用加引号；空项会传入空字符串。
+      </p>
+      {args.map((arg, index) => (
+        <div className="flex gap-1.5" key={index}>
+          <input
+            aria-label={`ACP 参数 ${index + 1}`}
+            value={arg}
+            onChange={(event) => {
+              const value = event.currentTarget.value;
+              onChange(args.map((item, i) => i === index ? value : item));
+            }}
+            className="min-w-0 flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono-code text-[12px] text-[var(--text-primary)]"
+          />
+          <button
+            type="button"
+            aria-label={`移除 ACP 参数 ${index + 1}`}
+            className="rounded-lg px-2 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+            onClick={() => onChange(args.filter((_, i) => i !== index))}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      ))}
+      <button
+        type="button"
+        className="rounded-lg px-2 py-1 text-[12px] text-[var(--accent-indigo)] hover:bg-[var(--bg-hover)]"
+        onClick={() => onChange([...args, ''])}
+      >
+        添加参数
+      </button>
+    </fieldset>
+  );
+}
+
 export function HarnessCenterModal({ onClose, bridge }: { onClose: () => void; bridge: TrustedModulePageBridge }) {
-  const { harnesses, refreshHarnesses, registerCustomHarness, deleteCustomHarness, pushToast } =
+  const { harnesses, harnessesLoading, harnessesError, refreshHarnesses, registerCustomHarness, deleteCustomHarness, pushToast } =
     useAppStore();
   const [refreshing, setRefreshing] = useState(false);
   const [showAdd, setShowAdd] = useState(false);
   const [customId, setCustomId] = useState('');
   const [customName, setCustomName] = useState('');
   const [customCmd, setCustomCmd] = useState('');
-  const [customArgs, setCustomArgs] = useState('acp --stdio');
+  const [customArgs, setCustomArgs] = useState<string[]>(DEFAULT_ACP_ARGS);
 
   const handleRefresh = async () => {
     setRefreshing(true);
     try {
       await refreshHarnesses();
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: '探测 CLI 引擎失败',
+        body: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       setRefreshing(false);
     }
@@ -63,12 +116,13 @@ export function HarnessCenterModal({ onClose, bridge }: { onClose: () => void; b
         displayName: customName.trim(),
         description: `Custom ACP CLI (${customCmd.trim()})`,
         command: customCmd.trim(),
-        args: customArgs.trim().split(/\s+/).filter(Boolean),
+        args: customArgs,
       });
       setShowAdd(false);
       setCustomId('');
       setCustomName('');
       setCustomCmd('');
+      setCustomArgs(DEFAULT_ACP_ARGS);
     } catch (err) {
       pushToast({
         kind: 'error',
@@ -150,17 +204,8 @@ export function HarnessCenterModal({ onClose, bridge }: { onClose: () => void; b
                   border: '1px solid var(--border-hairline)',
                 }}
               />
-              <input
-                value={customArgs}
-                onChange={(e) => setCustomArgs(e.target.value)}
-                placeholder="ACP 参数 (如 acp --stdio)"
-                className="font-mono-code rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] focus:outline-none"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  border: '1px solid var(--border-hairline)',
-                }}
-              />
             </div>
+            <CustomHarnessArguments args={customArgs} onChange={setCustomArgs} />
             <div className="flex justify-end">
               <button
                 type="button"
@@ -175,6 +220,32 @@ export function HarnessCenterModal({ onClose, bridge }: { onClose: () => void; b
         )}
 
         <div className="space-y-2.5">
+          {harnesses.length === 0 && (harnessesLoading || refreshing) && (
+            <div
+              className="flex items-center justify-center gap-2 rounded-xl px-4 py-8 text-[12.5px] text-[var(--text-secondary)]"
+              style={{ backgroundColor: 'var(--bg-elevated)', border: '1px solid var(--border-hairline)' }}
+            >
+              <RefreshCw size={14} className="animate-spin text-[var(--accent-indigo)]" />
+              正在探测本机 CLI 引擎与可用模型，请稍候…
+            </div>
+          )}
+          {harnesses.length === 0 && !harnessesLoading && !refreshing && (
+            <div
+              className="rounded-xl px-4 py-6 text-center text-[12.5px] text-[var(--text-muted)]"
+              style={{ backgroundColor: 'var(--bg-elevated)', border: '1px solid var(--border-hairline)' }}
+            >
+              <div>{harnessesError ? `探测引擎失败：${harnessesError}` : '暂未探测到可用的 CLI 引擎。'}</div>
+              <button
+                type="button"
+                onClick={() => void handleRefresh()}
+                className="mt-2.5 inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium text-[var(--accent-indigo)] hover:bg-[var(--bg-active)]"
+                style={{ border: '1px solid var(--border-focus)' }}
+              >
+                <RefreshCw size={12} />
+                重新探测
+              </button>
+            </div>
+          )}
           {harnesses.map((h) => {
             const ready = h.health === 'ready';
             return (

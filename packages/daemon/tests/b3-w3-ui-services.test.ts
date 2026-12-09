@@ -51,7 +51,7 @@ it('loads the actual React resource and invokes view state across the public tra
 
 it('acknowledges before snapshot, batches service events, isolates instances and cancels on the shared websocket', async () => {
   const { daemon, port } = await start();
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws?token=${daemon.config.localToken}`);
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws`, { headers: { Authorization: `Bearer ${daemon.config.localToken}` } });
   sockets.push(ws);
   const messages: any[] = [];
   ws.on('message', raw => messages.push(JSON.parse(raw.toString())));

@@ -1,6 +1,7 @@
 import type {
   ImportSessionBundleRequest,
   NavigationRequestV1,
+  NavigationResultV1,
   Session,
   UiContributionKind,
 } from '@harnessmate/protocol';
@@ -16,7 +17,9 @@ import { layoutBridge } from '../kernel/layout-bridge';
 import { navigationBus } from '../kernel/navigation-bus';
 import { kernelRecoveryClient } from '../kernel/recovery-client';
 import { useKernelStore } from '../stores/kernel-store';
+import { pluginCamera } from './plugin-camera';
 import { invokeShell, shellSnapshot } from './shell-bridge';
+import { isOwnSandboxRoute, isTrustedUiBridgeCaller } from './sandbox-peer-access';
 
 export interface SandboxedBridgeExecContext {
   pluginId: string;
@@ -25,8 +28,11 @@ export interface SandboxedBridgeExecContext {
   slotId: string;
   runId: string;
   currentSession: Session | null;
+  trustedModule?: boolean;
   signal: AbortSignal;
+  lifetimeSignal?: AbortSignal;
   isDisposed: () => boolean;
+  navigate?: (request: NavigationRequestV1) => Promise<NavigationResultV1>;
 }
 
 /**
@@ -51,6 +57,7 @@ export async function executeSandboxedBridgeMethod(
   } = ctx;
   const kernel = useKernelStore.getState();
   const layout = layoutBridge.getState();
+  const trustedUi = ctx.trustedModule || isTrustedUiBridgeCaller(kernel.plugins, effectiveInstanceId);
 
   if (method === 'presentation.publish') {
     if (JSON.stringify(params).length > 65536) throw new Error('页面投影超过 64 KiB');
@@ -79,7 +86,7 @@ export async function executeSandboxedBridgeMethod(
       sourceInstanceId: effectiveInstanceId,
       sourceRunId: runId,
     };
-    return navigationBus.navigate(req);
+    return ctx.navigate ? ctx.navigate(req) : navigationBus.navigate(req);
   }
 
   if (method === 'contributions.list') {
@@ -172,6 +179,21 @@ export async function executeSandboxedBridgeMethod(
     return invokeShell(String(params?.name ?? ''), Array.isArray(params?.args) ? params.args : []);
   }
   if (method === 'clipboard.writeText') return navigator.clipboard.writeText(String(params?.text ?? ''));
+  if (method.startsWith('localFolder.')) {
+    const request = window.harnessMateBridge?.pluginLocalFolder;
+    if (!request) throw new Error('请使用支持本地目录的 HarnessMate 桌面版。');
+    if (signal.aborted || isDisposed()) throw new Error('插件页面已关闭。');
+    const value = await request(effectiveInstanceId, method.slice('localFolder.'.length), params);
+    if (signal.aborted || isDisposed()) throw new Error('插件页面已关闭。');
+    return value;
+  }
+  if (method.startsWith('camera.')) {
+    if (!window.harnessMateBridge?.pluginLocalFolder || isDisposed()) {
+      throw new Error('当前环境无法使用摄像头，请选择二维码图片。');
+    }
+    if (!ctx.lifetimeSignal) throw new Error('当前插件页面无法使用摄像头。');
+    return pluginCamera(effectiveInstanceId, method.slice('camera.'.length), ctx.lifetimeSignal, signal);
+  }
   if (method === 'files.download') {
     const filename = String(params?.filename ?? 'export.txt').split(/[\\/]/).at(-1) || 'export.txt';
     const blob = new Blob([String(params?.text ?? '')], { type: String(params?.mime ?? 'text/plain') });
@@ -211,8 +233,12 @@ export async function executeSandboxedBridgeMethod(
     if (!path.startsWith('/api/v1/') || path.includes('..') || path.includes('\\')) {
       throw Object.assign(new Error('需要本机公开 API 路径'), { code: 'E_INVALID_INPUT' });
     }
+    if (!trustedUi && !isOwnSandboxRoute(path, effectiveInstanceId)) {
+      throw Object.assign(new Error('沙箱页面只可代理本插件的 API 路由'), { code: 'E_PERMISSION_DENIED' });
+    }
     return daemonApi.request(path, {
       signal,
+      ...(trustedUi ? {} : { redirect: 'error' }),
       method: typeof params?.method === 'string' ? params.method : 'GET',
       body: typeof params?.body === 'string' ? params.body : undefined,
     });
@@ -241,11 +267,17 @@ export async function executeSandboxedBridgeMethod(
         routeWithQuery += (normalizedPath.includes('?') ? '&' : '?') + qs;
       }
     }
+    if (!trustedUi && (targetInstanceId !== effectiveInstanceId || !isOwnSandboxRoute(
+      `/api/v1/plugin-instances/${encodeURIComponent(targetInstanceId)}/routes${routeWithQuery}`,
+      effectiveInstanceId,
+    ))) {
+      throw Object.assign(new Error('沙箱页面只可代理本插件的 API 路由'), { code: 'E_PERMISSION_DENIED' });
+    }
     const httpMethod =
       typeof params?.method === 'string' && params.method.trim()
         ? params.method.trim().toUpperCase()
         : 'GET';
-    const init: RequestInit = { method: httpMethod, signal };
+    const init: RequestInit = { method: httpMethod, signal, ...(trustedUi ? {} : { redirect: 'error' }) };
     if (httpMethod !== 'GET' && httpMethod !== 'HEAD' && params?.body !== undefined) {
       init.body = typeof params.body === 'string' ? params.body : JSON.stringify(params.body);
     }

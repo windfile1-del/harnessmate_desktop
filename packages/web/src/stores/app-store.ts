@@ -360,7 +360,7 @@ export interface AppState {
 
   addWorkspace: (rootPath: string, name?: string) => Promise<Workspace>;
   deleteWorkspace: (id: string) => Promise<void>;
-  selectSession: (sessionId: string | null) => Promise<void>;
+  selectSession: (sessionId: string | null, options?: { keepWorkspacePage?: boolean }) => Promise<void>;
   createSession: (req: CreateSessionRequest) => Promise<Session>;
   importNativeSession: (req: ImportNativeSessionRequest) => Promise<Session>;
   runHarnessCommand: (id: string, req: RunHarnessCommandRequest) => Promise<HarnessCommandResult>;
@@ -819,7 +819,12 @@ export const useAppStore = create<AppState>((set, get) => {
         wsClient = new DaemonWsClient({
           onConnected: (connected) => {
             set({ connected });
-            if (connected && !get().loading) void get().refreshPlugins().catch(() => {});
+            if (connected && !get().loading) {
+              void get().refreshPlugins().catch(() => {});
+              if (get().sessions.length === 0 || get().workspaces.length === 0 || get().harnesses.length === 0) {
+                void get().refreshAll();
+              }
+            }
           },
           onFrame: handleWsFrame,
         });
@@ -1317,27 +1322,69 @@ export const useAppStore = create<AppState>((set, get) => {
 
     refreshAll: async () => {
       set({ loading: true });
-      try {
-        const [hRes, wRes, sRes] = await Promise.all([
-          daemonApi.listHarnesses(false),
-          daemonApi.listWorkspaces(),
-          daemonApi.listSessions(),
-          get().refreshPlugins(),
-        ]);
-        set({
-          harnesses: hRes.harnesses,
-          workspaces: wRes.workspaces,
-          sessions: sRes.sessions,
-          loading: false,
+      let anySucceeded = false;
+      let lastError: unknown = null;
+
+      // Decouple fast DB reads (workspaces, sessions, plugins) from slow CLI probes (harnesses)
+      // so historical sessions & workspaces ALWAYS render immediately and never vanish if a CLI probe times out.
+      const workspacesTask = daemonApi
+        .listWorkspaces()
+        .then((wRes) => {
+          anySucceeded = true;
+          set({ workspaces: wRes.workspaces });
+        })
+        .catch((err) => {
+          lastError = err;
         });
-      } catch (err) {
-        set({ loading: false });
+
+      const sessionsTask = daemonApi
+        .listSessions()
+        .then((sRes) => {
+          anySucceeded = true;
+          set({ sessions: sRes.sessions });
+        })
+        .catch((err) => {
+          lastError = err;
+        });
+
+      const pluginsTask = get()
+        .refreshPlugins()
+        .then(() => {
+          anySucceeded = true;
+        })
+        .catch((err) => {
+          lastError = err;
+        });
+
+      const harnessesTask = daemonApi
+        .listHarnesses(false)
+        .then((hRes) => {
+          anySucceeded = true;
+          set({ harnesses: hRes.harnesses });
+        })
+        .catch((err) => {
+          lastError = err;
+          // Retry harness discovery once after cold boot settles
+          setTimeout(() => {
+            void daemonApi
+              .listHarnesses(false)
+              .then((hRes) => set({ harnesses: hRes.harnesses }))
+              .catch(() => {});
+          }, 2200);
+        });
+
+      await Promise.allSettled([workspacesTask, sessionsTask, pluginsTask]);
+      set({ loading: false });
+
+      if (!anySucceeded && lastError) {
         get().pushToast({
           kind: 'error',
           title: '无法连接本地 Daemon',
-          body: err instanceof Error ? err.message : String(err),
+          body: lastError instanceof Error ? lastError.message : String(lastError),
         });
       }
+
+      await harnessesTask;
     },
 
     refreshHarnesses: async () => {
@@ -1621,10 +1668,10 @@ export const useAppStore = create<AppState>((set, get) => {
       }));
     },
 
-    selectSession: async (sessionId) => {
+    selectSession: async (sessionId, options) => {
       const previous=get().selectedSessionId;
       if(previous && previous!==sessionId){ disposeNativeFeedController(previous); bumpNativeScopeEpoch(previous); }
-      set({selectedSessionId:sessionId,focusedTurn:null,activePluginPage:null});
+      set({ selectedSessionId: sessionId, focusedTurn: null, ...(!options?.keepWorkspacePage && { activePluginPage: null }) });
       if(!sessionId)return;
       try {
         const detail=await daemonApi.getSession(sessionId);

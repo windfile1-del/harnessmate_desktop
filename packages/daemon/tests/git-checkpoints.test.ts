@@ -2,8 +2,9 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { CheckpointError, CheckpointService } from '../src/core/checkpoint-service.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CheckpointError, CheckpointService, type CheckpointServiceOptions } from '../src/core/checkpoint-service.js';
+import * as gitService from '../src/core/git-service.js';
 import {
   createGitWorktree,
   discardFile,
@@ -50,6 +51,12 @@ function initTempGitRepo(): string {
   gitSync(dir, ['add', '.']);
   gitSync(dir, ['commit', '-m', 'initial commit']);
   return dir;
+}
+
+function makeCheckpointService(store: HarnessMateStore, options?: CheckpointServiceOptions): CheckpointService {
+  // Busy Windows CI workers can take over 4s across several synthetic Git commands.
+  // These tests exercise correctness, not the production auto-capture timeout.
+  return new CheckpointService(store, { captureTimeoutMs: 20_000, ...options });
 }
 
 function createTempStore(): HarnessMateStore {
@@ -102,7 +109,7 @@ describe('Phase 2.2 · Hidden Git Ref Checkpoints & Zero-Pollution Guarantee', {
   it('captures multiple checkpoints across staged, unstaged, and untracked changes without polluting git status or git log --all', async () => {
     const repo = initTempGitRepo();
     const store = createTempStore();
-    const svc = new CheckpointService(store);
+    const svc = makeCheckpointService(store);
     const sessionId = 'sess_zero_pollution';
     seedSession(store, sessionId, repo);
 
@@ -175,7 +182,7 @@ describe('Phase 2.2 · Hidden Git Ref Checkpoints & Zero-Pollution Guarantee', {
   it('skips oversized untracked files and records them in skippedLargeFiles while gracefully skipping non-Git directories', async () => {
     const nonGit = createTempDir('hm-non-git-');
     const store = createTempStore();
-    const svc = new CheckpointService(store, {
+    const svc = makeCheckpointService(store, {
       maxSingleFileBytes: 1024, // 1 KB test threshold
       maxTotalUntrackedBytes: 4096,
     });
@@ -200,7 +207,7 @@ describe('Phase 2.2 · Atomic Revert Guard (Conversation First, Files Second) & 
   it('saves pre_revert backup, restores target files & removes post-target untracked files, and supports byte-for-byte Undo Revert', async () => {
     const repo = initTempGitRepo();
     const store = createTempStore();
-    const svc = new CheckpointService(store);
+    const svc = makeCheckpointService(store);
     const sessionId = 'sess_undo_revert';
     seedSession(store, sessionId, repo);
 
@@ -248,10 +255,210 @@ describe('Phase 2.2 · Atomic Revert Guard (Conversation First, Files Second) & 
     store.close();
   });
 
+
+  it('refuses to overwrite a draft that grew too large for the undo checkpoint', async () => {
+    const repo = initTempGitRepo();
+    const store = createTempStore();
+    try {
+      const svc = makeCheckpointService(store, { maxSingleFileBytes: 16 });
+      const sessionId = 'sess_grown_draft';
+      seedSession(store, sessionId, repo);
+      const draft = path.join(repo, 'draft.txt');
+      fs.writeFileSync(draft, 'old');
+      const target = await svc.capture({ sessionId, cwd: repo, turnSeq: 1, phase: 'turn_pre' });
+      expect(target).not.toBeNull();
+      const current = Buffer.alloc(128, 65);
+      fs.writeFileSync(draft, current);
+      const performNativeRollback = vi.fn(async () => {});
+      await expect(svc.revert({
+        sessionId, cwd: repo, checkpointId: target!.checkpointId, mode: 'native_and_files',
+        hooks: { supportsNativeRollback: true, performNativeRollback },
+      })).rejects.toMatchObject({ code: 'E_PRE_REVERT_CONFLICT' });
+      expect(performNativeRollback).not.toHaveBeenCalled();
+      expect(fs.readFileSync(draft)).toEqual(current);
+      expect(svc.list(sessionId).find((item) => item.phase === 'pre_revert')?.skippedLargeFiles).toEqual(['draft.txt']);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('does not rewind or rebind the native conversation if protective checkpoint persistence fails', async () => {
+    const repo = initTempGitRepo();
+    const store = createTempStore();
+    const svc = makeCheckpointService(store);
+    const sessionId = 'sess_backup_fail';
+    const save = store.createCheckpointRecord.bind(store);
+    const spy = vi.spyOn(store, 'createCheckpointRecord').mockImplementation((record) => {
+      if (record.phase === 'pre_revert') throw new Error('injected checkpoint storage failure');
+      return save(record);
+    });
+    try {
+      seedSession(store, sessionId, repo);
+      const target = await svc.capture({ sessionId, cwd: repo, turnSeq: 1, phase: 'turn_pre' });
+      expect(target).not.toBeNull();
+      const file = path.join(repo, 'app.ts');
+      fs.writeFileSync(file, 'new edit');
+      const performNativeRollback = vi.fn(async () => {});
+      const resetNativeBinding = vi.fn(async () => {});
+      for (const mode of ['native_and_files', 'fork_new_branch'] as const) {
+        await expect(svc.revert({
+          sessionId, cwd: repo, checkpointId: target!.checkpointId, mode,
+          hooks: { supportsNativeRollback: true, performNativeRollback, resetNativeBinding },
+        })).rejects.toMatchObject({ code: 'E_PRE_REVERT_FAILED' });
+      }
+      expect(performNativeRollback).not.toHaveBeenCalled();
+      expect(resetNativeBinding).not.toHaveBeenCalled();
+      expect(fs.readFileSync(file, 'utf8')).toBe('new edit');
+      expect(gitSync(repo, ['for-each-ref', '--format=%(refname)', 'refs/harnessmate/checkpoints'])).toBe(target!.gitRef);
+    } finally {
+      spy.mockRestore();
+      store.close();
+    }
+  });
+
+  it('rejects failed restore enumeration before changing native state or working files', async () => {
+    const repo = initTempGitRepo();
+    const store = createTempStore();
+    const runGit = gitService.runGitFull;
+    const spy = vi.spyOn(gitService, 'runGitFull');
+    const sessionId = 'sess_enumeration_fail';
+    const svc = makeCheckpointService(store);
+    try {
+      seedSession(store, sessionId, repo);
+      const target = await svc.capture({ sessionId, cwd: repo, turnSeq: 1, phase: 'turn_pre' });
+      expect(target).not.toBeNull();
+      const file = path.join(repo, 'app.ts');
+      fs.writeFileSync(file, 'new edit');
+      let listingCount = 0;
+      spy.mockImplementation((cwd, args, opts) => {
+        if (cwd === repo && args[0] === 'ls-files' && ++listingCount === 3) {
+          return Promise.resolve({ ok: false, exitCode: 1, stdout: '', stderr: 'injected enumeration failure' });
+        }
+        return runGit(cwd, args, opts);
+      });
+      const performNativeRollback = vi.fn(async () => {});
+      await expect(svc.revert({
+        sessionId, cwd: repo, checkpointId: target!.checkpointId, mode: 'native_and_files',
+        hooks: { supportsNativeRollback: true, performNativeRollback },
+      })).rejects.toMatchObject({ code: 'E_CHECKPOINT_ENUMERATION_FAILED' });
+      expect(performNativeRollback).not.toHaveBeenCalled();
+      expect(fs.readFileSync(file, 'utf8')).toBe('new edit');
+    } finally {
+      spy.mockRestore();
+      store.close();
+    }
+  });
+
+  it('rejects a file that could not be removed and leaves the undo checkpoint discoverable', async () => {
+    const repo = initTempGitRepo();
+    const store = createTempStore();
+    const extra = path.join(repo, 'busy-file.txt');
+    const unlink = fs.unlinkSync;
+    const spy = vi.spyOn(fs, 'unlinkSync').mockImplementation((file) => {
+      if (file === extra) throw Object.assign(new Error('injected file lock'), { code: 'EBUSY' });
+      return unlink(file);
+    });
+    try {
+      const svc = makeCheckpointService(store);
+      const sessionId = 'sess_busy_file';
+      seedSession(store, sessionId, repo);
+      const target = await svc.capture({ sessionId, cwd: repo, turnSeq: 1, phase: 'turn_pre' });
+      expect(target).not.toBeNull();
+      fs.writeFileSync(extra, 'original untracked work');
+      const onReverted = vi.fn(async () => {});
+      await expect(svc.revert({
+        sessionId, cwd: repo, checkpointId: target!.checkpointId, mode: 'files_only',
+        hooks: { supportsNativeRollback: false, onReverted },
+      })).rejects.toMatchObject({
+        code: 'E_REVERT_FAILED',
+        message: expect.stringContaining('busy-file.txt'),
+        preRevertCheckpointId: expect.stringMatching(/^ckpt_pre_revert_/),
+      });
+      expect(onReverted).not.toHaveBeenCalled();
+      expect(fs.readFileSync(extra, 'utf8')).toBe('original untracked work');
+      expect(svc.list(sessionId).some((item) => item.phase === 'pre_revert')).toBe(true);
+    } finally {
+      spy.mockRestore();
+      store.close();
+    }
+  });
+
+  it('uses configured Git line endings and preserves leading spaces in checkpoint paths', async () => {
+    const repo = initTempGitRepo();
+    const store = createTempStore();
+    try {
+      gitSync(repo, ['config', 'core.autocrlf', 'true']);
+      const svc = makeCheckpointService(store);
+      const sessionId = 'sess_crlf';
+      seedSession(store, sessionId, repo);
+      const file = path.join(repo, ' leading space.txt');
+      fs.writeFileSync(file, 'old\r\nline\r\n');
+      const target = await svc.capture({ sessionId, cwd: repo, turnSeq: 1, phase: 'turn_pre' });
+      expect(target).not.toBeNull();
+      fs.writeFileSync(file, 'new\r\nline\r\n');
+      const revert = (checkpointId: string) => svc.revert({
+        sessionId, cwd: repo, checkpointId, mode: 'files_only', hooks: { supportsNativeRollback: false },
+      });
+      const result = await revert(target!.checkpointId);
+      expect(fs.readFileSync(file, 'utf8')).toBe('old\r\nline\r\n');
+      await revert(result.preRevertCheckpointId);
+      expect(fs.readFileSync(file, 'utf8')).toBe('new\r\nline\r\n');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('handles backed-up file/directory replacements in both directions', async () => {
+    const repo = initTempGitRepo();
+    const store = createTempStore();
+    try {
+      const svc = makeCheckpointService(store);
+      const sessionId = 'sess_file_directory';
+      seedSession(store, sessionId, repo);
+      const entry = path.join(repo, 'entry');
+      const nested = path.join(entry, 'tracked-in-snapshot.txt');
+      fs.mkdirSync(entry);
+      fs.writeFileSync(nested, 'directory side of the replacement');
+      const target = await svc.capture({ sessionId, cwd: repo, turnSeq: 1, phase: 'turn_pre' });
+      expect(target).not.toBeNull();
+      fs.unlinkSync(nested);
+      fs.rmdirSync(entry);
+      fs.writeFileSync(entry, 'file side of the replacement');
+      const revert = (checkpointId: string) => svc.revert({
+        sessionId, cwd: repo, checkpointId, mode: 'files_only', hooks: { supportsNativeRollback: false },
+      });
+      const result = await revert(target!.checkpointId);
+      expect(fs.readFileSync(nested, 'utf8')).toBe('directory side of the replacement');
+      await revert(result.preRevertCheckpointId);
+      expect(fs.readFileSync(entry, 'utf8')).toBe('file side of the replacement');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('uses the same tracking and size rules for current tree diffs as saved snapshots', async () => {
+    const repo = initTempGitRepo();
+    const store = createTempStore();
+    try {
+      const svc = makeCheckpointService(store, { maxSingleFileBytes: 16 });
+      const sessionId = 'sess_diff_size';
+      seedSession(store, sessionId, repo);
+      const target = await svc.capture({ sessionId, cwd: repo, turnSeq: 1, phase: 'turn_pre' });
+      expect(target).not.toBeNull();
+      const diff = await svc.diff({ sessionId, cwd: repo, fromCheckpointId: target!.checkpointId });
+      expect(diff.filesChanged).toBe(0);
+      await expect(svc.diff({
+        sessionId, cwd: repo, fromCheckpointId: target!.checkpointId, toCheckpointId: 'missing',
+      })).rejects.toMatchObject({ code: 'E_CHECKPOINT_NOT_FOUND' });
+    } finally {
+      store.close();
+    }
+  });
+
   it('enforces conversation-first order: aborts without touching disk when native rollback fails, and forbids silent fake rollback on non-native drivers', async () => {
     const repo = initTempGitRepo();
     const store = createTempStore();
-    const svc = new CheckpointService(store);
+    const svc = makeCheckpointService(store);
     const sessionId = 'sess_guard';
     seedSession(store, sessionId, repo);
 
@@ -299,6 +506,7 @@ describe('Phase 2.2 · Atomic Revert Guard (Conversation First, Files Second) & 
         supportsNativeRollback: true,
         turnsToRollback: 2,
         performNativeRollback: async (n) => {
+          expect(svc.list(sessionId).some((item) => item.phase === 'pre_revert')).toBe(true);
           order.push(`native:${n}:disk=${fs.readFileSync(path.join(repo, 'app.ts'), 'utf8').trim()}`);
         },
         onReverted: () => {

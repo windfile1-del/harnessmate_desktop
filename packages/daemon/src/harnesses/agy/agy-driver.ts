@@ -58,28 +58,62 @@ export function classifyAgyModelGroup(modelId: string): string {
   return 'Other Models';
 }
 
+const agyModelsCache = new Map<string, { models: HarnessModelInfo[]; expiresAt: number }>();
+const agyModelsInflight = new Map<string, Promise<HarnessModelInfo[]>>();
+
 export async function probeAgyModelsCli(
   binaryPath: string,
   env?: Record<string, string | undefined>,
   unsetEnv?: readonly string[],
+  opts?: { profileKey?: string; forceRefresh?: boolean },
 ): Promise<HarnessModelInfo[]> {
-  const res = await execCliQuick(binaryPath, ['models'], 8000, { env, unsetEnv, input: '' });
-  const models: HarnessModelInfo[] = [];
-  for (const rawLine of res.stdout.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('Fetching')) continue;
-    const parts = line.split('\t');
-    if (parts.length >= 2 && parts[0] && parts[1]) {
-      const id = parts[0].trim();
-      models.push({
-        id,
-        displayName: parts[1].trim(),
-        group: classifyAgyModelGroup(id),
-        isDefault: models.length === 0,
-      });
-    }
+  const cacheKey = [
+    path.resolve(binaryPath).toLowerCase(),
+    opts?.profileKey ?? '',
+    env?.GEMINI_HOME ?? '',
+    env?.ANTIGRAVITY_CLI_HOME ?? '',
+    env?.GEMINI_CLI_HOME ?? '',
+    env?.HOME ?? '',
+    env?.USERPROFILE ?? '',
+  ].join('::');
+  if (opts?.forceRefresh) {
+    agyModelsCache.delete(cacheKey);
   }
-  return models;
+  const cached = agyModelsCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.models;
+  }
+  const inflight = agyModelsInflight.get(cacheKey);
+  if (inflight) {
+    return inflight;
+  }
+  const task = execCliQuick(binaryPath, ['models'], 15_000, { env, unsetEnv, input: '' })
+    .then((res) => {
+      const models: HarnessModelInfo[] = [];
+      for (const rawLine of res.stdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('Fetching')) continue;
+        const parts = line.split('\t');
+        if (parts.length >= 2 && parts[0] && parts[1]) {
+          const id = parts[0].trim();
+          models.push({
+            id,
+            displayName: parts[1].trim(),
+            group: classifyAgyModelGroup(id),
+            isDefault: models.length === 0,
+          });
+        }
+      }
+      if (models.length > 0) {
+        agyModelsCache.set(cacheKey, { models, expiresAt: Date.now() + 5 * 60_000 });
+      }
+      return models;
+    })
+    .finally(() => {
+      agyModelsInflight.delete(cacheKey);
+    });
+  agyModelsInflight.set(cacheKey, task);
+  return task;
 }
 
 export class AntigravityAcpFlavorPolicy implements AcpFlavorPolicy {
@@ -133,7 +167,9 @@ export class AntigravityAcpFlavorPolicy implements AcpFlavorPolicy {
         return [];
       }
       const built = ctx.buildEnv({ extraEnv: env });
-      return probeAgyModelsCli(binaryPath, built.env, built.unsetEnv);
+      return probeAgyModelsCli(binaryPath, built.env, built.unsetEnv, {
+        profileKey: `${ctx.instanceId}::${ctx.appDataPath}`,
+      });
     }
     return probeAgyModelsCli(binaryPath, env, unsetEnv);
   }
@@ -554,6 +590,21 @@ export class AgyAdapter extends AcpAdapter {
       ...info,
       models: enrichedModels,
     };
+  }
+
+  override async probe() {
+    const canProbeAcp =
+      this.profileConfig.isolationMode !== 'profile_isolated' ||
+      this.profileConfig.authMethod !== 'oauth-personal' ||
+      this.launchContext.hasLocalTokenFile();
+    if (canProbeAcp) {
+      try {
+        await this.probeAcpSessionMetadata(undefined, true);
+      } catch {
+        // Fall back to passive CLI probe when ACP session metadata probe fails
+      }
+    }
+    return this.probePassive();
   }
 
   override async readUsageLimits(): Promise<AdapterUsageLimitResult> {

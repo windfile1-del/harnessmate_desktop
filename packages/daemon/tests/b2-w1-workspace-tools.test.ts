@@ -119,7 +119,8 @@ function connectWs(daemon: ReturnType<typeof createDaemon>): Promise<WebSocket> 
     const ws = new WebSocket(wsUrl, {
       headers: { Origin: `http://127.0.0.1:${port}` },
     });
-    ws.once('open', () => resolve(ws));
+    ws.once('open', () => ws.send(JSON.stringify({ op: 'authenticate' })));
+    ws.once('message', () => resolve(ws));
     ws.once('error', reject);
   });
 }

@@ -1,6 +1,6 @@
 import type { HarnessCommandResult, Session } from '@harnessmate/protocol';
 import { Search, X } from 'lucide-react';
-import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { daemonApi } from '../api/client';
 import {
@@ -17,6 +17,11 @@ import {
 } from '../api/peer-contracts';
 import { contributionRegistry } from '../kernel/contribution-registry';
 import {
+  ATMOSPHERES,
+  applyAtmosphereToDocument,
+  dispatchHmUiEvent,
+} from '../lib/atmosphere';
+import {
   commandKey,
   commandPaletteRegistry,
   delegatedSearchQuery,
@@ -28,8 +33,10 @@ import {
   recordCommandUse,
   type CommandPaletteEntry,
 } from '../lib/command-palette';
+import { trapDialogTab } from '../lib/dialog-focus';
+import { isImeComposing } from '../lib/ime';
 import { handlePaletteKey } from '../lib/palette-keyboard';
-import { isActivePlugin, sortTriage } from '../lib/triage';
+import { isActivePlugin, isTriageEnabled, sortTriage } from '../lib/triage';
 import { useSlotItems } from '../slots/hooks';
 import { useAppStore, type ActiveModal, type InspectorTab } from '../stores/app-store';
 import { openTriageSession } from './TriageInbox';
@@ -39,7 +46,7 @@ const categoryLabel: Record<CommandPaletteEntry['category'], string> = {
   session: '会话 / 工作区', harness: '切换引擎', plugin_action: '插件动作', navigation: '导航', theme: '外观',
 };
 
-const shortcuts = [
+const shortcuts: [string, string][] = [
   ['Ctrl / ⌘ + K', '打开命令面板'],
   ['Alt + ↑ / ↓', '切换需要处理的会话'],
   ['Ctrl / ⌘ + Shift + H', '查找可切换的 Harness'],
@@ -50,6 +57,7 @@ const shortcuts = [
 ];
 
 export function KeyboardShortcuts({ onClose }: { onClose: () => void }) {
+  const triageEnabled = useAppStore(state => isTriageEnabled(state.plugins));
   return (
     <section className="p-5 text-[var(--text-primary)]">
       <header className="mb-3 flex items-center justify-between">
@@ -57,7 +65,7 @@ export function KeyboardShortcuts({ onClose }: { onClose: () => void }) {
         <button type="button" aria-label="关闭快捷键速查" onClick={onClose}><X size={16} /></button>
       </header>
       <dl className="space-y-2 text-xs">
-        {shortcuts.map(([key, title]) => (
+        {shortcuts.filter(([key]) => triageEnabled || !key.startsWith('Alt')).map(([key, title]) => (
           <div key={key} className="flex items-center justify-between gap-2">
             <dt>{title}</dt>
             <dd><kbd className="rounded bg-[var(--bg-elevated)] px-2 py-1">{key}</kbd></dd>
@@ -137,6 +145,14 @@ export function CommandPaletteModal({ initialQuery, onClose }: { initialQuery: s
   const input = useRef<HTMLInputElement>(null);
   const selectedRow = useRef<HTMLButtonElement>(null);
   const scope = currentSession ? `${currentSession.id}:${currentSession.harnessId}:${permissionRevision}` : '';
+
+  useLayoutEffect(() => {
+    const origin = document.activeElement;
+    input.current?.focus();
+    return () => {
+      if (origin instanceof HTMLElement && origin.isConnected) origin.focus({ preventScroll: true });
+    };
+  }, []);
 
   useEffect(() => {
     mounted.current = true;
@@ -307,9 +323,35 @@ export function CommandPaletteModal({ initialQuery, onClose }: { initialQuery: s
     modal('harnesses', '管理本机 CLI 引擎', undefined, ['harness']);
     modalByAvailable('worktrees', '打开 Worktree 管理', gitWorkspaceEnabled, GIT_WORKSPACE_CONTRACT, ['Git 分支']);
     modal('mcp', '打开 MCP 管理中心', 'core.mcp-hub');
-    modal('usage', '打开用量看板', 'core.account-usage', ['usage', 'quota']);
+    modal('usage', '打开配额与用量', 'core.account-usage', ['usage', 'quota', '额度', '用量看板']);
     modal('remote_pairing', '移动端扫码联动', 'core.remote-mobile');
     modal('session_explorer', '打开会话检索与导入', explorerId, ['Session Explorer', '全文搜索', 'FTS']);
+    add('spatial:split', 'core', 'navigation', '◫ 开启 / 关闭左右双开分屏', () => {
+      dispatchHmUiEvent('hm:toggle-split');
+    }, ['split', 'dual', '分屏', '双开']);
+    add('spatial:mission', 'core', 'navigation', '⊞ 打开并行多 Agent 总控大屏', () => {
+      dispatchHmUiEvent('hm:set-spatial-mode', { mode: 'mission' });
+    }, ['mission', 'bento', '总控', '看板']);
+    add('spatial:workbench', 'core', 'navigation', '◫ 打开融合代码工作台', () => {
+      dispatchHmUiEvent('hm:set-spatial-mode', { mode: 'workbench' });
+    }, ['workbench', 'diff', '工作台']);
+    add('widget:note', 'core', 'navigation', '📝 打开 / 收起悬浮灵感便签与片段箱', () => {
+      dispatchHmUiEvent('hm:toggle-widget', { id: 'note' });
+    }, ['note', 'scratchpad', '便签', '片段']);
+    add('widget:pomo', 'core', 'navigation', '🍅 打开 / 收起悬浮专注番茄钟', () => {
+      dispatchHmUiEvent('hm:toggle-widget', { id: 'pomo' });
+    }, ['pomodoro', 'timer', '番茄钟']);
+    add('widget:telemetry', 'core', 'navigation', '◯ 打开 / 收起上下文能量仪表盘', () => {
+      dispatchHmUiEvent('hm:toggle-widget', { id: 'telemetry' });
+    }, ['context', 'telemetry', '上下文']);
+    add('loomi:feed', 'core', 'theme', '🌟 给星鼯 Loomi 投喂一颗星糖', () => {
+      dispatchHmUiEvent('hm:loomi-feed');
+    }, ['loomi', 'mascot', '飞鼠', '星糖']);
+    for (const atm of ATMOSPHERES) {
+      add(`atmosphere:${atm.id}`, 'core', 'theme', `${atm.icon} 切换液态玻璃主题：${atm.label}`, () => {
+        applyAtmosphereToDocument(atm.id);
+      }, ['theme', 'atmosphere', '液态玻璃', atm.id, atm.label]);
+    }
     for (const plugin of plugins) {
       const instId = getPluginInstanceId(plugin);
       if (!activePlugins.has(plugin.id) && !activePlugins.has(instId)) continue;
@@ -318,7 +360,7 @@ export function CommandPaletteModal({ initialQuery, onClose }: { initialQuery: s
           `search-page:${instId}`,
           plugin.id,
           'navigation',
-          `打开会话搜索工作页 · ${plugin.name} (${instId})`,
+          `打开会话全文检索 · ${plugin.name} (${instId})`,
           () => get().openSessionSearchPage({ instanceId: instId }),
           ['search', 'fts', '全文搜索', instId],
         );
@@ -440,12 +482,15 @@ export function CommandPaletteModal({ initialQuery, onClose }: { initialQuery: s
   };
 
   return (
-    <section aria-label="命令面板" role="dialog" aria-modal="true" className="text-[var(--text-primary)]"
-      onKeyDown={(event) => handlePaletteKey(event, composing.current, {
-        move: (step) => { if (!output && results.length) setActiveIndex((row + step + results.length) % results.length); },
-        execute: () => { if (!output) void run(active); },
-        close: closeOrBack,
-      })}>
+    <section aria-label="命令面板" role="dialog" aria-modal="true" tabIndex={-1} className="text-[var(--text-primary)]"
+      onKeyDown={(event) => {
+        if (!isImeComposing(event, composing.current) && trapDialogTab(event, event.currentTarget)) return;
+        handlePaletteKey(event, composing.current, {
+          move: (step) => { if (!output && results.length) setActiveIndex((row + step + results.length) % results.length); },
+          execute: () => { if (!output) void run(active); },
+          close: closeOrBack,
+        });
+      }}>
       {output ? (
         <div className="p-4">
           <div className="mb-2 flex items-center justify-between">
@@ -460,7 +505,7 @@ export function CommandPaletteModal({ initialQuery, onClose }: { initialQuery: s
             <Search size={17} aria-hidden="true" className="shrink-0 text-[var(--accent-indigo)]" />
             <input ref={input} type="text" role="combobox" aria-label="搜索命令" aria-expanded="true"
               aria-autocomplete="list" aria-controls={listId} aria-activedescendant={active ? `${listId}-${row}` : undefined}
-              value={query} autoFocus maxLength={12_042} placeholder="搜索会话、命令或输入 ? 关键词全文搜索"
+              value={query} maxLength={12_042} placeholder="搜索会话、命令或输入 ? 关键词全文搜索"
               onCompositionStart={() => { composing.current = true; }}
               onCompositionEnd={() => { composing.current = false; }}
               onChange={(event) => {

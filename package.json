@@ -17,7 +17,10 @@
     "test": "pnpm contracts:check && pnpm -r --workspace-concurrency=1 test",
     "contracts:generate": "pnpm --filter @harnessmate/plugin-api build && node scripts/plugin-contracts.mjs",
     "contracts:check": "pnpm --filter @harnessmate/plugin-api build && node scripts/plugin-contracts.mjs --check",
-    "create:plugin": "node scripts/create-plugin.mjs"
+    "create:plugin": "node scripts/create-plugin.mjs",
+    "build:liquid-plugin": "node scripts/build-liquid-plugin.mjs",
+    "watch:liquid-plugin": "node scripts/build-liquid-plugin.mjs --watch",
+    "link:liquid-plugin": "node scripts/link-liquid-plugin.mjs"
   },
   "devDependencies": {
     "typescript": "^5.8.2",

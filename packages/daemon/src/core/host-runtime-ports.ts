@@ -9,6 +9,7 @@ import type {
 } from '@harnessmate/protocol';
 import {
   AGY_RUNTIME_CONTRACT,
+  HARNESS_DRIVER_CONTRACT,
   PluginApiError,
   type AgyRuntimeBindingDto,
 } from '@harnessmate/plugin-api';
@@ -43,7 +44,7 @@ import type { PluginManager } from '../plugins/plugin-manager.js';
 import type { ApprovalCenterService } from './approval-center-service.js';
 import type { ContextCompiler } from './context-compiler.js';
 import type { DaemonEventBus } from './event-bus.js';
-import { ORCHESTRATOR_PLUGIN_ID, type OrchestratorService } from './orchestrator-service.js';
+import { isReadOnlySubagent, ORCHESTRATOR_PLUGIN_ID, type OrchestratorService } from './orchestrator-service.js';
 import { stripAnsiAndClip } from './terminal-workspace-service.js';
 import type {
   CollaborationBridgePort,
@@ -52,7 +53,7 @@ import type {
   RuntimeRequestPort,
 } from './runtime-ports.js';
 import type { TaskLedgerService } from './task-ledger-service.js';
-import { resolveDriverForScope } from './driver-peer-router.js';
+import { canUseNativeBinding, recordDriverOwner, recordNativeBindingOwner, resolveDriverForScope } from './driver-peer-router.js';
 import {
   resolveOptionalSessionHandoffProvider,
   resolveOptionalSessionOrchestrationProvider,
@@ -102,20 +103,30 @@ export function createHostRuntimePorts(deps: HostRuntimePortDeps): {
   };
 
   const driverPort: RuntimeDriverPort = {
+    canUseNativeBinding: (sessionId, harnessId, providerId, currentHarnessId) =>
+      canUseNativeBinding(deps.store, deps.registry, sessionId, harnessId, providerId, currentHarnessId),
+    recordNativeBindingOwner: (sessionId, harnessId, providerId, workspaceId) =>
+      recordNativeBindingOwner(deps.store, sessionId, harnessId, providerId, workspaceId),
+    recordSessionDriverOwner: (sessionId, providerId, workspaceId) => {
+      if (providerId) recordDriverOwner(deps.store, sessionId, providerId, workspaceId);
+      else deps.store.deleteResourceOwner('session', sessionId, HARNESS_DRIVER_CONTRACT);
+    },
     getAdapter(harnessId, scope) {
       try {
         return resolveDriverForScope(deps.getPluginManager(), deps.registry, {
           harnessId,
           sessionId: scope?.sessionId,
           workspaceId: scope?.workspaceId,
+          currentHarnessId: scope?.currentHarnessId,
           driverProviderInstanceId: scope?.driverProviderInstanceId,
           store: deps.store,
         }).adapter;
       } catch (err) {
-        if (err instanceof PluginApiError && err.code === 'E_PLUGIN_DISABLED') {
-          throw err;
-        }
-        return deps.registry.get(harnessId);
+        if (scope?.driverProviderInstanceId || scope?.currentHarnessId === harnessId ||
+            (err instanceof PluginApiError && err.code === 'E_PLUGIN_DISABLED')) throw err;
+        // An unregistered optional target is unavailable, not an instruction
+        // to retry an explicit provider selection against the global default.
+        return undefined;
       }
     },
     assertDispatchTarget(instanceId, fallbackKind, provenance?: AgyDispatchProvenance, scope?) {
@@ -126,15 +137,15 @@ export function createHostRuntimePorts(deps: HostRuntimePortDeps): {
           harnessId: instanceId,
           sessionId: scope?.sessionId,
           workspaceId: scope?.workspaceId,
+          currentHarnessId: scope?.currentHarnessId,
           driverProviderInstanceId: scope?.driverProviderInstanceId,
           store: deps.store,
         });
         adapter = resolved.adapter;
         resolvedProviderInstanceId = resolved.providerInstanceId ?? resolvedProviderInstanceId;
       } catch (err) {
-        if (err instanceof PluginApiError && err.code === 'E_PLUGIN_DISABLED') {
-          throw err;
-        }
+        if (scope?.driverProviderInstanceId || scope?.currentHarnessId === instanceId ||
+            (err instanceof PluginApiError && err.code === 'E_PLUGIN_DISABLED')) throw err;
       }
       const driverId = adapter?.driverId ?? adapter?.kind ?? fallbackKind;
       if (driverId !== 'agy') return;
@@ -176,6 +187,7 @@ export function createHostRuntimePorts(deps: HostRuntimePortDeps): {
         harnessId,
         sessionId: scope?.sessionId,
         workspaceId: scope?.workspaceId,
+        currentHarnessId: scope?.currentHarnessId,
         driverProviderInstanceId: scope?.driverProviderInstanceId,
         store: deps.store,
       });
@@ -280,6 +292,9 @@ export function createHostRuntimePorts(deps: HostRuntimePortDeps): {
 
   const requestPort: RuntimeRequestPort = {
     createAndEmitApproval(params) { return getRequestBroker(deps.getPluginManager(), params.session.id).createCli(params); },
+    withdrawRequest(sessionId, requestId) {
+      getRequestBroker(deps.getPluginManager(), sessionId, requestId).terminate(requestId, 'cancelled', 'native_request_resolved', false);
+    },
     expireSessionApprovals(sessionId) { for (const broker of activeRequestBrokers(deps.getPluginManager())) broker.cancelSession(sessionId, 'turn_ended'); },
     cancelSessionApprovals(sessionId, reason, _onDenied, generation) { for (const broker of activeRequestBrokers(deps.getPluginManager())) broker.cancelSession(sessionId, reason, generation); },
     countPendingApprovals(sessionId) { return activeRequestBrokers(deps.getPluginManager()).reduce((count, broker) => count + broker.list(sessionId).length, 0); },
@@ -287,6 +302,7 @@ export function createHostRuntimePorts(deps: HostRuntimePortDeps): {
   };
 
   const collabPort: CollaborationBridgePort = {
+    isReadOnlyDelegation: (sessionId) => isReadOnlySubagent(deps.store, sessionId),
     prepareModelTools(session, harnessId, adapter) {
       const pluginManager = deps.getPluginManager();
       const caps = deps.getPluginCapabilities?.();
@@ -304,7 +320,15 @@ export function createHostRuntimePorts(deps: HostRuntimePortDeps): {
         Boolean(adapter.pluginMcpTransport) &&
         (tools.length > 0 || pluginManager.isPluginEnabled(ORCHESTRATOR_PLUGIN_ID));
       const lease = shouldAttach
-        ? validRouter?.prepareLease(session, harnessId, tools, () => deps.registry.get(harnessId) === adapter)
+        ? validRouter?.prepareLease(session, harnessId, tools, () => {
+            try {
+              return driverPort.getAdapter(harnessId, {
+                sessionId: session.id, workspaceId: session.workspaceId, currentHarnessId: harnessId,
+              }) === adapter;
+            } catch {
+              return false;
+            }
+          })
         : undefined;
       return {
         pluginToolKey,

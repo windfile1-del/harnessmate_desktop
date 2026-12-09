@@ -27,6 +27,7 @@ export class CheckpointError extends Error {
   constructor(
     public readonly code: string,
     message: string,
+    public readonly preRevertCheckpointId?: string,
   ) {
     super(message);
     this.name = 'CheckpointError';
@@ -61,9 +62,9 @@ export interface CheckpointRevertHooks {
   supportsNativeRollback: boolean;
   /** Number of recent turns to roll back natively when `mode === 'native_and_files'`. */
   turnsToRollback?: number;
-  /** Invoked BEFORE modifying any files when `mode === 'native_and_files'`. If this throws, revert aborts cleanly. */
+  /** Invoked after backup/validation and before working-tree writes in `native_and_files` mode. */
   performNativeRollback?: (numTurns: number) => Promise<void>;
-  /** Invoked BEFORE modifying any files when `mode === 'fork_new_branch'` to clear/reset native session binding. */
+  /** Invoked after backup/validation and before working-tree writes to reset the native session binding. */
   resetNativeBinding?: () => Promise<void>;
   /** Optional post-revert hook to publish `checkpoint.reverted` and refresh ledger/UI. */
   onReverted?: (result: CheckpointRevertResult, target: SessionCheckpointRecord) => Promise<void> | void;
@@ -128,11 +129,46 @@ function sanitizeRefSegment(value: string): string {
 }
 
 function parseNullTerminatedPaths(raw: string): string[] {
-  if (!raw) return [];
-  return raw
-    .split('\0')
-    .map((p) => p.trim())
-    .filter(Boolean);
+  // NUL, not whitespace, delimits Git paths. Leading spaces are legal filenames.
+  return raw.split('\0').filter(Boolean);
+}
+
+function statIfPresent(filePath: string): fs.Stats | undefined {
+  try {
+    return fs.lstatSync(filePath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+    throw err;
+  }
+}
+
+function worktreePathKey(rel: string): string {
+  // Avoid clobbering a differently-cased spelling of a protected file on
+  // case-insensitive filesystems. Be conservative about macOS volumes.
+  return process.platform === 'win32' || process.platform === 'darwin' ? rel.toLowerCase() : rel;
+}
+
+function gitPathAncestors(rel: string): string[] {
+  const ancestors: string[] = [];
+  for (let end = rel.lastIndexOf('/'); end > 0; end = rel.lastIndexOf('/', end - 1)) {
+    ancestors.push(rel.slice(0, end));
+  }
+  return ancestors;
+}
+
+function matchesObservedFile(current: fs.Stats | undefined, previous: fs.Stats | undefined): boolean {
+  if (!current || !previous) return current === previous;
+  return current.dev === previous.dev && current.ino === previous.ino &&
+    current.mode === previous.mode && current.size === previous.size &&
+    current.mtimeMs === previous.mtimeMs && current.ctimeMs === previous.ctimeMs;
+}
+
+interface RestorePlan {
+  targetFiles: string[];
+  removeFiles: string[];
+  removeDirectories: string[];
+  observedFiles: ReadonlyMap<string, fs.Stats | undefined>;
 }
 
 function parseNumstat(raw: string): {
@@ -249,7 +285,7 @@ export class CheckpointService {
     phase: SessionCheckpointRecord['phase'];
     skipIfUnchangedFromTreeSha?: string | null;
     compareAgainstTreeSha?: string | null;
-  }): Promise<SessionCheckpointRecord | null> {
+  }, observedAtCapture?: Map<string, fs.Stats | undefined>): Promise<SessionCheckpointRecord | null> {
     if (!hasDotGitAncestor(params.cwd)) return null;
     const repo = await inspectGitRepo(params.cwd);
     if (!repo.isGitRepo) return null;
@@ -264,58 +300,14 @@ export class CheckpointService {
       });
       const baseHeadSha = headRes.ok ? headRes.stdout.trim() : null;
 
-      // Read-only enumeration of tracked files (including newly staged files in user index)
-      // and untracked non-ignored files (.gitignore honored via --exclude-standard).
-      const [trackedRes, untrackedRes] = await Promise.all([
-        runGitFull(params.cwd, ['ls-files', '-z'], { timeoutMs: remainingBudget() }),
-        runGitFull(params.cwd, ['ls-files', '--others', '--exclude-standard', '-z'], {
-          timeoutMs: remainingBudget(),
-        }),
-      ]);
-      if (!trackedRes.ok || !untrackedRes.ok) {
+      let manifest: Awaited<ReturnType<CheckpointService['buildSnapshotManifest']>>;
+      try {
+        manifest = await this.buildSnapshotManifest(params.cwd, remainingBudget(), observedAtCapture);
+      } catch {
+        // Best-effort turn captures fail without creating a misleading tree/ref.
         return null;
       }
-
-      const trackedPaths = parseNullTerminatedPaths(trackedRes.stdout);
-      const untrackedPaths = parseNullTerminatedPaths(untrackedRes.stdout);
-
-      const skippedLargeFiles: string[] = [];
-      const filesToSnapshot: string[] = [];
-      const seen = new Set<string>();
-
-      for (const rel of trackedPaths) {
-        if (seen.has(rel)) continue;
-        seen.add(rel);
-        const abs = path.join(params.cwd, rel);
-        try {
-          const stat = fs.lstatSync(abs);
-          if (stat.isFile() || stat.isSymbolicLink()) {
-            filesToSnapshot.push(rel);
-          }
-        } catch {
-          // Deleted in working tree -> omitted from snapshot tree
-        }
-      }
-
-      let totalUntrackedBytes = 0;
-      for (const rel of untrackedPaths) {
-        if (seen.has(rel)) continue;
-        seen.add(rel);
-        const abs = path.join(params.cwd, rel);
-        try {
-          const stat = fs.lstatSync(abs);
-          if (!stat.isFile() && !stat.isSymbolicLink()) continue;
-          const size = stat.isFile() ? stat.size : 0;
-          if (size > this.maxSingleFileBytes || totalUntrackedBytes + size > this.maxTotalUntrackedBytes) {
-            skippedLargeFiles.push(rel);
-            continue;
-          }
-          totalUntrackedBytes += size;
-          filesToSnapshot.push(rel);
-        } catch {
-          // ignore transient vanished file
-        }
-      }
+      const { filesToSnapshot, skippedLargeFiles } = manifest;
 
       let treeSha = EMPTY_TREE_SHA;
       if (filesToSnapshot.length > 0) {
@@ -388,7 +380,13 @@ export class CheckpointService {
         skippedLargeFiles,
         createdAt: Date.now(),
       };
-      this.store.createCheckpointRecord(record);
+      try {
+        this.store.createCheckpointRecord(record);
+      } catch (err) {
+        // Do not leave a live, undiscoverable snapshot ref after a failed DB write.
+        await runGitFull(params.cwd, ['update-ref', '-d', gitRef, treeSha], { timeoutMs: 4000 });
+        throw err;
+      }
       return record;
     } finally {
       cleanupTempIndex(tempIndex);
@@ -447,8 +445,12 @@ export class CheckpointService {
         ? pickBySeq(params.toSeq, true)
         : undefined;
 
-    if (!fromRec) {
-      throw new CheckpointError('E_CHECKPOINT_NOT_FOUND', '未找到对比起始检查点');
+    const explicitlySelectedTarget = params.toCheckpointId !== undefined || params.toSeq !== undefined;
+    if (!fromRec || fromRec.sessionId !== params.sessionId) {
+      throw new CheckpointError('E_CHECKPOINT_NOT_FOUND', 'Could not find the source checkpoint in this session.');
+    }
+    if ((explicitlySelectedTarget && !toRec) || (toRec && toRec.sessionId !== params.sessionId)) {
+      throw new CheckpointError('E_CHECKPOINT_NOT_FOUND', 'Could not find the target checkpoint in this session.');
     }
     if (!(await this.verifyTreeAlive(params.cwd, fromRec.treeSha))) {
       throw new CheckpointError(
@@ -483,6 +485,9 @@ export class CheckpointService {
       }),
     ]);
 
+    if (!diffRes.ok || !numstatRes.ok || !nameStatusRes.ok) {
+      throw new CheckpointError('E_CHECKPOINT_DIFF_FAILED', 'Git could not finish computing the checkpoint diff.');
+    }
     const parsedStats = parseNumstat(numstatRes.stdout);
     const files: CheckpointDiffResult['files'] = [];
     for (const line of nameStatusRes.stdout.split(/\r?\n/)) {
@@ -521,19 +526,10 @@ export class CheckpointService {
   }
 
   /**
-   * Atomic "Conversation Rollback First, File Restore Second" Revert Guard.
-   *
-   * Execution order:
-   * 1. Verify target checkpoint exists & Git tree object is alive (`git cat-file -t <treeSha>`).
-   *    Throws `E_CHECKPOINT_MISSING` without touching disk if missing.
-   * 2. Enforce `supportsNativeRollback` honesty guard:
-   *    - `native_and_files`: requires `supportsNativeRollback === true` and invokes `performNativeRollback()` FIRST;
-   *      if native rollback fails, aborts immediately without modifying disk files.
-   *    - `files_only`: never silently fakes conversation rollback; restores files only.
-   *    - `fork_new_branch`: resets/clears native session binding via `resetNativeBinding()` so subsequent turns start cleanly.
-   * 3. Capture a mandatory `pre_revert` protective checkpoint BEFORE modifying any file (enabling byte-for-byte Undo Revert).
-   * 4. Restore files from target tree via isolated temporary `GIT_INDEX_FILE` and remove newly added post-target files.
-   * 5. Invoke `onReverted` hook to emit `checkpoint.reverted` and refresh Task Ledger / UI.
+   * Validate the target, persist a protective checkpoint and prepare the file
+   * changes before touching the native conversation. Native rollback, if chosen,
+   * still runs before any working-tree writes. Git and the native service are not
+   * a single transaction: surface partial failure and keep the protective checkpoint.
    */
   async revert(params: {
     sessionId: string;
@@ -572,51 +568,67 @@ export class CheckpointService {
         );
       }
 
-      // Step 2: Conversation Rollback First Guard (strictly before any disk write)
-      let nativeRolledBack = false;
-      let newNativeBindingReset = false;
-
+      const nativeRollback = params.mode === 'native_and_files' ? params.hooks.performNativeRollback : undefined;
       if (params.mode === 'native_and_files') {
         if (!params.hooks.supportsNativeRollback) {
           throw new CheckpointError(
             'E_NATIVE_ROLLBACK_UNSUPPORTED',
-            '当前 Harness 驱动不支持原生对话回滚，严禁静默伪造。请明确选择“仅还原文件 (files_only)”或“还原文件并开启新原生分支 (fork_new_branch)”。',
+            'This harness cannot roll back its native conversation. Select files only or start a new native session.',
           );
         }
-        if (!params.hooks.performNativeRollback) {
-          throw new CheckpointError(
-            'E_NATIVE_ROLLBACK_FAILED',
-            '当前会话未绑定可回滚的原生对话句柄',
-          );
+        if (!nativeRollback) {
+          throw new CheckpointError('E_NATIVE_ROLLBACK_FAILED', 'No native conversation rollback interface is available.');
         }
-        // If this throws, we abort BEFORE modifying any files on disk
-        await params.hooks.performNativeRollback(Math.max(1, params.hooks.turnsToRollback ?? 1));
-        nativeRolledBack = true;
-      } else if (params.mode === 'fork_new_branch') {
-        if (params.hooks.resetNativeBinding) {
+      }
+
+      const observedAtCapture = new Map<string, fs.Stats | undefined>();
+      let preRevert: SessionCheckpointRecord | null;
+      try {
+        preRevert = await this.captureUnlocked({
+          sessionId: params.sessionId,
+          cwd: params.cwd,
+          turnSeq: target.turnSeq,
+          phase: 'pre_revert',
+          compareAgainstTreeSha: target.treeSha,
+        }, observedAtCapture);
+      } catch (err) {
+        throw new CheckpointError(
+          'E_PRE_REVERT_FAILED',
+          `Could not save a protective checkpoint: ${err instanceof Error ? err.message : String(err)}. Nothing was rolled back.`,
+        );
+      }
+      if (!preRevert) {
+        throw new CheckpointError('E_PRE_REVERT_FAILED', 'Could not save a protective checkpoint. Nothing was rolled back.');
+      }
+
+      let nativeRolledBack = false;
+      let newNativeBindingReset = false;
+      let filesRestored: number;
+      let untrackedRemoved: number;
+      const tempIndex = makeTempIndexPath();
+      try {
+        const plan = await this.prepareRestore(params.cwd, target, preRevert, tempIndex, observedAtCapture);
+        if (nativeRollback) {
+          await nativeRollback(Math.max(1, params.hooks.turnsToRollback ?? 1));
+          nativeRolledBack = true;
+        } else if (params.mode === 'fork_new_branch' && params.hooks.resetNativeBinding) {
           await params.hooks.resetNativeBinding();
           newNativeBindingReset = true;
         }
+        try {
+          ({ filesRestored, untrackedRemoved } = await this.applyRestore(params.cwd, target.treeSha, tempIndex, plan));
+        } catch (err) {
+          const nativeStatus = nativeRolledBack ? ' The native conversation was rolled back.'
+            : newNativeBindingReset ? ' The native session binding was reset.' : '';
+          throw new CheckpointError(
+            'E_REVERT_FAILED',
+            `File restoration did not complete: ${err instanceof Error ? err.message : String(err)}.${nativeStatus} The working tree may be partially changed; use protective checkpoint ${preRevert.checkpointId} to recover.`,
+            preRevert.checkpointId,
+          );
+        }
+      } finally {
+        cleanupTempIndex(tempIndex);
       }
-
-      // Step 3: Mandatory `pre_revert` protective checkpoint for byte-for-byte Undo Revert
-      const preRevert = await this.captureUnlocked({
-        sessionId: params.sessionId,
-        cwd: params.cwd,
-        turnSeq: target.turnSeq,
-        phase: 'pre_revert',
-        compareAgainstTreeSha: target.treeSha,
-      });
-      if (!preRevert) {
-        throw new CheckpointError('E_PRE_REVERT_FAILED', '无法在回滚前保存 pre_revert 保护性快照，已中止回滚');
-      }
-
-      // Step 4: Restore working tree from target.treeSha using isolated temp GIT_INDEX_FILE
-      const { filesRestored, untrackedRemoved } = await this.restoreTreeToWorkingDir(
-        params.cwd,
-        target.treeSha,
-        new Set([...(preRevert.skippedLargeFiles ?? []), ...(target.skippedLargeFiles ?? [])]),
-      );
 
       const result: CheckpointRevertResult = {
         revertedToCheckpointId: target.checkpointId,
@@ -631,7 +643,15 @@ export class CheckpointService {
       };
 
       // Step 5: Emit checkpoint.reverted & notify downstream
-      await params.hooks.onReverted?.(result, target);
+      try {
+        await params.hooks.onReverted?.(result, target);
+      } catch (err) {
+        throw new CheckpointError(
+          'E_REVERT_NOTIFICATION_FAILED',
+          `Files were restored, but recording the result failed: ${err instanceof Error ? err.message : String(err)}. Protective checkpoint: ${preRevert.checkpointId}.`,
+          preRevert.checkpointId,
+        );
+      }
 
       return result;
     });
@@ -683,127 +703,249 @@ export class CheckpointService {
     });
   }
 
+  private async listCurrentGitPaths(cwd: string, timeoutMs: number): Promise<{ tracked: string[]; untracked: string[] }> {
+    const [tracked, untracked] = await Promise.all([
+      runGitFull(cwd, ['ls-files', '-z'], { timeoutMs }),
+      runGitFull(cwd, ['ls-files', '--others', '--exclude-standard', '-z'], { timeoutMs }),
+    ]);
+    if (!tracked.ok || !untracked.ok) {
+      throw new CheckpointError('E_CHECKPOINT_ENUMERATION_FAILED', 'Git could not finish enumerating working-tree files.');
+    }
+    return {
+      tracked: parseNullTerminatedPaths(tracked.stdout),
+      untracked: parseNullTerminatedPaths(untracked.stdout),
+    };
+  }
+
+  private async buildSnapshotManifest(
+    cwd: string,
+    timeoutMs: number,
+    observedAtCapture?: Map<string, fs.Stats | undefined>,
+  ): Promise<{
+    filesToSnapshot: string[];
+    skippedLargeFiles: string[];
+  }> {
+    const { tracked, untracked } = await this.listCurrentGitPaths(cwd, timeoutMs);
+    const seen = new Set<string>();
+    const filesToSnapshot: string[] = [];
+    const skippedLargeFiles: string[] = [];
+    let untrackedBytes = 0;
+    for (const [paths, trackedPaths] of [[tracked, true], [untracked, false]] as const) {
+      for (const rel of paths) {
+        if (seen.has(rel)) continue;
+        seen.add(rel);
+        const stat = statIfPresent(path.join(cwd, rel));
+        observedAtCapture?.set(rel, stat);
+        if (!stat || (!stat.isFile() && !stat.isSymbolicLink())) continue;
+        if (!trackedPaths && stat.isFile()) {
+          if (stat.size > this.maxSingleFileBytes || untrackedBytes + stat.size > this.maxTotalUntrackedBytes) {
+            skippedLargeFiles.push(rel);
+            continue;
+          }
+          untrackedBytes += stat.size;
+        }
+        filesToSnapshot.push(rel);
+      }
+    }
+    return { filesToSnapshot, skippedLargeFiles };
+  }
+
   private async buildEphemeralTree(cwd: string): Promise<string> {
     const tempIndex = makeTempIndexPath();
     try {
-      const [trackedRes, untrackedRes] = await Promise.all([
-        runGitFull(cwd, ['ls-files', '-z'], { timeoutMs: this.captureTimeoutMs }),
-        runGitFull(cwd, ['ls-files', '--others', '--exclude-standard', '-z'], {
-          timeoutMs: this.captureTimeoutMs,
-        }),
-      ]);
-      const paths: string[] = [];
-      const seen = new Set<string>();
-      for (const rel of [
-        ...parseNullTerminatedPaths(trackedRes.stdout),
-        ...parseNullTerminatedPaths(untrackedRes.stdout),
-      ]) {
-        if (seen.has(rel)) continue;
-        seen.add(rel);
-        const abs = path.join(cwd, rel);
-        try {
-          const stat = fs.lstatSync(abs);
-          if ((stat.isFile() && stat.size <= this.maxSingleFileBytes) || stat.isSymbolicLink()) {
-            paths.push(rel);
-          }
-        } catch {
-          // deleted on disk
-        }
-      }
-      if (paths.length === 0) return EMPTY_TREE_SHA;
+      const { filesToSnapshot } = await this.buildSnapshotManifest(cwd, this.captureTimeoutMs);
+      if (filesToSnapshot.length === 0) return EMPTY_TREE_SHA;
       const updateRes = await runGitWithStdin(
         cwd,
         ['update-index', '--add', '--replace', '-z', '--stdin'],
-        Buffer.from(`${paths.join('\0')}\0`, 'utf8'),
+        Buffer.from(`${filesToSnapshot.join('\0')}\0`, 'utf8'),
         { timeoutMs: this.captureTimeoutMs, env: { GIT_INDEX_FILE: tempIndex } },
       );
-      if (!updateRes.ok) return EMPTY_TREE_SHA;
+      if (!updateRes.ok) {
+        throw new CheckpointError('E_CHECKPOINT_DIFF_FAILED', 'Git could not index the current working tree.');
+      }
       const writeRes = await runGitFull(cwd, ['write-tree'], {
         timeoutMs: this.captureTimeoutMs,
         env: { GIT_INDEX_FILE: tempIndex },
       });
-      return writeRes.ok ? writeRes.stdout.trim() : EMPTY_TREE_SHA;
+      if (!writeRes.ok) {
+        throw new CheckpointError('E_CHECKPOINT_DIFF_FAILED', 'Git could not snapshot the current working tree.');
+      }
+      return writeRes.stdout.trim();
     } finally {
       cleanupTempIndex(tempIndex);
     }
   }
 
-  private async restoreTreeToWorkingDir(
+  private async listTreePaths(cwd: string, treeSha: string): Promise<string[]> {
+    if (treeSha === EMPTY_TREE_SHA) return [];
+    const res = await runGitFull(cwd, ['ls-tree', '-r', '--name-only', '-z', treeSha], { timeoutMs: 8000 });
+    if (!res.ok) {
+      throw new CheckpointError('E_CHECKPOINT_MISSING', `Could not enumerate checkpoint tree ${treeSha}.`);
+    }
+    return parseNullTerminatedPaths(res.stdout);
+  }
+
+  private async prepareRestore(
+    cwd: string,
+    target: SessionCheckpointRecord,
+    backup: SessionCheckpointRecord,
+    tempIndex: string,
+    observedAtCapture: ReadonlyMap<string, fs.Stats | undefined>,
+  ): Promise<RestorePlan> {
+    const [targetFiles, backedFiles, current] = await Promise.all([
+      this.listTreePaths(cwd, target.treeSha),
+      this.listTreePaths(cwd, backup.treeSha),
+      this.listCurrentGitPaths(cwd, 8000),
+    ]);
+    const targetKeys = new Set(targetFiles.map(worktreePathKey));
+    const backedKeys = new Set(backedFiles.map(worktreePathKey));
+    const targetAncestors = new Set(targetFiles.flatMap(gitPathAncestors).map(worktreePathKey));
+    const protectedFiles = [...(backup.skippedLargeFiles ?? []), ...(target.skippedLargeFiles ?? [])];
+    const protectedKeys = new Set(protectedFiles.map(worktreePathKey));
+    const observedFiles = new Map<string, fs.Stats | undefined>();
+    const abort = (rel: string): never => {
+      throw new CheckpointError(
+        'E_PRE_REVERT_CONFLICT',
+        `Restoring would overwrite or remove ${JSON.stringify(rel)} without a verified backup. Nothing was rolled back. Move or back up the file and try again.`,
+        backup.checkpointId,
+      );
+    };
+    const observe = (rel: string): fs.Stats | undefined => {
+      if (!observedFiles.has(rel)) {
+        const stat = statIfPresent(path.join(cwd, rel));
+        if (observedAtCapture.has(rel) && !matchesObservedFile(stat, observedAtCapture.get(rel))) abort(rel);
+        observedFiles.set(rel, stat);
+      }
+      return observedFiles.get(rel);
+    };
+
+    for (const rel of protectedFiles) {
+      const key = worktreePathKey(rel);
+      if (
+        (targetKeys.has(key) || targetAncestors.has(key) ||
+          gitPathAncestors(rel).some((parent) => targetKeys.has(worktreePathKey(parent)))) &&
+        observe(rel)
+      ) {
+        abort(rel);
+      }
+    }
+
+    const removeFiles: string[] = [];
+    const removeKeys = new Set<string>();
+    for (const rel of new Set([...current.tracked, ...current.untracked])) {
+      const key = worktreePathKey(rel);
+      if (targetKeys.has(key) || protectedKeys.has(key)) continue;
+      const stat = observe(rel);
+      // Gitlinks and embedded repositories are directories, not captured files.
+      if (!stat || stat.isDirectory()) continue;
+      if (!backedKeys.has(key)) abort(rel);
+      removeFiles.push(rel);
+      removeKeys.add(key);
+    }
+
+    const removeDirectories: string[] = [];
+    for (const rel of targetFiles) {
+      let hasRemovedAncestor = false;
+      // Check from the root down so no target is resolved through a junction or symlink.
+      for (const parent of gitPathAncestors(rel).reverse()) {
+        const ancestor = observe(parent);
+        if (ancestor && !ancestor.isDirectory()) {
+          if (!removeKeys.has(worktreePathKey(parent))) abort(parent);
+          hasRemovedAncestor = true;
+          break;
+        }
+      }
+      if (hasRemovedAncestor) continue;
+      const existing = observe(rel);
+      if (!existing) continue;
+      if (!existing.isDirectory()) {
+        // Also protects existing Git-ignored files when an old checkpoint wants
+        // to restore a file at the same location.
+        if (!backedKeys.has(worktreePathKey(rel))) abort(rel);
+        continue;
+      }
+
+      // A directory can be replaced by a file only if every current file in the
+      // directory was backed up and is explicitly scheduled for removal.
+      const directories = [rel];
+      for (let i = 0; i < directories.length; i += 1) {
+        const dir = directories[i]!;
+        for (const entry of fs.readdirSync(path.join(cwd, dir))) {
+          const child = `${dir}/${entry}`;
+          const stat = observe(child);
+          if (stat?.isDirectory()) {
+            directories.push(child);
+          } else if (stat && !removeKeys.has(worktreePathKey(child))) {
+            abort(child);
+          }
+        }
+      }
+      removeDirectories.push(...directories.reverse());
+    }
+
+    if (targetFiles.length > 0) {
+      // An invalid or unreadable target index must not cause deletions or a native rollback.
+      const readRes = await runGitFull(cwd, ['read-tree', target.treeSha], {
+        timeoutMs: 8000,
+        env: { GIT_INDEX_FILE: tempIndex },
+      });
+      if (!readRes.ok) {
+        throw new CheckpointError('E_CHECKPOINT_MISSING', 'Git could not prepare the target checkpoint.');
+      }
+    }
+    return { targetFiles, removeFiles, removeDirectories, observedFiles };
+  }
+
+  private async applyRestore(
     cwd: string,
     targetTreeSha: string,
-    protectedUntracked: Set<string>,
+    tempIndex: string,
+    plan: RestorePlan,
   ): Promise<{ filesRestored: number; untrackedRemoved: number }> {
-    const tempIndex = makeTempIndexPath();
-    try {
-      // 1. Enumerate all file paths contained in targetTreeSha
-      const targetFiles = new Set<string>();
-      if (targetTreeSha !== EMPTY_TREE_SHA) {
-        const lsTree = await runGitFull(cwd, ['ls-tree', '-r', '--name-only', '-z', targetTreeSha], {
-          timeoutMs: 8000,
-        });
-        if (!lsTree.ok) {
-          throw new CheckpointError('E_CHECKPOINT_MISSING', `无法读取目标检查点树 ${targetTreeSha}`);
-        }
-        for (const p of parseNullTerminatedPaths(lsTree.stdout)) {
-          targetFiles.add(p);
-        }
+    // Catch external editors/commands changing paths during the native RPC.
+    // This check is not a filesystem transaction; external writers can still race.
+    for (const [rel, previous] of plan.observedFiles) {
+      if (!matchesObservedFile(statIfPresent(path.join(cwd, rel)), previous)) {
+        throw new Error(`The workspace changed during restore preparation: ${JSON.stringify(rel)}`);
       }
-
-      // 2. Enumerate current tracked + untracked (non-ignored) files on disk and delete those absent from target tree
-      const [trackedRes, untrackedRes] = await Promise.all([
-        runGitFull(cwd, ['ls-files', '-z'], { timeoutMs: 8000 }),
-        runGitFull(cwd, ['ls-files', '--others', '--exclude-standard', '-z'], { timeoutMs: 8000 }),
-      ]);
-      const currentFiles = new Set<string>([
-        ...parseNullTerminatedPaths(trackedRes.stdout),
-        ...parseNullTerminatedPaths(untrackedRes.stdout),
-      ]);
-
-      let untrackedRemoved = 0;
-      for (const rel of currentFiles) {
-        if (targetFiles.has(rel) || protectedUntracked.has(rel)) continue;
-        const abs = path.join(cwd, rel);
-        try {
-          if (fs.existsSync(abs)) {
-            fs.rmSync(abs, { force: true });
-            pruneEmptyParentDirs(cwd, abs);
-            untrackedRemoved += 1;
-          }
-        } catch {
-          // ignore individual unlink failure
-        }
-      }
-
-      // 3. Checkout target tree into working dir using isolated temp GIT_INDEX_FILE (never touches .git/index)
-      let filesRestored = 0;
-      if (targetTreeSha !== EMPTY_TREE_SHA && targetFiles.size > 0) {
-        const readRes = await runGitFull(cwd, ['read-tree', targetTreeSha], {
-          timeoutMs: 8000,
-          env: { GIT_INDEX_FILE: tempIndex },
-        });
-        if (!readRes.ok) {
-          throw new CheckpointError('E_REVERT_FAILED', readRes.stderr.trim() || 'read-tree 失败');
-        }
-        const checkoutRes = await runGitFull(
-          cwd,
-          ['-c', 'core.autocrlf=false', 'checkout-index', '-a', '-f'],
-          {
-            timeoutMs: 12_000,
-            env: { GIT_INDEX_FILE: tempIndex },
-          },
-        );
-        if (!checkoutRes.ok) {
-          throw new CheckpointError(
-            'E_REVERT_FAILED',
-            checkoutRes.stderr.trim() || 'checkout-index 还原文件失败',
-          );
-        }
-        filesRestored = targetFiles.size;
-      }
-
-      return { filesRestored, untrackedRemoved };
-    } finally {
-      cleanupTempIndex(tempIndex);
     }
+    let untrackedRemoved = 0;
+    for (const rel of plan.removeFiles) {
+      try {
+        fs.unlinkSync(path.join(cwd, rel));
+        untrackedRemoved += 1;
+      } catch (err) {
+        throw new Error(`Could not remove ${JSON.stringify(rel)}: ${(err as NodeJS.ErrnoException).code ?? String(err)}`);
+      }
+    }
+    for (const rel of plan.removeDirectories) {
+      fs.rmdirSync(path.join(cwd, rel));
+    }
+
+    if (plan.targetFiles.length > 0) {
+      const indexEnv = { GIT_INDEX_FILE: tempIndex };
+      const checkout = await runGitFull(cwd, ['checkout-index', '--all', '--force', '--index'], {
+        timeoutMs: 12_000,
+        env: indexEnv,
+      });
+      if (!checkout.ok) throw new Error(checkout.stderr.trim() || 'Git checkout failed');
+      const verify = await runGitFull(cwd, ['diff-files', '--no-ext-diff', '--name-only', '-z', '--relative', '--'], {
+        timeoutMs: 8_000,
+        env: indexEnv,
+      });
+      if (!verify.ok || verify.stdout.length > 0) {
+        throw new Error(`Git could not verify restored files against checkpoint tree ${targetTreeSha}`);
+      }
+    }
+    const targetAncestors = new Set(plan.targetFiles.flatMap(gitPathAncestors).map(worktreePathKey));
+    for (const rel of plan.removeFiles) {
+      const current = statIfPresent(path.join(cwd, rel));
+      if (current && (!current.isDirectory() || !targetAncestors.has(worktreePathKey(rel)))) {
+        throw new Error(`A removed path is still present: ${JSON.stringify(rel)}`);
+      }
+      pruneEmptyParentDirs(cwd, path.join(cwd, rel));
+    }
+    return { filesRestored: plan.targetFiles.length, untrackedRemoved };
   }
 }

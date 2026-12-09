@@ -52,7 +52,7 @@ import { listPluginPanels } from '../lib/plugin-panels';
 import { isActivePlugin as isPluginActive, isTriageEnabled } from '../lib/triage';
 import { useAppStore } from '../stores/app-store';
 import { useSlotRegistry } from './hooks';
-import { SandboxedPluginFrame } from './SandboxedPluginFrame';
+import { SandboxedPluginFrame, type SandboxedPluginFrameProps } from './SandboxedPluginFrame';
 import { shouldUseTrustedModuleMount } from './BoundSessionSurface';
 import { TrustedPluginModuleHost } from './TrustedPluginModuleHost';
 import type { SlotRegistry } from './slot-registry';
@@ -186,12 +186,13 @@ export function registerPluginIframeSlots(
   registry: SlotRegistry,
   plugins: InstalledPluginInfo[],
   preferredSingleSlotOwners?: Partial<Record<AnyPluginSlotKey, string | null>>,
+  navigate?: SandboxedPluginFrameProps['navigate'],
 ): Disposer[] {
   const disposers: Disposer[] = [];
   for (const plugin of plugins) {
     if (!isPluginActive(plugin)) continue;
     const instanceId = plugin.instanceId ?? plugin.id;
-    const revision = `${plugin.packageDigest ?? plugin.version}:${plugin.runId ?? 'decl'}`;
+    const revision = plugin.runId ?? plugin.packageDigest ?? plugin.version;
     for (const slotDef of collectPluginIframeSlots(plugin)) {
       const slotContract = SINGLE_OWNER_W1_SLOTS[slotDef.slot];
       const preferredOwner = preferredSingleSlotOwners?.[slotDef.slot];
@@ -277,6 +278,7 @@ export function registerPluginIframeSlots(
                 ui={slotDef.ui}
                 session={session}
                 props={recordProps}
+                navigate={navigate}
                 defaultHeight={slotDef.height}
                 compact={isCompactSlot}
               />
@@ -420,7 +422,7 @@ function collectPluginIframeSlots(
  * Effect-driven synchronizer that projects installed/active plugins (V1 panels, V2 dataPanels,
  * V4/V5 manifest/runtime iframe slots, and built-in adapters) into the typed UI SlotRegistry.
  */
-export function PluginSlotSync() {
+export function PluginSlotSync({ navigate }: { navigate?: SandboxedPluginFrameProps['navigate'] }) {
   const plugins = useAppStore((state) => state.plugins);
   const selectedSessionId = useAppStore((state) => state.selectedSessionId);
   const activeWorkspaceId = useAppStore((state) => {
@@ -641,9 +643,9 @@ export function PluginSlotSync() {
                     pre ? checkpointId : undefined,
                   );
                 }}
-                onRevert={async (mode, turnSeq) => {
-                  await store.revertCheckpoint(session.id, { targetTurnSeq: turnSeq, mode });
-                }}
+                onRevert={(mode, turnSeq) =>
+                  store.revertCheckpoint(session.id, { targetTurnSeq: turnSeq, mode })
+                }
               />
             );
           },
@@ -946,7 +948,7 @@ export function PluginSlotSync() {
         'inspector.files': filesResolution.instanceId,
         'inspector.rules': rulesResolution.instanceId,
         'inspector.tabs': terminalWorkspaceResolution.instanceId,
-      }),
+      }, navigate),
     );
 
     return () => {
@@ -961,6 +963,7 @@ export function PluginSlotSync() {
     workspaceBindingsByWorkspace,
     sessionBindingsBySession,
     registry,
+    navigate,
   ]);
 
   return null;

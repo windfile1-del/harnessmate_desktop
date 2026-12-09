@@ -4,6 +4,7 @@ import type { HostPluginContext } from '../runtime/lifecycle.js';
 import type { PluginManager } from '../../plugins/plugin-manager.js';
 import type { UsageService } from '../../core/usage-service.js';
 import type { McpService } from '../../core/mcp-service.js';
+import { parseMcpPairInvitation } from '../../core/mcp-pair-invitation.js';
 import type { FailoverContract } from './harness-integration.js';
 
 export function registerUsagePage(
@@ -12,6 +13,9 @@ export function registerUsagePage(
   plugins?: () => PluginManager,
 ): void {
   ctx.routes?.register('/', async (request) => {
+    if (request.path === '/local-usage' && request.method === 'GET') {
+      return { body: await usage.readLocalUsage() };
+    }
     if (request.path === '/accounts' && request.method === 'GET') {
       return { body: { accounts: await usage.collectAccountUsage({ forceRefresh: request.query.refresh === 'true' }) } };
     }
@@ -41,6 +45,17 @@ export function registerMcpPage(
   ctx.routes?.register('/', async (request) => {
     if (request.path === '/servers' && request.method === 'GET') {
       return { body: { servers: await config.listAllServers(), presets: plugins?.().listActiveMcpPresets() ?? [] } };
+    }
+    if (request.path === '/pair/preview' && request.method === 'POST') {
+      const headers = { 'cache-control': 'no-store' };
+      const uri = (request.body as { uri?: unknown } | null)?.uri;
+      if (typeof uri !== 'string') return { status: 400, headers, body: { error: 'Expected an MCP pairing invitation' } };
+      try {
+        const { endpoints, certFingerprintSha256 } = parseMcpPairInvitation(uri);
+        return { headers, body: { endpoints, certFingerprintSha256 } };
+      } catch {
+        return { status: 400, headers, body: { error: 'Invalid HarnessMate MCP pairing invitation' } };
+      }
     }
     if (request.path === '/servers' && request.method === 'POST') {
       const parsed = AddMcpServerRequestSchema.safeParse(request.body);

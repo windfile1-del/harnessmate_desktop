@@ -75,7 +75,7 @@ import {
   ContextCompressionError,
   ContextCompressionService,
 } from './context-compression-service.js';
-import { OrchestratorError, OrchestratorService } from './orchestrator-service.js';
+import { isReadOnlySubagent, ORCHESTRATOR_READ_ONLY_CONTRACT, OrchestratorError, OrchestratorService } from './orchestrator-service.js';
 import { CheckpointError, type CheckpointDiffResult, type CheckpointRevertHooks } from './checkpoint-service.js';
 import { CommandOutputHub } from './command-output-hub.js';
 import type { DaemonEventBus } from './event-bus.js';
@@ -105,8 +105,10 @@ import {
   type SessionRuntimeDefaultController,
 } from '../plugins/session-runtime-default/index.js';
 import {
+  canUseNativeBinding,
   getRecordedDriverOwner,
   recordDriverOwner,
+  recordNativeBindingOwner,
   resolveDriverForScope,
 } from './driver-peer-router.js';
 import {
@@ -228,6 +230,8 @@ function runDtoToModel(dto: SessionRunRecordDto): SessionRunRecord {
 type TurnOptions = {
   requestId?: string;
   harnessId?: string;
+  requireCurrentHarness?: boolean;
+  driverProviderInstanceId?: string;
   model?: string | null;
   turnOptions?: TurnOptionsMap;
   omitHandoff?: boolean;
@@ -544,7 +548,7 @@ export class SessionManager {
               ? '工作区文件已还原，并已重置原生会话绑定以新分支续跑'
               : '仅还原了工作区文件（对话上下文保留原状，未伪造对话回滚）';
         await this.dataClient.upsertTurnItem({
-          itemId: `revert:${ev.seq}`,
+          itemId: `${sessionId}:revert:${ev.seq}`,
           schemaVersion: 2,
           sessionId,
           turnId: `revert_${ev.seq}`,
@@ -579,17 +583,14 @@ export class SessionManager {
       });
     }
 
-    // External isolated git.checkpoint.v1 provider: enforce conversation rollback guard before calling peer revert
-    if (req.mode === 'native_and_files') {
-      if (!hooks.supportsNativeRollback) {
-        throw new CheckpointError(
-          'E_NATIVE_ROLLBACK_UNSUPPORTED',
-          '当前 Harness 驱动不支持原生对话回滚，严禁静默伪造。请明确选择“仅还原文件 (files_only)”或“还原文件并开启新原生分支 (fork_new_branch)”。',
-        );
-      }
-      await hooks.performNativeRollback?.(turnsSinceTarget);
-    } else if (req.mode === 'fork_new_branch') {
-      await hooks.resetNativeBinding?.();
+    // External providers cannot invoke host-owned native hooks in the checkpoint
+    // transaction. Never mutate the native conversation first and hope the file
+    // restore or its protective snapshot succeeds afterwards.
+    if (req.mode !== 'files_only') {
+      throw new CheckpointError(
+        'E_NATIVE_ROLLBACK_UNSUPPORTED',
+        '此外部检查点提供方只支持“仅还原文件”；对话未修改。请切换至内置提供方再执行联合回滚。',
+      );
     }
     const result = await provider.revert({
       sessionId,
@@ -597,7 +598,7 @@ export class SessionManager {
       checkpointId: req.checkpointId,
       targetTurnSeq: req.targetTurnSeq,
       mode: req.mode,
-      hooks,
+      hooks: { supportsNativeRollback: false },
     });
     const fallbackTarget = targetRecord ?? (await provider.get(result.revertedToCheckpointId)) ?? {
       checkpointId: result.revertedToCheckpointId,
@@ -907,8 +908,8 @@ export class SessionManager {
 
   private withDriverProvider(session: Session): Session {
     const providerInstanceId =
-      session.driverProviderInstanceId
-      ?? getRecordedDriverOwner(this.kernelDb, session.id)
+      getRecordedDriverOwner(this.kernelDb, session.id)
+      ?? session.driverProviderInstanceId
       ?? this.registry.getEntry(session.harnessId)?.providerInstanceId;
     return providerInstanceId ? { ...session, driverProviderInstanceId: providerInstanceId } : session;
   }
@@ -1028,6 +1029,9 @@ export class SessionManager {
     recordResourceOwner(this.kernelDb, 'session', created.id, wsFound.provider.instanceId, created.workspaceId);
     if (driverProviderInstanceId) {
       recordDriverOwner(this.kernelDb, created.id, driverProviderInstanceId, created.workspaceId);
+      if (created.nativeSessionId) {
+        recordNativeBindingOwner(this.kernelDb, created.id, created.harnessId, driverProviderInstanceId, created.workspaceId);
+      }
     }
 
     const statusEvRes = unwrapPeerServiceResult(
@@ -1124,6 +1128,9 @@ export class SessionManager {
     if (!found) throw new Error(`Session not found: ${id}`);
     const { provider, session: currentDto } = found;
     const current = sessionDtoToModel(currentDto);
+    if (isReadOnlySubagent(this.kernelDb, id) && req.permissionMode !== undefined && req.permissionMode !== 'plan') {
+      throw new PluginApiError('E_PERMISSION_DENIED', '只读委派的沙箱不能切换为可写');
+    }
 
     const configChanged =
       (req.model !== undefined && req.model !== current.model) ||
@@ -1224,6 +1231,7 @@ export class SessionManager {
     const deletedRes = unwrapPeerServiceResult(await found.provider.service.deleteSession({ sessionId: id }));
     if (deletedRes.deleted) {
       removeResourceOwner(this.kernelDb, 'session', id);
+      this.kernelDb.deleteResourceOwner('session', id, ORCHESTRATOR_READ_ONLY_CONTRACT);
     }
     return deletedRes.deleted;
   }
@@ -1259,6 +1267,7 @@ export class SessionManager {
     targetHarnessKind: HarnessKind,
     syncMode: ContextSyncMode,
     isWarmBinding: boolean,
+    discardStaleBinding = false,
   ): Promise<ContextPreview> {
     const handoff = resolveOptionalSessionHandoffProvider(this.pluginManager, {
       sessionId: session.id,
@@ -1282,12 +1291,14 @@ export class SessionManager {
         deltaTurnSummary: [],
       };
     }
+    if (discardStaleBinding) {
+      const { packet } = unwrapPeerServiceResult(await handoff.service.compile({
+        sessionId: session.id, targetHarnessId, targetHarnessKind, binding: null, syncMode,
+      }));
+      return packet.preview as unknown as ContextPreview;
+    }
     const res = unwrapPeerServiceResult(
-      await handoff.service.preview({
-        sessionId: session.id,
-        targetHarnessId,
-        syncMode,
-      }),
+      await handoff.service.preview({ sessionId: session.id, targetHarnessId, syncMode }),
     );
     return res.preview as unknown as ContextPreview;
   }
@@ -1296,7 +1307,13 @@ export class SessionManager {
     sessionId: string,
     req: SwitchHarnessRequest,
   ): Promise<{ session: Session; contextPreview: ContextPreview }> {
-    return this.withSessionStartup(sessionId, () => this.switchHarnessInternal(sessionId, req));
+    return this.withSessionStartup(sessionId, () => {
+      const change = () => this.switchHarnessInternal(sessionId, req);
+      const controller = this.runtimeController;
+      return controller?.isActive() && controller.withSessionOperation
+        ? controller.withSessionOperation(sessionId, change)
+        : change();
+    });
   }
 
   private async switchHarnessInternal(
@@ -1320,13 +1337,18 @@ export class SessionManager {
     });
     const targetAdapter = targetResolved.adapter;
     const targetHarnessId = targetResolved.harnessId || req.targetHarnessId;
-    if (targetResolved.providerInstanceId) {
-      recordDriverOwner(this.kernelDb, sessionId, targetResolved.providerInstanceId, current.workspaceId);
+    const targetProvider = targetResolved.providerInstanceId;
+    if (isReadOnlySubagent(this.kernelDb, sessionId) && targetAdapter.supportsStrictReadOnly !== true) {
+      throw new PluginApiError('E_PERMISSION_DENIED', '该驱动无法提供这个委派所需的只读沙箱');
     }
-
-    const existingBinding = unwrapPeerServiceResult(
+    const sameDriver = current.harnessId === targetHarnessId && current.driverProviderInstanceId === targetProvider;
+    const changingProviderForSameId = current.harnessId === targetHarnessId && !sameDriver;
+    const bindingTrusted = !changingProviderForSameId &&
+      canUseNativeBinding(this.kernelDb, this.registry, sessionId, targetHarnessId, targetProvider, current.harnessId);
+    const storedBinding = unwrapPeerServiceResult(
       await found.provider.service.getHarnessBinding({ sessionId, harnessId: targetHarnessId }),
     ).binding;
+    const existingBinding = bindingTrusted ? storedBinding : null;
     const resolvedModel =
       req.targetModel !== undefined
         ? req.targetModel
@@ -1338,7 +1360,7 @@ export class SessionManager {
     const resolvedSyncMode = req.syncMode ?? current.contextSyncMode ?? 'auto';
 
     // If same harness and only updating model/effort/syncMode
-    if (current.harnessId === targetHarnessId && current.driverProviderInstanceId === targetResolved.providerInstanceId) {
+    if (sameDriver && bindingTrusted && current.status !== 'error') {
       const updatedSame = await this.updateSession(sessionId, {
         model: resolvedModel,
         reasoningEffort: resolvedEffort,
@@ -1351,7 +1373,7 @@ export class SessionManager {
         resolvedSyncMode,
         Boolean(existingBinding?.nativeSessionId),
       );
-      return { session: updatedSame, contextPreview: preview };
+      return { session: this.withDriverProvider(updatedSame), contextPreview: preview };
     }
 
     const fromHarnessId = current.harnessId;
@@ -1363,16 +1385,22 @@ export class SessionManager {
       targetAdapter.kind,
       resolvedSyncMode,
       Boolean(existingBinding?.nativeSessionId),
+      !bindingTrusted,
     );
 
     const participating = Array.from(
       new Set([...(current.participatingHarnesses ?? []), fromHarnessId, targetHarnessId]),
     );
 
+    if (!bindingTrusted || changingProviderForSameId) {
+      await this.disposeSessionHandles(sessionId);
+    }
+    // Switch the visible harness and its persisted binding together. A failed
+    // data mutation must not change which provider owns the session.
     const updatedRes = unwrapPeerServiceResult(
-      await found.provider.service.updateSession({
+      await found.provider.service.commitBatch({
         sessionId,
-        patch: {
+        sessionPatch: {
           harnessId: targetHarnessId,
           harnessKind: targetAdapter.kind,
           nativeSessionId: existingBinding?.nativeSessionId ?? null,
@@ -1384,14 +1412,7 @@ export class SessionManager {
           reasoningEffort: resolvedEffort,
           status: current.status === 'error' ? 'idle' : current.status,
         },
-      }),
-    );
-    if (!updatedRes.session) throw new Error(`Failed to switch harness for session: ${sessionId}`);
-    const updated = sessionDtoToModel(updatedRes.session);
-
-    unwrapPeerServiceResult(
-      await found.provider.service.upsertHarnessBinding({
-        binding: {
+        bindingUpsert: {
           sessionId,
           harnessId: targetHarnessId,
           harnessKind: targetAdapter.kind,
@@ -1405,6 +1426,16 @@ export class SessionManager {
         },
       }),
     );
+    if (!updatedRes.session) throw new Error(`Failed to switch harness for session: ${sessionId}`);
+    const updated = sessionDtoToModel(updatedRes.session);
+    if (targetProvider) {
+      recordDriverOwner(this.kernelDb, sessionId, targetProvider, current.workspaceId);
+      if (existingBinding?.nativeSessionId) {
+        recordNativeBindingOwner(this.kernelDb, sessionId, targetHarnessId, targetProvider, current.workspaceId);
+      }
+    } else if (current.driverProviderInstanceId) {
+      this.kernelDb.deleteResourceOwner('session', sessionId, PEER_CONTRACTS.harnessDriver);
+    }
 
     let gitAnchor: string | null = null;
     try {
@@ -1479,24 +1510,27 @@ export class SessionManager {
   ): Promise<{ session: Session; retriedTurnId: string | null }> {
     const current = await this.getSessionAsync(sessionId);
     if (!current) throw new Error(`Session not found: ${sessionId}`);
-    const targetAdapter = this.resolveAdapterForSession({
-      ...current,
-      harnessId: req.targetHarnessId,
+    const target = resolveDriverForScope(this.pluginManager, this.registry, {
+      harnessId: req.targetHarnessId, currentHarnessId: current.harnessId,
+      sessionId, workspaceId: current.workspaceId, store: this.kernelDb,
     });
-    if (!targetAdapter) throw new Error(`Target harness not registered: ${req.targetHarnessId}`);
-    this.assertDispatchTarget(req.targetHarnessId, targetAdapter.kind, provenance, current.workspaceId, sessionId);
+    this.assertDispatchTarget(target.harnessId, target.adapter.kind, provenance, current.workspaceId, sessionId,
+      current.harnessId, target.providerInstanceId);
 
     const failover = selectedHarnessService<FailoverContract>(this.pluginManager, failoverContract, { sessionId });
     const retry = req.retryLastFailedTurn === false ? undefined : await failover?.retryInput(sessionId);
 
-    if (current.status === 'error') await this.setSessionStatusAsync(sessionId, 'idle');
-    const { session: switched } = await this.switchHarnessInternal(sessionId, {
-      targetHarnessId: req.targetHarnessId,
+    const { session: switched } = await this.switchHarness(sessionId, {
+      targetHarnessId: target.harnessId,
       targetModel: req.targetModel,
+      driverProviderInstanceId: target.providerInstanceId,
     });
 
     if (retry) {
       const { turnId } = await this.sendTurn(sessionId, retry.text, retry.attachments, {
+        harnessId: switched.harnessId,
+        driverProviderInstanceId: target.providerInstanceId,
+        requireCurrentHarness: true,
         dispatchProvenance: provenance,
       });
       return { session: (await this.getSessionAsync(sessionId)) ?? switched, retriedTurnId: turnId };
@@ -1576,7 +1610,7 @@ export class SessionManager {
         store: this.kernelDb,
       }).adapter;
     } catch {
-      return this.registry.get(session.harnessId);
+      return undefined;
     }
   }
 
@@ -1661,6 +1695,9 @@ export class SessionManager {
       const session = await this.getSessionAsync(sessionId);
       const capabilities = this.pluginCapabilities;
       if (!session || !capabilities) throw new Error('会话或插件动作服务不存在');
+      if (isReadOnlySubagent(this.kernelDb, sessionId)) {
+        throw new PluginApiError('E_PERMISSION_DENIED', '只读委派不能执行插件动作');
+      }
       if (session.harnessId !== req.harnessId) throw new Error('当前引擎已切换，请重试');
       if (session.status === 'archived') throw new Error('会话已归档');
       const provenance = mintAgyDispatchProvenance('plugin_automated', 'plugin', 'SessionManager.runPluginAction');
@@ -1705,6 +1742,8 @@ export class SessionManager {
     provenance?: AgyDispatchProvenance,
     workspaceId?: string,
     sessionId?: string,
+    currentHarnessId?: string,
+    driverProviderInstanceId?: string,
   ): void {
     const resolved =
       workspaceId || sessionId
@@ -1712,6 +1751,8 @@ export class SessionManager {
             harnessId: instanceId,
             workspaceId,
             sessionId,
+            currentHarnessId,
+            driverProviderInstanceId,
             store: this.kernelDb,
           })
         : null;
@@ -1734,6 +1775,9 @@ export class SessionManager {
     const session = await this.getSessionAsync(sessionId);
     if (!session) throw new Error(`Session not found: ${sessionId}`);
     if (session.harnessId !== req.harnessId) throw new Error('当前引擎已切换，请重试');
+    if (isReadOnlySubagent(this.kernelDb, sessionId)) {
+      throw new PluginApiError('E_PERMISSION_DENIED', '只读委派不能执行原生命令');
+    }
     const cmdEntry = (await this.getHarnessCommandsAsync(session)).find((entry) => entry.command === req.command);
     if (!cmdEntry) {
       throw new Error('当前 Harness 或会话来源未开放此命令');
@@ -1766,7 +1810,8 @@ export class SessionManager {
       store: this.kernelDb,
     });
     const adapter = resolvedDriver.adapter;
-    this.assertDispatchTarget(session.harnessId, session.harnessKind, provenance);
+    this.assertDispatchTarget(session.harnessId, session.harnessKind, provenance, session.workspaceId,
+      session.id, session.harnessId, resolvedDriver.providerInstanceId);
     const turnOpts = { dispatchProvenance: provenance };
     const tools = this.service<NativeCommandsService>('native-commands').tools;
 
@@ -1843,9 +1888,12 @@ export class SessionManager {
         );
       }
       case 'plan': {
-        if (args === 'off') {
-          if (session.permissionMode === 'plan') await this.updateSession(sessionId, { permissionMode: 'manual' });
-          return result('已退出计划模式', undefined, { command: 'plan', status: 'executed', confirmed: { permissionMode: 'manual' } });
+        if (args === 'off' || (!args && session.harnessKind === 'codex' && session.permissionMode === 'plan')) {
+          const wasPlanning = session.permissionMode === 'plan';
+          const permissionMode = wasPlanning ? 'manual' : session.permissionMode;
+          if (wasPlanning) await this.updateSession(sessionId, { permissionMode });
+          return result(wasPlanning ? '下一条消息将使用执行模式（手动确认）' : '当前会话已处于执行模式',
+            undefined, { command: 'plan', status: 'executed', confirmed: { permissionMode } });
         }
         if (
           adapter.capabilities.permissionModes.length > 0 &&
@@ -1860,7 +1908,7 @@ export class SessionManager {
         await this.updateSession(sessionId, { permissionMode: 'plan' });
         const turn = args ? await this.sendTurn(sessionId, args, undefined, turnOpts) : undefined;
         return result(
-          '已启用计划模式',
+          session.harnessKind === 'codex' && !turn ? '下一条消息将使用 Codex 计划模式' : '已启用计划模式',
           turn?.turnId,
           { command: 'plan', status: turn?.turnId ? 'queued_turn' : 'executed', confirmed: { permissionMode: 'plan' } },
         );
@@ -2005,17 +2053,23 @@ export class SessionManager {
       found.session.status === 'running'
         ? found.session.harnessId
         : turnOpts?.harnessId ?? found.session.harnessId;
-    this.assertDispatchTarget(targetHarnessId, found.session.harnessKind, turnOpts?.dispatchProvenance);
+    this.assertDispatchTarget(targetHarnessId, found.session.harnessKind, turnOpts?.dispatchProvenance,
+      found.session.workspaceId, sessionId, found.session.harnessId);
     const runtimeProvider = resolveSessionRuntimeProvider(this.pluginManager, {
       sessionId,
       workspaceId: found.session.workspaceId,
     });
+    if (isReadOnlySubagent(this.kernelDb, sessionId) && runtimeProvider.instanceId !== SESSION_RUNTIME_DEFAULT_PLUGIN_ID) {
+      throw new PluginApiError('E_PERMISSION_DENIED', '只读委派需要内置会话运行插件');
+    }
     const req: import('@harnessmate/plugin-api').SendTurnRuntimeRequest = {
       sessionId,
       requestId: turnOpts?.requestId,
       text,
       attachments: attachments as import('@harnessmate/plugin-api').PublicDriverTurnInput['attachments'],
       harnessId: turnOpts?.harnessId,
+      requireCurrentHarness: turnOpts?.requireCurrentHarness,
+      driverProviderInstanceId: turnOpts?.driverProviderInstanceId,
       model: turnOpts?.model,
       turnOptions: turnOpts?.turnOptions as Record<string, string | number | boolean> | undefined,
       omitHandoff: turnOpts?.omitHandoff,

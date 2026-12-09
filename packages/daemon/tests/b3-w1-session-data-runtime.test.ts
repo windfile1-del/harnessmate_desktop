@@ -215,7 +215,8 @@ async function openWsAndReplay(params: {
     replayComplete: { sessionId: string; afterSeq: number; lastSeq: number; stream?: { providerInstanceId: string; streamId: string } };
   }>((resolve, reject) => {
     const ws = new WebSocket(
-      `ws://127.0.0.1:${params.port}/api/v1/ws?token=${encodeURIComponent(params.token)}`,
+      `ws://127.0.0.1:${params.port}/api/v1/ws`,
+      { headers: { Authorization: `Bearer ${params.token}` } },
     );
     const replayEvents: Array<{ seq: number; type: string; turnId: string | null; payload: Record<string, unknown> }> = [];
     const timeout = setTimeout(() => {

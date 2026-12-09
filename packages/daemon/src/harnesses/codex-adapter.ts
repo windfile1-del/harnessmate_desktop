@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { CodexReviewTargetSchema, type CodexMcpServerStatus, type CodexStoredThread, type CodexThreadUpdate } from '@harnessmate/plugin-api';
 import type {
   ApprovalDecision,
   Attachment,
@@ -17,7 +18,8 @@ import type {
   RiskLevel,
   ToolKind,
 } from '@harnessmate/protocol';
-import { JsonRpcResponseError, StdioJsonRpcClient, type JsonRpcServerRequest } from './jsonrpc.js';
+import { JsonRpcResponseError, StdioJsonRpcClient, type JsonRpcHandlers, type JsonRpcServerRequest } from './jsonrpc.js';
+import { assertCodexAccountReady, beginCodexAccountMutation, codexAccountState, CodexAccountConflict } from './codex-account-state.js';
 import { getCodexRolloutStore } from './history-scanner.js';
 import { DEFAULT_STRIP_ENV_KEYS, execCliQuick, resolveBinary, spawnCliProcess } from './process.js';
 import type {
@@ -128,6 +130,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
   readonly driverId = 'codex' as const;
   readonly continuationKey: string;
   readonly pluginMcpTransport = 'http' as const;
+  readonly supportsStrictReadOnly = true;
   readonly kind = 'codex' as const;
   readonly displayName: string;
   readonly description: string;
@@ -154,6 +157,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
   private readonly defaultServiceTier: 'default' | 'fast';
   private readonly modelGroupRules?: CodexModelGroupRule[];
   private cachedLiveProbe: CodexLiveProbeSnapshot | null = null;
+  private cachedAccountGeneration = -1;
 
   constructor(
     private readonly binaryOverride?: string,
@@ -231,6 +235,21 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     return hasEntries ? clean : undefined;
   }
 
+  private effectiveCodexHome(cwd: string, resolvedCodexHome?: string): string {
+    const env = this.buildIsolatedEnv(resolvedCodexHome);
+    const codeHome = env?.CODEX_HOME ?? (this.buildUnsetEnv(resolvedCodexHome).length === 0 ? process.env.CODEX_HOME : undefined);
+    const defaultHome = process.platform === 'win32' ? os.homedir() : env?.HOME || os.homedir();
+    return codeHome ? path.resolve(cwd, codeHome) : path.join(defaultHome, '.codex');
+  }
+
+  private accountState(cwd: string, resolvedCodexHome?: string) {
+    return codexAccountState(this.effectiveCodexHome(cwd, resolvedCodexHome));
+  }
+
+  beginAccountMutation(cwd: string): (invalidate: boolean) => void {
+    return beginCodexAccountMutation(this.accountState(cwd));
+  }
+
   async probePassive(): Promise<HarnessInfo> {
     const binaryPath = await resolveBinary('codex', this.binaryOverride);
     const descriptors = this.optionDescriptors;
@@ -269,29 +288,25 @@ export class CodexAppServerAdapter implements HarnessAdapter {
       combined.match(/codex-cli\s+([\w.-]+)/i) ?? combined.match(/(\d+\.\d+\.\d+[\w.-]*)/);
     const version = versionMatch?.[1] ?? null;
 
-    let models: HarnessModelInfo[] = [];
-    let defaultModelId: string | null = null;
-    let accountSummary: string | null = null;
-
-    if (this.cachedLiveProbe) {
-      models = this.cachedLiveProbe.models;
-      defaultModelId = this.cachedLiveProbe.defaultModelId;
-      accountSummary = formatCodexAccountSummary(this.cachedLiveProbe.account);
-    } else {
-      const configModel = readCodexConfigDefaultModel(this.codexHome);
-      if (configModel) {
-        defaultModelId = configModel;
-        models = [
-          {
-            id: configModel,
-            displayName: configModel,
-            group: classifyCodexModelGroup(configModel, configModel, this.modelGroupRules),
-            isDefault: true,
-          },
-        ];
-      }
-      accountSummary = readCodexAuthSummary(this.codexHome);
-    }
+    const codexHome = this.effectiveCodexHome(process.cwd());
+    const config = readCodexModelConfig(codexHome);
+    const configuredCatalog = config.catalogJson
+      ? readCodexModelCatalog(path.resolve(codexHome, config.catalogJson), this.modelGroupRules, config.model)
+      : null;
+    const live = this.cachedAccountGeneration === codexAccountState(codexHome).generation
+      ? this.cachedLiveProbe : null;
+    const catalog = configuredCatalog ?? (live?.models.length ? live : null)
+      ?? readCodexModelsCache(codexHome, this.modelGroupRules, config.model);
+    const defaultModelId = catalog.defaultModelId ?? config.model;
+    const models = !catalog.models.length && !configuredCatalog && config.model
+      ? [{
+          id: config.model,
+          displayName: config.model,
+          group: classifyCodexModelGroup(config.model, config.model, this.modelGroupRules),
+          isDefault: true,
+        }]
+      : catalog.models;
+    const accountSummary = (live && formatCodexAccountSummary(live.account)) ?? readCodexAuthSummary(codexHome);
 
     const passiveDescriptors = buildCodexOptionDescriptors(
       models,
@@ -427,6 +442,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     binaryPathOverride?: string,
     includeTelemetry = true,
   ): Promise<CodexLiveProbeSnapshot> {
+    const accountGeneration = this.accountState(process.cwd()).generation;
     const binaryPath = binaryPathOverride ?? (await resolveBinary('codex', this.binaryOverride));
     if (!binaryPath) {
       throw new Error('Codex CLI binary not found');
@@ -537,10 +553,114 @@ export class CodexAppServerAdapter implements HarnessAdapter {
         mcpServers,
       };
       this.cachedLiveProbe = snapshot;
+      this.cachedAccountGeneration = accountGeneration;
       return snapshot;
     } finally {
       await rpc.dispose();
     }
+  }
+
+  private withStoredThreadServer<T>(cwd: string, operation: (rpc: StdioJsonRpcClient) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    return this.withAuxiliaryServer(cwd, 'harnessmate-history', operation, signal);
+  }
+
+  withAccountServer<T>(cwd: string, operation: (rpc: StdioJsonRpcClient) => Promise<T>, signal: AbortSignal,
+    events?: Pick<JsonRpcHandlers, 'onNotification' | 'onExit'>): Promise<T> {
+    return this.withAuxiliaryServer(cwd, 'harnessmate-account', operation, signal, events);
+  }
+
+  private async withAuxiliaryServer<T>(cwd: string, clientName: string, operation: (rpc: StdioJsonRpcClient) => Promise<T>,
+    signal?: AbortSignal, events?: Pick<JsonRpcHandlers, 'onNotification' | 'onExit'>): Promise<T> {
+    const binaryPath = await resolveBinary('codex', this.binaryOverride);
+    if (!binaryPath) throw new Error('Codex CLI binary not found');
+    signal?.throwIfAborted();
+    const child = spawnCliProcess(binaryPath, this.extraArgs, {
+      cwd, env: this.buildIsolatedEnv(), unsetEnv: this.buildUnsetEnv(),
+    });
+    const rpc: StdioJsonRpcClient = new StdioJsonRpcClient(child, {
+      onNotification: events?.onNotification ?? (() => {}),
+      onServerRequest: request => { rpc.respondError(request.id, -32601, 'Interactive requests are unavailable on this connection'); },
+      onDiagnostic: () => {},
+      onExit: events?.onExit ?? (() => {}),
+    });
+    let closing: Promise<void> | undefined;
+    const close = () => closing ??= rpc.dispose();
+    const abort = () => { void close().catch(() => {}); };
+    signal?.addEventListener('abort', abort, { once: true });
+    try {
+      await rpc.request('initialize', { clientInfo: { name: clientName, version: '1.0.0' },
+        capabilities: { experimentalApi: true } }, 8000);
+      signal?.throwIfAborted();
+      rpc.notify('initialized');
+      return await operation(rpc);
+    } finally {
+      signal?.removeEventListener('abort', abort);
+      await close();
+    }
+  }
+
+  async listStoredSessions(request: { cwd: string; cursor?: string; archived?: boolean; signal?: AbortSignal }): Promise<{
+    threads: CodexStoredThread[]; nextCursor: string | null;
+  }> {
+    return this.withStoredThreadServer(request.cwd, async rpc => {
+      const result = await rpc.request<{ data: Array<CodexStoredThread & { cwd: string }>; nextCursor?: string | null }>(
+        'thread/list', { cwd: request.cwd, cursor: request.cursor, archived: request.archived ?? false, limit: 30 }, 8000);
+      const threads = result.data.filter(thread => typeof thread.cwd === 'string' && path.isAbsolute(thread.cwd) && !path.relative(request.cwd, thread.cwd))
+        .map(thread => ({ id: thread.id, name: thread.name?.slice(0, 240) ?? null, preview: thread.preview?.slice(0, 480) ?? '',
+          updatedAt: thread.updatedAt * 1000 }));
+      return { threads, nextCursor: result.nextCursor ?? null };
+    }, request.signal);
+  }
+
+  async updateStoredThread(request: { cwd: string; threadId: string; update: CodexThreadUpdate; signal?: AbortSignal }): Promise<void> {
+    const { threadId, update, cwd } = request;
+    await this.withStoredThreadServer(cwd, async rpc => {
+      const { thread } = await rpc.request<{ thread: { id: string; cwd: string } }>('thread/read', { threadId, includeTurns: false }, 8000);
+      if (thread?.id !== threadId || typeof thread.cwd !== 'string' || !path.isAbsolute(thread.cwd) || path.relative(cwd, thread.cwd)) {
+        throw new Error('Codex 线程不在当前目录');
+      }
+      if (update.type === 'rename') {
+        await rpc.request('thread/name/set', { threadId, name: update.name }, 8000);
+      } else {
+        await rpc.request(update.type === 'archive' ? 'thread/archive' : 'thread/unarchive', { threadId }, 8000);
+      }
+    }, request.signal);
+  }
+
+  async listCodexMcpStatus(request: { cwd: string; cursor?: string; signal?: AbortSignal }): Promise<{
+    servers: CodexMcpServerStatus[]; nextCursor: string | null;
+  }> {
+    return this.withStoredThreadServer(request.cwd, async rpc => {
+      const result = await rpc.request<{ data: Array<{ name: string; authStatus: string; tools?: Record<string, unknown> }>; nextCursor?: string | null }>(
+        'mcpServerStatus/list', { cursor: request.cursor, limit: 30, detail: 'toolsAndAuthOnly' }, 15_000);
+      const servers = result.data.map(server => ({ name: server.name, authStatus: server.authStatus,
+        toolCount: Object.keys(server.tools ?? {}).length }));
+      return { servers, nextCursor: result.nextCursor ?? null };
+    }, request.signal);
+  }
+
+  async runPluginCli(cwd: string, args: string[], signal?: AbortSignal): Promise<string> {
+    const binary = await resolveBinary('codex', this.binaryOverride);
+    if (!binary) throw new Error('Codex CLI binary not found');
+    const result = await execCliQuick(binary, args, 60_000, {
+      cwd, signal, env: this.buildIsolatedEnv(), unsetEnv: this.buildUnsetEnv(), input: '',
+    });
+    if (result.exitCode !== 0) throw new Error(result.stderr.trim() || result.stdout.trim() || 'Codex 插件命令执行失败');
+    return result.stdout.trim() || 'Codex 插件命令完成';
+  }
+
+  async forkStoredSession(request: { cwd: string; nativeSessionId: string; nativeHistoryPath?: string; lastTurnId?: string; signal?: AbortSignal }): Promise<string> {
+    const storage = request.nativeHistoryPath ? getCodexRolloutStore(request.nativeHistoryPath) : undefined;
+    const home = this.codexHome ?? process.env.CODEX_HOME ?? path.join(os.homedir(), '.codex');
+    if (storage && path.relative(home, storage.home)) throw new Error('Codex source uses a different instance home');
+    return this.withStoredThreadServer(request.cwd, async rpc => {
+      const result = await rpc.request<{ thread: { id: string } }>('thread/fork', {
+        threadId: request.nativeSessionId, cwd: request.cwd, excludeTurns: true,
+        ...(request.lastTurnId ? { lastTurnId: request.lastTurnId } : {}), deferGoalContinuation: true,
+      }, 15_000);
+      if (!result.thread?.id || result.thread.id === request.nativeSessionId) throw new Error('Codex did not return a child thread');
+      return result.thread.id;
+    }, request.signal);
   }
 
   async createSession(config: AdapterSessionConfig): Promise<AdapterSessionHandle> {
@@ -551,25 +671,35 @@ export class CodexAppServerAdapter implements HarnessAdapter {
 
     const store = config.nativeHistoryPath ? getCodexRolloutStore(config.nativeHistoryPath) : undefined;
     const resolvedCodexHome = store?.home ? path.resolve(store.home) : this.codexHome;
-    const mcp = config.pluginMcp;
-    const prefix = `mcp_servers.${pluginMcpServerName}`;
-    const args = mcp ? [...this.extraArgs, '-c', `${prefix}.url=${mcp.url}`,
-      '-c', `${prefix}.bearer_token_env_var=${pluginMcpTokenEnv}`, '-c', `${prefix}.startup_timeout_sec=3`] : this.extraArgs;
-    const child = spawnCliProcess(binaryPath, args, {
-      cwd: config.cwd,
-      env: this.buildIsolatedEnv(
-        resolvedCodexHome,
-        mcp ? { [pluginMcpTokenEnv]: mcp.token } : undefined,
-      ),
-      unsetEnv: this.buildUnsetEnv(resolvedCodexHome),
-    });
-    const handle = new CodexSessionHandle(child, config, this.defaultServiceTier);
+    const account = this.accountState(config.cwd, resolvedCodexHome);
+    assertCodexAccountReady(account);
+    account.opening++;
+    let handle: CodexSessionHandle | undefined;
     try {
+      const mcp = config.strictReadOnly ? undefined : config.pluginMcp;
+      const prefix = `mcp_servers.${pluginMcpServerName}`;
+      const args = config.strictReadOnly
+        ? [...this.extraArgs, '-c', 'mcp_servers={}', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="read-only"']
+        : mcp
+          ? [...this.extraArgs, '-c', `${prefix}.url=${mcp.url}`,
+              '-c', `${prefix}.bearer_token_env_var=${pluginMcpTokenEnv}`, '-c', `${prefix}.startup_timeout_sec=3`]
+          : this.extraArgs;
+      const child = spawnCliProcess(binaryPath, args, {
+        cwd: config.cwd,
+        env: this.buildIsolatedEnv(
+          resolvedCodexHome,
+          mcp ? { [pluginMcpTokenEnv]: mcp.token } : undefined,
+        ),
+        unsetEnv: this.buildUnsetEnv(resolvedCodexHome),
+      });
+      handle = new CodexSessionHandle(child, { ...config, pluginMcp: mcp }, this.defaultServiceTier, account);
       await handle.initialize();
       return handle;
     } catch (err) {
-      await handle.dispose();
+      await handle?.dispose();
       throw err;
+    } finally {
+      account.opening--;
     }
   }
 }
@@ -592,24 +722,115 @@ export function classifyCodexModelGroup(
   return prefix;
 }
 
+export function readCodexModelsCache(
+  codexHome?: string,
+  modelGroupRules?: CodexModelGroupRule[],
+  configDefaultModel?: string | null,
+): { models: HarnessModelInfo[]; defaultModelId: string | null } {
+  const home = codexHome?.trim() || process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex');
+  return readCodexModelCatalog(path.resolve(home, 'models_cache.json'), modelGroupRules, configDefaultModel)
+    ?? { models: [], defaultModelId: null };
+}
+
+function readCodexModelCatalog(
+  file: string,
+  modelGroupRules?: CodexModelGroupRule[],
+  configDefaultModel?: string | null,
+): { models: HarnessModelInfo[]; defaultModelId: string | null } | null {
+  try {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) as {
+        models?: Array<Record<string, unknown> | null>;
+      };
+      if (!Array.isArray(raw?.models)) return null;
+      const models: HarnessModelInfo[] = [];
+      const seen = new Set<string>();
+      for (const item of raw.models) {
+        if (!item || typeof item !== 'object') continue;
+        const id = String(item.slug ?? item.id ?? item.model ?? '').trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        if ((item.visibility && item.visibility !== 'list') || item.hidden === true) continue;
+
+        const displayName = String(item.display_name ?? item.displayName ?? id).trim();
+        const rawLevels = Array.isArray(item.supported_reasoning_levels)
+          ? item.supported_reasoning_levels
+          : Array.isArray(item.supportedReasoningEfforts)
+            ? item.supportedReasoningEfforts
+            : [];
+        const supportedEfforts = rawLevels
+          .map((e) =>
+            e && typeof e === 'object'
+              ? String((e as { effort?: string; reasoningEffort?: string }).effort ?? (e as { reasoningEffort?: string }).reasoningEffort ?? '')
+              : String(e ?? ''),
+          )
+          .filter((e): e is ReasoningEffort => VALID_EFFORTS.has(e as ReasoningEffort));
+
+        const defaultEffortRaw = String(item.default_reasoning_level ?? item.defaultReasoningEffort ?? '');
+        const defaultEffort = VALID_EFFORTS.has(defaultEffortRaw as ReasoningEffort)
+          ? (defaultEffortRaw as ReasoningEffort)
+          : undefined;
+
+        const inputModalities = Array.isArray(item.input_modalities)
+          ? item.input_modalities.map(String)
+          : Array.isArray(item.inputModalities)
+            ? item.inputModalities.map(String)
+            : undefined;
+
+        models.push({
+          id,
+          displayName,
+          description: typeof item.description === 'string' ? item.description : undefined,
+          group: classifyCodexModelGroup(id, displayName, modelGroupRules),
+          isDefault: configDefaultModel ? id === configDefaultModel : models.length === 0,
+          defaultEffort,
+          supportedEfforts: supportedEfforts.length > 0 ? supportedEfforts : undefined,
+          inputModalities,
+        });
+      }
+
+      if (configDefaultModel && !seen.has(configDefaultModel)) {
+        models.unshift({
+          id: configDefaultModel,
+          displayName: configDefaultModel,
+          group: classifyCodexModelGroup(configDefaultModel, configDefaultModel, modelGroupRules),
+          isDefault: true,
+        });
+      }
+
+      return { models, defaultModelId: configDefaultModel ?? models[0]?.id ?? null };
+  } catch {
+    return null;
+  }
+}
+
 export function readCodexConfigDefaultModel(codexHome?: string): string | null {
-  const candidates = codexHome?.trim()
-    ? [path.join(path.resolve(codexHome.trim()), 'config.toml')]
-    : [
-        process.env.CODEX_HOME ? path.join(process.env.CODEX_HOME, 'config.toml') : '',
-        path.join(os.homedir(), '.codex', 'config.toml'),
-      ].filter(Boolean);
-  for (const file of candidates) {
+  const home = codexHome?.trim() || process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex');
+  return readCodexModelConfig(home).model;
+}
+
+function readCodexModelConfig(codexHome: string): { model: string | null; catalogJson: string | null } {
+  const config = { model: null as string | null, catalogJson: null as string | null };
+  let content: string;
+  try {
+    content = fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8');
+  } catch {
+    return config;
+  }
+  for (const line of content.split(/\r?\n/)) {
+    if (line.trimStart().startsWith('[')) break;
+    const entry = line.match(/^\s*(model|model_catalog_json)\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#.*)?$/);
+    if (!entry) continue;
+    const [, key, raw] = entry;
+    if (!raw) continue;
     try {
-      if (!fs.existsSync(file)) continue;
-      const content = fs.readFileSync(file, 'utf8');
-      const m = content.match(/^\s*model\s*=\s*"([^"]+)"/m);
-      if (m?.[1]) return m[1];
+      const value: string = raw.startsWith("'") ? raw.slice(1, -1) : JSON.parse(raw);
+      if (key === 'model') config.model = value.trim() || null;
+      else config.catalogJson = value.trim() || null;
     } catch {
-      // ignore
+      // A malformed setting cannot identify a model or a catalog.
     }
   }
-  return null;
+  return config;
 }
 
 function readCodexAuthSummary(codexHome?: string): string | null {
@@ -723,10 +944,24 @@ export function normalizeCodexPatchDiff(patch: string, filePath?: string): strin
 interface PendingCodexApproval {
   rpcId: string | number;
   method: string;
+  permissions?: Record<string, unknown>;
+  question?: {
+    options: string[];
+    allowFreeText: boolean;
+    accept(answer: string): void;
+    declined: unknown;
+  };
+}
+
+interface CodexPrompt {
+  id: string;
+  title: string;
+  options: Array<{ label: string; description?: string }>;
+  allowFreeText: boolean;
 }
 
 interface CodexGoalResult {
-  goal?: { objective: string; status: string; tokensUsed?: number; tokenBudget?: number | null };
+  goal?: { objective: string; status: string; tokensUsed?: number; tokenBudget?: number | null; timeUsedSeconds?: number } | null;
 }
 
 export class CodexSessionHandle implements AdapterSessionHandle {
@@ -738,6 +973,8 @@ export class CodexSessionHandle implements AdapterSessionHandle {
   private _nativeSessionId: string | null = null;
   private currentTurnId: string | null = null;
   private currentNativeTurnId: string | null = null;
+  private interruptedNativeTurnId: string | null = null;
+  private lastLocalTurnId: string | null = null;
   private pendingEarlyInterrupt = false;
   private activeModel: string | null = null;
   private confirmedSessionModel: string | null = null;
@@ -747,12 +984,18 @@ export class CodexSessionHandle implements AdapterSessionHandle {
   private activeServiceTier: 'default' | 'fast';
   private assistantAccum = '';
   private thinkingAccum = '';
+  private readonly accountGeneration: number | undefined;
+  private dispatching = 0;
+  private readonly isUsingAccount = () => this.dispatching > 0 || this.currentTurnId !== null;
 
   constructor(
     child: ReturnType<typeof spawnCliProcess>,
     private readonly config: AdapterSessionConfig,
     defaultServiceTier: 'default' | 'fast' = 'default',
+    private readonly account?: ReturnType<typeof codexAccountState>,
   ) {
+    this.accountGeneration = account?.generation;
+    account?.sessions.add(this.isUsingAccount);
     this.activeModel = config.model ?? null;
     this.activeEffort = config.reasoningEffort ?? null;
     this.activePermissionMode = config.permissionMode;
@@ -764,6 +1007,9 @@ export class CodexSessionHandle implements AdapterSessionHandle {
       onDiagnostic: (stream, message) =>
         this.emit({ type: 'diagnostic.log', level: 'info', stream, message }),
       onExit: (code, signal) => {
+        this.account?.sessions.delete(this.isUsingAccount);
+        this.pendingApprovals.clear();
+        this.activeBackgroundProcessIds.clear();
         if (this.currentTurnId) {
           const message = `Codex app-server exited unexpectedly (code=${code}, signal=${signal})`;
           this.emit({
@@ -786,6 +1032,13 @@ export class CodexSessionHandle implements AdapterSessionHandle {
 
   get pluginMcpAvailable(): boolean { return Boolean(this.config.pluginMcp); }
 
+  isReusable(): boolean { return this.account?.generation === this.accountGeneration; }
+
+  private assertAccountCurrent(): void {
+    if (this.account) assertCodexAccountReady(this.account);
+    if (!this.isReusable()) throw new CodexAccountConflict('Codex 账号已变更，请重新连接会话。');
+  }
+
   async initialize(): Promise<void> {
     await this.rpc.request('initialize', {
       clientInfo: { name: 'harnessmate-desktop', version: '0.3.0' },
@@ -796,7 +1049,15 @@ export class CodexSessionHandle implements AdapterSessionHandle {
     });
     this.rpc.notify('initialized');
 
-    const { approvalPolicy, sandbox } = mapPermissionModeToCodex(this.activePermissionMode);
+    if (this.config.strictReadOnly) {
+      // No MCP helper processes can be trusted to honor the CLI sandbox.
+      // Verify the effective app-server configuration, not just our override.
+      const mcp = await this.rpc.request<{ data?: unknown[]; nextCursor?: string | null }>('mcpServerStatus/list', { limit: 1 }, 8_000);
+      if (!Array.isArray(mcp?.data) || mcp.data.length !== 0 || mcp.nextCursor) {
+        throw new Error('Codex 无法确认只读委派已禁用全部 MCP；未启动会话');
+      }
+    }
+    const { approvalPolicy, sandbox } = mapPermissionModeToCodex(this.activePermissionMode, this.config.strictReadOnly);
 
     let resumedOk = false;
     if (this.config.nativeSessionId) {
@@ -875,6 +1136,7 @@ export class CodexSessionHandle implements AdapterSessionHandle {
   }
 
   async injectContext(payload: import('./types.js').ContextSyncPayload): Promise<import('@harnessmate/protocol').ContextInjectionDriver> {
+    this.assertAccountCurrent();
     if (!this._nativeSessionId || payload.portableItems.length === 0) {
       return 'prompt_envelope';
     }
@@ -916,25 +1178,28 @@ export class CodexSessionHandle implements AdapterSessionHandle {
     const threadId = this._nativeSessionId;
     if (!threadId) throw new Error('Codex thread is not initialized');
     const text = typeof input === 'string' ? input : input.text;
-    const nativeTurnId = (typeof input === 'object' ? input.turnId : undefined) ?? this.currentNativeTurnId;
+    const nativeTurnId = this.currentNativeTurnId;
     if (!nativeTurnId) throw new Error('No active Codex turn to steer');
+    if (typeof input === 'object' && input.turnId && input.turnId !== this.currentTurnId) {
+      throw new Error('The active Codex turn changed before steering');
+    }
     await this.rpc.request(
       'turn/steer',
       {
         threadId,
-        turnId: nativeTurnId,
+        expectedTurnId: nativeTurnId,
         input: [{ type: 'text', text, text_elements: [] }],
       },
       15_000,
     );
   }
 
-  async forkNativeSession(): Promise<{ nativeSessionId: string }> {
+  async forkNativeSession(lastTurnId?: string): Promise<{ nativeSessionId: string }> {
     const threadId = this._nativeSessionId;
     if (!threadId) throw new Error('Codex thread is not initialized');
     const result = (await this.rpc.request(
       'thread/fork',
-      { threadId, cwd: this.config.cwd },
+      { threadId, cwd: this.config.cwd, excludeTurns: true, ...(lastTurnId ? { lastTurnId } : {}) },
       15_000,
     )) as { thread?: { id?: string }; threadId?: string };
     const forkedId = result?.thread?.id ?? result?.threadId;
@@ -951,11 +1216,34 @@ export class CodexSessionHandle implements AdapterSessionHandle {
   async rollbackNativeSession(numTurns = 1): Promise<void> {
     const threadId = this._nativeSessionId;
     if (!threadId) throw new Error('Codex thread is not initialized');
-    await this.rpc.request(
-      'thread/rollback',
-      { threadId, numTurns: Math.max(1, numTurns) },
-      15_000,
-    );
+    if (!Number.isSafeInteger(numTurns) || numTurns < 1) throw new Error('Invalid Codex rollback count');
+    try {
+      await this.rpc.request('thread/rollback', { threadId, numTurns }, 15_000);
+      return;
+    } catch (error) {
+      if (!(error instanceof JsonRpcResponseError) || error.code !== -32601) throw error;
+    }
+
+    let cursor: string | undefined;
+    let remaining = numTurns;
+    const seenCursors = new Set<string>();
+    while (remaining > 0) {
+      const page = await this.rpc.request<{ data: Array<{ id: string }>; nextCursor?: string | null }>(
+        'thread/turns/list',
+        { threadId, cursor, limit: Math.min(remaining, 100), sortDirection: 'desc', itemsView: 'notLoaded' },
+        15_000,
+      );
+      const target = page.data[remaining - 1];
+      if (target?.id) {
+        await this.rpc.request('thread/revert', { threadId, beforeTurnId: target.id }, 15_000);
+        return;
+      }
+      remaining -= page.data.length;
+      if (!page.nextCursor || !page.data.length || seenCursors.has(page.nextCursor)) break;
+      cursor = page.nextCursor;
+      seenCursors.add(cursor);
+    }
+    throw new Error('Codex could not locate the requested turn in its stored history');
   }
 
   rollbackThread(numTurns = 1): Promise<void> {
@@ -967,6 +1255,7 @@ export class CodexSessionHandle implements AdapterSessionHandle {
   }
 
   async runNativeCommand(command: string, args: string): Promise<string> {
+    this.assertAccountCurrent();
     const threadId = this._nativeSessionId;
     if (!threadId) throw new Error('Codex thread is not initialized');
     switch (command) {
@@ -983,7 +1272,7 @@ export class CodexSessionHandle implements AdapterSessionHandle {
         return 'Steered active Codex turn';
       }
       case 'fork': {
-        const forked = await this.forkNativeSession();
+        const forked = await this.forkNativeSession(args || undefined);
         return forked.nativeSessionId;
       }
       case 'rollback': {
@@ -995,6 +1284,7 @@ export class CodexSessionHandle implements AdapterSessionHandle {
       case 'goal': {
         if (args === 'clear') {
           await this.rpc.request('thread/goal/clear', { threadId }, 15_000);
+          this.emitGoal(null);
           return '已清除 Codex 目标';
         }
         const result = !args || args === 'status'
@@ -1005,6 +1295,7 @@ export class CodexSessionHandle implements AdapterSessionHandle {
                 : args === 'resume' ? { status: 'active' }
                   : { objective: args, status: 'active' }),
             }, 15_000);
+        this.emitGoal(result.goal);
         if (!result.goal) return '当前没有 Codex 目标';
         const { objective, status, tokensUsed, tokenBudget } = result.goal;
         return `${objective}\n状态 ${status}${tokensUsed !== undefined ? ` · ${tokensUsed}${tokenBudget ? ` / ${tokenBudget}` : ''} tokens` : ''}`;
@@ -1021,9 +1312,45 @@ export class CodexSessionHandle implements AdapterSessionHandle {
     if (patch.serviceTier !== undefined) this.activeServiceTier = patch.serviceTier;
   }
 
+  acquireTurnDispatch(): () => void {
+    this.assertAccountCurrent();
+    this.dispatching++;
+    return () => { this.dispatching--; };
+  }
+
   async sendTurn(input: TurnInput): Promise<{ driverUsed?: import('@harnessmate/protocol').ContextInjectionDriver }> {
+    const release = this.acquireTurnDispatch();
+    try {
+      return await this.dispatchTurn(input);
+    } finally {
+      release();
+    }
+  }
+
+  private async dispatchTurn(input: TurnInput): Promise<{ driverUsed?: import('@harnessmate/protocol').ContextInjectionDriver }> {
     if (!this._nativeSessionId) {
       throw new Error('Codex thread is not initialized');
+    }
+    if (input.cliCommand?.startsWith('/review ')) {
+      const target = CodexReviewTargetSchema.parse(JSON.parse(input.cliCommand.slice('/review '.length)));
+      this.currentTurnId = input.turnId;
+      this.currentNativeTurnId = null;
+      this.pendingEarlyInterrupt = false;
+      this.assistantAccum = '';
+      this.thinkingAccum = '';
+      this.emit({ type: 'turn.started', turnId: input.turnId });
+      try {
+        const result = await this.rpc.request<{ turn: { id: string } }>('review/start', {
+          threadId: this._nativeSessionId, delivery: 'inline', target,
+        });
+        await this.acceptNativeTurnId(input.turnId, result.turn.id);
+        return {};
+      } catch (error) {
+        this.currentTurnId = null;
+        this.currentNativeTurnId = null;
+        this.pendingEarlyInterrupt = false;
+        throw error;
+      }
     }
     this.pendingEarlyInterrupt = false;
     if (input.cliCommand === '/compact') {
@@ -1048,7 +1375,7 @@ export class CodexSessionHandle implements AdapterSessionHandle {
     const effectiveModel = input.model !== undefined ? input.model : this.activeModel;
     const effectiveEffort =
       input.reasoningEffort !== undefined ? input.reasoningEffort : this.activeEffort;
-    const effectiveMode = input.permissionMode ?? this.activePermissionMode;
+    const effectiveMode = this.config.strictReadOnly ? 'plan' : (input.permissionMode ?? this.activePermissionMode);
 
     const skillInput = input.nativeSkill;
     const basePromptText = buildPromptWithFileAttachments(
@@ -1068,26 +1395,27 @@ export class CodexSessionHandle implements AdapterSessionHandle {
       }
     }
 
-    const { approvalPolicy, sandbox } = mapPermissionModeToCodex(effectiveMode);
+    const { approvalPolicy, sandbox } = mapPermissionModeToCodex(effectiveMode, this.config.strictReadOnly);
 
     const turnParams: Record<string, unknown> = {
       threadId: this._nativeSessionId,
       input: userInput,
       cwd: this.config.cwd,
       approvalPolicy,
+      sandboxPolicy: sandbox === 'read-only'
+        ? { type: 'readOnly', networkAccess: false }
+        : { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
     };
     if (effectiveModel) turnParams.model = effectiveModel;
     if (effectiveEffort && effectiveEffort !== 'disabled') turnParams.effort = effectiveEffort;
     if (this.activeServiceTier !== 'default') turnParams.serviceTier = this.activeServiceTier;
     if (effectiveMode === 'plan' || this.usedPlanMode) {
-      turnParams.sandboxPolicy = { type: sandbox === 'read-only' ? 'readOnly'
-        : sandbox === 'danger-full-access' ? 'dangerFullAccess' : 'workspaceWrite' };
       const mode = effectiveMode === 'plan' ? 'plan' : 'default';
       const result = await this.rpc.request<{ data?: Array<{
         mode: string; model?: string | null; reasoning_effort?: string | null;
       }> }>('collaborationMode/list', {}, 12_000);
       const preset = result.data?.find((entry) => entry.mode === mode);
-      const model = effectiveModel || preset?.model || this.confirmedSessionModel;
+      const model = effectiveModel || this.confirmedSessionModel || preset?.model;
       if (!model) throw new Error('无法确定 Codex 模型，请先使用 /model 选择模型');
       turnParams.collaborationMode = {
         mode,
@@ -1115,15 +1443,10 @@ export class CodexSessionHandle implements AdapterSessionHandle {
       throw err;
     }
     const returnedTurnId = res?.turn?.id ?? res?.turnId;
-    if (returnedTurnId) {
-      this.currentNativeTurnId = returnedTurnId;
-    }
-    if (this.pendingEarlyInterrupt && this.currentNativeTurnId) {
-      this.pendingEarlyInterrupt = false;
-      await this.dispatchTurnInterrupt(this.currentNativeTurnId);
+    this.usedPlanMode = effectiveMode === 'plan';
+    if (returnedTurnId && await this.acceptNativeTurnId(input.turnId, returnedTurnId)) {
       return { driverUsed: input.contextSync ? 'prompt_envelope' : undefined };
     }
-    this.usedPlanMode = effectiveMode === 'plan';
     const confirmed = res?.turn?.model ?? effectiveModel;
     if (confirmed) {
       this.emit({ type: 'model.confirmed', actualModel: confirmed });
@@ -1131,9 +1454,73 @@ export class CodexSessionHandle implements AdapterSessionHandle {
     return { driverUsed: input.contextSync ? 'prompt_envelope' : undefined };
   }
 
+  private async acceptNativeTurnId(localTurnId: string, nativeTurnId: string): Promise<boolean> {
+    if (this.pendingEarlyInterrupt) {
+      this.pendingEarlyInterrupt = false;
+      await this.dispatchTurnInterrupt(nativeTurnId);
+      return true;
+    }
+    if (this.currentTurnId === localTurnId) this.currentNativeTurnId ??= nativeTurnId;
+    return false;
+  }
+
+  private emitActivity(kind: 'plan' | 'review', title: string, text: string,
+    status: 'running' | 'completed', payload: Record<string, unknown>): void {
+    const turnId = this.currentTurnId;
+    if (!turnId) return;
+    this.emit({ type: 'turn_block.ext', turnId, itemId: `${turnId}:codex:${kind}`,
+      blockType: `ext:codex.${kind}`, title, fallbackSummary: text.slice(0, 32_000), status,
+      payload: { ...payload, nativeThreadId: this._nativeSessionId } });
+  }
+
+  private emitGoal(goal: CodexGoalResult['goal']): void {
+    const threadId = this._nativeSessionId;
+    if (!threadId) return;
+    const value = goal && typeof goal.objective === 'string'
+      ? { objective: goal.objective.slice(0, 4000), status: String(goal.status),
+        tokensUsed: goal.tokensUsed, tokenBudget: goal.tokenBudget, timeUsedSeconds: goal.timeUsedSeconds }
+      : null;
+    this.emit({ type: 'turn_block.ext', turnId: this.currentTurnId ?? this.lastLocalTurnId ?? `codex_${threadId}`,
+      itemId: `codex:${threadId}:goal`, blockType: 'ext:codex.goal', title: 'Codex 目标',
+      fallbackSummary: value?.objective ?? '当前没有 Codex 目标', payload: { nativeThreadId: threadId, goal: value } });
+  }
+
+  private async terminateBackgroundProcesses(): Promise<void> {
+    const threadId = this._nativeSessionId;
+    if (!threadId) return;
+    const processIds = new Set(this.activeBackgroundProcessIds.values());
+    let cursor: string | undefined;
+    const seenCursors = new Set<string>();
+    try {
+      do {
+        const page = await this.rpc.request<{ data: Array<{ processId: string }>; nextCursor?: string | null }>(
+          'thread/backgroundTerminals/list', { threadId, cursor, limit: 100 }, 1500);
+        for (const { processId } of page.data) {
+          if (processId) processIds.add(processId);
+        }
+        cursor = page.nextCursor ?? undefined;
+        if (!cursor || seenCursors.has(cursor)) break;
+        seenCursors.add(cursor);
+      } while (cursor);
+    } catch (error) {
+      if (!(error instanceof JsonRpcResponseError) || error.code !== -32601) {
+        this.emit({ type: 'diagnostic.log', level: 'warn', stream: 'protocol',
+          message: `Codex could not list background terminals: ${String(error)}` });
+      }
+    }
+    await Promise.all([...processIds].map(async processId => {
+      try {
+        await this.rpc.request('thread/backgroundTerminals/terminate', { threadId, processId }, 1500);
+      } catch (error) {
+        this.emit({ type: 'diagnostic.log', level: 'warn', stream: 'protocol',
+          message: `Codex could not terminate background process ${processId}: ${String(error)}` });
+      }
+    }));
+  }
+
   private async dispatchTurnInterrupt(nativeTurnId: string): Promise<void> {
     if (!this._nativeSessionId) return;
-    const processIds = Array.from(new Set(this.activeBackgroundProcessIds.values()));
+    this.interruptedNativeTurnId = nativeTurnId;
     await Promise.all([
       this.rpc
         .request('turn/interrupt', { threadId: this._nativeSessionId, turnId: nativeTurnId }, 5000)
@@ -1145,16 +1532,7 @@ export class CodexSessionHandle implements AdapterSessionHandle {
             message: `turn/interrupt error: ${err instanceof Error ? err.message : String(err)}`,
           });
         }),
-      this.rpc
-        .request(
-          'thread/backgroundTerminals/terminate',
-          {
-            threadId: this._nativeSessionId,
-            ...(processIds.length > 0 ? { processIds } : {}),
-          },
-          1500,
-        )
-        .catch(() => {}),
+      this.terminateBackgroundProcesses(),
     ]);
   }
 
@@ -1164,16 +1542,9 @@ export class CodexSessionHandle implements AdapterSessionHandle {
       await this.dispatchTurnInterrupt(this.currentNativeTurnId);
     } else if (this.currentTurnId) {
       this.pendingEarlyInterrupt = true;
-      const processIds = Array.from(new Set(this.activeBackgroundProcessIds.values()));
-      if (processIds.length > 0) {
-        this.rpc
-          .request(
-            'thread/backgroundTerminals/terminate',
-            { threadId: this._nativeSessionId, processIds },
-            1500,
-          )
-          .catch(() => {});
-      }
+      await this.terminateBackgroundProcesses();
+    } else {
+      await this.terminateBackgroundProcesses();
     }
     if (this.currentTurnId) {
       const cancelledId = this.currentTurnId;
@@ -1184,24 +1555,52 @@ export class CodexSessionHandle implements AdapterSessionHandle {
 
   async resolveApproval(nativeRequestId: string, decision: ApprovalDecision): Promise<void> {
     const pending = this.pendingApprovals.get(nativeRequestId);
-    if (!pending) return;
+    if (!pending) throw new Error('The Codex request is no longer pending');
+    if (pending.question) {
+      if (decision !== 'deny') throw new Error('Codex requires a user answer');
+      this.respondToRequest(nativeRequestId, pending, pending.question.declined);
+      return;
+    }
+    if (pending.permissions) {
+      this.respondToRequest(nativeRequestId, pending, {
+        permissions: decision === 'deny' ? {} : pending.permissions,
+        scope: 'turn',
+      });
+      return;
+    }
+
+    const legacy = pending.method === 'execCommandApproval' || pending.method === 'applyPatchApproval';
+    const decisions = legacy
+      ? { allow_once: 'approved', allow_session: 'approved_for_session', deny: 'denied' }
+      : { allow_once: 'accept', allow_session: 'acceptForSession', deny: 'decline' };
+
+    this.respondToRequest(nativeRequestId, pending, { decision: decisions[decision] ?? decisions.deny });
+  }
+
+  async resolveQuestion(nativeRequestId: string, answer: { selectedOptionIds?: string[]; freeText?: string }): Promise<void> {
+    const pending = this.pendingApprovals.get(nativeRequestId);
+    if (!pending?.question) throw new Error('The Codex question is no longer pending');
+    const question = pending.question;
+    const selected = (answer.selectedOptionIds ?? []).map(id => /^\d+$/.test(id) ? question.options[Number(id)] : undefined);
+    const answers = question.allowFreeText && answer.freeText?.trim() ? [answer.freeText] : selected;
+    if (answers.length !== 1 || answers.some(value => !value)) throw new Error('Invalid Codex answer');
+    question.accept(answers[0]!);
+  }
+
+  private respondToRequest(nativeRequestId: string, pending: PendingCodexApproval, result: unknown): void {
+    if (!this.rpc.respond(pending.rpcId, result)) throw new Error('Codex request transport is closed');
     this.pendingApprovals.delete(nativeRequestId);
-
-    const codexDecision =
-      decision === 'allow_once'
-        ? 'accept'
-        : decision === 'allow_session'
-          ? 'acceptForSession'
-          : 'decline';
-
-    this.rpc.respond(pending.rpcId, { decision: codexDecision });
   }
 
   async dispose(): Promise<void> {
     this.pendingApprovals.clear();
     this.activeBackgroundProcessIds.clear();
     this.pendingEarlyInterrupt = false;
-    await this.rpc.dispose();
+    try {
+      await this.rpc.dispose();
+    } finally {
+      this.account?.sessions.delete(this.isUsingAccount);
+    }
   }
 
   onEvent(listener: (event: NormalizedAdapterEvent) => void): () => void {
@@ -1225,10 +1624,52 @@ export class CodexSessionHandle implements AdapterSessionHandle {
     }
   }
 
+  private askQuestions(req: JsonRpcServerRequest, turnId: string, nativeRequestId: string,
+    prompts: CodexPrompt[], complete: (answers: Record<string, string>) => unknown, declined: unknown): void {
+    const answers: Record<string, string> = Object.create(null);
+    const publish = (index: number) => {
+      const prompt = prompts[index]!;
+      const id = `${nativeRequestId}_${index}`;
+      const pending: PendingCodexApproval = {
+        rpcId: req.id, method: req.method,
+        question: { options: prompt.options.map(option => option.label), allowFreeText: prompt.allowFreeText, declined,
+          accept: answer => {
+            answers[prompt.id] = answer;
+            if (index === prompts.length - 1) {
+              this.respondToRequest(id, pending, complete(answers));
+            } else {
+              this.pendingApprovals.delete(id);
+              publish(index + 1);
+            }
+          } },
+      };
+      this.pendingApprovals.set(id, pending);
+      const title = prompts.length > 1 ? `${index + 1}/${prompts.length} · ${prompt.title}` : prompt.title;
+      this.emit({ type: 'approval.requested', turnId, nativeRequestId: id, kind: 'user_question',
+        toolName: 'Codex', toolKind: 'other', summary: title, input: {}, riskLevel: 'low',
+        supportedDecisions: ['allow_once', 'deny'], questionSpec: {
+          question: title, selectionMode: prompt.options.length ? 'single' : 'free_text',
+          allowFreeText: prompt.allowFreeText, options: prompt.options.map((option, optionIndex) => ({
+            id: String(optionIndex), ...option,
+          })),
+        } });
+    };
+    publish(0);
+  }
+
   private handleServerRequest(req: JsonRpcServerRequest): void {
-    const turnId = this.currentTurnId ?? 'turn_unknown';
-    const nativeRequestId = `codex_req_${String(req.id)}`;
+    if (this.config.strictReadOnly) {
+      this.rpc.respondError(req.id, -32600, 'Read-only delegations cannot approve interactive requests');
+      return;
+    }
+    const turnId = this.currentTurnId;
+    const nativeRequestId = `codex_req_${typeof req.id}_${String(req.id)}`;
     const params = (req.params ?? {}) as Record<string, unknown>;
+    if (!turnId || (params.threadId && params.threadId !== this._nativeSessionId) ||
+      (this.currentNativeTurnId && params.turnId && params.turnId !== this.currentNativeTurnId)) {
+      this.rpc.respondError(req.id, -32600, 'Codex request is outside the active turn');
+      return;
+    }
 
     if (
       req.method === 'item/commandExecution/requestApproval' ||
@@ -1281,7 +1722,12 @@ export class CodexSessionHandle implements AdapterSessionHandle {
     }
 
     if (req.method === 'item/permissions/requestApproval') {
-      this.pendingApprovals.set(nativeRequestId, { rpcId: req.id, method: req.method });
+      const permissions = params.permissions;
+      if (!permissions || typeof permissions !== 'object' || Array.isArray(permissions)) {
+        this.rpc.respondError(req.id, -32602, 'Codex permissions are missing');
+        return;
+      }
+      this.pendingApprovals.set(nativeRequestId, { rpcId: req.id, method: req.method, permissions: permissions as Record<string, unknown> });
       this.emit({
         type: 'approval.requested',
         turnId,
@@ -1291,7 +1737,49 @@ export class CodexSessionHandle implements AdapterSessionHandle {
         summary: typeof params.reason === 'string' ? params.reason : 'Additional permissions requested',
         input: params,
         riskLevel: 'high',
+        supportedDecisions: ['allow_once', 'deny'],
       });
+      return;
+    }
+
+    if (req.method === 'item/tool/requestUserInput') {
+      const questions = Array.isArray(params.questions) ? params.questions : [];
+      const prompts: CodexPrompt[] = questions.flatMap(question => {
+        if (typeof question?.id !== 'string' || typeof question.question !== 'string' || !question.question || question.isSecret) return [];
+        const options = Array.isArray(question.options) ? question.options.flatMap((option: { label?: unknown; description?: unknown }) =>
+          typeof option?.label === 'string' ? [{ label: option.label, description: typeof option.description === 'string' ? option.description : undefined }] : []) : [];
+        return [{ id: question.id, title: question.question, options, allowFreeText: !options.length || question.isOther === true }];
+      });
+      if (!prompts.length || prompts.length > 3 || prompts.length !== questions.length ||
+        new Set(prompts.map(prompt => prompt.id)).size !== prompts.length) {
+        this.rpc.respond(req.id, { answers: {} });
+        return;
+      }
+      this.askQuestions(req, turnId, nativeRequestId, prompts, answers => ({
+        answers: Object.fromEntries(Object.entries(answers).map(([id, answer]) => [id, { answers: [answer] }])),
+      }), { answers: {} });
+      return;
+    }
+
+    if (req.method === 'mcpServer/elicitation/request') {
+      const declined = { action: 'decline', content: null };
+      const message = typeof params.message === 'string' ? params.message.slice(0, 2000) : 'MCP 请求输入';
+      const schema = params.requestedSchema as { type?: string; properties?: Record<string, { type?: string; title?: string; format?: string; enum?: string[] }> } | undefined;
+      const entries = Object.entries(schema?.properties ?? {});
+      // Only elementary string fields can use the shared request view without weakening schema validation.
+      const supported = params.mode === 'form' && schema?.type === 'object' && entries.length > 0 && entries.length <= 8 &&
+        Object.keys(schema).every(key => ['type', 'title', 'description', 'properties', 'required', 'additionalProperties', '$schema'].includes(key)) &&
+        entries.every(([name, field]) => field?.type === 'string' && !field.format && !/(password|secret|token|credential)/i.test(name) &&
+          Object.keys(field).every(key => ['type', 'title', 'description', 'enum'].includes(key)) &&
+          (field.enum === undefined || (Array.isArray(field.enum) && field.enum.length > 0 && field.enum.every(value => typeof value === 'string' && value))));
+      if (!supported) {
+        this.rpc.respond(req.id, declined);
+        return;
+      }
+      this.askQuestions(req, turnId, nativeRequestId, entries.map(([id, field]) => ({ id,
+        title: `${message}\n${typeof field.title === 'string' ? field.title : id}`, allowFreeText: !field.enum,
+        options: (field.enum ?? []).map(label => ({ label })),
+      })), answers => ({ action: 'accept', content: answers }), declined);
       return;
     }
 
@@ -1306,11 +1794,14 @@ export class CodexSessionHandle implements AdapterSessionHandle {
 
   private handleNotification(method: string, rawParams: unknown): void {
     const params = (rawParams ?? {}) as Record<string, unknown>;
+    if (typeof params.threadId === 'string' && this._nativeSessionId && params.threadId !== this._nativeSessionId) return;
+    if (this.interruptedNativeTurnId && params.turnId === this.interruptedNativeTurnId) return;
     const turnId = this.currentTurnId ?? 'turn_bg';
 
     switch (method) {
       case 'thread/started': {
         const thread = params.thread as { id?: string; model?: string } | undefined;
+        if (this._nativeSessionId && thread?.id && thread.id !== this._nativeSessionId) break;
         if (thread?.id && !this._nativeSessionId) {
           this._nativeSessionId = thread.id;
           this.emit({ type: 'native_session_ready', nativeSessionId: thread.id });
@@ -1344,7 +1835,7 @@ export class CodexSessionHandle implements AdapterSessionHandle {
 
       case 'turn/started': {
         const turn = params.turn as { id?: string } | undefined;
-        if (!turn?.id) break;
+        if (!turn?.id || turn.id === this.interruptedNativeTurnId) break;
         this.currentNativeTurnId = turn.id;
         if (this.pendingEarlyInterrupt) {
           this.pendingEarlyInterrupt = false;
@@ -1359,6 +1850,25 @@ export class CodexSessionHandle implements AdapterSessionHandle {
         }
         break;
       }
+
+      case 'turn/plan/updated': {
+        if (params.turnId && this.currentNativeTurnId && params.turnId !== this.currentNativeTurnId) break;
+        const steps = Array.isArray(params.plan) ? params.plan.slice(0, 100).flatMap(step =>
+          typeof step?.step === 'string' && ['pending', 'inProgress', 'completed'].includes(step.status)
+            ? [{ step: step.step.slice(0, 1000), status: step.status }]
+            : []) : [];
+        const explanation = typeof params.explanation === 'string' ? params.explanation.slice(0, 4000) : '';
+        this.emitActivity('plan', 'Codex 计划', explanation || steps.map(step => step.step).join('\n'), 'running', { steps });
+        break;
+      }
+
+      case 'thread/goal/updated':
+        this.emitGoal(params.goal as CodexGoalResult['goal']);
+        break;
+
+      case 'thread/goal/cleared':
+        this.emitGoal(null);
+        break;
 
       case 'item/agentMessage/delta': {
         const delta = typeof params.delta === 'string' ? params.delta : '';
@@ -1388,7 +1898,9 @@ export class CodexSessionHandle implements AdapterSessionHandle {
         const item = (params.item ?? {}) as Record<string, unknown>;
         const itemType = String(item.type ?? '');
         const itemId = String(item.id ?? `item_${Date.now()}`);
-        if (itemType === 'commandExecution') {
+        if (itemType === 'enteredReviewMode') {
+          this.emitActivity('review', 'Codex 代码审阅', '正在审阅', 'running', {});
+        } else if (itemType === 'commandExecution') {
           const processId = item.processId ?? item.process_id;
           if (typeof processId === 'string' || typeof processId === 'number') {
             this.activeBackgroundProcessIds.set(itemId, String(processId));
@@ -1472,7 +1984,11 @@ export class CodexSessionHandle implements AdapterSessionHandle {
         if (itemType === 'commandExecution' && itemId) {
           this.activeBackgroundProcessIds.delete(itemId);
         }
-        if (itemType === 'agentMessage') {
+        if (itemType === 'plan' && typeof item.text === 'string') {
+          this.emitActivity('plan', 'Codex 计划', item.text, 'completed', {});
+        } else if (itemType === 'exitedReviewMode' && typeof item.review === 'string') {
+          this.emitActivity('review', 'Codex 代码审阅', item.review, 'completed', {});
+        } else if (itemType === 'agentMessage') {
           const text = typeof item.text === 'string' ? item.text : this.assistantAccum;
           this.emit({
             type: 'message.assistant.completed',
@@ -1572,11 +2088,14 @@ export class CodexSessionHandle implements AdapterSessionHandle {
 
       case 'turn/completed': {
         const turn = (params.turn ?? {}) as Record<string, unknown>;
+        if (this.currentNativeTurnId && typeof turn.id === 'string' && turn.id !== this.currentNativeTurnId) break;
         const status = String(turn.status ?? 'completed');
         const activeTurnId = this.currentTurnId;
+        if (activeTurnId) this.lastLocalTurnId = activeTurnId;
         this.currentTurnId = null;
         this.currentNativeTurnId = null;
         this.pendingEarlyInterrupt = false;
+        this.pendingApprovals.clear();
         this.activeBackgroundProcessIds.clear();
         if (!activeTurnId) break;
 
@@ -1594,7 +2113,19 @@ export class CodexSessionHandle implements AdapterSessionHandle {
             code: classifyCodexError(errMsg, rawCode),
           });
         } else {
-          this.emit({ type: 'turn.completed', turnId: activeTurnId, stopReason: status });
+          this.emit({ type: 'turn.completed', turnId: activeTurnId, stopReason: status,
+            ...(typeof turn.id === 'string' ? { nativeTurnId: turn.id } : {}),
+            ...(this._nativeSessionId ? { nativeThreadId: this._nativeSessionId } : {}) });
+        }
+        break;
+      }
+
+      case 'serverRequest/resolved': {
+        const requestId = params.requestId;
+        for (const [id, pending] of this.pendingApprovals) {
+          if (pending.rpcId !== requestId) continue;
+          this.pendingApprovals.delete(id);
+          this.emit({ type: 'approval.withdrawn', turnId: this.currentTurnId ?? undefined, nativeRequestId: id });
         }
         break;
       }
@@ -1627,10 +2158,11 @@ export function buildPromptWithFileAttachments(text: string, attachments?: Attac
   return `${header}\n\n${text}`;
 }
 
-function mapPermissionModeToCodex(mode: PermissionMode): {
+function mapPermissionModeToCodex(mode: PermissionMode, strictReadOnly = false): {
   approvalPolicy: 'untrusted' | 'on-request' | 'never';
   sandbox: 'read-only' | 'workspace-write' | 'danger-full-access';
 } {
+  if (strictReadOnly) return { approvalPolicy: 'never', sandbox: 'read-only' };
   switch (mode) {
     case 'plan':
       return { approvalPolicy: 'on-request', sandbox: 'read-only' };

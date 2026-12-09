@@ -4,14 +4,16 @@ import type {
   PluginSlotBridgeIframeMessage,
   Session,
 } from '@harnessmate/protocol';
-import { Loader2, ShieldAlert } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Loader2, ShieldAlert, X } from 'lucide-react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { daemonApi, getSharedDaemonWs } from '../api/client';
 import { isAbortError } from '../api/peer-workspace-client';
+import { getSavedAtmosphere, subscribeAtmosphere } from '../lib/atmosphere';
 import { useKernelStore } from '../stores/kernel-store';
 import { useSlotRegistry, useSlotTheme } from './hooks';
-import { executeSandboxedBridgeMethod } from './sandbox-bridge-handler';
+import { executeSandboxedBridgeMethod, type SandboxedBridgeExecContext } from './sandbox-bridge-handler';
 import { subscribeShellState } from './shell-bridge';
+import { canSubscribeSandboxPeer, isTrustedUiBridgeCaller } from './sandbox-peer-access';
 import {
   buildIframeSrcDoc,
   collectThemeCssVars,
@@ -31,6 +33,7 @@ export interface SandboxedPluginFrameProps {
   props?: Record<string, unknown>;
   defaultHeight?: number;
   compact?: boolean;
+  navigate?: SandboxedBridgeExecContext['navigate'];
   onAction?: (action: string, params: Record<string, unknown>, signal: AbortSignal) => unknown;
   onLoadError?: (message: string) => void;
 }
@@ -62,20 +65,45 @@ export function SandboxedPluginFrame({
   props,
   defaultHeight,
   compact = false,
+  navigate,
   onAction,
   onLoadError,
 }: SandboxedPluginFrameProps) {
   const effectiveInstanceId = instanceId ?? pluginId;
   const registry = useSlotRegistry();
-  const theme = useSlotTheme();
+  const storeTheme = useSlotTheme();
+  const [atmosphereTick, setAtmosphereTick] = useState(() => getSavedAtmosphere());
+  useEffect(() => subscribeAtmosphere(() => setAtmosphereTick(getSavedAtmosphere())), []);
+  const theme: 'dark' | 'light' =
+    typeof document !== 'undefined' && document.documentElement.getAttribute('data-theme') === 'light'
+      ? 'light'
+      : typeof document !== 'undefined' && document.documentElement.getAttribute('data-theme') === 'dark'
+        ? 'dark'
+        : storeTheme;
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const compactRootRef = useRef<HTMLDivElement>(null);
+  const collapseGuardUntilRef = useRef<number>(0);
   const [doc, setDoc] = useState<{ html: string; csp: string; runId: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [height, setHeight] = useState<number>(defaultHeight ?? (compact ? 48 : 220));
+  const [height, setHeight] = useState<number>(
+    compact ? 28 : (defaultHeight ?? 220),
+  );
+  const [compactLeft, setCompactLeft] = useState(0);
+  const collapseCompactPopover = () => {
+    collapseGuardUntilRef.current = Date.now() + 360;
+    setHeight(28);
+    try {
+      iframeRef.current?.contentWindow?.postMessage({ type: 'hm:collapse', slotId }, '*');
+    } catch {
+      // ignore
+    }
+  };
   const sessionRef = useRef(session);
   sessionRef.current = session;
   const actionRef = useRef(onAction);
   actionRef.current = onAction;
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
   const loadErrorRef = useRef(onLoadError);
   loadErrorRef.current = onLoadError;
 
@@ -95,6 +123,7 @@ export function SandboxedPluginFrame({
   const safePropsRef = useRef(safeProps);
   safePropsRef.current = safeProps;
   const initialThemeRef = useRef(theme);
+  initialThemeRef.current = theme;
   const initialSessionRef = useRef(sessionDto);
   const initialPropsRef = useRef(safeProps);
 
@@ -143,7 +172,7 @@ export function SandboxedPluginFrame({
     });
   }, [doc, pluginId, effectiveInstanceId, slotId, slot]);
 
-  // Live theme CSS variable sync without reloading iframe
+  // Live theme & atmosphere CSS variable sync without reloading iframe
   useEffect(() => {
     const win = iframeRef.current?.contentWindow;
     if (!win || !doc) return;
@@ -153,7 +182,7 @@ export function SandboxedPluginFrame({
       cssVars: collectThemeCssVars(),
     };
     win.postMessage(message, '*');
-  }, [theme, doc]);
+  }, [theme, atmosphereTick, doc]);
 
   // Live session/props sync without reloading iframe
   useEffect(() => {
@@ -185,7 +214,8 @@ export function SandboxedPluginFrame({
       }
     });
     const unsubscribeOutput = getSharedDaemonWs()?.observeFrames((frame) => {
-      if (frame.op === 'command_output' && outputSubscriptions.has(`${frame.sessionId}::${frame.toolCallId}`)) {
+      if (frame.op === 'command_output' && outputSubscriptions.has(`${frame.sessionId}::${frame.toolCallId}`)
+        && isTrustedUiBridgeCaller(useKernelStore.getState().plugins, effectiveInstanceId)) {
         iframeRef.current?.contentWindow?.postMessage({ type: 'hm:output', runId: activeRunId, frame }, '*');
       }
     });
@@ -211,7 +241,11 @@ export function SandboxedPluginFrame({
       runId: string,
       signal: AbortSignal = rpcAbort.signal,
     ): Promise<unknown> => {
+      const trusted = isTrustedUiBridgeCaller(useKernelStore.getState().plugins, effectiveInstanceId);
       if (method === 'outputs.subscribe' || method === 'outputs.unsubscribe') {
+        if (method === 'outputs.subscribe' && !trusted) {
+          throw Object.assign(new Error('该原始输出流仅对受信任的桌面页面开放'), { code: 'E_PERMISSION_DENIED' });
+        }
         const sessionId = String(params?.sessionId ?? '');
         const toolCallId = String(params?.toolCallId ?? '');
         const id = `${sessionId}::${toolCallId}`;
@@ -233,6 +267,9 @@ export function SandboxedPluginFrame({
         const instanceId = String(params?.instanceId ?? '');
         const subscriptionId = String(params?.subscriptionId ?? '');
         if (!contract || !instanceId || !subscriptionId) throw new Error('需要契约、实例和订阅 ID');
+        if (!canSubscribeSandboxPeer(contract, trusted)) {
+          throw Object.assign(new Error('该事件流不对沙箱页面开放'), { code: 'E_PERMISSION_DENIED' });
+        }
         serviceSubscriptions.get(subscriptionId)?.();
         return new Promise((resolve, reject) => {
           let acknowledged = false;
@@ -241,6 +278,8 @@ export function SandboxedPluginFrame({
           const release = connection.subscribeService({ contract, instanceId,
             runId: typeof params?.runId === 'string' ? params.runId : undefined }, (batch) => {
             if (disposed || rpcAbort.signal.aborted) return;
+            const stillTrusted = isTrustedUiBridgeCaller(useKernelStore.getState().plugins, effectiveInstanceId);
+            if (!canSubscribeSandboxPeer(contract, stillTrusted)) return;
             iframeWindow.postMessage({ type: 'hm:service:batch', runId: activeRunId,
               subscriptionId, batch }, '*');
             if (!acknowledged) { acknowledged = true; signal.removeEventListener('abort', cancel); resolve({ subscriptionId }); }
@@ -286,7 +325,9 @@ export function SandboxedPluginFrame({
           runId,
           currentSession: sessionRef.current,
           signal,
+          lifetimeSignal: rpcAbort.signal,
           isDisposed: () => disposed,
+          navigate: navigateRef.current,
         },
         method,
         params,
@@ -306,7 +347,12 @@ export function SandboxedPluginFrame({
       if (!raw || typeof raw !== 'object' || typeof raw.type !== 'string') return;
 
       if (raw.type === 'hm:resize' && raw.slotId === slotId) {
-        const clamped = Math.max(48, Math.min(960, Math.round(Number(raw.height) || 120)));
+        const minH = compact ? 30 : 48;
+        const maxH = compact ? 380 : 960;
+        const clamped = Math.max(minH, Math.min(maxH, Math.round(Number(raw.height) || (compact ? 34 : 120))));
+        if (compact && clamped > 60 && Date.now() < collapseGuardUntilRef.current) {
+          return;
+        }
         setHeight(clamped);
         return;
       }
@@ -395,6 +441,40 @@ export function SandboxedPluginFrame({
     };
   }, [doc, pluginId, effectiveInstanceId, slot, slotId]);
 
+  const isFullSizeSlot =
+    slot === 'application.shell' || slot === 'workspace.pages' || slot === 'session.stage.embedded';
+  const compactExpanded = compact && !isFullSizeSlot && height > 60;
+
+  // Position the iframe before paint so pointer targets stay put as it opens.
+  useLayoutEffect(() => {
+    if (!compactExpanded) return;
+    const position = () => {
+      const bounds = compactRootRef.current?.getBoundingClientRect();
+      if (!bounds) return;
+      const width = Math.min(348, window.innerWidth - 24);
+      setCompactLeft(Math.max(12, Math.min(bounds.left, window.innerWidth - width - 12)) - bounds.left);
+    };
+    position();
+    const onPointerDown = (e: MouseEvent) => {
+      if (compactRootRef.current && !compactRootRef.current.contains(e.target as Node)) {
+        collapseCompactPopover();
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        collapseCompactPopover();
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', position);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', position);
+    };
+  }, [compactExpanded]);
+
   if (error) {
     return (
       <div
@@ -415,10 +495,82 @@ export function SandboxedPluginFrame({
   }
 
   if (!srcDoc) {
+    if (compact) {
+      return (
+        <span className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2 text-[10.5px] text-[var(--text-muted)]">
+          <Loader2 size={11} className="animate-spin text-[var(--accent-indigo)]" />
+          <span className="max-w-[96px] truncate">{title}</span>
+        </span>
+      );
+    }
     return (
       <div className="flex items-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-[11.5px] text-[var(--text-muted)]">
         <Loader2 size={12.5} className="animate-spin text-[var(--accent-indigo)]" />
         <span>正在加载沙箱视图 {title}…</span>
+      </div>
+    );
+  }
+
+  if (compact && !isFullSizeSlot) {
+    const inlineW = slot === 'composer.traits' ? 'w-[136px]' : 'w-[86px]';
+    return (
+      <div
+        ref={compactRootRef}
+        className={`relative inline-flex h-7 ${inlineW} shrink-0 items-center align-middle`}
+      >
+        <div
+          className={
+            compactExpanded
+              ? 'absolute bottom-[calc(100%+8px)] z-50 w-[348px] max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border border-[var(--border-strong)] p-2 shadow-2xl'
+              : 'h-7 w-full overflow-hidden rounded-lg'
+          }
+          style={
+            compactExpanded
+              ? {
+                  backgroundColor: 'var(--bg-surface-solid)',
+                  left: compactLeft,
+                  boxShadow: 'var(--shadow-float)',
+                }
+              : { backgroundColor: 'transparent' }
+          }
+        >
+          {compactExpanded && (
+            <div className="mb-1.5 flex items-center justify-between border-b border-[var(--border-hairline)] px-1.5 pb-1 text-[11px] font-semibold text-[var(--text-secondary)]">
+              <span className="truncate">{title}</span>
+              <button
+                type="button"
+                aria-label={`收起 ${title}`}
+                onClick={collapseCompactPopover}
+                className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <X size={12} />
+              </button>
+            </div>
+          )}
+          <iframe
+            ref={iframeRef}
+            title={`${pluginName} · ${title}`}
+            sandbox="allow-scripts"
+            referrerPolicy="no-referrer"
+            srcDoc={srcDoc}
+            onLoad={() => {
+              const win = iframeRef.current?.contentWindow;
+              if (!win) return;
+              win.postMessage({
+                type: 'hm:theme', theme: initialThemeRef.current, cssVars: collectThemeCssVars(),
+              } satisfies PluginSlotBridgeHostMessage, '*');
+              win.postMessage({
+                type: 'hm:context', session: sessionDtoRef.current, props: safePropsRef.current,
+              } satisfies PluginSlotBridgeHostMessage, '*');
+            }}
+            className="block w-full border-0 bg-transparent"
+            style={{
+              height: `${compactExpanded ? Math.min(height, 380) : 28}px`,
+              colorScheme: theme,
+              backgroundColor: 'transparent',
+            }}
+          />
+        </div>
       </div>
     );
   }
@@ -431,14 +583,25 @@ export function SandboxedPluginFrame({
       referrerPolicy="no-referrer"
       srcDoc={srcDoc}
       onLoad={() => {
-        iframeRef.current?.contentWindow?.postMessage({
+        const win = iframeRef.current?.contentWindow;
+        if (!win) return;
+        win.postMessage({
+          type: 'hm:theme', theme: initialThemeRef.current, cssVars: collectThemeCssVars(),
+        } satisfies PluginSlotBridgeHostMessage, '*');
+        win.postMessage({
           type: 'hm:context', session: sessionDtoRef.current, props: safePropsRef.current,
         } satisfies PluginSlotBridgeHostMessage, '*');
       }}
-      className={slot === 'application.shell' || slot === 'workspace.pages' || slot === 'session.stage.embedded'
-        ? 'block size-full border-0 bg-transparent'
-        : 'w-full rounded-xl border border-[var(--border-hairline)] bg-transparent'}
-      style={slot === 'application.shell' || slot === 'workspace.pages' || slot === 'session.stage.embedded' ? undefined : { height: `${height}px` }}
+      className={
+        isFullSizeSlot
+          ? 'block size-full border-0 bg-transparent'
+          : 'w-full rounded-xl border border-[var(--border-hairline)] bg-transparent'
+      }
+      style={
+        isFullSizeSlot
+          ? { colorScheme: theme, backgroundColor: 'transparent' }
+          : { height: `${height}px`, colorScheme: theme, backgroundColor: 'transparent' }
+      }
     />
   );
 }

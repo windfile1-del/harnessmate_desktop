@@ -1,4 +1,3 @@
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -13,14 +12,21 @@ import {
   Tray,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
+  type WebContents,
 } from 'electron';
+import { startManagedDaemon, type ManagedDaemonProcess } from './daemon-process';
 import { registerPluginBrowser } from './plugin-browser';
+import { registerPluginLocalFolder } from './plugin-local-folder';
 
-const DAEMON_PORT = Number(process.env.HARNESSMATE_PORT || 4789);
 const DEV_WEB_URL = process.env.HARNESSMATE_DEV_URL || 'http://127.0.0.1:5173';
-const IS_DEV = process.env.HARNESSMATE_DEV === '1';
+const IS_DEV = !app.isPackaged && process.env.HARNESSMATE_DEV === '1';
+const SOURCE_RUN = !app.isPackaged && process.env.HARNESSMATE_SOURCE_RUN === '1';
 const SAFE_MODE = process.argv.includes('--safe-mode');
-const APP_URL = IS_DEV ? DEV_WEB_URL : `http://127.0.0.1:${DAEMON_PORT}`;
+
+if (SOURCE_RUN && process.env.HARNESSMATE_SOURCE_PROFILE) {
+  app.setPath('userData', process.env.HARNESSMATE_SOURCE_PROFILE);
+  app.setPath('sessionData', process.env.HARNESSMATE_SOURCE_PROFILE);
+}
 
 // Enforce single instance so re-launching the .exe brings the existing tray/window to focus
 const gotLock = app.requestSingleInstanceLock();
@@ -31,8 +37,12 @@ if (!gotLock) {
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
-let daemonProcess: ChildProcess | null = null;
+let daemonProcess: ManagedDaemonProcess | null = null;
+let appUrl: string | null = null;
+let closePluginBrowsers: (owner: WebContents) => void = () => {};
 let isQuitting = false;
+let quitAfterDaemonStops = false;
+let daemonShutdown: Promise<void> | undefined;
 let contributedTrayItems: Array<{
   key: string;
   id: string;
@@ -46,9 +56,10 @@ let contributedTrayItems: Array<{
 }> = [];
 
 function isAppPage(value: string): boolean {
+  if (appUrl === null) return false;
   try {
     const current = new URL(value);
-    const start = new URL(APP_URL);
+    const start = new URL(appUrl);
     return current.origin === start.origin && current.pathname === start.pathname;
   } catch { return false; }
 }
@@ -58,15 +69,11 @@ function trustedOwner(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
     isAppPage(event.senderFrame?.url ?? '');
 }
 
-const closePluginBrowsers = registerPluginBrowser(DAEMON_PORT, APP_URL, trustedOwner);
+registerPluginLocalFolder(trustedOwner);
 
 function resolveDaemonEntry(): string {
   if (app.isPackaged) {
     return path.join(process.resourcesPath, 'daemon', 'daemon.cjs');
-  }
-  const staged = path.resolve(__dirname, '../resources/daemon/daemon.cjs');
-  if (fs.existsSync(staged)) {
-    return staged;
   }
   return path.resolve(__dirname, '../../daemon/dist/index.js');
 }
@@ -75,20 +82,12 @@ function resolveWebDistDir(): string {
   if (app.isPackaged) {
     return path.join(process.resourcesPath, 'web-dist');
   }
-  const staged = path.resolve(__dirname, '../resources/web-dist');
-  if (fs.existsSync(staged)) {
-    return staged;
-  }
   return path.resolve(__dirname, '../../web/dist');
 }
 
 function resolveBundledPluginsDir(): string {
   if (app.isPackaged) {
     return path.join(process.resourcesPath, 'bundled-plugins');
-  }
-  const staged = path.resolve(__dirname, '../resources/bundled-plugins');
-  if (fs.existsSync(staged)) {
-    return staged;
   }
   return path.resolve(__dirname, '../../../plugins/bundled');
 }
@@ -107,94 +106,27 @@ function resolveAppIconPath(): string | null {
   return null;
 }
 
-async function checkDaemonHealth(): Promise<{ ok: boolean; daemonVersion?: string; pluginSafeMode?: boolean }> {
-  try {
-    const res = await fetch(`http://127.0.0.1:${DAEMON_PORT}/api/v1/health`, {
-      signal: AbortSignal.timeout(1200),
-    });
-    if (!res.ok) return { ok: false };
-    const data = (await res.json()) as { daemonVersion?: string; pluginSafeMode?: boolean };
-    return { ok: true, daemonVersion: data.daemonVersion, pluginSafeMode: data.pluginSafeMode };
-  } catch {
-    return { ok: false };
-  }
-}
-
-async function ensureDaemonRunning(): Promise<void> {
-  const expectedVersion = app.getVersion();
-  const matches = (health: Awaited<ReturnType<typeof checkDaemonHealth>>) =>
-    health.ok && health.daemonVersion === expectedVersion && Boolean(health.pluginSafeMode) === SAFE_MODE;
-  const existing = await checkDaemonHealth();
-  if (existing.ok) {
-    if (matches(existing)) return;
-    try {
-      await fetch(`http://127.0.0.1:${DAEMON_PORT}/api/v1/shutdown`, {
-        method: 'POST',
-        signal: AbortSignal.timeout(1500),
-      });
-    } catch {
-      // ignore if older daemon has no /shutdown endpoint
-    }
-    for (let i = 0; i < 15; i++) {
-      if (!(await checkDaemonHealth()).ok) break;
-      if (i === 14) throw new Error('HarnessMate 后台仍在运行，请从托盘退出后重新打开。');
-      await new Promise((r) => setTimeout(r, 150));
-    }
-  }
-
+function startDesktopDaemon(): ManagedDaemonProcess {
   const entry = resolveDaemonEntry();
-  if (!fs.existsSync(entry)) {
-    throw new Error(`Daemon build output not found at ${entry}.`);
-  }
+  if (!fs.existsSync(entry)) throw new Error(`Daemon build output not found at ${entry}.`);
 
   const webDist = resolveWebDistDir();
   const bundledPluginsDir = resolveBundledPluginsDir();
-  let stderrLog = '';
-
-  daemonProcess = spawn(process.execPath, ['--no-warnings', entry, ...(SAFE_MODE ? ['--safe-mode'] : [])], {
+  return startManagedDaemon(process.execPath, ['--no-warnings', entry, ...(SAFE_MODE ? ['--safe-mode'] : [])], {
     env: {
       ...process.env,
       ELECTRON_RUN_AS_NODE: '1',
-      HARNESSMATE_APP_VERSION: expectedVersion,
-      HARNESSMATE_PORT: String(DAEMON_PORT),
+      HARNESSMATE_APP_VERSION: app.getVersion(),
+      HARNESSMATE_DEV: IS_DEV ? '1' : '0',
       ...(fs.existsSync(webDist) ? { HARNESSMATE_WEB_DIST: webDist } : {}),
       ...(fs.existsSync(bundledPluginsDir) ? { HARNESSMATE_BUNDLED_PLUGINS_DIR: bundledPluginsDir } : {}),
     },
-    stdio: ['ignore', 'pipe', 'pipe'],
-    windowsHide: true,
+    onStderr: (text) => process.stderr.write(`[daemon] ${text}`),
   });
-
-  daemonProcess.stderr?.on('data', (chunk: Buffer) => {
-    const text = chunk.toString('utf8');
-    stderrLog += text;
-    if (stderrLog.length > 4000) stderrLog = stderrLog.slice(-4000);
-    process.stderr.write(`[daemon] ${text}`);
-  });
-
-  for (let i = 0; i < 60; i++) {
-    const h = await checkDaemonHealth();
-    if (matches(h)) return;
-    if (daemonProcess.exitCode !== null) {
-      throw new Error(
-        `HarnessMate daemon exited prematurely (code=${daemonProcess.exitCode}).\n${stderrLog}`,
-      );
-    }
-    await new Promise((r) => setTimeout(r, 200));
-  }
-  throw new Error(`Timed out waiting for HarnessMate daemon on port ${DAEMON_PORT}.\n${stderrLog}`);
-}
-
-function killDaemonProcess(): void {
-  if (!daemonProcess || daemonProcess.exitCode !== null) return;
-  const pid = daemonProcess.pid;
-  if (process.platform === 'win32' && pid) {
-    execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => {});
-  } else {
-    daemonProcess.kill('SIGTERM');
-  }
 }
 
 function showOrCreateWindow(): void {
+  if (appUrl === null || isQuitting) return;
   if (mainWindow) {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
@@ -205,6 +137,8 @@ function showOrCreateWindow(): void {
 }
 
 function createWindow(): void {
+  const readyUrl = appUrl;
+  if (readyUrl === null || isQuitting) return;
   const iconPath = resolveAppIconPath();
 
   mainWindow = new BrowserWindow({
@@ -227,7 +161,7 @@ function createWindow(): void {
 
   const contents = mainWindow.webContents;
   contents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//i.test(url) && new URL(url).origin !== new URL(APP_URL).origin) void shell.openExternal(url);
+    if (/^https?:\/\//i.test(url) && new URL(url).origin !== new URL(readyUrl).origin) void shell.openExternal(url);
     return { action: 'deny' };
   });
   contents.on('will-navigate', (event, url) => { if (!isAppPage(url)) event.preventDefault(); });
@@ -237,7 +171,7 @@ function createWindow(): void {
   });
   contents.on('destroyed', () => closePluginBrowsers(contents));
   contents.on('render-process-gone', () => closePluginBrowsers(contents));
-  void mainWindow.loadURL(APP_URL);
+  void mainWindow.loadURL(readyUrl);
 
   mainWindow.on('close', (event) => {
     if (!isQuitting) {
@@ -252,9 +186,12 @@ function createWindow(): void {
 }
 
 function restartInMode(safeMode: boolean): void {
+  if (isQuitting) return;
+  isQuitting = true;
   const args = process.argv.slice(1).filter((arg) => arg !== '--safe-mode');
   if (safeMode) args.push('--safe-mode');
-  app.relaunch({ args });
+  const launcher = app.isPackaged ? process.env.PORTABLE_EXECUTABLE_FILE : undefined;
+  app.relaunch(launcher && fs.existsSync(launcher) ? { execPath: launcher, args } : { args });
   app.quit();
 }
 
@@ -379,28 +316,49 @@ app.on('second-instance', (_event, args) => {
 });
 
 app.whenReady().then(async () => {
+  if (isQuitting) return;
   try {
-    await ensureDaemonRunning();
+    daemonProcess = startDesktopDaemon();
+    const port = await daemonProcess.ready;
+    if (isQuitting) return;
+    const localUrl = `http://127.0.0.1:${port}`;
+    const reloadPlugin = SOURCE_RUN && process.env.HARNESSMATE_SOURCE_RELOAD_PLUGIN;
+    if (reloadPlugin && !SAFE_MODE) {
+      const response = await fetch(`${localUrl}/api/v1/plugins/dev/${encodeURIComponent(reloadPlugin)}/reload`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!response.ok) throw new Error(`刷新已挂接项目插件 ${reloadPlugin} 失败：${(await response.json()).error ?? response.status}`);
+    }
+    if (isQuitting) return;
+    appUrl = IS_DEV ? DEV_WEB_URL : localUrl;
+    closePluginBrowsers = registerPluginBrowser(port, appUrl, trustedOwner);
     createTray();
     createWindow();
   } catch (err) {
+    if (isQuitting) return;
     const { response } = await dialog.showMessageBox({
       type: 'error',
       title: 'HarnessMate Desktop 启动失败',
       message: err instanceof Error ? err.message : String(err),
-      buttons: SAFE_MODE ? ['退出'] : ['退出', '以安全模式启动'],
+      buttons: SAFE_MODE ? ['退出'] : ['退出', '以安全模式重启'],
       cancelId: 0,
     });
     if (!SAFE_MODE && response === 1) { restartInMode(true); return; }
-    isQuitting = true;
-    killDaemonProcess();
     app.quit();
   }
 });
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
   isQuitting = true;
-  killDaemonProcess();
+  if (quitAfterDaemonStops || !daemonProcess) return;
+  event.preventDefault();
+  daemonShutdown ??= daemonProcess.stop().catch((error) => {
+    console.error('HarnessMate daemon stop failed:', error);
+  }).finally(() => {
+    quitAfterDaemonStops = true;
+    app.quit();
+  });
 });
 
 app.on('activate', () => {

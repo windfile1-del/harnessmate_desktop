@@ -1,8 +1,9 @@
-import type { CanonicalEvent, WsServerFrame } from '@harnessmate/protocol';
+import type { CanonicalEvent, NavigationRequestV1, NavigationResultV1, WsServerFrame } from '@harnessmate/protocol';
 import type { StoreApi } from 'zustand';
 import { daemonApi, type ServiceBatch } from '../../api/client';
 import { frontendPerfDiagnostics } from '../../lib/perf-diagnostics';
 import type { AppState } from '../../stores/app-store';
+import { createViewStatePersistence, type ViewStatePatch } from './view-state-persistence';
 import { restoreTimelinePosition, setTimelinePersistence } from './work-groups';
 
 export interface PageBridge {
@@ -10,7 +11,8 @@ export interface PageBridge {
   runId?: string;
   session: { id: string; workspaceId: string } | null;
   props: Record<string, unknown>;
-  call<T = any>(method: string, params?: unknown): Promise<T>;
+  call<T = any>(method: string, params?: unknown, options?: { signal?: AbortSignal }): Promise<T>;
+  navigate?(request: NavigationRequestV1): Promise<NavigationResultV1>;
   navigateToFile(params: unknown): Promise<unknown>;
   onContext(listener: (session: PageBridge['session'], props: Record<string, unknown>) => void): () => void;
   onShellState?(listener: (patch: Record<string, unknown>) => void): () => void;
@@ -32,12 +34,15 @@ export type ChatPluginState = AppState & {
   eventChunksBySession: Record<string, CanonicalEvent[][]>;
   historyMetaBySession: Record<string, ChatHistoryMeta>;
   loadEarlierHistory: (sessionId: string) => Promise<boolean>;
+  chatSyncIssue?: { sessionId: string; message: string; retry: () => void };
 };
 
 const INITIAL_TAIL_EVENTS = 400;
 const EARLIER_PAGE_EVENTS = 400;
 const EVENT_CHUNK_SIZE = 256;
 const SAVE_DEBOUNCE_MS = 350;
+const SYNC_RETRY_INITIAL_MS = 1_000;
+const SYNC_RETRY_MAX_MS = 12_000;
 
 function appendToChunks(
   existing: CanonicalEvent[][] | undefined,
@@ -77,6 +82,16 @@ export function setChatBridge(next?: PageBridge): void {
   activeBridgeOverride = next;
 }
 
+/**
+ * Only clears the active bridge if it still matches `expected`, preventing a deferred React
+ * unmount of a previous chat instance from wiping out a newly mounted chat instance's bridge.
+ */
+export function clearChatBridge(expected?: PageBridge): void {
+  if (!expected || activeBridgeOverride === expected) {
+    activeBridgeOverride = undefined;
+  }
+}
+
 export function getActiveBridge(): PageBridge {
   return (activeBridgeOverride ??
     (typeof window !== 'undefined' ? (window as unknown as { harnessMate: PageBridge }).harnessMate : undefined))!;
@@ -84,8 +99,17 @@ export function getActiveBridge(): PageBridge {
 
 export const bridge = (typeof window !== 'undefined' ? (window as unknown as { harnessMate: PageBridge }).harnessMate : undefined)!;
 
-export async function callPeer(contract: string, method: string, args: unknown[], scope: Record<string, unknown> = {}) {
-  const b = getActiveBridge();
+export function callPeer(contract: string, method: string, args: unknown[], scope: Record<string, unknown> = {}) {
+  return callWithBridge(getActiveBridge(), contract, method, args, scope);
+}
+
+async function callWithBridge(
+  b: PageBridge,
+  contract: string,
+  method: string,
+  args: unknown[],
+  scope: Record<string, unknown>,
+) {
   const result = await b.services.call(contract, method, args, {
     sessionId: b.session?.id,
     workspaceId: b.session?.workspaceId ?? b.props.workspaceId,
@@ -119,86 +143,73 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
   let disposed = false;
   let scopeKey = '';
   let activeDataProvider = '';
-  let viewState: Record<string, unknown> = {};
-  let persistence = Promise.resolve();
-  let saveDraftTimer: ReturnType<typeof setTimeout> | undefined;
-  let dirtyDraftSessionId: string | null = null;
+  let activeSession: PageBridge['session'] = null;
+  let scopeAbort: AbortController | undefined;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let retryDelay = SYNC_RETRY_INITIAL_MS;
 
-  const flushSaveState = (sessionId: string) => {
-    if (saveDraftTimer) {
-      clearTimeout(saveDraftTimer);
-      saveDraftTimer = undefined;
-      frontendPerfDiagnostics.adjustPluginTimer(-1);
-    }
-    dirtyDraftSessionId = null;
-    const state = store.getState();
-    const patch = {
-      ...viewState,
-      text: state.draftTextBySession[sessionId] ?? '',
-      attachments: state.draftAttachmentsBySession[sessionId] ?? [],
-      terminalContexts: state.pendingTerminalChipsBySession[sessionId] ?? [],
-      traitsByScope: state.traitsByScope,
-    };
-    persistence = persistence
-      .then(() =>
-        callPeer('chat.view.v1', 'writeViewState', [{ sessionId, patch, sourceId }], {
+  const persistence = createViewStatePersistence(
+    async (sessionId, patch) => {
+      const workspaceId = store.getState().sessions.find((s) => s.id === sessionId)?.workspaceId
+        ?? (activeSession?.id === sessionId ? activeSession.workspaceId : undefined);
+      const result = unwrap<{ state?: { revision?: number } }>(
+        await callWithBridge(activeBridge, 'chat.view.v1', 'writeViewState', [{ sessionId, patch, sourceId }], {
           instanceId: activeBridge.instanceId,
+          sessionId,
+          workspaceId,
         }),
-      )
-      .then(
-        () => {},
-        (error) => {
-          if (!disposed) store.getState().pushToast({ kind: 'error', title: '保存草稿失败', body: String(error) });
-        },
       );
-  };
-
-  const scheduleSaveState = (sessionId: string, delayMs = SAVE_DEBOUNCE_MS) => {
-    dirtyDraftSessionId = sessionId;
-    if (saveDraftTimer) {
-      clearTimeout(saveDraftTimer);
-      frontendPerfDiagnostics.adjustPluginTimer(-1);
-    }
-    frontendPerfDiagnostics.adjustPluginTimer(1);
-    saveDraftTimer = setTimeout(() => {
-      saveDraftTimer = undefined;
-      frontendPerfDiagnostics.adjustPluginTimer(-1);
-      if (!disposed) flushSaveState(sessionId);
-    }, delayMs);
-  };
+      return result.state?.revision;
+    },
+    (error) => {
+      if (!disposed) store.getState().pushToast({ kind: 'error', title: '暂未保存草稿', body: String(error) });
+    },
+  );
 
   let restoring = false;
-  let scrollTimer: ReturnType<typeof setTimeout> | undefined;
-  setTimelinePersistence((sessionId, position) => {
-    viewState = { ...viewState, timeline: position };
-    if (scrollTimer) {
-      clearTimeout(scrollTimer);
-      frontendPerfDiagnostics.adjustPluginTimer(-1);
-    }
-    frontendPerfDiagnostics.adjustPluginTimer(1);
-    scrollTimer = setTimeout(() => {
-      scrollTimer = undefined;
-      frontendPerfDiagnostics.adjustPluginTimer(-1);
-      flushSaveState(sessionId);
-    }, 250);
+  const releaseTimeline = setTimelinePersistence((sessionId, position) => {
+    persistence.queue(sessionId, 'timeline', { timeline: position }, 250);
   });
 
   const releaseStore = store.subscribe((state, prev) => {
-    const id = state.selectedSessionId;
-    if (
-      id &&
-      !restoring &&
-      (state.draftTextBySession !== prev.draftTextBySession ||
-        state.draftAttachmentsBySession !== prev.draftAttachmentsBySession ||
-        state.pendingTerminalChipsBySession !== prev.pendingTerminalChipsBySession ||
-        state.traitsByScope !== prev.traitsByScope)
-    ) {
-      // Flush immediately when draft is cleared (e.g. after sending), debounce while typing
-      const cleared = (state.draftTextBySession[id] ?? '') === '' && (prev.draftTextBySession[id] ?? '') !== '';
-      if (cleared) flushSaveState(id);
-      else scheduleSaveState(id);
+    if (restoring) return;
+    const patches = new Map<string, ViewStatePatch>();
+    const forSession = (id: string) => {
+      const patch = patches.get(id) ?? {};
+      patches.set(id, patch);
+      return patch;
+    };
+    const collect = <T>(
+      key: string,
+      next: Record<string, T>,
+      old: Record<string, T>,
+      empty: T,
+    ) => {
+      if (next === old) return;
+      for (const id of new Set([...Object.keys(next), ...Object.keys(old)])) {
+        if (next[id] !== old[id]) forSession(id)[key] = next[id] ?? empty;
+      }
+    };
+    collect('text', state.draftTextBySession, prev.draftTextBySession, '');
+    collect('attachments', state.draftAttachmentsBySession, prev.draftAttachmentsBySession, []);
+    collect('terminalContexts', state.pendingTerminalChipsBySession, prev.pendingTerminalChipsBySession, []);
+    if (state.selectedSessionId && state.traitsByScope !== prev.traitsByScope) {
+      forSession(state.selectedSessionId).traitsByScope = state.traitsByScope;
+    }
+    for (const [id, patch] of patches) {
+      // Flush cleared drafts straight away so that switching after send
+      // does not resurrect a submitted message.
+      const cleared = patch.text === '' && Boolean(prev.draftTextBySession[id]);
+      persistence.queue(id, 'draft', patch, cleared ? 0 : SAVE_DEBOUNCE_MS);
     }
   });
+
+  const clearRetryTimer = () => {
+    if (retryTimer === undefined) return;
+    clearTimeout(retryTimer);
+    retryTimer = undefined;
+    frontendPerfDiagnostics.adjustPluginTimer(-1);
+  };
 
   let rafFlushId: number | null = null;
   let fallbackFlushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -220,11 +231,17 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
   const updateContext = async (session: PageBridge['session'], forceReload = false) => {
     const key = `${activeBridge.instanceId}:${session?.id ?? ''}`;
     if (!forceReload && scopeKey === key) return;
-    if (dirtyDraftSessionId && dirtyDraftSessionId !== session?.id) {
-      flushSaveState(dirtyDraftSessionId);
-    }
+    if (activeSession && activeSession.id !== session?.id) persistence.flushSession(activeSession.id);
+    if (scopeKey !== key) retryDelay = SYNC_RETRY_INITIAL_MS;
     scopeKey = key;
+    activeSession = session;
+    activeDataProvider = '';
     const generation = ++epoch;
+    clearRetryTimer();
+    scopeAbort?.abort();
+    const controller = new AbortController();
+    scopeAbort = controller;
+    const { signal } = controller;
     cancelFrameFlush();
     frameBuffer = [];
     frameBufferEnqueuedAt = 0;
@@ -234,11 +251,31 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
     releaseView = undefined;
     activeEarlierLoader = undefined;
     const current = () => !disposed && generation === epoch;
+    store.setState((state) => ({
+      selectedSessionId: state.selectedSessionId === session?.id ? state.selectedSessionId : null,
+      chatSyncIssue: state.chatSyncIssue?.sessionId === session?.id ? state.chatSyncIssue : undefined,
+    }));
+
+    const reportSyncError = (error: unknown, retry: () => void) => {
+      if (!current() || !session) return;
+      const retryNow = () => {
+        if (!current()) return;
+        clearRetryTimer();
+        retry();
+      };
+      store.setState({
+        chatSyncIssue: { sessionId: session.id, message: error instanceof Error ? error.message : String(error), retry: retryNow },
+      });
+      if (retryTimer !== undefined) return;
+      frontendPerfDiagnostics.adjustPluginTimer(1);
+      retryTimer = setTimeout(retryNow, retryDelay);
+      retryDelay = Math.min(retryDelay * 2, SYNC_RETRY_MAX_MS);
+    };
 
     try {
-      const shell = await activeBridge.call<Partial<AppState>>('shell.snapshot');
+      const shell = await activeBridge.call<Partial<AppState>>('shell.snapshot', undefined, { signal });
       if (!current()) return;
-      store.setState({ ...shell, selectedSessionId: null });
+      store.setState((state) => ({ ...shell, selectedSessionId: state.selectedSessionId }));
       if (!session) return;
       const id = session.id;
       store.setState((state) => ({
@@ -251,43 +288,55 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
       }));
       let revision = -1;
       const applyState = (received: Record<string, any>) => {
-        if (!current() || (received.revision ?? 0) < revision) return;
+        if (!current() || (received.revision ?? 0) < Math.max(revision, persistence.acknowledgedRevision(id))) return;
         revision = received.revision ?? 0;
-        viewState = received;
-        if (received.timeline) restoreTimelinePosition(id, received.timeline);
+        const pending = persistence.protectedFields(id);
+        if (received.timeline && !('timeline' in pending)) restoreTimelinePosition(id, received.timeline);
         restoring = true;
-        store.setState((state) => ({
-          draftTextBySession: { ...state.draftTextBySession, [id]: typeof received.text === 'string' ? received.text : '' },
-          draftAttachmentsBySession: {
-            ...state.draftAttachmentsBySession,
-            [id]: Array.isArray(received.attachments) ? received.attachments : [],
-          },
-          pendingTerminalChipsBySession: {
-            ...state.pendingTerminalChipsBySession,
-            [id]: Array.isArray(received.terminalContexts) ? received.terminalContexts : [],
-          },
-          ...(received.traitsByScope ? { traitsByScope: received.traitsByScope } : {}),
-        }));
-        restoring = false;
+        try {
+          store.setState((state) => ({
+            ...(!('text' in pending) && {
+              draftTextBySession: { ...state.draftTextBySession, [id]: typeof received.text === 'string' ? received.text : '' },
+            }),
+            ...(!('attachments' in pending) && {
+              draftAttachmentsBySession: {
+                ...state.draftAttachmentsBySession,
+                [id]: Array.isArray(received.attachments) ? received.attachments : [],
+              },
+            }),
+            ...(!('terminalContexts' in pending) && {
+              pendingTerminalChipsBySession: {
+                ...state.pendingTerminalChipsBySession,
+                [id]: Array.isArray(received.terminalContexts) ? received.terminalContexts : [],
+              },
+            }),
+            ...(!('traitsByScope' in pending) && received.traitsByScope
+              ? { traitsByScope: received.traitsByScope } : {}),
+          }));
+        } finally {
+          restoring = false;
+        }
+      };
+      const peer = (contract: string, method: string, args: unknown[], instanceId: string) =>
+        callWithBridge(activeBridge, contract, method, args, { instanceId, sessionId: id, workspaceId: session.workspaceId, signal });
+      const readViewState = async () => {
+        const own = unwrap<{ state?: Record<string, unknown> }>(
+          await peer('chat.view.v1', 'readViewState', [{ sessionId: id }], activeBridge.instanceId),
+        );
+        applyState(own.state ?? {});
       };
 
-      let firstOwnBoundary = true;
+      let ownSubscribed = false;
       const releaseOwn = await activeBridge.services.subscribe(
-        { contract: 'chat.view.v1', instanceId: activeBridge.instanceId },
+        { contract: 'chat.view.v1', instanceId: activeBridge.instanceId, signal },
         (batch) => {
-          if (batch.reset) {
-            if (firstOwnBoundary) {
-              firstOwnBoundary = false;
-            } else {
-              void callPeer('chat.view.v1', 'readViewState', [{ sessionId: id }], {
-                instanceId: activeBridge.instanceId,
-              })
-                .then((result) => applyState(unwrap<any>(result).state ?? {}))
-                .catch(() => {});
-            }
+          if (!current()) return;
+          if (batch.reset && ownSubscribed) {
+            persistence.retryFailed();
+            void readViewState().catch(() => {});
           }
           for (const { payload } of batch.events) {
-            if (!current() || payload.sessionId !== id || payload.sourceId === sourceId || !payload.state) continue;
+            if (payload.sessionId !== id || payload.sourceId === sourceId || !payload.state) continue;
             applyState(payload.state);
           }
         },
@@ -297,12 +346,8 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
         return;
       }
       releaseView = releaseOwn;
-      const own = unwrap<any>(
-        await callPeer('chat.view.v1', 'readViewState', [{ sessionId: id }], {
-          instanceId: activeBridge.instanceId,
-        }),
-      );
-      applyState(own.state ?? {});
+      ownSubscribed = true;
+      await readViewState();
       if (!current()) return;
       store.setState({ selectedSessionId: id });
 
@@ -310,13 +355,13 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
         contract: 'session.data.v1',
         sessionId: id,
         workspaceId: session.workspaceId,
-      });
+      }, { signal });
       if (!current()) return;
       if (selection.status !== 'ready') throw new Error(`会话数据不可用 (${selection.status})`);
       const provider = selection.instanceId;
       activeDataProvider = provider;
       const data = async (method: string, args: unknown[]) =>
-        unwrap<any>(await callPeer('session.data.v1', method, args, { instanceId: provider }));
+        unwrap<any>(await peer('session.data.v1', method, args, provider));
 
       let loading = true;
       let queued: ServiceBatch[] = [];
@@ -326,7 +371,6 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
       let loadingEarlier = false;
       let stream = '';
       let syncing: Promise<void> | undefined;
-      let firstBoundary = true;
       let overflowed = false;
       const pending = new Map<number, CanonicalEvent>();
 
@@ -482,6 +526,7 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
             pending.clear();
             cancelFrameFlush();
             frameBuffer = [];
+            frameBufferEnqueuedAt = 0;
             store.setState((state) => ({
               eventsBySession: { ...state.eventsBySession, [id]: [] },
               eventChunksBySession: { ...state.eventChunksBySession, [id]: [] },
@@ -657,12 +702,57 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
         }
       };
 
+      let subscribed = false;
+      let syncingHistory = false;
+      let syncAgain = false;
+
+      function requestSync(followUp = false) {
+        if (!current() || !subscribed) return;
+        if (syncingHistory) {
+          syncAgain ||= followUp;
+          return;
+        }
+        clearRetryTimer();
+        syncingHistory = true;
+        void sync()
+          .then(() => {
+            if (!current()) return;
+            retryDelay = SYNC_RETRY_INITIAL_MS;
+            if (store.getState().chatSyncIssue?.sessionId === id) store.setState({ chatSyncIssue: undefined });
+            if (!loading) return;
+
+            // Preserve subscribe-before-snapshot and deduplicate by sequence
+            // even if a transient failure required multiple snapshot attempts.
+            loading = false;
+            const initial = queued;
+            queued = [];
+            for (const batch of initial) consume(batch);
+            if (overflowed) {
+              overflowed = false;
+              syncAgain = true;
+            }
+            void store.getState().refreshTurnItems(id);
+            void store.getState().refreshContextPreview(id);
+          })
+          .catch((error) => {
+            syncAgain = false;
+            reportSyncError(error, requestSync);
+          })
+          .finally(() => {
+            syncingHistory = false;
+            if (syncAgain && current()) {
+              syncAgain = false;
+              requestSync();
+            }
+          });
+      }
+
       const consume = (batch: ServiceBatch) => {
         if (!current()) return;
         const pluginReceivedAt = Date.now();
-        if (batch.reset && firstBoundary) {
-          firstBoundary = false;
-          return;
+        if (batch.reset) {
+          if (subscribed) requestSync(true);
+          if (!batch.events.length) return;
         }
         if (loading) {
           if (queued.length < 512) queued.push(batch);
@@ -673,10 +763,6 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
           frontendPerfDiagnostics.recordPluginQueue(queued.length);
           return;
         }
-        if (batch.reset) {
-          void sync().catch(report);
-          return;
-        }
         if (typeof window !== 'undefined' && (window as unknown as { __HM_REPLAY_BATCH_HOOK__?: (b: ServiceBatch, at: number) => void }).__HM_REPLAY_BATCH_HOOK__) {
           (window as unknown as { __HM_REPLAY_BATCH_HOOK__: (b: ServiceBatch, at: number) => void }).__HM_REPLAY_BATCH_HOOK__(batch, pluginReceivedAt);
         }
@@ -685,14 +771,11 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
         ) as CanonicalEvent[];
         if (!events.length) return;
         append(events);
-        if (pending.size) void sync().catch(report);
+        if (pending.size && retryTimer === undefined) requestSync(true);
       };
 
-      const report = (error: unknown) => {
-        if (current()) store.getState().pushToast({ kind: 'error', title: '聊天同步失败', body: String(error) });
-      };
       const release = await activeBridge.services.subscribe(
-        { contract: 'session.data.v1', instanceId: provider, filter: { sessionId: id } },
+        { contract: 'session.data.v1', instanceId: provider, filter: { sessionId: id }, signal },
         consume,
       );
       if (!current()) {
@@ -700,23 +783,21 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
         return;
       }
       releaseFeed = release;
-      await sync();
-      if (!current()) return;
-      loading = false;
-      const initial = queued;
-      queued = [];
-      for (const batch of initial) consume(batch);
-      if (overflowed) await sync();
-      void store.getState().refreshTurnItems(id);
-      void store.getState().refreshContextPreview(id);
+      subscribed = true;
+      requestSync();
     } catch (error) {
-      if (current()) store.getState().pushToast({ kind: 'error', title: '加载聊天失败', body: String(error) });
+      reportSyncError(error, () => { void updateContext(session, true); });
     }
   };
 
   const handleShellPatch = (patch: Record<string, unknown>) => {
     const { selectedSessionId: _selected, ...rest } = patch;
+    const reconnected = rest.connected === true && !store.getState().connected;
     store.setState(rest as Partial<AppState>);
+    if (reconnected) {
+      persistence.retryFailed();
+      store.getState().chatSyncIssue?.retry();
+    }
     if (
       patch.workspaceBindingsByWorkspace ||
       patch.sessionBindingsBySession ||
@@ -725,7 +806,8 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
     ) {
       const currentSession = activeBridge.session;
       if (!currentSession || !activeDataProvider) return;
-      // Only re-sync if the resolved session.data.v1 provider instance actually changed!
+      const generation = epoch;
+      // Only re-sync if the resolved session.data.v1 provider instance actually changed.
       void activeBridge
         .call<any>('services.resolve', {
           contract: 'session.data.v1',
@@ -733,12 +815,9 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
           workspaceId: currentSession.workspaceId,
         })
         .then((res) => {
-          if (disposed || !activeDataProvider) return;
+          if (disposed || generation !== epoch || !activeDataProvider) return;
           const nextProvider = res?.status === 'ready' ? res.instanceId : '';
-          if (nextProvider !== activeDataProvider) {
-            scopeKey = '';
-            void updateContext(activeBridge.session, true);
-          }
+          if (nextProvider !== activeDataProvider) void updateContext(activeBridge.session, true);
         })
         .catch(() => {});
     }
@@ -781,22 +860,13 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
   void updateContext(activeBridge.session);
 
   return () => {
-    if (scrollTimer) {
-      clearTimeout(scrollTimer);
-      scrollTimer = undefined;
-      frontendPerfDiagnostics.adjustPluginTimer(-1);
-    }
-    if (saveDraftTimer) {
-      clearTimeout(saveDraftTimer);
-      saveDraftTimer = undefined;
-      frontendPerfDiagnostics.adjustPluginTimer(-1);
-    }
+    releaseTimeline();
+    persistence.dispose();
+    clearRetryTimer();
     cancelFrameFlush();
-    const id = store.getState().selectedSessionId;
-    if (id && dirtyDraftSessionId === id) flushSaveState(id);
-    setTimelinePersistence();
     disposed = true;
     ++epoch;
+    scopeAbort?.abort();
     activeEarlierLoader = undefined;
     releaseFeed?.();
     releaseView?.();

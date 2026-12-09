@@ -27,6 +27,7 @@ import type { DeveloperKernelPort, AuthoringRegistry } from './ports.js';
 import { hashFiles, packageFromFilesRecord } from '../plugin-package.js';
 import { auditPluginPackage } from '../plugin-static-audit.js';
 import { buildSandboxedPluginHtml } from '../plugin-ui.js';
+import { buildPluginForgeSkillsPrompt } from './plugin-development-prompt.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -258,14 +259,27 @@ export class PluginBuilderV2 {
     req: BuilderV2GenerateRequest,
     cwd: string,
     requestSignal: AbortSignal,
+    options?: {
+      existingFiles?: Record<string, string>;
+      onStage?: (stage: string) => void;
+    },
   ): Promise<BuilderV2Result> {
-    const classification = classifyPluginBuilderTier(req.description, {
-      tier: req.tier,
-      template: req.template,
-    });
+    options?.onStage?.('injecting_skills');
+    const hasExistingCode = Boolean(options?.existingFiles && Object.keys(options.existingFiles).length > 0);
+    const classification = hasExistingCode
+      ? {
+          tier: 'tier2' as const,
+          template: req.template ?? inferTier2Template(req.description),
+          reason: '检测到现有插件源码，进入增量迭代代码工程模式',
+        }
+      : classifyPluginBuilderTier(req.description, {
+          tier: req.tier,
+          template: req.template,
+        });
 
     // Tier 1: Preserve existing PluginAuthoring fast JSON draft flow (100% compatible)
     if (classification.tier === 'tier1') {
+      options?.onStage?.('generating');
       const base = req.editing
         ? await this.pluginManager.getAuthoringBase(req.editing.id, req.editing.digest)
         : undefined;
@@ -281,14 +295,23 @@ export class PluginBuilderV2 {
         cwd,
         requestSignal,
         base,
+        { reasoningEffort: req.reasoningEffort, turnOptions: req.turnOptions },
       );
       if (req.editing) await this.pluginManager.getAuthoringBase(req.editing.id, req.editing.digest);
+      options?.onStage?.('verifying');
       await this.pluginManager.validateManifest(manifest);
+      const manifestJson = JSON.stringify(manifest, null, 2) + '\n';
+      const manifestFiles = { 'harnessmate-plugin.json': manifestJson };
+      const digest = hashFiles(
+        new Map([['harnessmate-plugin.json', Buffer.from(manifestJson, 'utf8')]]),
+      );
       return {
         tierUsed: 'tier1',
         classificationReason: classification.reason,
+        digest,
         verified: true,
         manifest: manifest as unknown as Record<string, unknown>,
+        files: manifestFiles,
       };
     }
 
@@ -328,6 +351,7 @@ export class PluginBuilderV2 {
         const attemptDir = path.join(draftRoot, `attempt-${attempt}`);
         fs.mkdirSync(attemptDir, { recursive: true });
 
+        options?.onStage?.(attempt === 1 ? 'generating' : `repairing_${attempt}`);
         const prompt = this.buildTier2Prompt({
           description: req.description,
           template,
@@ -335,11 +359,20 @@ export class PluginBuilderV2 {
           pluginId: req.pluginId,
           name: req.name,
           attempt,
+          existingFiles: options?.existingFiles,
           previousPayload: lastGeneratedPayload,
           errorFeedback: lastErrorFeedback,
         });
 
-        const rawReply = await this.invokeHarnessSingleTurn(adapter, cwd, req.model, prompt, signal);
+        const rawReply = await this.invokeHarnessSingleTurn(
+          adapter,
+          cwd,
+          req.model,
+          prompt,
+          signal,
+          { reasoningEffort: req.reasoningEffort, turnOptions: req.turnOptions },
+        );
+        options?.onStage?.('verifying');
 
         let attemptFiles: Record<string, string> = {};
         let attemptManifest: Record<string, unknown> = {};
@@ -877,6 +910,7 @@ export class PluginBuilderV2 {
     pluginId?: string;
     name?: string;
     attempt: number;
+    existingFiles?: Record<string, string>;
     previousPayload?: unknown;
     errorFeedback?: string | null;
   }): string {
@@ -884,15 +918,25 @@ export class PluginBuilderV2 {
       'Return ONLY a single valid JSON object (no markdown commentary) with schema:',
       '{ "manifest": { ... }, "files": { "harnessmate-plugin.json": "...", "index.mjs": "...", "ui/...": "..." } }',
       '',
+      buildPluginForgeSkillsPrompt(),
+      '',
       'SDK CONTRACT & SECURITY RULES:',
       opts.contextPack,
       '',
       `SELECTED TEMPLATE GUIDANCE: ${TEMPLATE_GUIDANCE[opts.template]}`,
       opts.pluginId ? `REQUIRED PLUGIN ID: ${opts.pluginId}` : 'PLUGIN ID RULE: use `user.<slug>`.',
       opts.name ? `REQUIRED PLUGIN NAME: ${opts.name}` : '',
-      '',
-      `USER REQUIREMENTS:\n${opts.description}`,
     ];
+
+    if (opts.existingFiles && Object.keys(opts.existingFiles).length > 0) {
+      sections.push(
+        '',
+        'EXISTING PLUGIN FILES TO MODIFY (preserve plugin id & working capabilities while applying the user changes):',
+        JSON.stringify(opts.existingFiles),
+      );
+    }
+
+    sections.push('', `USER REQUIREMENTS:\n${opts.description}`);
 
     if (opts.attempt > 1 && opts.errorFeedback) {
       sections.push(
@@ -914,12 +958,21 @@ export class PluginBuilderV2 {
     model: string | undefined,
     promptText: string,
     signal: AbortSignal,
+    turnOpts?: {
+      reasoningEffort?: import('@harnessmate/protocol').ReasoningEffort;
+      turnOptions?: Record<string, string | boolean | number>;
+    },
   ): Promise<string> {
     let handle: AdapterSessionHandle | undefined;
     let unsubscribe: (() => void) | undefined;
     let onAbort: (() => void) | undefined;
     try {
-      handle = await adapter.createSession({ cwd, model: model ?? null, permissionMode: 'plan' });
+      handle = await adapter.createSession({
+        cwd,
+        model: model ?? null,
+        reasoningEffort: turnOpts?.reasoningEffort ?? null,
+        permissionMode: 'plan',
+      });
       signal.throwIfAborted();
       const session = handle;
       const turnId = crypto.randomUUID();
@@ -961,7 +1014,14 @@ export class PluginBuilderV2 {
       return await Promise.race([
         response,
         session
-          .sendTurn({ turnId, permissionMode: 'plan', model: model ?? null, text: promptText })
+          .sendTurn({
+            turnId,
+            permissionMode: 'plan',
+            model: model ?? null,
+            reasoningEffort: turnOpts?.reasoningEffort ?? null,
+            ...(turnOpts?.turnOptions ? { turnOptions: turnOpts.turnOptions } : {}),
+            text: promptText,
+          })
           .then(() => response),
       ]);
     } finally {

@@ -1,6 +1,7 @@
 import type { PublicSurfacesApi, MountedSurfaceHandle } from './surface-mounter';
+import type { Session } from '@harnessmate/protocol';
 import { InboxWorkspaceSurface } from './InboxWorkspaceSurface';
-import { ArrowLeft, Globe, History, Puzzle, Search } from 'lucide-react';
+import { ArrowLeft, ChevronRight, Globe, History, Puzzle, Search } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import {
@@ -201,7 +202,9 @@ export function PluginWorkspaceLinks() {
   const importSummary = importResolution ? formatResolutionSummary(importResolution) : null;
 
   return (
-    <nav aria-label="插件工作页" className="max-h-56 space-y-1 overflow-y-auto px-3.5 pb-2">
+    <details className="hm-sidebar-pages">
+    <summary><Puzzle size={14} aria-hidden="true" /> 插件工作页 <ChevronRight size={14} aria-hidden="true" className="hm-sidebar-pages-chevron" /></summary>
+    <nav aria-label="插件工作页" className="max-h-52 space-y-1 overflow-y-auto px-2 pb-2">
       {pages.filter(page => page.id !== 'chat' || !plugins.some(plugin => getPluginInstanceId(plugin) === page.pluginId && pluginProvidesContract(plugin, 'chat.view.v1'))).map((page) => (
         <button
           type="button"
@@ -363,6 +366,7 @@ export function PluginWorkspaceLinks() {
         </div>
       )}
     </nav>
+    </details>
   );
 }
 
@@ -376,14 +380,25 @@ function WorkspacePageContent({
   return (page.render as (props: Record<string, unknown>) => ReactNode)(hostProps);
 }
 
-function PublicWorkspacePage({ surfaces, instanceId, slotId, props }: { surfaces: PublicSurfacesApi; instanceId: string; slotId: string; props: Record<string, unknown> }) {
-  const node = useRef<HTMLDivElement>(null); const handle = useRef<MountedSurfaceHandle | null>(null);
+function PublicWorkspacePage({ surfaces, instanceId, slotId, session, props }: {
+  surfaces: PublicSurfacesApi;
+  instanceId: string;
+  slotId: string;
+  session: Session | null;
+  props: Record<string, unknown>;
+}) {
+  const node = useRef<HTMLDivElement>(null);
+  const handle = useRef<MountedSurfaceHandle | null>(null);
   useEffect(() => {
     if (!node.current) return;
-    const mounted = surfaces.mountSlotItem(node.current, { slot: 'workspace.pages', instanceId, slotId, props }); handle.current = mounted;
-    return () => { mounted.dispose(); handle.current = null; };
+    const mounted = surfaces.mountSlotItem(node.current, { slot: 'workspace.pages', instanceId, slotId, session, props });
+    handle.current = mounted;
+    return () => {
+      mounted.dispose();
+      handle.current = null;
+    };
   }, [surfaces, instanceId, slotId]);
-  useEffect(() => { handle.current?.update({ props }); }, [props]);
+  useEffect(() => { handle.current?.update({ session, props }); }, [session, props]);
   return <div ref={node} className="flex size-full min-h-0 min-w-0 flex-col" />;
 }
 
@@ -429,6 +444,7 @@ export function PluginWorkspaceStage({ children, surfaces }: { children: ReactNo
   );
 
   const page = pages.find((item) => pageKey(item) === active);
+  const selectedSession = sessions.find((session) => session.id === selectedSessionId) ?? null;
   const parsedActive = parseWorkspacePageKey(active);
   const activeSlotId = page?.id ?? parsedActive?.slotId ?? null;
   const activeInstanceId = page?.pluginId ?? parsedActive?.instanceId ?? null;
@@ -507,13 +523,14 @@ export function PluginWorkspaceStage({ children, surfaces }: { children: ReactNo
   const hostProps = useMemo<Record<string, unknown>>(
     () => ({
       ...navigationContext,
+      selectedSessionId,
       apiBase:
         typeof window !== 'undefined'
           ? window.harnessMateBridge?.daemonUrl || window.location?.origin || ''
           : '',
       workspaceId: selectedWorkspaceId,
       workspaces: workspaces.map((ws) => ({ id: ws.id, name: ws.name, rootPath: ws.rootPath })),
-      harnesses: harnesses.map((h) => ({ id: h.id, kind: h.kind, displayName: h.displayName })),
+      harnesses: harnesses.map((h) => ({ id: h.id, kind: h.kind, displayName: h.displayName, providerInstanceId: h.providerInstanceId })),
       sessions: sessions.slice(0, 200).map((s) => ({
         id: s.id,
         workspaceId: s.workspaceId,
@@ -586,8 +603,8 @@ export function PluginWorkspaceStage({ children, surfaces }: { children: ReactNo
         ? `会话搜索 (${knownOfflinePeerPage.instanceId})`
         : `历史导入 (${knownOfflinePeerPage.instanceId})`;
     return (
-      <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg-surface)]">
-        <header className="flex items-center gap-3 border-b border-[var(--border-hairline)] px-4 py-3">
+      <main className="hm-page-shell flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg-surface)]">
+        <header className="hm-page-bar flex items-center gap-3 border-b border-[var(--border-hairline)] px-4 py-3">
           <button
             type="button"
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
@@ -610,8 +627,8 @@ export function PluginWorkspaceStage({ children, surfaces }: { children: ReactNo
   }
 
   return (
-    <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg-surface)]">
-      <header className="flex items-center gap-3 border-b border-[var(--border-hairline)] px-4 py-3">
+    <main className="hm-page-shell flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg-surface)]">
+      <header className="hm-page-bar flex items-center gap-3 border-b border-[var(--border-hairline)] px-4 py-3">
         <button
           type="button"
           className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
@@ -638,7 +655,7 @@ export function PluginWorkspaceStage({ children, surfaces }: { children: ReactNo
       <div className="min-h-0 flex-1">
         <SlotErrorBoundary key={pageKey(page!)} registry={registry} item={page!}>
           {surfaces && page!.sourceKind === 'iframe'
-            ? <PublicWorkspacePage surfaces={surfaces} instanceId={page!.pluginId} slotId={page!.id} props={hostProps} />
+            ? <PublicWorkspacePage surfaces={surfaces} instanceId={page!.pluginId} slotId={page!.id} session={selectedSession} props={hostProps} />
             : activeSlotId === 'session-inbox' && activeInstanceId
             ? <InboxWorkspaceSurface instanceId={activeInstanceId} />
             : <WorkspacePageContent page={page!} hostProps={hostProps} />}

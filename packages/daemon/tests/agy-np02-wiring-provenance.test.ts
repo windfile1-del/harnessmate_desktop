@@ -1016,7 +1016,8 @@ describe('AGY REST/WS contracts: R2 concurrent idempotency & control/approval lo
 
     await new Promise<void>((resolve, reject) => {
       const client = new WebSocket(
-        `ws://127.0.0.1:${port}/api/v1/sessions/${session.id}/native/ws?token=${encodeURIComponent(daemon.config.localToken)}`,
+        `ws://127.0.0.1:${port}/api/v1/sessions/${session.id}/native/ws`,
+        { headers: { Authorization: `Bearer ${daemon.config.localToken}` } },
       );
       client.on('error', reject);
       client.on('message', (data) => {
@@ -1079,7 +1080,8 @@ describe('AGY REST/WS contracts: R2 concurrent idempotency & control/approval lo
     await expect(
       new Promise<void>((_, reject) => {
         const badWs = new WebSocket(
-          `ws://127.0.0.1:${port}/api/v1/sessions/${codexSession.id}/native/ws?token=${encodeURIComponent(daemon.config.localToken)}`,
+          `ws://127.0.0.1:${port}/api/v1/sessions/${codexSession.id}/native/ws`,
+          { headers: { Authorization: `Bearer ${daemon.config.localToken}` } },
         );
         badWs.on('unexpected-response', (_req, res) => {
           reject(new Error(`HTTP_${res.statusCode}`));

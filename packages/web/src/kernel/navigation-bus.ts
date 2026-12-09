@@ -124,4 +124,7 @@ export class NavigationBus {
   }
 }
 
-export const navigationBus = new NavigationBus();
+const NAV_BUS_GLOBAL_KEY = Symbol.for('harnessmate.navigationBus.v1');
+const globalNavStore = globalThis as unknown as Record<symbol, NavigationBus | undefined>;
+export const navigationBus: NavigationBus =
+  globalNavStore[NAV_BUS_GLOBAL_KEY] ?? (globalNavStore[NAV_BUS_GLOBAL_KEY] = new NavigationBus());

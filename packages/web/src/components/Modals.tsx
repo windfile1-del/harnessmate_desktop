@@ -7,11 +7,14 @@ import {
   RefreshCw,
   X,
 } from 'lucide-react';
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
+import { trapDialogTab } from '../lib/dialog-focus';
 import { formatRelativeTime, PERMISSION_MODE_LABELS } from '../lib/harness-meta';
+import { isImeComposing } from '../lib/ime';
+import { resolveNewSessionHarness } from '../lib/new-session-harness';
 import { Slot } from '../slots';
-import { useAppStore } from '../stores/app-store';
+import { useAppStore, type ActiveModal } from '../stores/app-store';
 import { HarnessBadge } from './BrandMark';
 import { CommandPaletteModal, KeyboardShortcuts } from './CommandPalette';
 import { HarnessIntegrationModal } from './HarnessIntegrationModal';
@@ -24,12 +27,36 @@ import {
 } from './StudioModals';
 import { WorktreeManagerModal } from './WorktreeManagerModal';
 
+const modalTitles: Partial<Record<NonNullable<ActiveModal>, string>> = {
+  new_session: '新建会话',
+  add_workspace: '添加工作区',
+  mcp: '跨 CLI MCP 管理',
+  usage: '配额与用量',
+  handoff: '会话交接',
+  context_preview: '上下文预览',
+  keyboard_shortcuts: '快捷键',
+  worktrees: '工作树管理',
+  session_explorer: '会话浏览器',
+  subagent_merge_back: '合并审查',
+};
+
 export function ModalHost() {
   const { activeModal, openModal, paletteInitialQuery } = useAppStore(useShallow((state) => ({
     activeModal: state.activeModal,
     openModal: state.openModal,
     paletteInitialQuery: state.paletteInitialQuery,
   })));
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const isPalette = activeModal === 'command_palette';
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog || isPalette) return;
+    const origin = document.activeElement;
+    (dialog.querySelector<HTMLElement>('[data-dialog-initial-focus]') ?? dialog).focus({ preventScroll: true });
+    return () => {
+      if (origin instanceof HTMLElement && origin.isConnected) origin.focus({ preventScroll: true });
+    };
+  }, [activeModal, isPalette]);
   if (!activeModal) return null;
 
   const isWide =
@@ -44,13 +71,17 @@ export function ModalHost() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ backgroundColor: 'rgba(4, 6, 12, 0.64)', backdropFilter: 'blur(8px)' }}
+      className="hm-dialog-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
       onClick={() => openModal(null)}
     >
       <div
-        className={`animate-fade-up w-full overflow-hidden rounded-2xl ${
-          isWide ? 'max-w-[720px]' : 'max-w-[600px]'
+        ref={dialogRef}
+        tabIndex={isPalette ? undefined : -1}
+        role={isPalette ? undefined : 'dialog'}
+        aria-modal={isPalette ? undefined : true}
+        aria-label={modalTitles[activeModal]}
+        className={`hm-dialog w-full ${
+          activeModal === 'usage' ? 'max-w-[1160px]' : isWide ? 'max-w-[860px]' : 'max-w-[600px]'
         }`}
         style={{
           backgroundColor: 'var(--bg-surface)',
@@ -58,6 +89,12 @@ export function ModalHost() {
           boxShadow: 'var(--shadow-float)',
         }}
         onClick={(e) => e.stopPropagation()}
+        onKeyDown={(event) => {
+          if (isPalette || event.defaultPrevented || isImeComposing(event, false)) return;
+          if (trapDialogTab(event, event.currentTarget) || event.key !== 'Escape') return;
+          event.stopPropagation();
+          openModal(null);
+        }}
       >
         {activeModal === 'new_session' && <NewSessionModal onClose={() => openModal(null)} />}
         {activeModal === 'add_workspace' && <AddWorkspaceModal onClose={() => openModal(null)} />}
@@ -93,7 +130,7 @@ function ModalHeader({
 }) {
   return (
     <div
-      className="flex items-start justify-between gap-4 px-5 py-4"
+      className="hm-dialog-heading flex items-start justify-between gap-4 px-5 py-4"
       style={{ borderBottom: '1px solid var(--border-hairline)' }}
     >
       <div>
@@ -105,6 +142,7 @@ function ModalHeader({
       <button
         type="button"
         onClick={onClose}
+        aria-label="关闭"
         className="cursor-pointer rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
       >
         <X size={16} />
@@ -133,11 +171,11 @@ function NewSessionModal({ onClose }: { onClose: () => void }) {
     selectedWorkspaceId ?? workspaces[0]?.id ?? '',
   );
   const [newPath, setNewPath] = useState('');
-  const [harnessId, setHarnessId] = useState(
-    newSessionPresetHarnessId ?? harnesses.find((h) => h.health === 'ready')?.id ?? harnesses[0]?.id ?? '',
-  );
-  const [model, setModel] = useState<string | null>(null);
-  const [effort, setEffort] = useState<ReasoningEffort | ''>('');
+  const [engineChoice, setEngineChoice] = useState<{
+    harnessId: string | null;
+    model: string | null;
+    effort: ReasoningEffort | '';
+  }>({ harnessId: null, model: null, effort: '' });
   const [permissionMode, setPermissionMode] = useState<PermissionMode>('accept_edits');
   const [createWorktree, setCreateWorktree] = useState(false);
   const [worktreeBranch, setWorktreeBranch] = useState('');
@@ -147,7 +185,11 @@ function NewSessionModal({ onClose }: { onClose: () => void }) {
   const [historyLimit, setHistoryLimit] = useState(20);
   const [moreHistory, setMoreHistory] = useState(false);
 
-  const selectedHarness = harnesses.find((h) => h.id === harnessId);
+  // Discovery can finish after the dialog opens. Only user choices live in state.
+  const selectedHarness = resolveNewSessionHarness(harnesses, engineChoice.harnessId, newSessionPresetHarnessId);
+  const harnessId = selectedHarness?.id;
+  const model = harnessId === engineChoice.harnessId ? engineChoice.model : null;
+  const effort = harnessId === engineChoice.harnessId ? engineChoice.effort : '';
   const selectedWorkspace = workspaces.find((w) => w.id === workspaceId);
   const selectedModelMeta = selectedHarness?.models.find((m) => m.id === model) ?? null;
   const availableEfforts =
@@ -176,6 +218,7 @@ function NewSessionModal({ onClose }: { onClose: () => void }) {
   };
 
   const handleSubmit = async () => {
+    if (submitting || !harnessId) return;
     setSubmitting(true);
     try {
       let targetWsId = workspaceId;
@@ -323,11 +366,7 @@ function NewSessionModal({ onClose }: { onClose: () => void }) {
                   <button
                     key={h.id}
                     type="button"
-                    onClick={() => {
-                      setHarnessId(h.id);
-                      setModel(null);
-                      setEffort('');
-                    }}
+                    onClick={() => setEngineChoice({ harnessId: h.id, model: null, effort: '' })}
                     className="flex cursor-pointer flex-col gap-1.5 rounded-xl p-3 text-left transition-all"
                     style={{
                       backgroundColor: active ? 'var(--bg-active)' : 'var(--bg-elevated)',
@@ -343,6 +382,9 @@ function NewSessionModal({ onClose }: { onClose: () => void }) {
                 );
               })}
             </div>
+            {!selectedHarness && (
+              <p className="mt-2 text-[11px] text-[var(--text-muted)]">暂时没有可选引擎，暂不能创建会话。</p>
+            )}
           </div>
 
           {/* Grouped Searchable Model + Effort + Mode */}
@@ -355,8 +397,7 @@ function NewSessionModal({ onClose }: { onClose: () => void }) {
                 defaultModelId={selectedHarness?.defaultModelId}
                 placement="bottom"
                 onChange={(nextModel) => {
-                  setModel(nextModel);
-                  setEffort('');
+                  if (harnessId) setEngineChoice({ harnessId, model: nextModel, effort: '' });
                 }}
               />
             </div>
@@ -364,7 +405,9 @@ function NewSessionModal({ onClose }: { onClose: () => void }) {
               <label className="mb-1 block text-[11px] text-[var(--text-muted)]">推理强度</label>
               <select
                 value={effort}
-                onChange={(e) => setEffort(e.target.value as ReasoningEffort | '')}
+                onChange={(e) => {
+                  if (harnessId) setEngineChoice({ harnessId, model, effort: e.target.value as ReasoningEffort | '' });
+                }}
                 className="w-full rounded-xl px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] focus:outline-none"
                 style={{
                   backgroundColor: 'var(--bg-elevated)',
@@ -446,7 +489,7 @@ function NewSessionModal({ onClose }: { onClose: () => void }) {
             </button>
             <button
               type="button"
-              disabled={submitting}
+              disabled={submitting || !harnessId}
               onClick={() => void handleSubmit()}
               className="cursor-pointer rounded-xl px-4 py-2 text-[12.5px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-40"
               style={{ backgroundColor: 'var(--accent-indigo)' }}
@@ -546,7 +589,7 @@ function AddWorkspaceModal({ onClose }: { onClose: () => void }) {
   };
 
   const handleSave = async () => {
-    if (!rootPath.trim()) return;
+    if (!rootPath.trim() || busy) return;
     setBusy(true);
     try {
       await addWorkspace(rootPath.trim(), name.trim() || undefined);
@@ -565,11 +608,13 @@ function AddWorkspaceModal({ onClose }: { onClose: () => void }) {
   return (
     <div>
       <ModalHeader title="添加本地项目工作区" subtitle="为多 Harness 会话指定本地根目录" onClose={onClose} />
-      <div className="space-y-4 p-5">
+      <form className="space-y-4 p-5" onSubmit={(event) => { event.preventDefault(); void handleSave(); }}>
         <div>
-          <label className="mb-1.5 block text-[12px] text-[var(--text-secondary)]">目录路径</label>
+          <label htmlFor="workspace-root-path" className="mb-1.5 block text-[12px] text-[var(--text-secondary)]">目录路径</label>
           <div className="flex gap-2">
             <input
+              id="workspace-root-path"
+              data-dialog-initial-focus
               value={rootPath}
               onChange={(e) => setRootPath(e.target.value)}
               placeholder="例如 D:\Code\my-project"
@@ -593,10 +638,11 @@ function AddWorkspaceModal({ onClose }: { onClose: () => void }) {
           </div>
         </div>
         <div>
-          <label className="mb-1.5 block text-[12px] text-[var(--text-secondary)]">
+          <label htmlFor="workspace-display-name" className="mb-1.5 block text-[12px] text-[var(--text-secondary)]">
             显示名称（可选）
           </label>
           <input
+            id="workspace-display-name"
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder="默认使用文件夹名"
@@ -616,16 +662,15 @@ function AddWorkspaceModal({ onClose }: { onClose: () => void }) {
             取消
           </button>
           <button
-            type="button"
+            type="submit"
             disabled={!rootPath.trim() || busy}
-            onClick={() => void handleSave()}
             className="cursor-pointer rounded-xl px-4 py-2 text-[12.5px] font-medium text-white disabled:opacity-40"
             style={{ backgroundColor: 'var(--accent-indigo)' }}
           >
             确认添加
           </button>
         </div>
-      </div>
+      </form>
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import type { SessionDataServiceV1 } from '@harnessmate/plugin-api';
+import type { SessionDataServiceV1, SessionUsageAggregateDto } from '@harnessmate/plugin-api';
 import type {
   DailyTokenBucket,
   HarnessAccountUsage,
@@ -73,31 +73,22 @@ export class UsageService {
     this.getSessionDataServices = structured?.getSessionDataServices;
   }
 
-  private async readLocalAggregates(): Promise<Map<string, LocalInstanceUsageAggregate>> {
-    const services = this.getSessionDataServices?.() ?? [];
-    if (services.length === 0) {
-      return this.store?.getUsageAggregatesByInstance?.() ?? new Map();
-    }
-    const merged = new Map<string, LocalInstanceUsageAggregate>();
-    for (const svc of services) {
-      const res = await svc.getUsageAggregatesByInstance().catch(() => null);
+  async readLocalUsage() {
+    const sources = this.getSessionDataServices?.() ?? [];
+    const snapshots = await Promise.all(sources.map((source) =>
+      source.getUsageAggregatesByInstance().catch(() => null),
+    ));
+    const merged = new Map<string, SessionUsageAggregateDto>();
+    const daysByInstance = new Map<string, Map<string, SessionUsageAggregateDto['dailyBuckets'][number]>>();
+    let availableSources = 0;
+    for (const res of snapshots) {
       if (!res?.ok) continue;
+      availableSources += 1;
       for (const agg of res.value.aggregates) {
         const prev = merged.get(agg.instanceId);
         if (!prev) {
-          merged.set(agg.instanceId, {
-            instanceId: agg.instanceId,
-            harnessId: agg.harnessId,
-            sessionCount: agg.sessionCount,
-            inputTokens: agg.inputTokens,
-            outputTokens: agg.outputTokens,
-            cachedTokens: agg.cachedTokens,
-            costUsd: agg.costUsd,
-            dailyBuckets: agg.dailyBuckets.map((b) => ({
-              date: b.date,
-              tokens: b.inputTokens + b.outputTokens,
-            })),
-          });
+          merged.set(agg.instanceId, { ...agg, dailyBuckets: [] });
+          daysByInstance.set(agg.instanceId, new Map());
         } else {
           prev.sessionCount += agg.sessionCount;
           prev.inputTokens += agg.inputTokens;
@@ -105,9 +96,36 @@ export class UsageService {
           prev.cachedTokens += agg.cachedTokens;
           prev.costUsd += agg.costUsd;
         }
+        const days = daysByInstance.get(agg.instanceId)!;
+        for (const bucket of agg.dailyBuckets) {
+          const day = days.get(bucket.date);
+          if (day) {
+            day.inputTokens += bucket.inputTokens;
+            day.outputTokens += bucket.outputTokens;
+            day.cachedTokens += bucket.cachedTokens;
+            day.costUsd += bucket.costUsd;
+          } else {
+            days.set(bucket.date, { ...bucket });
+          }
+        }
       }
     }
-    return merged;
+    const aggregates = [...merged.values()].map((aggregate) => ({
+      ...aggregate,
+      displayName: this.registry.getInstanceConfig(aggregate.instanceId)?.displayName ?? this.registry.get(aggregate.instanceId)?.displayName ?? aggregate.instanceId,
+      dailyBuckets: [...daysByInstance.get(aggregate.instanceId)!.values()].sort((a, b) => a.date.localeCompare(b.date)),
+    }));
+    return { aggregates, availableSources, totalSources: sources.length };
+  }
+
+  private async readLocalAggregates(): Promise<Map<string, LocalInstanceUsageAggregate>> {
+    const { aggregates } = await this.readLocalUsage();
+    const recent = new Date(this.now() - 14 * 86_400_000).toISOString().slice(0, 10);
+    return new Map(aggregates.map((aggregate) => [aggregate.instanceId, {
+      ...aggregate,
+      dailyBuckets: aggregate.dailyBuckets.filter((day) => day.date >= recent).slice(-14)
+        .map(({ date, inputTokens, outputTokens }) => ({ date, tokens: inputTokens + outputTokens })),
+    }]));
   }
 
   /**

@@ -57,7 +57,7 @@ export function registerDeclarativePluginSlots(
   for (const plugin of plugins) {
     if (!isActivePlugin(plugin)) continue;
     const instanceId = plugin.instanceId ?? plugin.id;
-    const revision = `${plugin.packageDigest ?? plugin.version}:${plugin.runId ?? 'decl'}`;
+    const revision = plugin.runId ?? plugin.packageDigest ?? plugin.version;
     for (const slotDef of collectDeclarativePluginSlots(plugin)) {
       const slotContract = SINGLE_OWNER_SLOTS[slotDef.slot];
       const preferredOwner = preferredSingleSlotOwners?.[slotDef.slot];

@@ -294,7 +294,11 @@ export function TrustedPluginModuleHost({
     // Each run gets its own mount node. A nested React root may defer unmount
     // during its parent's commit; clearing its children here races that commit.
     const moduleContainer = document.createElement('div');
-    moduleContainer.className = isFullSize ? 'flex size-full min-h-0 min-w-0 flex-1 flex-col' : 'w-full';
+    moduleContainer.className = isFullSize
+      ? 'flex size-full min-h-0 min-w-0 flex-1 flex-col'
+      : compact
+        ? 'inline-flex items-center'
+        : 'w-full';
     container.append(moduleContainer);
     const runtime = ensureSharedPluginRuntime();
     const rpcAbort = new AbortController();
@@ -376,7 +380,9 @@ export function TrustedPluginModuleHost({
           slotId,
           runId: revision,
           currentSession: sessionRef.current,
+          trustedModule: true,
           signal: combinedSignal,
+          lifetimeSignal: rpcAbort.signal,
           isDisposed: () => disposed,
         },
         method,

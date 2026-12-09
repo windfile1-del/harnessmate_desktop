@@ -61,6 +61,7 @@ export interface SessionExplorerDataPort {
     turnId?: string | null,
   ): Promise<CanonicalEvent>;
   listTurnItems(sessionId: string, opts?: { turnId?: string; limit?: number }): Promise<TurnBlockRecord[]>;
+  listTurnItemsThrough?(sessionId: string, throughSeq: number): Promise<TurnBlockRecord[]>;
   upsertTurnItem(item: TurnBlockRecord): Promise<void>;
   commitBatch?(
     sessionId: string,
@@ -351,6 +352,34 @@ export function createSessionExplorerDataPortFromClient(
       const res = await dataClient.listTurnItems({ sessionId, turnId: opts?.turnId, limit: opts?.limit });
       return res.items.map(dtoToTurnBlock);
     },
+    async listTurnItemsThrough(sessionId, throughSeq) {
+      const items: TurnBlockRecord[] = [];
+      let afterSeq: number | undefined;
+      let afterItemId: string | undefined;
+      while (true) {
+        const page = await dataClient.listTurnItems({ sessionId, afterSeq, afterItemId, limit: 500 });
+        let previousSeq = afterSeq;
+        let previousId = afterItemId;
+        for (const item of page.items) {
+          if (previousSeq !== undefined && (item.seq < previousSeq ||
+              (item.seq === previousSeq && previousId !== undefined &&
+               Buffer.compare(Buffer.from(item.itemId), Buffer.from(previousId)) <= 0))) {
+            throw new Error('Session data provider did not advance its turn item cursor');
+          }
+          previousSeq = item.seq;
+          previousId = item.itemId;
+          if (item.seq > throughSeq) return items;
+          items.push(dtoToTurnBlock(item));
+        }
+        if (page.nextSeq == null) return items;
+        const last = page.items.at(-1);
+        if (!last || page.nextSeq !== last.seq || !page.nextItemId || page.nextItemId !== last.itemId) {
+          throw new Error('Session data provider does not supply a complete turn item cursor');
+        }
+        afterSeq = page.nextSeq;
+        afterItemId = page.nextItemId;
+      }
+    },
     async upsertTurnItem(item) {
       await dataClient.upsertTurnItem(turnBlockToDto(item));
     },
@@ -397,6 +426,7 @@ function normalizeExplorerDataPort(
     getEventsAfter: async (id, afterSeq, limit) => await probe.getEventsAfter(id, afterSeq, limit),
     appendEvent: async (id, type, payload, turnId) => await probe.appendEvent(id, type, payload, turnId),
     listTurnItems: async (id, opts) => await probe.listTurnItems(id, opts),
+    listTurnItemsThrough: probe.listTurnItemsThrough?.bind(probe),
     upsertTurnItem: async (item) => { await probe.upsertTurnItem(item); },
     commitBatch: probe.commitBatch ? (id, batch) => probe.commitBatch!(id, batch) : undefined,
     getImportedSession: probe.getImportedSession
@@ -444,7 +474,7 @@ export interface SessionExplorerHooks {
     contextSyncMode?: Session['contextSyncMode'];
   }): Promise<Session>;
   addWorkspace(rootPath: string, name?: string): Promise<{ id: string; rootPath: string; name: string }>;
-  tryNativeFork?: (session: Session, fromTurnSeq?: number) => Promise<string | null>;
+  tryNativeFork?: (session: Session, fromTurnSeq?: number, explicitBoundary?: boolean) => Promise<string | null>;
   getTaskLedger?: () => TaskLedgerService | undefined;
   askSideChatModel?: (session: Session, prompt: string, harnessId?: string, model?: string | null) => Promise<string | null>;
   onSessionImported?: (session: Session, meta: Record<string, unknown>) => void;
@@ -855,7 +885,12 @@ export class SessionExplorerService {
     const cwd = hasLocalCwd ? native.cwd! : fallbackWs?.rootPath;
     if (!cwd) throw new Error('原工作目录不可用，请选择一个本地工作区');
 
-    const adapter = this.registry.get(native.harnessKind) ?? this.registry.listAdapters()[0];
+    const sameKind = this.registry.get(native.harnessKind);
+    const matching = sameKind?.kind === native.harnessKind ? sameKind : undefined;
+    if (mode === 'attach' && !matching) {
+      throw new Error(`无法接管原生会话：未注册 ${native.harnessKind} 驱动。请安装对应驱动或选择镜像导入。`);
+    }
+    const adapter = matching ?? this.registry.listAdapters()[0];
     if (!adapter) throw new Error('原生会话对应的 Harness 尚未注册');
 
     const readRes = await readJsonlHistoryDetailed(native);
@@ -919,7 +954,7 @@ export class SessionExplorerService {
       originalNativeSessionId: native.nativeSessionId,
     };
     const events: Array<Omit<CanonicalEvent, 'sessionId' | 'seq'>> = [];
-    const itemsToPersist: Array<Omit<TurnBlockRecord, 'sessionId' | 'seq'>> = [];
+    const itemsToPersist: Array<Omit<TurnBlockRecord, 'sessionId'>> = [];
 
     let user: { text: string; timestamp?: number } | undefined;
     let assistant: string[] = [];
@@ -939,6 +974,7 @@ export class SessionExplorerService {
         });
         itemsToPersist.push({
           itemId: `${sessionId}:${turnId}:user`,
+          seq: events.length,
           schemaVersion: 2,
           turnId,
           instanceId: adapter.id,
@@ -965,6 +1001,7 @@ export class SessionExplorerService {
         });
         itemsToPersist.push({
           itemId: `${sessionId}:${turnId}:assistant`,
+          seq: events.length,
           schemaVersion: 2,
           turnId,
           instanceId: adapter.id,
@@ -1021,13 +1058,11 @@ export class SessionExplorerService {
     }
 
     // Materialize TurnBlocks + FTS5 index
-    let seqCursor = 1;
     const materializedRecords: TurnBlockRecord[] = [];
     for (const item of itemsToPersist) {
       const record: TurnBlockRecord = {
         ...item,
         sessionId: created.id,
-        seq: seqCursor++,
       };
       materializedRecords.push(record);
       this.enqueueIndexItem({
@@ -1054,7 +1089,7 @@ export class SessionExplorerService {
         schemaVersion: 2,
         sessionId: created.id,
         turnId: 'import_notice',
-        seq: seqCursor++,
+        seq: Math.max(1, created.lastSeq),
         instanceId: adapter.id,
         driverId: adapter.kind,
         blockType: 'system_notice',
@@ -1096,6 +1131,33 @@ export class SessionExplorerService {
     };
   }
 
+  private async readEventsThrough(sessionId: string, throughSeq: number): Promise<CanonicalEvent[]> {
+    const events: CanonicalEvent[] = [];
+    let cursor = 0;
+    while (cursor < throughSeq) {
+      const page = await this.data.getEventsAfter(sessionId, cursor, 1000);
+      if (page.length === 0) {
+        throw new Error(`Session history ended at sequence ${cursor} before ${throughSeq}`);
+      }
+      for (const event of page) {
+        if (event.seq <= cursor) throw new Error('Session data provider did not advance its event cursor');
+        if (event.seq > throughSeq) return events;
+        events.push(event);
+        cursor = event.seq;
+      }
+    }
+    return events;
+  }
+
+  private async readTurnItemsThrough(sessionId: string, throughSeq: number): Promise<TurnBlockRecord[]> {
+    if (this.data.listTurnItemsThrough) return this.data.listTurnItemsThrough(sessionId, throughSeq);
+    // Old in-process data stores have no keyset cursor. Do not silently claim
+    // the result is complete if their capped read may have dropped items.
+    const items = await this.data.listTurnItems(sessionId, { limit: 2000 });
+    if (items.length >= 2000) throw new Error('Session data provider cannot paginate this conversation');
+    return items.filter((item) => item.seq <= throughSeq);
+  }
+
   // ── Session Fork & Merge Back ────────────────────────────────────────
 
   async forkSession(sessionId: string, req: ForkSessionRequest): Promise<ForkSessionResult> {
@@ -1118,7 +1180,7 @@ export class SessionExplorerService {
     let modeUsed: 'native' | 'portable' = 'portable';
     if (supportsNativeFork && this.hooks?.tryNativeFork) {
       try {
-        forkedNativeId = await this.hooks.tryNativeFork(source, cutoffSeq);
+        forkedNativeId = await this.hooks.tryNativeFork(source, cutoffSeq, req.fromTurnSeq !== undefined);
         if (forkedNativeId) {
           modeUsed = 'native';
         }
@@ -1133,6 +1195,28 @@ export class SessionExplorerService {
       modeUsed === 'native'
         ? `已通过 ${targetAdapter.displayName} 原生分叉创建子会话（起点 seq #${cutoffSeq}）。`
         : `目标驱动 ${targetAdapter.displayName} 未启用原生分叉，已无缝降级为便携分叉（继承至 seq #${cutoffSeq} 的上下文与任务账本）。`;
+
+    // Read before creating a child: an incomplete source snapshot must not leave an
+    // apparently valid fork behind. Use the canonical event as the anchor for legacy
+    // imports whose stored block sequence was a separate, dense counter.
+    const history = await this.readEventsThrough(source.id, cutoffSeq);
+    const sourceEvents = history.filter((event) => event.type !== 'session.status');
+    const importedMessageSeq = new Map<string, number>();
+    for (const event of sourceEvents) {
+      if (event.turnId !== null && event.payload.imported &&
+          (event.type === 'message.user' || event.type === 'message.assistant.completed')) {
+        importedMessageSeq.set(`${event.turnId}:${event.type}`, event.seq);
+      }
+    }
+    const sourceItems = (await this.readTurnItemsThrough(source.id, cutoffSeq)).flatMap((item) => {
+      if (item.payload.imported && item.turnId !== null &&
+          (item.blockType === 'user_message' || item.blockType === 'assistant_text')) {
+        const kind = item.blockType === 'user_message' ? 'message.user' : 'message.assistant.completed';
+        const anchoredSeq = importedMessageSeq.get(`${item.turnId}:${kind}`);
+        return anchoredSeq === undefined ? [] : [{ ...item, seq: anchoredSeq }];
+      }
+      return [item];
+    });
 
     // Create child session (reusing SessionManager.createSession for optional worktree creation!)
     const createdBase = this.hooks
@@ -1182,13 +1266,21 @@ export class SessionExplorerService {
       forkMode: modeUsed,
     });
 
-    // Clone events & turn items up to cutoffSeq (excluding any secret payloads)
-    const sourceEvents = (await this.data.getEventsAfter(source.id, 0, 2000))
-      .filter((e) => e.seq <= cutoffSeq && e.type !== 'session.status');
-    const sourceItems = (await this.data.listTurnItems(source.id, { limit: 2000 }))
-      .filter((it) => it.seq <= cutoffSeq);
+    // Child events are allocated fresh sequence numbers; preserve the relative
+    // position of each display block after filtering out status events.
+    const remapSeq = (seq: number) => {
+      let lo = 0;
+      let hi = sourceEvents.length;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (sourceEvents[mid]!.seq <= seq) lo = mid + 1;
+        else hi = mid;
+      }
+      return Math.max(1, createdBase.lastSeq + lo);
+    };
     const clonedItems: TurnBlockRecord[] = sourceItems.map((it) => ({
       ...it,
+      seq: remapSeq(it.seq),
       itemId: `${createdBase.id}:fork:${it.itemId}`,
       sessionId: createdBase.id,
     }));
@@ -1297,14 +1389,13 @@ export class SessionExplorerService {
     }
 
     const forkCutoff = child.forkedFromTurnSeq ?? 0;
-    const childItems = await this.data.listTurnItems(child.id, { limit: 2000 });
+    const childItems = await this.readTurnItemsThrough(child.id, child.lastSeq);
     const deltaItems = childItems.filter(
       (it) =>
         !it.itemId.includes(':fork:') &&
         it.itemId !== `${child.id}:fork_notice` &&
         it.blockType !== 'system_notice',
     );
-    const childEvents = await this.data.getEventsAfter(child.id, 0, 2000);
 
     const userPrompts: string[] = [];
     const conclusions: string[] = [];
@@ -1317,6 +1408,7 @@ export class SessionExplorerService {
     }
     if (userPrompts.length === 0 && conclusions.length === 0) {
       // Fallback to raw events after fork_notice / forkCutoff
+      const childEvents = await this.readEventsThrough(child.id, child.lastSeq);
       const forkNoticeIdx = childEvents.findIndex((e) => e.type === 'session.forked');
       const postEvents = forkNoticeIdx >= 0 ? childEvents.slice(forkNoticeIdx + 1) : childEvents.filter((e) => e.seq > forkCutoff);
       for (const ev of postEvents) {
@@ -1593,8 +1685,7 @@ export class SessionExplorerService {
 
     const redact = Boolean(opts?.redact);
     const safeTitle = session.title.replace(/[^a-zA-Z0-9\u4e00-\u9fff_-]/g, '_').slice(0, 48) || session.id;
-    const events = await this.data.getEventsAfter(sessionId, 0, 5000);
-    const items = await this.data.listTurnItems(sessionId, { limit: 5000 });
+    const events = await this.readEventsThrough(sessionId, session.lastSeq);
     const ledger = await this.data.getTaskState(sessionId);
 
     if (format === 'markdown') {
@@ -1676,6 +1767,7 @@ export class SessionExplorerService {
     }
 
     // Portable JSON Bundle v2
+    const items = await this.readTurnItemsThrough(sessionId, session.lastSeq);
     const stats = { count: 0, categories: new Set<string>() };
     const cleanText = (s: string) => {
       if (!redact) return s;

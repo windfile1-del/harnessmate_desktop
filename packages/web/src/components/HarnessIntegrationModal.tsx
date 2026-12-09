@@ -22,7 +22,7 @@ export function HarnessIntegrationModal({ kind, onClose }: {
   const sessionId = session?.id;
   const workspaceId = session?.workspaceId ?? selectedWorkspaceId;
   const contract = kind === 'usage' ? 'harness.usage.v1' : 'harness.mcp-config.v1';
-  const title = kind === 'usage' ? '多账号与配额用量' : '跨 CLI MCP 管理';
+  const title = kind === 'usage' ? '配额与用量' : '跨 CLI MCP 管理';
   const pageId = kind === 'usage' ? 'account-usage' : 'mcp-config';
   const [resolution, setResolution] = useState<ServiceResolutionV1>();
   const [failed, setFailed] = useState(false);
@@ -43,8 +43,8 @@ export function HarnessIntegrationModal({ kind, onClose }: {
   if (selected && page) {
     return (
       <>
-        <StudioHeader title={page.title} onClose={onClose} />
-        <div style={{ height: 'min(70vh, 680px)' }}>
+        <StudioHeader title={title} onClose={onClose} />
+        <div style={{ height: kind === 'usage' ? 'min(calc(100dvh - 99px), 830px)' : 'min(72vh, 720px)' }}>
           <SandboxedPluginFrame
             key={`${resolution?.instanceId}:${sessionId ?? workspaceId ?? ''}`}
             pluginId={selected.id}

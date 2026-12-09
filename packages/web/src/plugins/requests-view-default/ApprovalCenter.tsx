@@ -732,7 +732,7 @@ export function RiskRulesModal({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <div className="flex max-h-[82vh] flex-col">
+    <div className="mx-auto max-w-[960px]">
       <div
         className="flex items-start justify-between gap-3 px-5 py-4"
         style={{ borderBottom: '1px solid var(--border-hairline)' }}
@@ -749,13 +749,14 @@ export function RiskRulesModal({ onClose }: { onClose: () => void }) {
         <button
           type="button"
           onClick={onClose}
+          aria-label="关闭风险规则"
           className="cursor-pointer rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
         >
           <X size={16} />
         </button>
       </div>
 
-      <div className="flex-1 space-y-4 overflow-y-auto p-5">
+      <div className="space-y-4 p-5">
         {/* Add Custom Rule Form */}
         <div className="space-y-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3.5">
           <div className="text-[12px] font-semibold text-[var(--text-primary)]">新增自定义正则规则</div>

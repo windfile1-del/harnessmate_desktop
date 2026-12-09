@@ -2,6 +2,7 @@ import type { HarnessInfo, Session } from '@harnessmate/protocol';
 import { Check, ChevronDown, Layers, Sparkles } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { resolveHarnessMeta } from '../lib/harness-meta';
+import { BrandIcon, inferBrandKind } from './BrandMark';
 
 interface HarnessSwitcherProps {
   session: Session;
@@ -60,9 +61,13 @@ export function HarnessSwitcher({
           color: 'var(--text-primary)',
         }}
       >
-        <span
-          className="h-2 w-2 shrink-0 rounded-full"
-          style={{ backgroundColor: activeMeta.accentColor }}
+        <BrandIcon
+          brand={inferBrandKind({
+            harnessKind: activeHarness?.kind ?? session.harnessKind,
+            label: activeHarness?.displayName ?? activeMeta.shortLabel,
+            harnessId: session.harnessId,
+          })}
+          size={13.5}
         />
         <span className="max-w-[92px] truncate">
           {activeHarness?.displayName ?? activeMeta.shortLabel}
@@ -79,7 +84,7 @@ export function HarnessSwitcher({
             placement === 'top' ? 'bottom-full mb-2' : 'top-full mt-2'
           }`}
           style={{
-            backgroundColor: 'var(--bg-surface)',
+            backgroundColor: 'var(--bg-surface-solid)',
             border: '1px solid var(--border-strong)',
             boxShadow: 'var(--shadow-float)',
           }}
@@ -121,9 +126,13 @@ export function HarnessSwitcher({
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
-                      <span
-                        className="h-2 w-2 shrink-0 rounded-full"
-                        style={{ backgroundColor: meta.accentColor }}
+                      <BrandIcon
+                        brand={inferBrandKind({
+                          harnessKind: h.kind,
+                          label: h.displayName,
+                          harnessId: h.id,
+                        })}
+                        size={14}
                       />
                       <span className="truncate text-[12.2px] font-medium text-[var(--text-primary)]">
                         {h.displayName}

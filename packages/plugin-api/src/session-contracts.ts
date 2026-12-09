@@ -403,11 +403,19 @@ export interface SessionDataServiceV1 {
   listTurnItems(req: {
     sessionId: string;
     afterSeq?: number;
+    /** With afterSeq, resume after the exact (seq, itemId) tuple, including other items at the same seq. */
+    afterItemId?: string;
     beforeSeq?: number;
     turnId?: string;
     blockTypes?: string[];
     limit?: number;
-  }): Promise<ServiceMethodResult<{ items: PublicTurnBlock[]; nextSeq: number | null; stream: SessionDataStreamIdentity }>>;
+  }): Promise<ServiceMethodResult<{
+    items: PublicTurnBlock[];
+    nextSeq: number | null;
+    /** Optional for legacy providers. Set with nextSeq when more items remain. */
+    nextItemId?: string | null;
+    stream: SessionDataStreamIdentity;
+  }>>;
   getTurnItem(req: {
     sessionId: string;
     itemId: string;
@@ -615,6 +623,10 @@ export interface SendTurnRuntimeRequest {
     exitCode?: number | null;
   }>;
   harnessId?: string;
+  /** Reject dispatch if the session no longer uses the requested harness. */
+  requireCurrentHarness?: boolean;
+  /** Reopen the bound driver connection using the current persisted session configuration. */
+  renewDriverConnection?: boolean;
   model?: string | null;
   turnOptions?: Record<string, string | number | boolean>;
   omitHandoff?: boolean;

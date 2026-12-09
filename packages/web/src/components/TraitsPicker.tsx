@@ -1,6 +1,6 @@
 import type { ProviderOptionDescriptor, TurnOptionValue } from '@harnessmate/protocol';
-import { SlidersHorizontal } from 'lucide-react';
-import { useMemo } from 'react';
+import { Check, ChevronDown, SlidersHorizontal } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 const TRAITS_STORAGE_PREFIX = 'hm_traits_v1:';
 
@@ -80,6 +80,142 @@ export interface TraitsPickerProps {
   onChange: (key: string, value: TurnOptionValue | null) => void;
 }
 
+type SelectDescriptor = Extract<ProviderOptionDescriptor, { kind: 'select' }>;
+
+function TraitSelectPopover({
+  desc,
+  value,
+  disabled,
+  onSelect,
+}: {
+  desc: SelectDescriptor;
+  value: string;
+  disabled: boolean;
+  onSelect: (next: string | null) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  const activeOpt = desc.options.find((o) => o.value === value);
+  const displayValue = activeOpt?.label ?? (value || '默认');
+
+  return (
+    <div ref={rootRef} className="relative inline-flex">
+      <button
+        type="button"
+        aria-label={desc.label}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        data-trait-key={desc.key}
+        disabled={disabled}
+        title={desc.description ?? desc.label}
+        onClick={() => setOpen((v) => !v)}
+        className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+        style={{
+          backgroundColor: open ? 'var(--bg-active)' : 'var(--bg-elevated)',
+          border: `1px solid ${open ? 'var(--border-focus)' : 'var(--border-hairline)'}`,
+        }}
+      >
+        <SlidersHorizontal size={11} className="shrink-0 text-[var(--text-muted)]" />
+        <span className="max-w-[160px] truncate">
+          <span className="text-[var(--text-secondary)]">{desc.label}:</span> {displayValue}
+        </span>
+        <ChevronDown size={11} className="shrink-0 text-[var(--text-muted)]" />
+      </button>
+
+      {open && (
+        <div
+          role="listbox"
+          aria-label={desc.label}
+          className="animate-fade-up absolute bottom-full left-0 z-50 mb-1.5 min-w-[200px] max-w-[260px] overflow-hidden rounded-xl p-1"
+          style={{
+            backgroundColor: 'var(--bg-surface-solid)',
+            border: '1px solid var(--border-strong)',
+            boxShadow: 'var(--shadow-float)',
+          }}
+        >
+          <div
+            className="px-2.5 py-1 text-[10px] font-semibold tracking-wide text-[var(--text-muted)]"
+            style={{ borderBottom: '1px solid var(--border-hairline)' }}
+          >
+            {desc.label}
+          </div>
+          <div className="mt-1 max-h-[220px] space-y-0.5 overflow-y-auto">
+            {!desc.defaultValue && (
+              <button
+                type="button"
+                role="option"
+                aria-selected={!value}
+                onClick={() => {
+                  onSelect(null);
+                  setOpen(false);
+                }}
+                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] transition-colors hover:bg-[var(--bg-hover)]"
+                style={{
+                  backgroundColor: !value ? 'var(--bg-active)' : 'transparent',
+                  color: !value ? 'var(--accent-indigo)' : 'var(--text-primary)',
+                }}
+              >
+                <span className="truncate">默认</span>
+                {!value && <Check size={12} className="shrink-0" />}
+              </button>
+            )}
+            {desc.options.map((opt) => {
+              const selected = opt.value === value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  title={opt.description}
+                  onClick={() => {
+                    onSelect(opt.value);
+                    setOpen(false);
+                  }}
+                  className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] transition-colors hover:bg-[var(--bg-hover)]"
+                  style={{
+                    backgroundColor: selected ? 'var(--bg-active)' : 'transparent',
+                    color: selected ? 'var(--accent-indigo)' : 'var(--text-primary)',
+                  }}
+                >
+                  <span className="min-w-0">
+                    <span className="block truncate font-medium">{opt.label}</span>
+                    {opt.description && (
+                      <span className="block truncate text-[10px] text-[var(--text-muted)]">
+                        {opt.description}
+                      </span>
+                    )}
+                  </span>
+                  {selected && <Check size={12} className="shrink-0" />}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /**
  * Purely schema-driven dynamic trait controls (`composer.traits`).
  * Zero vendor hardcoding — renders `select`, `boolean`, and `number`
@@ -100,7 +236,7 @@ export function TraitsPicker({
 
   return (
     <div
-      className="inline-flex flex-wrap items-center gap-1.5"
+      className="inline-flex flex-wrap items-center gap-1"
       data-testid="traits-picker"
       aria-label="模型与引擎动态参数"
     >
@@ -110,33 +246,13 @@ export function TraitsPicker({
         if (desc.kind === 'select') {
           const strValue = typeof currentValue === 'string' ? currentValue : '';
           return (
-            <label
+            <TraitSelectPopover
               key={desc.key}
-              title={desc.description ?? desc.label}
-              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] text-[var(--text-secondary)]"
-              style={{
-                backgroundColor: 'var(--bg-elevated)',
-                border: '1px solid var(--border-hairline)',
-              }}
-            >
-              <SlidersHorizontal size={11} className="shrink-0 opacity-65" />
-              <span className="sr-only">{desc.label}</span>
-              <select
-                aria-label={desc.label}
-                data-trait-key={desc.key}
-                value={strValue}
-                disabled={disabled}
-                onChange={(e) => onChange(desc.key, e.target.value || null)}
-                className="cursor-pointer bg-transparent text-[11.5px] text-[var(--text-primary)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {!desc.defaultValue && <option value="">{desc.label}: 默认</option>}
-                {desc.options.map((opt) => (
-                  <option key={opt.value} value={opt.value} title={opt.description}>
-                    {desc.label}: {opt.label}
-                  </option>
-                ))}
-              </select>
-            </label>
+              desc={desc}
+              value={strValue}
+              disabled={disabled}
+              onSelect={(next) => onChange(desc.key, next)}
+            />
           );
         }
 
@@ -153,7 +269,7 @@ export function TraitsPicker({
               disabled={disabled}
               title={desc.description ?? desc.label}
               onClick={() => onChange(desc.key, !checked)}
-              className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-[11.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50"
               style={{
                 backgroundColor: checked ? 'var(--accent-indigo-soft)' : 'var(--bg-elevated)',
                 color: checked ? 'var(--accent-indigo)' : 'var(--text-secondary)',
@@ -177,7 +293,7 @@ export function TraitsPicker({
           <label
             key={desc.key}
             title={desc.description ?? desc.label}
-            className="inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[11.5px] text-[var(--text-secondary)]"
+            className="inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[11px] text-[var(--text-secondary)]"
             style={{
               backgroundColor: 'var(--bg-elevated)',
               border: '1px solid var(--border-hairline)',

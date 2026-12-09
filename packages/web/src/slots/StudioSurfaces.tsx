@@ -72,31 +72,112 @@ function WorkStep({ session, block, plugin }: { session: Session; block: WorkSte
   );
 }
 
+function FallbackWorkStep({ session, block }: { session: Session; block: WorkStepBlock }) {
+  const [open, setOpen] = useState(block.status === 'failed' || block.status === 'running');
+  const summary =
+    block.type === 'command_execution'
+      ? block.command
+      : block.type === 'reasoning'
+        ? '思考过程'
+        : block.summary;
+  const statusColor =
+    block.status === 'failed'
+      ? 'var(--accent-rose)'
+      : block.status === 'running'
+        ? 'var(--accent-indigo)'
+        : 'var(--accent-emerald)';
+  return (
+    <details
+      open={open}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+      data-item-id={block.blockId}
+      className="mt-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--code-bg)]/60 px-2.5 py-1.5"
+    >
+      <summary className="flex cursor-pointer items-center gap-2 text-[11.5px] text-[var(--text-secondary)]">
+        <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: statusColor }} />
+        <span className="min-w-0 flex-1 truncate font-medium text-[var(--text-primary)]">{summary}</span>
+        {block.status === 'running' && <span className="text-[10.5px] text-[var(--accent-indigo)]">进行中…</span>}
+      </summary>
+      {open && (
+        <div className="mt-1.5 space-y-1.5 border-t border-[var(--border-hairline)] pt-1.5 text-[11.5px] text-[var(--text-secondary)]">
+          {block.type === 'reasoning' && (
+            <div className="max-h-48 overflow-auto whitespace-pre-wrap break-words text-[var(--text-secondary)]">
+              {block.text}
+            </div>
+          )}
+          {block.type === 'command_execution' && (
+            <pre className="font-mono-code max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-md bg-[var(--code-bg)] p-2 text-[11px] text-[var(--text-primary)]">
+              {block.outputPreview || block.command}
+            </pre>
+          )}
+          {block.type === 'file_change' && (
+            <div className="flex flex-wrap gap-1.5">
+              {block.files.map((f) => (
+                <button
+                  key={f.path}
+                  type="button"
+                  onClick={() =>
+                    void useAppStore.getState().navigateToFile({
+                      workspaceId: session.workspaceId,
+                      sessionId: session.id,
+                      path: f.path,
+                      preserveSession: true,
+                    })
+                  }
+                  className="font-mono-code cursor-pointer rounded-md border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--accent-cyan,var(--accent-indigo))] underline decoration-dotted hover:border-[var(--border-focus)]"
+                >
+                  {f.path}
+                </button>
+              ))}
+            </div>
+          )}
+          {block.type === 'tool_call' && (
+            <div className="font-mono-code max-h-44 overflow-auto whitespace-pre-wrap break-words text-[11px] text-[var(--text-secondary)]">
+              {block.outputPreview || block.summary}
+            </div>
+          )}
+        </div>
+      )}
+    </details>
+  );
+}
+
 export const StudioWorkGroup = memo(function StudioWorkGroup({ session, group }: { session: Session; group: WorkGroupProjection }) {
   const plugin = useContext(StudioContext);
   const { element, visible } = useNearViewport<HTMLElement>();
   const [expanded, setExpanded] = useState<boolean | undefined>();
-  const open = expanded ?? !group.collapsedByDefault;
+  const open = expanded ?? (group.status === 'running' ? true : !group.collapsedByDefault);
   const groupProps = useMemo(
     () => ({ groupId: group.groupId, status: group.status, durationMs: group.durationMs, activeStep: group.activeStepTitle }),
     [group.groupId, group.status, group.durationMs, group.activeStepTitle],
   );
   return (
-    <section ref={element} data-testid="work-group-row" className="rounded-xl border border-[var(--border-hairline)] p-2">
-      {plugin ? (
-        <>
-          <button type="button" aria-expanded={open} onClick={() => setExpanded(!open)}
-            className="w-full cursor-pointer px-2 py-1 text-left text-xs">{group.summaryText}</button>
-          {open && <>
+    <section ref={element} data-testid="work-group-row" className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]/55 p-2">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setExpanded(!open)}
+        className="flex w-full cursor-pointer items-center justify-between gap-2 px-2 py-1 text-left text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+      >
+        <span className="truncate">{group.summaryText}</span>
+        <span className="shrink-0 text-[10.5px] text-[var(--text-muted)]">{open ? '收起' : '展开详情'}</span>
+      </button>
+      {open && (
+        plugin ? (
+          <>
             <div className="min-h-8">
               {visible && <BoundSessionSurface plugin={plugin} session={session} surface="studio-work-group"
                 defaultHeight={32}
                 props={groupProps} />}
             </div>
             {group.blocks.map((block) => <WorkStep key={block.blockId} session={session} block={block} plugin={plugin} />)}
-          </>}
-        </>
-      ) : <p className="text-xs text-[var(--text-muted)]">{group.summaryText} · 工作详情不可用</p>}
+          </>
+        ) : (
+          <div className="mt-1 space-y-1">
+            {group.blocks.map((block) => <FallbackWorkStep key={block.blockId} session={session} block={block} />)}
+          </div>
+        )
+      )}
     </section>
   );
 });
@@ -106,7 +187,7 @@ export function StudioExtension({ session, block }: { session: Session; block: E
   const { element, visible } = useNearViewport<HTMLDivElement>();
   const originalType = block.type === 'unknown_block' ? block.originalType : block.type;
   return (
-    <div ref={element} data-item-id={block.blockId} className="min-h-8">
+    <div ref={element} data-item-id={block.blockId} className="min-h-6">
       {plugin && visible ? <BoundSessionSurface plugin={plugin} session={session} surface="studio-extension" props={{ block }} />
         : <p title={originalType} className="text-xs text-[var(--text-muted)]">
           {block.title || originalType} · {block.fallbackSummary}{!plugin && ' · 扩展视图不可用'}

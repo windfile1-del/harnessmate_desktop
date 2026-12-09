@@ -163,9 +163,9 @@ if (fs.existsSync(builderContextSrc)) {
   fs.copyFileSync(builderContextSrc, path.join(daemonOutDir, 'ai-builder-context.md'));
 }
 
-const distBundleSrc = path.join(repoDesktopRoot, 'packages/daemon/src/plugin-host/composition/harnessmate-core.json');
+const distBundleSrc = path.join(repoDesktopRoot, 'packages/daemon/dist/plugin-host/composition/harnessmate-core.json');
 if (!fs.existsSync(distBundleSrc)) {
-  throw new Error(`Missing distribution composition bundle at ${distBundleSrc}.`);
+  throw new Error(`Missing built distribution composition bundle at ${distBundleSrc}. Run pnpm build first.`);
 }
 fs.copyFileSync(distBundleSrc, path.join(daemonOutDir, 'harnessmate-core.json'));
 const bundlesOutDir = path.join(resourcesDir, 'bundles');

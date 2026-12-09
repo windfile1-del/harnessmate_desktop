@@ -1,0 +1,936 @@
+.hm-shell {
+  position: relative;
+  isolation: isolate;
+  background: transparent;
+}
+
+.hm-shell button:focus-visible,
+.hm-shell summary:focus-visible,
+.hm-shell a:focus-visible,
+.hm-recovery button:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+/* ==========================================================================
+   LIQUID GLASS TOP DECK + FLOATING MAGNETIC DOCK + RESIZE HANDLES
+   ========================================================================== */
+.hm-top-deck {
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px 6px;
+  z-index: 30;
+}
+
+.hm-tab-strip {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 999px;
+  overflow-x: auto;
+  max-width: 100%;
+  scrollbar-width: none;
+}
+.hm-tab-strip::-webkit-scrollbar { display: none; }
+
+.hm-session-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 27px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 560;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.18s var(--ease-snappy);
+}
+.hm-session-tab:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.hm-session-tab[data-active="true"] {
+  background: var(--lg-active-grad);
+  color: var(--text-primary);
+  border-color: var(--lg-border-strong);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.36);
+}
+
+.hm-mode-island {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+}
+.hm-mode-pill-bg {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  width: 98px;
+  border-radius: 999px;
+  background: var(--action-bg);
+  box-shadow: inset 0 1.5px 1px rgba(255, 255, 255, 0.46), 0 8px 20px -5px color-mix(in srgb, var(--accent-indigo) 68%, transparent);
+  transition: transform 0.32s var(--ease-bouncy);
+  pointer-events: none;
+}
+.hm-mode-btn {
+  position: relative;
+  z-index: 1;
+  width: 98px;
+  height: 28px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 650;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  transition: color 0.18s;
+}
+.hm-mode-btn[data-active="true"] {
+  color: #ffffff;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.25);
+}
+
+/* Give both resizable side panels a shared width budget without changing their requested widths. */
+.hm-workspace-row {
+  --hm-sidebar-effective-w: min(var(--hm-sidebar-max-w), var(--hm-sidebar-w, clamp(232px, 21vw, 286px)));
+  /* Keep focus inside a popup or iframe from scrolling the whole workspace. */
+  overflow: clip;
+}
+.hm-pinned-sidebar .hm-sidebar {
+  width: var(--hm-sidebar-effective-w);
+}
+
+/* Floating Spatial Cards & Peek Drawer */
+.hm-spatial-card {
+  border-radius: 26px;
+  border: 1px solid var(--lg-border);
+  box-shadow: var(--lg-rim-shadow);
+}
+.hm-peek-drawer {
+  width: min(312px, calc(100vw - 96px));
+}
+.hm-peek-drawer.hm-liquid-strong,
+.hm-floating-widget.hm-liquid-strong {
+  background: var(--bg-surface-solid);
+  backdrop-filter: none;
+}
+.hm-peek-drawer .hm-sidebar {
+  width: 100% !important;
+  background: transparent !important;
+  border-right: 0 !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+}
+
+/* Floating Magnetic Mini Rail (Default Spatial Dock) */
+.hm-mini-dock {
+  width: 58px;
+  max-height: 100%;
+  flex-shrink: 0;
+  align-self: center;
+  margin: 0;
+  padding: 10px 7px;
+  border-radius: 28px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  overflow: hidden auto;
+  scrollbar-width: thin;
+  z-index: 25;
+  animation: hm-page-in 0.22s var(--ease-snappy);
+}
+.hm-mini-btn {
+  position: relative;
+  width: 40px;
+  height: 40px;
+  flex-shrink: 0;
+  border-radius: 14px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  transition: transform 0.22s var(--ease-bouncy), background 0.18s, border-color 0.18s, color 0.18s;
+}
+.hm-mini-btn:hover {
+  transform: scale(1.16) translateX(3px);
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--lg-border-strong);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.42);
+}
+.hm-mini-btn[data-active="true"] {
+  background: var(--lg-active-grad);
+  color: var(--text-primary);
+  border-color: var(--lg-border-strong);
+}
+.hm-mini-btn.hm-mini-primary {
+  background: var(--action-bg);
+  color: #ffffff;
+  box-shadow: inset 0 1.5px 1px rgba(255, 255, 255, 0.48), 0 8px 20px -6px color-mix(in srgb, var(--accent-indigo) 72%, transparent);
+}
+
+/* Resize Luminous Divider — wide tactile grab target + glass pill grip */
+body.hm-is-resizing {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+body.hm-is-resizing iframe {
+  pointer-events: none !important;
+}
+.hm-resize-handle {
+  width: 14px;
+  margin: 0 -5px;
+  cursor: col-resize;
+  position: relative;
+  flex-shrink: 0;
+  z-index: 26;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+}
+.hm-resize-handle::before {
+  content: "";
+  position: absolute;
+  top: 20px;
+  bottom: 20px;
+  left: 6px;
+  width: 2px;
+  border-radius: 99px;
+  background: transparent;
+  transition: background 0.16s, box-shadow 0.16s;
+}
+.hm-resize-handle::after {
+  content: "";
+  width: 4px;
+  height: 44px;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--text-muted) 42%, transparent);
+  transition: background 0.16s, height 0.16s, box-shadow 0.16s;
+}
+.hm-resize-handle:hover::before,
+.hm-resize-handle[data-dragging="true"]::before {
+  background: color-mix(in srgb, var(--border-focus) 72%, transparent);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--border-focus) 65%, transparent);
+}
+.hm-resize-handle:hover::after,
+.hm-resize-handle[data-dragging="true"]::after {
+  height: 52px;
+  background: var(--border-focus);
+  box-shadow: 0 0 12px var(--border-focus);
+}
+
+/* ==========================================================================
+   LIQUID GLASS SIDEBAR (avoids double backdrop-filter inside .hm-spatial-card)
+   ========================================================================== */
+.hm-sidebar {
+  width: var(--hm-sidebar-w, clamp(232px, 21vw, 286px));
+  background: transparent !important;
+  border-right: 1px solid var(--lg-border) !important;
+}
+
+.hm-sidebar .hm-sidebar-new,
+.hm-shell .hm-primary {
+  background: var(--action-bg) !important;
+  color: var(--action-text) !important;
+  box-shadow: inset 0 1.5px 1px rgba(255, 255, 255, 0.42), 0 10px 24px -8px color-mix(in srgb, var(--accent-indigo) 65%, transparent) !important;
+  border-radius: 999px;
+  transition: transform 0.2s var(--ease-bouncy), filter 0.18s;
+}
+.hm-sidebar .hm-sidebar-new:hover,
+.hm-shell .hm-primary:hover {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+.hm-sidebar .hm-sidebar-new:active,
+.hm-shell .hm-primary:active {
+  transform: scale(0.97);
+}
+
+.hm-session-row {
+  position: relative;
+  transition: transform 0.18s var(--ease-snappy), background 0.18s, border-color 0.18s, box-shadow 0.18s;
+}
+.hm-session-row[data-running="true"]::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 99px;
+  background: linear-gradient(180deg, var(--accent-emerald), var(--accent-indigo), var(--accent-emerald));
+  background-size: 100% 200%;
+  animation: hm-shimmer-v 1.9s linear infinite;
+}
+@keyframes hm-shimmer-v {
+  0% { background-position: 0% 0%; }
+  100% { background-position: 0% 200%; }
+}
+
+.hm-sidebar-tool-grid {
+  background: color-mix(in srgb, var(--bg-surface) 45%, transparent);
+  backdrop-filter: blur(18px);
+  border-radius: 16px 16px 0 0;
+}
+
+.hm-sidebar-tool {
+  min-height: 43px;
+  border: 1px solid var(--lg-border);
+  background: var(--lg-pill);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20);
+  transition: transform 0.2s var(--ease-bouncy), border-color 0.18s, background 0.18s;
+}
+.hm-sidebar-tool:hover,
+.hm-sidebar [aria-current="page"] {
+  background: var(--lg-active-grad);
+  border-color: var(--lg-border-strong);
+  transform: translateY(-1px);
+}
+
+.hm-sidebar-pages {
+  margin: 0 13px 10px;
+  border: 1px solid var(--lg-border);
+  border-radius: 13px;
+  background: var(--lg-pill);
+  backdrop-filter: blur(16px);
+}
+.hm-sidebar-pages > summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 5px 9px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 12px;
+  list-style: none;
+}
+.hm-sidebar-pages > summary::-webkit-details-marker { display: none; }
+.hm-sidebar-pages > summary .hm-sidebar-pages-chevron { margin-left: auto; transition: transform 0.2s; }
+.hm-sidebar-pages[open] .hm-sidebar-pages-chevron { transform: rotate(90deg); }
+.hm-sidebar-pages nav { scrollbar-gutter: stable; }
+
+.hm-sidebar-session-badges iframe {
+  display: block;
+  width: 84px;
+  max-width: 100%;
+  max-height: 26px;
+  border: 0;
+}
+.hm-sidebar-search-action {
+  flex-shrink: 0;
+  min-height: 24px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  color: var(--accent-indigo);
+  font-size: 11px;
+  cursor: pointer;
+}
+.hm-sidebar-search-action:hover { background: var(--accent-indigo-soft); }
+.hm-sidebar input:focus-visible { outline: 1px solid var(--border-focus); outline-offset: 3px; }
+
+/* ==========================================================================
+   LIQUID GLASS WELCOME COMMAND DASHBOARD & GLINT CARDS
+   ========================================================================== */
+.hm-glint {
+  position: relative;
+  overflow: hidden;
+}
+.hm-glint::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.26s ease;
+  background: radial-gradient(280px circle at var(--hm-mx, 50%) var(--hm-my, 50%), var(--lg-glint), transparent 65%);
+}
+.hm-glint:hover::before { opacity: 1; }
+
+.hm-welcome {
+  background: transparent;
+}
+.hm-welcome-inner {
+  width: min(100%, 1180px);
+  margin-inline: auto;
+  padding: clamp(16px, 3vw, 40px);
+  animation: hm-page-in 0.34s var(--ease-snappy) both;
+}
+.hm-welcome-expand { padding: 8px 16px 0; }
+.hm-welcome-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 16px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.hm-welcome-top span { display: inline-flex; align-items: center; gap: 7px; }
+.hm-welcome-top span:first-child { color: var(--text-primary); font-weight: 680; }
+.hm-welcome-top i { width: 7px; height: 7px; border-radius: 50%; background: var(--accent-emerald); box-shadow: 0 0 0 3px var(--accent-emerald-soft); }
+.hm-welcome-top i[data-ready="false"] { background: var(--text-muted); box-shadow: none; }
+
+.hm-welcome-hero {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 0.85fr);
+  align-items: center;
+  overflow: hidden;
+  min-height: 274px;
+  border: 1px solid var(--lg-border-strong);
+  border-radius: 28px;
+  background: var(--lg-surface);
+  box-shadow: var(--lg-rim-shadow);
+}
+.hm-welcome-hero::before {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background-image: radial-gradient(circle, var(--hero-art) 0.7px, transparent 1.1px);
+  background-size: 16px 16px;
+  mask-image: linear-gradient(115deg, transparent 18%, #000 100%);
+  opacity: 0.22;
+  content: "";
+}
+.hm-hero-copy { z-index: 1; padding: clamp(24px, 4vw, 52px); min-width: 0; }
+.hm-hero-copy h1 {
+  margin: 0 0 14px;
+  color: var(--text-primary);
+  font-size: clamp(32px, 4vw, 58px);
+  font-weight: 760;
+  letter-spacing: -0.055em;
+  line-height: 1.04;
+}
+.hm-hero-copy h1 span { color: var(--hero-dot); }
+.hm-hero-copy p { color: var(--text-secondary); font-size: clamp(12.5px, 1.2vw, 15px); line-height: 1.6; }
+.hm-hero-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  margin-top: 18px;
+  padding: 10px 16px;
+  border-radius: 999px;
+  background: var(--action-bg);
+  color: var(--action-text);
+  font-size: 12.5px;
+  font-weight: 680;
+  cursor: pointer;
+  box-shadow: inset 0 1.5px 1px rgba(255, 255, 255, 0.45), 0 10px 24px -6px color-mix(in srgb, var(--accent-indigo) 65%, transparent);
+  transition: transform 0.2s var(--ease-bouncy), filter 0.18s;
+}
+.hm-hero-action:hover { filter: brightness(1.1); transform: translateY(-1px) scale(1.02); }
+.hm-mascot-stage { position: relative; display: grid; place-items: center; width: min(90%, 340px); aspect-ratio: 1.16; justify-self: center; }
+.hm-orbit { position: absolute; inset: 12% 4%; transform: rotate(-20deg); border-radius: 50%; border: 1px solid color-mix(in srgb, var(--hero-art) 58%, transparent); }
+.hm-orbit-outer { inset: 1% -7%; border-style: dashed; opacity: 0.42; }
+.hm-starlight { position: absolute; inset: 8% 15% auto auto; width: 22px; aspect-ratio: 1; background: var(--hero-dot); clip-path: polygon(50% 0%, 62% 38%, 100% 50%, 62% 62%, 50% 100%, 38% 62%, 0% 50%, 38% 38%); animation: hm-twinkle 4s ease-in-out infinite; }
+.hm-starlight-small { inset: auto auto 14% 8%; width: 13px; animation-delay: -2s; }
+.hm-glider { position: relative; display: block; width: min(76%, 240px); height: auto; animation: hm-hover 5.5s ease-in-out infinite; filter: drop-shadow(0 18px 14px rgba(14, 7, 42, 0.46)); }
+
+.hm-welcome-section { margin-top: clamp(20px, 2.5vw, 30px); }
+.hm-welcome-section h2 { margin: 0 0 11px; color: var(--text-primary); font-size: 15.5px; font-weight: 700; }
+.hm-launch-grid, .hm-quick-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(215px, 100%), 1fr)); gap: 11px; }
+.hm-launch-card, .hm-quick-card {
+  min-width: 0;
+  border: 1px solid var(--lg-border);
+  border-radius: 18px;
+  background: var(--lg-surface);
+  box-shadow: var(--lg-card-shadow);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.2s, background 0.2s, transform 0.22s var(--ease-snappy), box-shadow 0.22s;
+}
+.hm-launch-card:hover, .hm-quick-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--lg-border-strong);
+  box-shadow: var(--lg-rim-shadow);
+}
+.hm-launch-card { display: flex; flex-direction: column; justify-content: space-between; padding: 14px; overflow-wrap: anywhere; }
+.hm-quick-card { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 11px; padding: 12px 13px; }
+.hm-quick-icon { display: grid; place-items: center; width: 36px; aspect-ratio: 1; border-radius: 12px; color: var(--accent-indigo); background: var(--accent-indigo-soft); border: 1px solid var(--lg-border); }
+.hm-quick-card strong, .hm-quick-card small { display: block; }
+.hm-quick-card strong { color: var(--text-primary); font-size: 12.5px; }
+.hm-quick-card small { color: var(--text-muted); font-size: 11px; }
+.hm-quick-arrow { color: var(--accent-indigo); }
+.hm-launch-empty { padding: 18px; border: 1px dashed var(--border-strong); border-radius: 14px; color: var(--text-secondary); }
+
+/* ==========================================================================
+   LIQUID GLASS CONVERSATION STAGE & COMPOSER
+   ========================================================================== */
+.hm-conversation {
+  background: transparent;
+}
+.hm-conversation-bar {
+  background: color-mix(in srgb, var(--bg-surface) 72%, transparent) !important;
+  border-bottom: 1px solid var(--lg-border) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20), 0 6px 18px -10px rgba(0, 2, 14, 0.28);
+}
+.hm-native-workbench > header { background: var(--lg-surface); }
+.hm-native-workbench > [role="tablist"] { background: var(--lg-pill); scrollbar-gutter: stable; }
+
+.hm-composer {
+  border-radius: 18px !important;
+  background: var(--bg-surface-solid) !important;
+  border: 1px solid var(--lg-border-strong) !important;
+  box-shadow: var(--lg-rim-shadow) !important;
+}
+.hm-composer:focus-within {
+  border-color: var(--border-focus) !important;
+  box-shadow: 0 0 0 3px var(--accent-indigo-soft), var(--lg-rim-shadow) !important;
+}
+
+.hm-drop-portal {
+  position: absolute;
+  inset: -2px;
+  z-index: 45;
+  border-radius: 22px;
+  background: var(--lg-surface-strong);
+  backdrop-filter: blur(18px);
+  border: 2px dashed var(--border-focus);
+  box-shadow: inset 0 0 40px var(--accent-indigo-soft);
+  display: grid;
+  place-items: center;
+  text-align: center;
+  pointer-events: none;
+  animation: hm-dialog-in 0.18s var(--ease-snappy);
+}
+
+/* Upgraded ChatGlider Liquid Pill */
+.hm-chat-glider {
+  --glider-status: var(--accent-indigo);
+  display: flex;
+  justify-content: flex-end;
+  max-width: 800px;
+  margin: 0 auto 6px;
+  padding-inline-end: 8px;
+}
+.hm-chat-glider[data-status="running"] { --glider-status: var(--accent-emerald); }
+.hm-chat-glider[data-status="awaiting_approval"] { --glider-status: var(--accent-star); }
+.hm-chat-glider[data-status="error"] { --glider-status: var(--accent-rose); }
+.hm-chat-glider[data-status="archived"] { --glider-status: var(--text-muted); }
+.hm-chat-glider-trigger {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 29px;
+  padding: 2px 10px 2px 36px;
+  border: 1px solid var(--lg-border);
+  border-radius: 999px;
+  background: var(--lg-pill);
+  box-shadow: var(--lg-card-shadow);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.18s ease, border-color 0.18s ease, color 0.18s ease, transform 0.2s var(--ease-bouncy);
+}
+.hm-chat-glider-trigger:hover,
+.hm-chat-glider:has(:popover-open) .hm-chat-glider-trigger {
+  border-color: var(--lg-border-strong);
+  background: var(--lg-active-grad);
+  color: var(--text-primary);
+  transform: translateY(-1px);
+}
+.hm-chat-glider button:focus-visible { outline: 2px solid var(--border-focus); outline-offset: 2px; }
+.hm-chat-glider-perch { position: absolute; inset: auto auto 0 -5px; width: 43px; }
+.hm-chat-glider-perch img { display: block; width: 100%; height: auto; transform-origin: 52% 82%; filter: drop-shadow(0 4px 5px rgb(13 7 27 / 0.30)); }
+.hm-chat-glider[data-status="idle"] img { animation: hm-glider-idle 6.8s ease-in-out infinite; }
+.hm-chat-glider-trigger:is(:hover, :focus-visible) img { animation: hm-glider-peek 0.42s ease-out both; }
+.hm-chat-glider:has(:popover-open) img { animation: hm-glider-greet 0.66s ease-in-out both; }
+.hm-chat-glider-spark { position: absolute; top: 1px; right: 0; color: var(--accent-star); font-size: 11px; opacity: 0; }
+.hm-chat-glider:has(:popover-open) .hm-chat-glider-spark { animation: hm-glider-spark 0.78s ease-out both; }
+.hm-chat-glider-indicator { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--glider-status); }
+.hm-chat-glider[data-status="running"] .hm-chat-glider-trigger .hm-chat-glider-indicator { animation: hm-glider-signal 2s ease-out infinite; }
+.hm-chat-glider-chevron { opacity: 0.65; transition: transform 0.18s ease; }
+.hm-chat-glider:has(:popover-open) .hm-chat-glider-chevron { transform: rotate(180deg); }
+
+.hm-chat-glider-card {
+  position: fixed;
+  inset: auto;
+  right: 16px;
+  bottom: 106px;
+  right: anchor(right, 16px);
+  bottom: calc(anchor(top, 82px) + 24px);
+  position-try-fallbacks: flip-block;
+  width: min(290px, calc(100dvw - 32px));
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  margin: 0;
+  padding: 13px;
+  border: 1px solid var(--lg-border-strong);
+  border-radius: 20px;
+  background: var(--lg-surface-strong);
+  backdrop-filter: blur(16px) saturate(160%);
+  box-shadow: var(--lg-rim-shadow);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+.hm-chat-glider-card:popover-open { animation: hm-glider-card-in 0.2s var(--ease-bouncy) both; }
+.hm-chat-glider-head,
+.hm-chat-glider-heading,
+.hm-chat-glider-card dl > div { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.hm-chat-glider-heading { padding-inline-start: 3px; }
+.hm-chat-glider-heading h2 { font-size: 13px; font-weight: 680; }
+.hm-chat-glider-close { display: grid; width: 24px; height: 24px; place-items: center; border-radius: 999px; color: var(--text-secondary); cursor: pointer; }
+.hm-chat-glider-close:hover { background: var(--bg-hover); color: var(--text-primary); }
+.hm-chat-glider-card dl { display: grid; gap: 5px; margin-block: 8px 10px; padding: 9px; border: 1px solid var(--lg-border); border-radius: 12px; background: var(--code-bg); }
+.hm-chat-glider-card dt { flex: none; color: var(--text-secondary); }
+.hm-chat-glider-card dd { min-width: 0; text-align: right; }
+.hm-chat-glider-usage {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 7px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid var(--lg-border);
+  border-radius: 11px;
+  background: var(--lg-pill);
+  color: var(--accent-indigo);
+  font-weight: 600;
+  cursor: pointer;
+}
+.hm-chat-glider-usage:hover { border-color: var(--lg-border-strong); background: var(--lg-active-grad); }
+.hm-chat-glider-usage svg:last-child { margin-inline-start: auto; }
+
+@keyframes hm-glider-idle { 13% { transform: translateY(-3px) rotate(-4deg); } 26%, 100% { transform: none; } }
+@keyframes hm-glider-peek { 48% { transform: translateY(-5px) rotate(-11deg); } 100% { transform: translateY(-1px) rotate(-4deg); } }
+@keyframes hm-glider-greet { 22% { transform: translateY(2px) scale(1.08, 0.89); } 52% { transform: translateY(-10px) rotate(-12deg) scale(0.96, 1.05); } 80% { transform: translateY(1px) scale(1.04, 0.96); } }
+@keyframes hm-glider-spark { 20% { opacity: 0; transform: translate(-4px, 4px) scale(0.5); } 45% { opacity: 1; } 100% { opacity: 0; transform: translate(9px, -16px) rotate(35deg) scale(1.15); } }
+@keyframes hm-glider-signal { from { box-shadow: 0 0 0 0 var(--accent-emerald-soft); } to { box-shadow: 0 0 0 5px transparent; } }
+@keyframes hm-glider-card-in { from { opacity: 0; transform: translateY(6px) scale(0.96); } }
+
+/* ==========================================================================
+   INSPECTOR, MODALS, SECONDARY PAGES & RECOVERY (LIQUID GLASS HARMONIZED)
+   ========================================================================== */
+.hm-inspector {
+  max-width: min(var(--hm-inspector-max-w, 100vw), max(480px, 86vw));
+  background: var(--bg-surface-solid) !important;
+  border-left: 1px solid var(--lg-border) !important;
+  box-shadow: var(--lg-rim-shadow);
+  contain: layout style;
+}
+
+.hm-dialog-backdrop {
+  background: rgba(4, 6, 18, 0.52);
+  backdrop-filter: blur(10px);
+  animation: hm-backdrop-in 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.hm-dialog {
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  border-radius: 26px !important;
+  background: var(--bg-surface-solid) !important;
+  border: 1px solid var(--lg-border-strong) !important;
+  box-shadow: var(--lg-rim-shadow) !important;
+  animation: hm-dialog-in 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.hm-dialog:focus { outline: none; }
+.hm-dialog-heading {
+  background: var(--lg-surface);
+  border-bottom: 1px solid var(--lg-border);
+}
+.hm-dialog-heading :is(h2, h3) { font-size: 17px; }
+
+.hm-secondary-hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: clamp(16px, 2.5vw, 26px);
+  border-radius: 22px;
+  border: 1px solid var(--lg-border-strong);
+  background: var(--bg-surface-solid);
+  box-shadow: var(--lg-card-shadow);
+}
+.hm-secondary-hero :is(h1, h2) { font-size: clamp(19px, 2.6vw, 28px); line-height: 1.2; letter-spacing: -0.04em; font-weight: 720; }
+.hm-secondary-hero p { margin-top: 6px; color: var(--text-secondary); font-size: 12.5px; line-height: 1.6; }
+.hm-secondary-hero > button { flex-shrink: 0; }
+
+.hm-page-shell {
+  animation: hm-stage-in 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+  background: var(--bg-surface-solid) !important;
+}
+.hm-page-bar {
+  background: var(--lg-surface);
+  min-height: 49px;
+  border-bottom: 1px solid var(--lg-border);
+}
+.hm-manage, .hm-developer { background: transparent; }
+.hm-manage > .hm-secondary-hero, .hm-developer > .hm-secondary-hero { margin-bottom: 14px; }
+.hm-manage-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 5px;
+  border: 1px solid var(--lg-border);
+  border-radius: 999px;
+  background: var(--lg-pill);
+  box-shadow: var(--lg-card-shadow);
+}
+.hm-manage-tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 5px 13px;
+  border-radius: 999px;
+  cursor: pointer;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 650;
+  transition: all 0.18s;
+}
+.hm-manage-tabs button:hover { background: var(--bg-hover); color: var(--text-primary); }
+.hm-manage-tabs button[aria-current] {
+  background: var(--lg-active-grad);
+  color: var(--text-primary);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+.hm-manage-stack {
+  margin-top: 14px;
+  border: 1px solid var(--lg-border);
+  border-radius: 22px;
+  background: var(--lg-surface);
+  box-shadow: var(--lg-card-shadow);
+}
+
+.hm-instance-editor {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 355px), 1fr));
+  align-items: start;
+  gap: 12px;
+  padding: clamp(12px, 2vw, 20px);
+}
+.hm-instance-card {
+  display: grid;
+  gap: 13px;
+  min-width: 0;
+  padding: clamp(13px, 2vw, 19px);
+  border: 1px solid var(--lg-border);
+  border-radius: 16px;
+  background: var(--lg-pill);
+  font-size: 13px;
+}
+.hm-instance-card h2 { font-size: 16px; font-weight: 675; }
+.hm-instance-card p { margin-top: 3px; color: var(--text-secondary); }
+.hm-instance-card label { display: grid; min-width: 0; gap: 5px; color: var(--text-secondary); }
+.hm-instance-card :is(input, select, textarea) {
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 5px 9px;
+  border: 1px solid var(--lg-border);
+  border-radius: 10px;
+  background: var(--code-bg);
+  color: var(--text-primary);
+}
+.hm-instance-card textarea { min-height: 82px; resize: vertical; font-family: var(--font-mono); }
+.hm-instance-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 9px; }
+.hm-instance-card footer { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 3px; }
+.hm-instance-card .hm-instance-save { background: var(--action-bg); color: var(--action-text); }
+.hm-instance-card button:disabled { cursor: default; opacity: 0.55; }
+.hm-instance-error { color: var(--accent-rose); overflow-wrap: anywhere; grid-column: 1 / -1; }
+.hm-section-card {
+  padding: 16px;
+  border: 1px solid var(--lg-border);
+  border-radius: 18px;
+  background: var(--lg-surface);
+  box-shadow: var(--lg-card-shadow);
+}
+.hm-section-card > :is(h2, h3, summary) { font-size: 15px; font-weight: 680; color: var(--text-primary); }
+.hm-section-card summary { cursor: pointer; }
+.hm-form-grid { display: grid; grid-template-columns: 1fr minmax(0, 2fr); gap: 10px; }
+.hm-form-grid label { display: grid; min-width: 0; gap: 4px; color: var(--text-secondary); }
+.hm-ui-button {
+  min-height: 33px;
+  border: 1px solid var(--lg-border);
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--lg-pill);
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: all 0.18s;
+}
+.hm-ui-button:hover { border-color: var(--lg-border-strong); background: var(--lg-active-grad); }
+
+/* Recovery View (zero business imports, polished via shared tokens) */
+.hm-recovery {
+  background: radial-gradient(ellipse at 80% 0, var(--accent-indigo-soft), transparent 65%), var(--bg-canvas);
+}
+.hm-recovery section {
+  border-color: var(--lg-border);
+  background: var(--lg-surface);
+  backdrop-filter: blur(14px);
+  box-shadow: var(--lg-card-shadow);
+}
+
+/* Right Inspector Drawer Single-Row Scrollable Tab Strip */
+.hm-inspector-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.hm-inspector-tabs::-webkit-scrollbar {
+  display: none;
+}
+.hm-recovery :is(select, input) { border-color: var(--border-strong); background: var(--code-bg); }
+.hm-recovery .hm-recovery-primary { color: var(--action-text); background: var(--action-bg) !important; }
+
+/* Toast Progress Bar */
+@keyframes hm-toast-bar { to { transform: scaleX(0); } }
+.hm-toast-progress {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2.5px;
+  width: 100%;
+  transform-origin: left;
+  animation: hm-toast-bar 4.2s linear forwards;
+}
+
+/* ==========================================================================
+   FLUID PAGE TRANSITIONS & SPATIAL CONTINUITY MOTION
+   ========================================================================== */
+::view-transition-old(root) {
+  animation: hm-vt-out 0.22s cubic-bezier(0.4, 0, 0.2, 1) both;
+}
+::view-transition-new(root) {
+  animation: hm-vt-in 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes hm-vt-out {
+  from { opacity: 1; transform: scale(1); }
+  to { opacity: 0; transform: scale(0.992); }
+}
+@keyframes hm-vt-in {
+  from { opacity: 0; transform: scale(1.006); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes hm-backdrop-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes hm-stage-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.992);
+    filter: blur(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+    filter: blur(0);
+  }
+}
+@keyframes hm-drawer-in {
+  from {
+    opacity: 0;
+    transform: translate3d(-18px, 0, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+@keyframes hm-inspector-in {
+  from {
+    opacity: 0;
+    transform: translate3d(20px, 0, 0) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+@keyframes hm-card-rise {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.hm-stage-enter {
+  animation: hm-stage-in 0.3s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.hm-drawer-enter {
+  animation: hm-drawer-in 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.hm-inspector-enter {
+  animation: hm-inspector-in 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.hm-stagger-grid > * {
+  animation: hm-card-rise 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.hm-stagger-grid > *:nth-child(2) { animation-delay: 35ms; }
+.hm-stagger-grid > *:nth-child(3) { animation-delay: 70ms; }
+.hm-stagger-grid > *:nth-child(4) { animation-delay: 105ms; }
+.hm-stagger-grid > *:nth-child(5) { animation-delay: 140ms; }
+.hm-stagger-grid > *:nth-child(6) { animation-delay: 175ms; }
+.hm-stagger-grid > *:nth-child(n+7) { animation-delay: 200ms; }
+
+@keyframes hm-hover { 50% { transform: translateY(-9px) rotate(-3deg); } }
+@keyframes hm-twinkle { 50% { transform: scale(0.72) rotate(15deg); opacity: 0.55; } }
+@keyframes hm-page-in { from { opacity: 0; transform: translateY(8px); } }
+@keyframes hm-dialog-in { from { opacity: 0; transform: translate3d(0, 12px, 0) scale(0.955); } }
+
+@media (max-width: 720px) {
+  .hm-top-deck { grid-template-columns: auto 1fr auto; }
+  .hm-sidebar { width: 196px; }
+  .hm-sidebar-tool-grid { grid-template-columns: 1fr; max-height: 115px; overflow: auto; }
+  .hm-welcome-hero { min-height: 190px; gap: 0; }
+  .hm-hero-copy { padding: 18px; }
+  .hm-hero-copy h1 { font-size: clamp(24px, 6vw, 38px); margin-bottom: 8px; }
+  .hm-mascot-stage { width: 84%; }
+  .hm-form-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-height: 700px) {
+  .hm-mini-dock { gap: 4px; }
+  .hm-mini-btn { height: 35px; }
+  .hm-sidebar-pages nav { max-height: 120px; }
+  .hm-sidebar-tool { min-height: 34px; }
+  .hm-sidebar-tool .hm-sidebar-tool-detail { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hm-shell *, .hm-shell *::before, .hm-shell *::after, .hm-recovery *, .animate-fade-up {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .hm-chat-glider *, .hm-chat-glider-card:popover-open { animation: none !important; transition: none !important; }
+}

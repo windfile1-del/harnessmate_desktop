@@ -70,6 +70,7 @@ import {
 } from './isolated-process.js';
 import type { PluginSecretStore } from './plugin-secrets.js';
 import { IsolatedPluginRpcRouter, type PluginLogEntry } from './rpc-router.js';
+import { isSessionDataPeer } from '../service-access.js';
 
 export interface IsolatedToolDescriptor {
   instanceId: string;
@@ -324,6 +325,18 @@ export class IsolatedPluginManager {
           if (existing) return;
           const dispose = this.opts.host.subscribeServiceChannel(contract, (event: ServiceChannelEvent) => {
             if (!entry.process.alive || entry.runId !== runId) return;
+            if (isSessionDataPeer(contract)) {
+              const currentPlugin = this.opts.getPluginInfo(pluginId);
+              if (!currentPlugin) return;
+              const sessionId = typeof event.payload.sessionId === 'string' ? event.payload.sessionId : undefined;
+              const workspaceId = sessionId
+                ? this.opts.kernelDb.getResourceOwner('session', sessionId, PEER_CONTRACTS.sessionData)?.workspaceId
+                : typeof event.payload.workspaceId === 'string'
+                  ? this.opts.kernelDb.getResourceOwner('workspace', event.payload.workspaceId, PEER_CONTRACTS.sessionData)?.resourceId
+                  : undefined;
+              if (!this.opts.permissions.isGranted(currentPlugin, 'session:read', GLOBAL_WORKSPACE_SCOPE)
+                && (!workspaceId || !this.opts.permissions.isGranted(currentPlugin, 'session:read', workspaceId))) return;
+            }
             entry.process.notify('host.service.channel', { event }, runId);
           });
           entry.subscribedServiceChannels.set(contract, dispose);

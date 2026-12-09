@@ -412,13 +412,14 @@ describe('B1-05 · ServiceResolutionV1 & Navigation Compatibility', () => {
     expect(linksHtml).toContain('历史导入 · 就绪');
     expect(linksHtml).toContain('会话浏览器');
 
-    // Legacy Sidebar button & CommandPalette ? query route straight to search workspace page
+    // Sidebar exposes both actions. The CommandPalette query opens the search workspace page.
     const sidebarHtml = renderToStaticMarkup(
       <SlotRegistryProvider registry={registry}>
         <Sidebar />
       </SlotRegistryProvider>,
     );
-    expect(sidebarHtml).toContain('全文/导入');
+    expect(sidebarHtml).toContain('title="全文检索"');
+    expect(sidebarHtml).toContain('title="历史会话导入"');
 
     useAppStore.getState().openSessionSearch('中文');
     expect(useAppStore.getState().activePluginPage).toBe(

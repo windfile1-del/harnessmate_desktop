@@ -44,6 +44,50 @@ export function getRecordedDriverOwner(
   return store.getResourceOwner('session', sessionId, HARNESS_DRIVER_CONTRACT)?.instanceId;
 }
 
+// The peer data contract keys one physical binding row by harnessId. Keep
+// its provider provenance in the kernel so we can verify it even after restart.
+const bindingOwnerContract = (harnessId: string) => `${HARNESS_DRIVER_CONTRACT}:native-binding:${harnessId}`;
+
+export function recordNativeBindingOwner(
+  store: KernelResourceOwnerStore,
+  sessionId: string,
+  harnessId: string,
+  providerInstanceId: string,
+  workspaceId?: string | null,
+): void {
+  store.upsertResourceOwner({
+    resourceType: 'session',
+    resourceId: sessionId,
+    contract: bindingOwnerContract(harnessId),
+    instanceId: providerInstanceId,
+    workspaceId: workspaceId ?? null,
+  });
+}
+
+export function getNativeBindingOwner(
+  store: KernelResourceOwnerStore, sessionId: string, harnessId: string,
+): string | undefined {
+  return store.getResourceOwner('session', sessionId, bindingOwnerContract(harnessId))?.instanceId;
+}
+
+export function canUseNativeBinding(
+  store: KernelResourceOwnerStore,
+  registry: HarnessRegistry,
+  sessionId: string,
+  harnessId: string,
+  providerInstanceId: string | undefined,
+  currentHarnessId: string,
+): boolean {
+  const owner = getNativeBindingOwner(store, sessionId, harnessId);
+  if (owner) return owner === providerInstanceId;
+  // Unknown provenance is safe to migrate only when the legacy registry ID is
+  // unambiguous. Never guess which account created an ambiguous native ID.
+  const providers = new Set(registry.listEntries({ harnessId }).map((entry) => entry.providerInstanceId));
+  return providers.size === 0 ||
+    (currentHarnessId === harnessId && providers.size === 1 && providerInstanceId !== undefined &&
+      providers.has(providerInstanceId));
+}
+
 function buildDisabledDriverError(contract: string, resolution: ServiceResolutionV1): PluginApiError {
   if (resolution.status === 'disabled') {
     return new PluginApiError(
@@ -131,7 +175,7 @@ export function resolveDriverForScope(
         throw new PluginApiError('E_PLUGIN_DISABLED', `会话绑定的驱动插件 (${recordedProvider}) 已停用`);
       }
     }
-    if (exactOrCategoryForRecorded) {
+    if (exactOrCategoryForRecorded && !pluginManager.isInstanceKnownDisabled(recordedProvider)) {
       return {
         adapter: exactOrCategoryForRecorded.adapter,
         entry: exactOrCategoryForRecorded.entry,
@@ -147,6 +191,9 @@ export function resolveDriverForScope(
           exactOrCategoryForRecorded.entry?.providerRunId ?? exactOrCategoryForRecorded.adapter.providerRunId,
         source: 'session_owner',
       };
+    }
+    if (opts.currentHarnessId === harnessId) {
+      throw new PluginApiError('E_SERVICE_UNAVAILABLE', `会话绑定的驱动插件 (${recordedProvider}) 未提供 ${harnessId}，请明确切换驱动`);
     }
   }
 

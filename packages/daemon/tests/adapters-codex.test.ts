@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { HarnessCapabilitiesV2Schema, HarnessInfoSchema } from '@harnessmate/protocol';
 import {
@@ -58,6 +59,44 @@ afterEach(() => {
 });
 
 describe('CodexAppServerAdapter (hm.adapter.codex) V2 & Offline NDJSON Replay', () => {
+  it('settles native permissions, sequential questions, and MCP form requests exactly once', async () => {
+    const cwd = makeTempDir('hm-codex-native-requests-');
+    const log = path.join(cwd, 'native.jsonl');
+    const fixture = fileURLToPath(new URL('./fixtures/codex-workbench-app-server.mjs', import.meta.url));
+    const adapter = new CodexAppServerAdapter(process.execPath, [fixture, log, path.join(cwd, 'thread.json')], { codexHome: cwd });
+    const handle = await adapter.createSession({ cwd, permissionMode: 'manual' }) as CodexSessionHandle;
+    const events: NormalizedAdapterEvent[] = [];
+    handle.onEvent(event => events.push(event));
+
+    try {
+      await handle.rollbackThread(2);
+      await handle.sendTurn({ turnId: 'request-turn', text: 'Start the fixture request flow' });
+      await waitFor(() => events.some(event => event.type === 'approval.withdrawn' && event.nativeRequestId === 'codex_req_number_103'));
+      await expect(handle.resolveApproval('codex_req_number_103', 'allow_once')).rejects.toThrow('no longer pending');
+      await handle.resolveApproval('codex_req_number_101', 'allow_once');
+      await handle.resolveApproval('codex_req_number_102', 'deny');
+      await handle.resolveQuestion('codex_req_number_104_0', { selectedOptionIds: ['1'] });
+      expect(events).toContainEqual(expect.objectContaining({ type: 'approval.requested', nativeRequestId: 'codex_req_number_104_1' }));
+      await handle.resolveQuestion('codex_req_number_104_1', { freeText: 'additional context' });
+      await handle.resolveQuestion('codex_req_number_105_0', { selectedOptionIds: ['0'] });
+      const frames = await waitFor(() => {
+        const entries = fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+        return entries.filter(frame => frame.result).length === 5 ? entries : false;
+      });
+      expect(frames.find(frame => frame.method === 'thread/revert')?.params).toEqual({ threadId: 'fixture-codex-thread', beforeTurnId: 'previous' });
+      expect(frames.filter(frame => frame.result).map(({ id, result }) => ({ id, result }))).toEqual(expect.arrayContaining([
+        { id: 101, result: { permissions: { network: { enabled: true } }, scope: 'turn' } },
+        { id: 102, result: { permissions: {}, scope: 'turn' } },
+        { id: 104, result: { answers: { choice: { answers: ['B'] }, text: { answers: ['additional context'] } } } },
+        { id: 105, result: { action: 'accept', content: { color: 'blue' } } },
+        { id: 106, result: { action: 'decline', content: null } },
+      ]));
+      expect(JSON.stringify(events)).not.toContain('code=synthetic');
+    } finally {
+      await handle.dispose();
+    }
+  });
+
   it('exposes flat capabilitiesV2, presentation, dynamic optionDescriptors, and zero Magpie hardcoding', () => {
     const adapter = new CodexAppServerAdapter();
     expect(adapter.driverId).toBe('codex');
@@ -189,6 +228,10 @@ describe('CodexAppServerAdapter (hm.adapter.codex) V2 & Offline NDJSON Replay', 
         process.stdout.write('codex-cli 0.156.1\\n');
         process.exit(0);
       }
+      if (args.join(' ') === 'plugin list --json') {
+        process.stdout.write('[]\\n');
+        process.exit(0);
+      }
       const rl = readline.createInterface({ input: process.stdin });
       rl.on('line', (line) => {
         if (!line.trim()) return;
@@ -290,6 +333,34 @@ describe('CodexAppServerAdapter (hm.adapter.codex) V2 & Offline NDJSON Replay', 
         key: 'reasoningEffort',
         defaultValue: 'xhigh',
       });
+      const catalogFile = path.join(homeA, 'desktop-catalog.json');
+      fs.writeFileSync(path.join(homeA, 'config.toml'), [
+        'model = "desktop-default"',
+        "model_catalog_json = 'desktop-catalog.json' # Selected in the desktop profile",
+        '[profiles.other]',
+        'model = "unselected-profile-model"',
+      ].join('\n'));
+      fs.writeFileSync(path.join(homeA, 'models_cache.json'), JSON.stringify({
+        models: [{ slug: 'stale-cache-model', visibility: 'list' }],
+      }));
+      const desktopModels = [
+        { slug: 'desktop-default', display_name: 'Desktop Default', visibility: 'list', default_reasoning_level: 'high' },
+        { slug: 'desktop-hidden', visibility: 'hide' },
+      ];
+      fs.writeFileSync(catalogFile, JSON.stringify({ models: desktopModels }));
+      const configured = await adapterA.probePassive();
+      expect(configured.defaultModelId).toBe('desktop-default');
+      expect(configured.models).toMatchObject([{ id: 'desktop-default', displayName: 'Desktop Default', defaultEffort: 'high' }]);
+      fs.writeFileSync(catalogFile, JSON.stringify({
+        models: [...desktopModels, { slug: 'desktop-added', visibility: 'list' }],
+      }));
+      expect((await adapterA.probe()).models.map(model => model.id)).toEqual(['desktop-default', 'desktop-added']);
+      expect((await adapterB.probePassive()).models).toEqual([]);
+
+      expect(await adapterB.runPluginCli(tmp, ['plugin', 'list', '--json'])).toBe('[]');
+      const pluginCall = JSON.parse(fs.readFileSync(invocationsLog, 'utf8').trim().split('\n').at(-1)!);
+      expect(pluginCall).toMatchObject({ args: ['plugin', 'list', '--json'], CODEX_HOME: path.resolve(homeB),
+        OPENAI_API_KEY: 'sk-instance-b-only', HARNESSMATE_LOCAL_TOKEN: null });
     } finally {
       if (prevHostCodexHome === undefined) delete process.env.CODEX_HOME;
       else process.env.CODEX_HOME = prevHostCodexHome;
@@ -310,6 +381,8 @@ describe('CodexAppServerAdapter (hm.adapter.codex) V2 & Offline NDJSON Replay', 
     const fixtures = {
       basicTurnNotifications: [
         { jsonrpc: '2.0', method: 'turn/started', params: { threadId: 'thr_1', turn: { id: 'nt_1' } } },
+        { jsonrpc: '2.0', method: 'turn/plan/updated', params: { threadId: 'thr_1', turnId: 'nt_1', plan: [{ step: 'Run tests', status: 'inProgress' }] } },
+        { jsonrpc: '2.0', method: 'item/completed', params: { item: { id: 'plan_1', type: 'plan', text: 'Final plan' } } },
         { jsonrpc: '2.0', method: 'item/started', params: { item: { id: 'cmd_1', type: 'commandExecution', command: 'pnpm test', processId: 'pid_77' } } },
         { jsonrpc: '2.0', method: 'item/fileChange/patchUpdated', params: { itemId: 'fc_1', path: 'src/app.ts', patch: '--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-a\n+b' } },
         { jsonrpc: '2.0', method: 'thread/tokenUsage/updated', params: { tokenUsage: { modelContextWindow: 200000, last: { inputTokens: 1200, outputTokens: 350, cachedInputTokens: 400, reasoningOutputTokens: 90, totalTokens: 1550 } } } },
@@ -337,18 +410,39 @@ describe('CodexAppServerAdapter (hm.adapter.codex) V2 & Offline NDJSON Replay', 
           process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');
         } else if (msg.method === 'thread/start') {
           process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_1', model: 'gpt-5.4' } } }) + '\\n');
+        } else if (msg.method === 'collaborationMode/list') {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { data: [
+            { mode: 'plan', model: 'preset-model', reasoning_effort: 'high' }, { mode: 'default' },
+          ] } }) + '\\n');
         } else if (msg.method === 'turn/start') {
-          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'nt_1' } } }) + '\\n');
+          const prompt = msg.params?.input?.[0]?.text;
+          const nativeId = prompt === 'basic' ? 'nt_1' : prompt === 'steer_target' ? 'nt_steer' : 'nt_' + prompt;
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: nativeId } } }) + '\\n');
           if (msg.params?.input?.[0]?.text === 'basic') {
             for (const frame of fixtures.basicTurnNotifications) {
               process.stdout.write(JSON.stringify(frame) + '\\n');
             }
-          } else {
+          } else if (prompt === 'steer_target') {
             process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'turn/started', params: { threadId: 'thr_1', turn: { id: 'nt_steer' } } }) + '\\n');
+          } else {
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: nativeId, status: 'completed' } } }) + '\\n');
           }
         } else if (msg.method === 'turn/steer') {
+          if (msg.params.expectedTurnId !== 'nt_steer' || 'turnId' in msg.params) {
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'expectedTurnId is required' } }) + '\\n');
+            return;
+          }
           process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');
           process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'nt_steer', status: 'completed' } } }) + '\\n');
+        } else if (msg.method === 'review/start') {
+          const frames = [
+            { id: msg.id, result: { turn: { id: 'review_turn' }, reviewThreadId: 'thr_1' } },
+            { method: 'turn/started', params: { threadId: 'thr_1', turn: { id: 'review_turn' } } },
+            { method: 'item/started', params: { item: { id: 'review_1', type: 'enteredReviewMode' } } },
+            { method: 'item/completed', params: { item: { id: 'review_1', type: 'exitedReviewMode', review: 'Review results' } } },
+            { method: 'turn/completed', params: { turn: { id: 'review_turn', status: 'completed' } } },
+          ];
+          for (const frame of frames) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\\n');
         } else if (msg.method === 'thread/fork') {
           process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_fork_2' } } }) + '\\n');
         } else if (msg.method === 'thread/rollback') {
@@ -401,7 +495,8 @@ describe('CodexAppServerAdapter (hm.adapter.codex) V2 & Offline NDJSON Replay', 
       // Steer, fork, rollback, native commands
       await handle.sendTurn({ turnId: 'turn_2', text: 'steer_target' });
       await waitFor(() => events.some((e) => e.type === 'turn.started' && e.turnId === 'turn_2'));
-      await handle.runNativeCommand('steer', 'focus on tests');
+      await expect(handle.steerTurn({ turnId: 'other_turn', text: 'stale' })).rejects.toThrow('changed');
+      await handle.steerTurn({ turnId: 'turn_2', text: 'focus on tests' });
       await waitFor(() => events.some((e) => e.type === 'turn.completed' && e.turnId === 'turn_2'));
 
       const forked = await handle.forkNativeSession();
@@ -410,6 +505,21 @@ describe('CodexAppServerAdapter (hm.adapter.codex) V2 & Offline NDJSON Replay', 
       expect(await handle.runNativeCommand('skills', '')).toContain('tdd');
       expect(await handle.runNativeCommand('goal', 'Ship M1A')).toContain('Ship M1A');
       expect(await handle.runNativeCommand('compact', '')).toContain('compaction');
+      await handle.sendTurn({ turnId: 'turn_3', text: 'Review current changes',
+        cliCommand: '/review {"type":"uncommittedChanges"}' });
+      await waitFor(() => events.some(e => e.type === 'turn.completed' && e.turnId === 'turn_3'));
+      await handle.updateConfig({ permissionMode: 'plan' });
+      await handle.sendTurn({ turnId: 'plan', text: 'plan' });
+      await waitFor(() => events.some(e => e.type === 'turn.completed' && e.turnId === 'plan'));
+      await handle.updateConfig({ permissionMode: 'auto' });
+      await handle.sendTurn({ turnId: 'execute', text: 'execute' });
+      await waitFor(() => events.some(e => e.type === 'turn.completed' && e.turnId === 'execute'));
+      expect(events).toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: 'turn_block.ext', blockType: 'ext:codex.plan', status: 'running' }),
+        expect.objectContaining({ type: 'turn_block.ext', blockType: 'ext:codex.plan', fallbackSummary: 'Final plan' }),
+        expect.objectContaining({ type: 'turn_block.ext', blockType: 'ext:codex.goal', fallbackSummary: 'Ship M1A' }),
+        expect.objectContaining({ type: 'turn_block.ext', blockType: 'ext:codex.review', fallbackSummary: 'Review results' }),
+      ]));
 
       const recorded = fs
         .readFileSync(requestsLog, 'utf8')
@@ -426,8 +536,18 @@ describe('CodexAppServerAdapter (hm.adapter.codex) V2 & Offline NDJSON Replay', 
       });
       const startReq = recorded.find((r) => r.method === 'thread/start');
       expect(startReq?.params?.serviceTier).toBe('fast');
+      const turns = recorded.filter((r) => r.method === 'turn/start');
+      expect(turns.at(-2)?.params).toMatchObject({ approvalPolicy: 'on-request',
+        sandboxPolicy: { type: 'readOnly', networkAccess: false },
+        collaborationMode: { mode: 'plan', settings: { model: 'gpt-5.4' } } });
+      expect(turns.at(-1)?.params).toMatchObject({ approvalPolicy: 'never',
+        sandboxPolicy: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
+        collaborationMode: { mode: 'default', settings: { model: 'gpt-5.4' } } });
       expect(recorded.some((r) => r.method === 'turn/steer')).toBe(true);
       expect(recorded.some((r) => r.method === 'thread/fork')).toBe(true);
+      expect(recorded.find(r => r.method === 'review/start')?.params).toEqual({
+        threadId: 'thr_1', delivery: 'inline', target: { type: 'uncommittedChanges' },
+      });
       expect(recorded.find((r) => r.method === 'thread/rollback')?.params).toEqual({
         threadId: 'thr_1',
         numTurns: 2,
@@ -483,7 +603,10 @@ describe('CodexAppServerAdapter (hm.adapter.codex) V2 & Offline NDJSON Replay', 
             process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'nt_quota' } } }) + '\\n');
             process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'nt_quota', status: 'failed', error: { message: '429 usage limit exceeded' } } } }) + '\\n');
           }
+        } else if (msg.method === 'thread/backgroundTerminals/list') {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { data: [{ processId: 'bg_listed' }] } }) + '\\n');
         } else if (msg.method === 'turn/interrupt' || msg.method === 'thread/backgroundTerminals/terminate') {
+          if (msg.method === 'thread/backgroundTerminals/terminate' && (typeof msg.params.processId !== 'string' || 'processIds' in msg.params)) process.exit(2);
           process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');
         }
       });
@@ -554,10 +677,10 @@ describe('CodexAppServerAdapter (hm.adapter.codex) V2 & Offline NDJSON Replay', 
         recorded.some(
           (r) =>
             r.method === 'thread/backgroundTerminals/terminate' &&
-            Array.isArray(r.params?.processIds) &&
-            r.params.processIds.includes('bg_proc_99'),
+            r.params?.processId === 'bg_proc_99',
         ),
       ).toBe(true);
+      expect(recorded.some(r => r.method === 'thread/backgroundTerminals/terminate' && r.params?.processId === 'bg_listed')).toBe(true);
       expect(
         recorded.some(
           (r) => r.method === 'turn/interrupt' && r.params?.turnId === 'nt_early',

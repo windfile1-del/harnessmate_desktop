@@ -1,8 +1,10 @@
 import type { RemoteAccessStatusDto } from '@harnessmate/plugin-api';
 import { Check, Copy, QrCode, RefreshCw, Shield, Smartphone, Wifi } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { copyText } from '../../lib/clipboard';
 import type { TrustedModulePageBridge } from '../../slots/TrustedPluginModuleHost';
+import { getRemoteHttpsUrl, watchActivePairing, withoutExpiredPairing } from './pairing-status';
 
 function formatRelative(ts: number): string {
   const diff = Math.max(0, Date.now() - ts);
@@ -18,12 +20,14 @@ export function RemoteMobilePage({ bridge }: { bridge: TrustedModulePageBridge }
   const [status, setStatus] = useState<RemoteAccessStatusDto | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  const pending = useRef<{ controller: AbortController; mutation: boolean } | null>(null);
 
   const callRemote = useCallback(
-    async <T,>(method: string, args: unknown[] = []): Promise<T> => {
+    async <T,>(method: string, args: unknown[], signal: AbortSignal): Promise<T> => {
       const res = (await bridge.services.call('remote.access.v1', method, args, {
         instanceId: bridge.instanceId,
+        signal,
       })) as { value?: { ok?: boolean; value?: T; error?: { message?: string } } };
       const wrapped = res?.value;
       if (!wrapped?.ok) {
@@ -34,85 +38,135 @@ export function RemoteMobilePage({ bridge }: { bridge: TrustedModulePageBridge }
     [bridge],
   );
 
-  const refreshStatus = useCallback(async () => {
-    setLoading(true);
+  const requestStatus = useCallback(async (
+    run: (signal: AbortSignal) => Promise<RemoteAccessStatusDto>,
+    options: {
+      background?: boolean;
+      mutation?: boolean;
+      failureTitle?: string;
+      onSuccess?: (data: RemoteAccessStatusDto) => void;
+    } = {},
+  ) => {
+    const previous = pending.current;
+    if (previous && (!options.mutation || previous.mutation)) return;
+
+    // A status poll must not overwrite a newly created pairing or toggle.
+    const request = { controller: new AbortController(), mutation: Boolean(options.mutation) };
+    pending.current = request;
+    previous?.controller.abort();
+    if (!options.background) setLoading(true);
     try {
-      const data = await callRemote<RemoteAccessStatusDto>('getStatus', []);
-      setStatus(data);
+      const data = await run(request.controller.signal);
+      if (pending.current !== request) return;
+      setStatus(withoutExpiredPairing(data));
       setError(null);
+      options.onSuccess?.(data);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (pending.current !== request) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      if (options.failureTitle) void bridge.toast(options.failureTitle, msg, 'error').catch(() => {});
     } finally {
-      setLoading(false);
+      if (pending.current === request) {
+        pending.current = null;
+        if (!options.background) setLoading(false);
+      }
     }
-  }, [callRemote]);
+  }, [bridge]);
+
+  const refreshStatus = useCallback((background = false) => requestStatus(
+    (signal) => callRemote<RemoteAccessStatusDto>('getStatus', [], signal),
+    { background },
+  ), [callRemote, requestStatus]);
 
   useEffect(() => {
     void refreshStatus();
+    return () => {
+      const previous = pending.current;
+      pending.current = null;
+      previous?.controller.abort();
+    };
   }, [refreshStatus]);
 
+  const remoteUrl = getRemoteHttpsUrl(status?.remoteUrl);
+  const pairing = remoteUrl ? status?.activePairing : null;
+  const expiresAt = pairing?.expiresAt;
+  useEffect(() => {
+    if (expiresAt === undefined) return;
+    const refresh = () => { void refreshStatus(true); };
+    const stopWatching = watchActivePairing(expiresAt, refresh, () => {
+      setStatus((current) => current && withoutExpiredPairing(current));
+      refresh();
+    });
+    return stopWatching;
+  }, [expiresAt, refreshStatus]);
+
   const handleToggleLan = async () => {
-    if (!status) return;
+    if (!status || (!status.lanEnabled && !status.remoteTlsConfigured)) return;
+    await requestStatus(
+      (signal) => callRemote<RemoteAccessStatusDto>('updateConfig', [{ lanEnabled: !status.lanEnabled }], signal),
+      {
+        mutation: true,
+        failureTitle: '更新远程配置失败',
+        onSuccess: (next) => {
+          void bridge.toast(
+            next.lanEnabled ? '已开启局域网远程访问' : '已关闭局域网远程访问',
+            next.restartRequired ? '请重启桌面端 Daemon 以应用网络监听地址变更。' : undefined,
+            'info',
+          ).catch(() => {});
+        },
+      },
+    );
+  };
+
+  const handleCreatePairing = () => requestStatus(
+    (signal) => callRemote<RemoteAccessStatusDto>('createPairing', [{}], signal),
+    { mutation: true, failureTitle: '生成配对码失败' },
+  );
+
+  const handleRevokeDevice = (deviceId: string) => requestStatus(
+    async (signal) => {
+      await callRemote<{ revoked: boolean }>('revokeDevice', [{ deviceId }], signal);
+      return callRemote<RemoteAccessStatusDto>('getStatus', [], signal);
+    },
+    {
+      mutation: true,
+      failureTitle: '吊销设备失败',
+      onSuccess: () => {
+        void bridge.toast('已吊销该移动设备的远程访问凭证', undefined, 'info').catch(() => {});
+      },
+    },
+  );
+
+  const copyAddress = async (url: string) => {
     try {
-      const next = await callRemote<RemoteAccessStatusDto>('updateConfig', [{ lanEnabled: !status.lanEnabled }]);
-      setStatus(next);
-      setError(null);
-      void bridge.toast(
-        next.lanEnabled ? '已开启局域网远程访问' : '已关闭局域网远程访问',
-        next.restartRequired ? '请重启桌面端 Daemon 以应用网络监听地址变更。' : undefined,
-        'info',
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setError(msg);
-      void bridge.toast('更新远程配置失败', msg, 'error');
+      await copyText(url);
+      setCopiedUrl(url);
+    } catch {
+      void bridge.toast('复制地址失败', '请手动选择并复制 HTTPS 地址。', 'warning').catch(() => {});
     }
   };
 
-  const handleCreatePairing = async () => {
-    try {
-      const next = await callRemote<RemoteAccessStatusDto>('createPairing', [{}]);
-      setStatus(next);
-      setError(null);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setError(msg);
-      void bridge.toast('生成配对码失败', msg, 'error');
-    }
-  };
-
-  const handleRevokeDevice = async (deviceId: string) => {
-    try {
-      await callRemote<{ revoked: boolean }>('revokeDevice', [{ deviceId }]);
-      await refreshStatus();
-      void bridge.toast('已吊销该移动设备的远程访问凭证', undefined, 'info');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setError(msg);
-      void bridge.toast('吊销设备失败', msg, 'error');
-    }
-  };
-
-  const copyText = (key: string, value: string) => {
-    void navigator.clipboard?.writeText(value);
-    setCopiedKey(key);
-    window.setTimeout(() => setCopiedKey(null), 1500);
-  };
+  useEffect(() => {
+    if (!copiedUrl) return;
+    const timer = setTimeout(() => setCopiedUrl(null), 1500);
+    return () => clearTimeout(timer);
+  }, [copiedUrl]);
 
   const activeDevices = (status?.pairedDevices ?? []).filter((d) => !d.revokedAt);
 
   return (
     <div
       data-testid="remote-mobile-plugin-page"
-      className="mx-auto flex h-full w-full max-w-[760px] flex-col gap-4 overflow-y-auto p-6"
+      className="mx-auto flex h-full w-full max-w-[960px] flex-col gap-4 overflow-y-auto p-4 sm:p-6"
     >
-      <div className="flex items-start justify-between gap-4">
+      <div className="hm-secondary-hero">
         <div>
           <h2 className="text-[17px] font-semibold tracking-tight text-[var(--text-primary)]">
-            移动端 HarnessMate 远程联动
+            手机联动
           </h2>
           <p className="mt-0.5 text-[12px] text-[var(--text-muted)]">
-            HM-Remote v1 · 由独立插件 {bridge.instanceId} 提供 · 局域网显式授权 + Tailscale 直连 · 绝不向远程暴露本地全权令牌
+            使用一次性配对码连接手机，并管理设备的远程访问权限。
           </p>
         </div>
         <button
@@ -160,14 +214,18 @@ export function RemoteMobilePage({ bridge }: { bridge: TrustedModulePageBridge }
               开启局域网 / Tailscale 远程访问
             </div>
             <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
-              默认仅监听 127.0.0.1；开启后外部设备仍须通过一次性配对码换取设备 Token 才可访问。停用本插件将立即撤销所有远程设备连接。
+              默认仅允许本机访问。开启后，移动设备必须使用 HTTPS 和一次性配对码连接。
             </p>
           </div>
         </div>
         <button
           type="button"
           onClick={() => void handleToggleLan()}
-          className="relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors"
+          disabled={!status || loading || (!status.lanEnabled && !status.remoteTlsConfigured)}
+          role="switch"
+          aria-checked={Boolean(status?.lanEnabled)}
+          aria-label="局域网或 Tailscale 远程访问"
+          className="relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors disabled:cursor-default disabled:opacity-60"
           style={{
             backgroundColor: status?.lanEnabled ? 'var(--accent-emerald)' : 'var(--border-strong)',
           }}
@@ -189,41 +247,35 @@ export function RemoteMobilePage({ bridge }: { bridge: TrustedModulePageBridge }
             border: '1px solid var(--border-hairline)',
           }}
         >
-          <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
-            <span>桌面节点地址（端口 {status.port}）</span>
+          <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+            <span>远程 HTTPS 地址</span>
             <span className="font-mono-code">{status.desktopName}</span>
           </div>
-          {[
-            ...status.tailscaleAddresses.map((ip) => ({ label: 'Tailscale', url: `http://${ip}:${status.port}` })),
-            ...status.lanAddresses.map((ip) => ({ label: '局域网', url: `http://${ip}:${status.port}` })),
-          ].map((ep) => (
-            <div
-              key={ep.url}
-              className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5"
-              style={{ backgroundColor: 'var(--bg-surface)' }}
-            >
-              <div className="flex items-center gap-2 font-mono-code text-[12px]">
-                <span
-                  className="rounded px-1.5 py-0.5 text-[10px] text-[var(--accent-indigo)]"
-                  style={{ backgroundColor: 'var(--accent-indigo-soft)' }}
-                >
-                  {ep.label}
-                </span>
-                <span className="text-[var(--text-primary)]">{ep.url}</span>
-              </div>
+          {remoteUrl ? (
+            <div className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5">
+              <span className="min-w-0 break-all font-mono-code text-[var(--text-primary)]">{remoteUrl}</span>
               <button
                 type="button"
-                onClick={() => copyText(ep.url, ep.url)}
-                className="cursor-pointer text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                aria-label="复制远程 HTTPS 地址"
+                onClick={() => void copyAddress(remoteUrl)}
+                className="shrink-0 cursor-pointer text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               >
-                {copiedKey === ep.url ? (
+                {copiedUrl === remoteUrl ? (
                   <Check size={13} className="text-[var(--accent-emerald)]" />
                 ) : (
                   <Copy size={13} />
                 )}
               </button>
             </div>
-          ))}
+          ) : (
+            <p className="text-[var(--text-muted)]">
+              {!status.remoteTlsConfigured
+                ? '未配置远程 TLS。请先配置手机可验证的证书、私钥与 HTTPS 地址，然后重启桌面端。'
+                : status.lanEnabled
+                  ? '远程 HTTPS 未在监听。请重启桌面端应用远程设置后刷新此页。'
+                  : '开启远程访问并重启桌面端后，实际可用的 HTTPS 地址会显示在此处。'}
+            </p>
+          )}
         </div>
       )}
 
@@ -242,25 +294,28 @@ export function RemoteMobilePage({ bridge }: { bridge: TrustedModulePageBridge }
           <button
             type="button"
             onClick={() => void handleCreatePairing()}
-            className="cursor-pointer rounded-xl px-3 py-1.5 text-[12px] font-medium text-white"
-            style={{ backgroundColor: 'var(--accent-indigo)' }}
+            disabled={!remoteUrl || loading}
+            className="cursor-pointer rounded-xl px-3 py-1.5 text-[12px] font-medium disabled:cursor-default disabled:opacity-60"
+            style={{ backgroundColor: 'var(--action-bg)', color: 'var(--action-text)' }}
           >
-            {status?.activePairing ? '刷新配对码' : '生成配对二维码'}
+            {pairing ? '刷新配对码' : '生成配对码'}
           </button>
         </div>
 
-        {status?.activePairing && (
+        {pairing && (
           <div className="mt-4 flex flex-col items-center gap-4 sm:flex-row">
-            <div className="rounded-xl bg-white p-3">
-              <QRCodeSVG value={status.activePairing.qrUri} size={136} />
-            </div>
+            {pairing.qrUri && (
+              <div className="rounded-xl bg-white p-3">
+                <QRCodeSVG value={pairing.qrUri} size={136} />
+              </div>
+            )}
             <div className="flex-1 space-y-2 text-center sm:text-left">
               <div className="text-[11.5px] text-[var(--text-muted)]">6 位一次性配对短码（5 分钟有效）</div>
               <div className="font-mono-code text-[28px] font-bold tracking-[0.22em] text-[var(--accent-star)]">
-                {status.activePairing.code}
+                {pairing.code}
               </div>
               <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-                在移动端 HarnessMate「远程桌面」中扫描二维码或输入上方地址与配对码，即可远程接管桌面会话与工具审批。
+                在移动端 HarnessMate「远程桌面」中{pairing.qrUri ? '扫描二维码，或' : ''}输入上方 HTTPS 地址和配对码。
               </p>
             </div>
           </div>
@@ -305,7 +360,8 @@ export function RemoteMobilePage({ bridge }: { bridge: TrustedModulePageBridge }
                 <button
                   type="button"
                   onClick={() => void handleRevokeDevice(d.id)}
-                  className="cursor-pointer rounded-lg px-2.5 py-1 text-[11.5px] text-[var(--accent-rose)] hover:bg-[var(--accent-rose-soft)]"
+                  disabled={loading}
+                  className="cursor-pointer rounded-lg px-2.5 py-1 text-[11.5px] text-[var(--accent-rose)] hover:bg-[var(--accent-rose-soft)] disabled:opacity-60"
                 >
                   吊销
                 </button>

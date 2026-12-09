@@ -113,7 +113,9 @@ it('checks expired snoozes from a resumed clock, publishes a single reminder and
   await daemon.pluginManager.togglePlugin(pluginId, true);
   expect(daemon.store.listPluginStorageKeys(scope, pluginId)).toEqual([]);
   const service = daemon.pluginManager.host.get<TriageInboxService>('triage-inbox')!;
-  const socket = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws`);
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws`, {
+    headers: { Authorization: `Bearer ${daemon.config.localToken}` },
+  });
   sockets.add(socket);
   await once(socket, 'open');
   const seen: unknown[] = [];
@@ -188,7 +190,9 @@ it('projects background approval and turn completion on the desktop socket witho
   const { daemon, port, dataDir } = await start(tempDir(), [mock.adapter]);
   const session = await createSession(daemon, dataDir, mock.adapter.id);
   await daemon.pluginManager.togglePlugin(pluginId, true);
-  const socket = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws`);
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws`, {
+    headers: { Authorization: `Bearer ${daemon.config.localToken}` },
+  });
   sockets.add(socket);
   await once(socket, 'open');
   const updates: SessionTriageState[] = [];

@@ -795,6 +795,7 @@ export declare const PEER_CONTRACT_VERSIONS: {
     readonly 'agy.runtime.v1': "1.0.0";
     readonly 'agy.accounts.v1': "1.0.0";
     readonly 'agy.workbench.v1': "1.0.0";
+    readonly 'codex.runtime.v1': "1.0.0";
 };
 export interface ServiceChannelEvent<T = Record<string, unknown>> {
     contract: string;
@@ -2879,6 +2880,8 @@ export interface SessionDataServiceV1 {
     listTurnItems(req: {
         sessionId: string;
         afterSeq?: number;
+        /** With afterSeq, resume after the exact (seq, itemId) tuple, including other items at the same seq. */
+        afterItemId?: string;
         beforeSeq?: number;
         turnId?: string;
         blockTypes?: string[];
@@ -2886,6 +2889,8 @@ export interface SessionDataServiceV1 {
     }): Promise<ServiceMethodResult<{
         items: PublicTurnBlock[];
         nextSeq: number | null;
+        /** Optional for legacy providers. Set with nextSeq when more items remain. */
+        nextItemId?: string | null;
         stream: SessionDataStreamIdentity;
     }>>;
     getTurnItem(req: {
@@ -3136,6 +3141,10 @@ export interface SendTurnRuntimeRequest {
         exitCode?: number | null;
     }>;
     harnessId?: string;
+    /** Reject dispatch if the session no longer uses the requested harness. */
+    requireCurrentHarness?: boolean;
+    /** Reopen the bound driver connection using the current persisted session configuration. */
+    renewDriverConnection?: boolean;
     model?: string | null;
     turnOptions?: Record<string, string | number | boolean>;
     omitHandoff?: boolean;
@@ -4432,6 +4441,7 @@ export interface RemoteDeviceDto {
 export interface RemotePairingCodeDto {
     code: string;
     expiresAt: number;
+    /** Empty when a legacy QR invitation is not safe to issue. */
     qrUri: string;
 }
 export interface RemoteAccessStatusDto {
@@ -4440,6 +4450,10 @@ export interface RemoteAccessStatusDto {
     desktopName: string;
     port: number;
     lanEnabled: boolean;
+    /** True when a usable HTTPS identity and advertised origin were configured. */
+    remoteTlsConfigured?: boolean;
+    /** HTTPS origin for remote pairing; absent until the listener is active. */
+    remoteUrl?: string;
     lanAddresses: string[];
     tailscaleAddresses: string[];
     activePairing: RemotePairingCodeDto | null;

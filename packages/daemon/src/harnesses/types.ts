@@ -59,6 +59,8 @@ export interface AdapterSessionConfig {
   model?: string | null;
   reasoningEffort?: ReasoningEffort | null;
   permissionMode: PermissionMode;
+  /** Host-enforced isolation for delegated review; never inferred from prompt text. */
+  strictReadOnly?: boolean;
   nativeSessionId?: string | null;
   nativeHistorySource?: DiscoveredCliSession['source'];
   nativeHistoryPath?: string;
@@ -119,7 +121,7 @@ export type NormalizedAdapterEvent =
     }
   | { type: 'session.title_updated'; title: string }
   | { type: 'turn.started'; turnId: string; continuation?: boolean }
-  | { type: 'turn.completed'; turnId: string; stopReason?: string }
+  | { type: 'turn.completed'; turnId: string; stopReason?: string; nativeTurnId?: string; nativeThreadId?: string }
   | { type: 'turn.failed'; turnId: string; message: string; code?: string; failureClass?: string; resetAt?: number | null }
   | { type: 'turn.cancelled'; turnId: string }
   | { type: 'message.assistant.delta'; turnId: string; text: string; messageId?: string; parentToolUseId?: string }
@@ -168,6 +170,7 @@ export type NormalizedAdapterEvent =
       questionSpec?: UserQuestionSpec;
       secretSpec?: SecretRequestSpec;
     }
+  | { type: 'approval.withdrawn'; turnId?: string; nativeRequestId: string }
   | {
       type: 'command.output.delta';
       turnId: string;
@@ -191,6 +194,9 @@ export type NormalizedAdapterEvent =
 export interface AdapterSessionHandle {
   readonly nativeSessionId: string | null;
   readonly pluginMcpAvailable?: boolean;
+  isReusable?(): boolean;
+  /** Reserve the current connection through context injection and turn dispatch. */
+  acquireTurnDispatch?(): () => void;
   sendTurn(input: TurnInput): Promise<{ driverUsed?: ContextInjectionDriver } | void>;
   listSkills?(): Promise<NativeSkill[]>;
   /** Vendor-neutral native command execution (replaces vendor-specific handle methods such as runCodexGoal). */
@@ -235,6 +241,23 @@ export interface AdapterUsageLimitResult {
 }
 
 export interface HarnessAdapter {
+  forkStoredSession?(request: {
+    cwd: string;
+    nativeSessionId: string;
+    nativeHistoryPath?: string;
+    lastTurnId?: string;
+    signal?: AbortSignal;
+  }): Promise<string>;
+  listStoredSessions?(request: { cwd: string; cursor?: string; archived?: boolean; signal?: AbortSignal }): Promise<{
+    threads: import('@harnessmate/plugin-api').CodexStoredThread[];
+    nextCursor: string | null;
+  }>;
+  runPluginCli?(cwd: string, args: string[], signal?: AbortSignal): Promise<string>;
+  updateStoredThread?(request: { cwd: string; threadId: string; update: import('@harnessmate/plugin-api').CodexThreadUpdate; signal?: AbortSignal }): Promise<void>;
+  listCodexMcpStatus?(request: { cwd: string; cursor?: string; signal?: AbortSignal }): Promise<{
+    servers: import('@harnessmate/plugin-api').CodexMcpServerStatus[];
+    nextCursor: string | null;
+  }>;
   readonly id: string;
   readonly kind: HarnessKind;
   readonly driverId?: HarnessDriverId;
@@ -250,6 +273,7 @@ export interface HarnessAdapter {
   readonly presentation?: HarnessPresentationMeta;
   readonly supportedCommands?: DriverCommandCapability[];
   readonly isCustom?: boolean;
+  readonly supportsStrictReadOnly?: boolean;
   readonly pluginMcpTransport?: 'http' | 'acp';
 
   /** Passive health check: must NOT spawn stateful sessions or create side effects. */

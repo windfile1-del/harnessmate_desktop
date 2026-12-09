@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { UploadAttachmentRequestSchema } from '@harnessmate/protocol';
 import { AttachmentService, inferMimeType } from '../../core/attachment-service.js';
@@ -176,6 +177,140 @@ export function registerFilesAttachmentsRulesCompatRoutes(
         truncated: file.truncated,
         sizeBytes: file.sizeBytes,
       };
+    } catch (err) {
+      const mapped = httpStatusForPluginError(err, 400);
+      return reply.code(mapped.status).send({ error: mapped.message, code: mapped.code });
+    }
+  });
+
+  async function serveWorkspaceRawFile(
+    request: import('fastify').FastifyRequest,
+    reply: import('fastify').FastifyReply,
+    sessionCwd: string,
+    requestedPath: string,
+  ) {
+    const rootReal = fs.realpathSync(sessionCwd);
+    const cleaned = requestedPath.replace(/^\/+/, '');
+    const candidate = path.isAbsolute(requestedPath)
+      ? requestedPath
+      : path.resolve(rootReal, cleaned);
+    if (!fs.existsSync(candidate)) {
+      return reply.code(404).send({ error: 'File not found' });
+    }
+    let targetReal = fs.realpathSync(candidate);
+    let stat = fs.statSync(targetReal);
+    if (stat.isDirectory()) {
+      const idxHtml = path.join(targetReal, 'index.html');
+      if (fs.existsSync(idxHtml) && fs.statSync(idxHtml).isFile()) {
+        targetReal = fs.realpathSync(idxHtml);
+        stat = fs.statSync(targetReal);
+      } else {
+        return reply.code(400).send({ error: 'Target is a directory' });
+      }
+    }
+    const rel = path.relative(rootReal, targetReal);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      return reply.code(403).send({ error: 'Path escapes workspace root' });
+    }
+    if (!stat.isFile()) {
+      return reply.code(400).send({ error: 'Target is not a file' });
+    }
+    const ext = path.extname(targetReal).toLowerCase();
+    const mimeMap: Record<string, string> = {
+      '.html': 'text/html; charset=utf-8',
+      '.htm': 'text/html; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.js': 'text/javascript; charset=utf-8',
+      '.mjs': 'text/javascript; charset=utf-8',
+      '.cjs': 'text/javascript; charset=utf-8',
+      '.json': 'application/json; charset=utf-8',
+      '.map': 'application/json; charset=utf-8',
+      '.wasm': 'application/wasm',
+      '.svg': 'image/svg+xml; charset=utf-8',
+      '.xml': 'application/xml; charset=utf-8',
+      '.txt': 'text/plain; charset=utf-8',
+      '.md': 'text/markdown; charset=utf-8',
+      '.csv': 'text/csv; charset=utf-8',
+      '.woff2': 'font/woff2',
+      '.woff': 'font/woff',
+      '.ttf': 'font/ttf',
+      '.otf': 'font/otf',
+      '.mp4': 'video/mp4',
+      '.m4v': 'video/mp4',
+      '.webm': 'video/webm',
+      '.mov': 'video/quicktime',
+      '.ogv': 'video/ogg',
+      '.mp3': 'audio/mpeg',
+      '.wav': 'audio/wav',
+      '.ogg': 'audio/ogg',
+      '.m4a': 'audio/mp4',
+      '.flac': 'audio/flac',
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.gif': 'image/gif',
+      '.avif': 'image/avif',
+      '.ico': 'image/x-icon',
+      '.bmp': 'image/bmp',
+      '.pdf': 'application/pdf',
+    };
+    const contentType = mimeMap[ext] ?? inferMimeType(targetReal);
+    reply.header('Content-Type', contentType);
+    reply.header('Accept-Ranges', 'bytes');
+    reply.header('Cache-Control', 'no-store');
+    reply.header('X-Content-Type-Options', 'nosniff');
+
+    const rangeHeader = request.headers.range;
+    if (typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
+      const [startStr, endStr] = rangeHeader.slice(6).split('-');
+      const start = startStr ? Number.parseInt(startStr, 10) : 0;
+      const end = endStr ? Number.parseInt(endStr, 10) : stat.size - 1;
+      if (
+        !Number.isFinite(start) ||
+        !Number.isFinite(end) ||
+        start < 0 ||
+        end >= stat.size ||
+        start > end
+      ) {
+        reply.header('Content-Range', `bytes */${stat.size}`);
+        return reply.code(416).send();
+      }
+      reply.header('Content-Range', `bytes ${start}-${end}/${stat.size}`);
+      reply.header('Content-Length', String(end - start + 1));
+      return reply.code(206).send(fs.createReadStream(targetReal, { start, end }));
+    }
+
+    reply.header('Content-Length', String(stat.size));
+    return reply.send(fs.createReadStream(targetReal));
+  }
+
+  app.get('/api/v1/sessions/:id/file-raw', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const session = await sessionManager.getSessionAsync(id);
+    if (!session) return reply.code(404).send({ error: 'Session not found' });
+    const q = request.query as { path?: string };
+    if (typeof q.path !== 'string' || !q.path.trim()) {
+      return reply.code(400).send({ error: 'Missing path parameter' });
+    }
+    try {
+      return await serveWorkspaceRawFile(request, reply, session.cwd, q.path);
+    } catch (err) {
+      const mapped = httpStatusForPluginError(err, 400);
+      return reply.code(mapped.status).send({ error: mapped.message, code: mapped.code });
+    }
+  });
+
+  app.get('/api/v1/sessions/:id/site/*', async (request, reply) => {
+    const params = request.params as { id: string; '*'?: string };
+    const session = await sessionManager.getSessionAsync(params.id);
+    if (!session) return reply.code(404).send({ error: 'Session not found' });
+    const wildPath = typeof params['*'] === 'string' ? params['*'] : '';
+    if (!wildPath.trim()) {
+      return reply.code(400).send({ error: 'Missing site file path' });
+    }
+    try {
+      return await serveWorkspaceRawFile(request, reply, session.cwd, wildPath);
     } catch (err) {
       const mapped = httpStatusForPluginError(err, 400);
       return reply.code(mapped.status).send({ error: mapped.message, code: mapped.code });

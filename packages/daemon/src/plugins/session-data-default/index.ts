@@ -564,18 +564,27 @@ export function createDefaultSessionDataPlugin(
           const limit = typeof req.limit === 'number' && Number.isFinite(req.limit)
             ? Math.min(2000, Math.max(1, Math.floor(req.limit)))
             : 50;
+          if (req.afterItemId !== undefined && (
+            typeof req.afterItemId !== 'string' || typeof req.afterSeq !== 'number' ||
+            !Number.isSafeInteger(req.afterSeq) || req.afterSeq < 0
+          )) {
+            return peerErr('invalid_request', 'afterItemId requires a non-negative afterSeq cursor.');
+          }
           const raw = repo.listTurnItems(req.sessionId, {
             afterSeq: req.afterSeq,
+            afterItemId: req.afterItemId,
+            beforeSeq: req.beforeSeq,
             turnId: req.turnId,
             blockTypes: req.blockTypes,
-            limit: 2000,
+            limit,
+            lookahead: true,
           });
-          const filtered = req.beforeSeq !== undefined ? raw.filter((item) => item.seq < req.beforeSeq!) : raw;
-          const sliced = filtered.slice(0, limit);
-          const nextSeq = filtered.length > limit && sliced.length > 0 ? sliced[sliced.length - 1]!.seq : null;
+          const sliced = raw.slice(0, limit);
+          const cursor = raw.length > limit ? sliced.at(-1) : undefined;
           return peerOk({
             items: sliced,
-            nextSeq,
+            nextSeq: cursor?.seq ?? null,
+            nextItemId: cursor?.itemId ?? null,
             stream: streamRef(),
           });
         },
@@ -950,13 +959,7 @@ export function createDefaultSessionDataPlugin(
             outputTokens: agg.outputTokens,
             cachedTokens: agg.cachedTokens,
             costUsd: agg.costUsd,
-            dailyBuckets: agg.dailyBuckets.map((b) => ({
-              date: b.date,
-              inputTokens: b.tokens,
-              outputTokens: 0,
-              cachedTokens: 0,
-              costUsd: 0,
-            })),
+            dailyBuckets: agg.dailyUsage,
           }));
           return peerOk({ aggregates });
         },

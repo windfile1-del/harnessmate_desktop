@@ -121,6 +121,7 @@ import type {
   Workspace,
   WorkspaceFileEntry,
   WorkspaceSetupScriptInfo,
+  WsAuthenticateFrame,
   WsClientFrame,
   WsServerFrame,
 } from '@harnessmate/protocol';
@@ -152,6 +153,7 @@ declare global {
     harnessMateBridge?: {
       daemonUrl?: string;
       pickDirectory: () => Promise<string | null>;
+      pluginLocalFolder?: (owner: string, method: string, data?: Record<string, unknown>) => Promise<unknown>;
       openExternal: (url: string) => Promise<void>;
       notify: (title: string, body: string) => void;
       restartApp?: (options?: { safeMode?: boolean }) => Promise<{ ok?: boolean; reason?: string }>;
@@ -980,11 +982,14 @@ export const daemonApi = {
       body: JSON.stringify(policy),
     }),
 
-  getModelCandidates: (sessionId: string, signal?: AbortSignal) =>
+  getModelCandidates: (sessionId: string, signal?: AbortSignal, refresh = false) =>
     apiFetch<Pick<HarnessInfo, 'models' | 'defaultModelId'> & {
       harnessInstanceId: string;
       resolution: ServiceResolutionV1;
-    }>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/model-candidates`, { signal }),
+    }>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/model-candidates${refresh ? '?refresh=1' : ''}`,
+      { signal },
+    ),
 
   getFailoverRecommendation: (sessionId: string, failedInstanceId?: string, failureClass?: string) => {
     const params = new URLSearchParams();
@@ -1098,6 +1103,7 @@ export const daemonApi = {
     text: string,
     attachments?: Attachment[],
     opts?: {
+      requestId?: string;
       harnessId?: string;
       model?: string | null;
       turnOptions?: TurnOptionsMap;
@@ -1112,6 +1118,7 @@ export const daemonApi = {
       body: JSON.stringify({
         text,
         attachments,
+        ...(opts?.requestId ? { requestId: opts.requestId } : {}),
         ...(opts?.terminalContexts && opts.terminalContexts.length > 0
           ? { terminalContexts: opts.terminalContexts }
           : {}),
@@ -1196,6 +1203,24 @@ export const daemonApi = {
     apiFetch<{ relativePath: string; content: string; truncated: boolean; sizeBytes: number }>(
       `/api/v1/sessions/${encodeURIComponent(sessionId)}/file-content?path=${encodeURIComponent(relativePath)}`, { signal },
     ),
+
+  getSessionFileRawUrl: (sessionId: string, relativePath: string) => {
+    const base = getDaemonBaseUrl();
+    const params = new URLSearchParams({ path: relativePath });
+    return `${base}/api/v1/sessions/${encodeURIComponent(sessionId)}/file-raw?${params.toString()}`;
+  },
+
+  getSessionSiteFileUrl: (sessionId: string, relativePath: string) => {
+    const base = getDaemonBaseUrl();
+    const encodedPath = relativePath
+      .replaceAll('\\', '/')
+      .replace(/^\/+/, '')
+      .split('/')
+      .filter(Boolean)
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+    return `${base}/api/v1/sessions/${encodeURIComponent(sessionId)}/site/${encodedPath}`;
+  },
 
   renderSessionFile: (sessionId: string, path: string, line?: number, signal?: AbortSignal) => {
     const query = new URLSearchParams({ path });
@@ -1750,6 +1775,7 @@ export function getSharedDaemonWs(): DaemonWsClient | undefined {
 }
 
 export class DaemonWsClient {
+  private wsAuthenticated = false;
   private frameObservers = new Set<(frame: WsServerFrame) => void>();
   observeFrames(listener: (frame: WsServerFrame) => void): () => void {
     this.frameObservers.add(listener);
@@ -1828,7 +1854,7 @@ export class DaemonWsClient {
   }
 
   sendTerminalInput(terminalId: string, data: string): boolean {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    if (!this.wsAuthenticated || !this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
     this.send({ op: 'terminal_input', terminalId, data });
     return true;
   }
@@ -1858,8 +1884,14 @@ export class DaemonWsClient {
     try {
       const ws = new WebSocket(getDaemonWsUrl());
       this.ws = ws;
+      this.wsAuthenticated = false;
 
       ws.onopen = () => {
+        const frame: WsAuthenticateFrame = { op: 'authenticate' };
+        ws.send(JSON.stringify(frame));
+      };
+
+      const onAuthenticated = () => {
         for (const sub of this.serviceSubscriptions.values()) this.send(sub.frame);
         this.handlers.onConnected(true);
         this.send({ op: 'subscribe_attention' });
@@ -1886,6 +1918,11 @@ export class DaemonWsClient {
         try {
           const hostWsReceivedAt = Date.now();
           const frame = JSON.parse(String(ev.data)) as WsServerFrame;
+          if (this.ws !== ws) return;
+          if (frame.op === 'hello' && !this.wsAuthenticated) {
+            this.wsAuthenticated = true;
+            onAuthenticated();
+          }
           if (frame.op === 'plugins_changed') for (const sub of this.serviceSubscriptions.values()) this.send(sub.frame);
           for (const listener of this.frameObservers) listener(frame);
           if (frame.op === 'service_batch') {
@@ -1909,6 +1946,8 @@ export class DaemonWsClient {
       };
 
       ws.onclose = () => {
+        if (this.ws !== ws || this.closed) return;
+        this.wsAuthenticated = false;
         this.handlers.onConnected(false);
         if (!this.closed) {
           this.reconnectTimer = window.setTimeout(() => this.openSocket(), 1800);
@@ -1927,7 +1966,7 @@ export class DaemonWsClient {
   }
 
   private send(frame: WsClientFrame): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    if (this.wsAuthenticated && this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(frame));
     }
   }

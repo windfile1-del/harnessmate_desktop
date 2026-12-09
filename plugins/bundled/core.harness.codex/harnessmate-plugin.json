@@ -10,7 +10,8 @@
   "provides": [
     "harness.driver.v1",
     "harness.driver.codex.v1",
-    "harness.codex"
+    "harness.codex",
+    "codex.runtime.v1"
   ],
   "contributes": {
     "settingsVersion": 1,

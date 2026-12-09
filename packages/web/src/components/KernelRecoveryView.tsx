@@ -198,11 +198,11 @@ export function KernelRecoveryView({
       aria-label="内核恢复模式"
       data-testid="kernel-recovery-view"
       data-recovery-reason={reasonKind}
-      className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto p-6"
+      className="hm-recovery flex min-h-0 flex-1 items-start justify-center overflow-y-auto p-6"
       style={{ backgroundColor: 'var(--bg-canvas)' }}
     >
       <div
-        className="w-full max-w-2xl space-y-5 rounded-2xl p-6"
+        className="my-auto w-full max-w-2xl space-y-5 rounded-2xl p-6"
         style={{
           backgroundColor: 'var(--bg-surface)',
           border: '1px solid var(--border-strong)',
@@ -220,7 +220,7 @@ export function KernelRecoveryView({
             <ShieldAlert size={20} />
           </div>
           <div className="min-w-0 space-y-1">
-            <h1 className="text-[16px] font-semibold text-[var(--text-primary)]">{heading.title}</h1>
+            <h1 className="text-[24px] font-semibold tracking-tight text-[var(--text-primary)]">{heading.title}</h1>
             <p className="text-[12.5px] leading-relaxed text-[var(--text-secondary)]">{heading.summary}</p>
             {(boundLayoutId || errorMessage) && (
               <div
@@ -259,7 +259,7 @@ export function KernelRecoveryView({
               type="button"
               disabled={busy}
               onClick={() => void handleRestart()}
-              className="cursor-pointer rounded-lg px-3 py-1 text-[11.5px] font-medium text-white disabled:opacity-50"
+              className="hm-recovery-primary cursor-pointer rounded-lg px-3 py-1 text-[11.5px] font-medium disabled:opacity-50"
               style={{ backgroundColor: 'var(--accent-indigo)' }}
             >
               立即重启
@@ -324,7 +324,7 @@ export function KernelRecoveryView({
                   '已重新启用预装组合',
                 )
               }
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl px-3.5 py-2 text-[12px] font-medium text-white disabled:opacity-50"
+              className="hm-recovery-primary inline-flex cursor-pointer items-center gap-1.5 rounded-xl px-3.5 py-2 text-[12px] font-medium disabled:opacity-50"
               style={{ backgroundColor: 'var(--accent-indigo)' }}
             >
               <RotateCcw size={13} />
@@ -453,7 +453,7 @@ export function KernelRecoveryView({
                         type="button"
                         disabled={busy}
                         onClick={() => void handleSelectLayout(plugin)}
-                        className="cursor-pointer rounded-lg px-2.5 py-1 text-[11.5px] font-medium text-white disabled:opacity-50"
+                        className="hm-recovery-primary cursor-pointer rounded-lg px-2.5 py-1 text-[11.5px] font-medium disabled:opacity-50"
                         style={{ backgroundColor: 'var(--accent-indigo)' }}
                       >
                         {plugin.enabled ? '切换为此布局' : '启用并切换'}

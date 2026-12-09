@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
+import { isIP } from 'node:net';
 import {
   REMOTE_ACCESS_CONTRACT,
   REMOTE_ACCESS_CONTRACT_VERSION,
+  PluginApiError,
   type PluginRouteRequest,
   type RemoteAccessServiceV1,
   type RemoteAccessStatusDto,
@@ -16,16 +18,32 @@ import {
   type PairedDevice,
 } from '@harnessmate/protocol';
 import {
-  discoverNetworkAddresses,
   saveConfig,
   type DaemonPersistedConfig,
   type DaemonRuntimePaths,
 } from '../../config.js';
 import type { HostPluginContext } from '../../plugin-host/runtime/lifecycle.js';
-import { hashToken, isLoopbackAddress } from '../../server/auth.js';
+import { getRequestPrincipal, hashToken, isLocalBrowserRequest, isLoopbackAddress, timingSafeEquals } from '../../server/auth.js';
 import { RemoteDeviceRepository } from './persistence.js';
 
 export const REMOTE_MOBILE_PLUGIN_ID = 'core.remote-mobile';
+
+const PAIRING_FAILURE_WINDOW_MS = 5 * 60_000;
+const MAX_PAIRING_FAILURES = 5;
+const MAX_TRACKED_PAIRING_SOURCES = 4096;
+
+function pairingSource(address: string | undefined): string | undefined {
+  if (!address) return undefined;
+  const family = isIP(address);
+  if (family === 4) return address;
+  if (family !== 6 || address.includes('%')) return undefined;
+  const canonical = new URL(`http://[${address}]`).hostname;
+  const mapped = /^\[::ffff:([0-9a-f]+):([0-9a-f]+)\]$/.exec(canonical);
+  if (!mapped) return canonical;
+  const high = Number.parseInt(mapped[1]!, 16);
+  const low = Number.parseInt(mapped[2]!, 16);
+  return [high >> 8, high & 255, low >> 8, low & 255].join('.');
+}
 
 export interface ActivePairingCode {
   code: string;
@@ -36,7 +54,9 @@ export interface RemoteMobileRuntimeContext {
   config: DaemonPersistedConfig;
   paths: DaemonRuntimePaths;
   getBoundPort(): number;
-  getBoundHost(): string;
+  getRemoteUrl(): string | undefined;
+  remoteTlsConfigured: boolean;
+  stopRemoteAccess(): Promise<void>;
 }
 
 function peerOk<T>(value: T): ServiceMethodResult<T> {
@@ -53,6 +73,8 @@ function peerErr<T = never>(
 export class RemoteMobileService {
   private activePairing: ActivePairingCode | null = null;
   private active = true;
+  private readonly pairingFailures = new Map<string, { timestamps: number[]; blockedUntil: number }>();
+  private nextPairingCleanupAt = 0;
 
   constructor(
     private readonly repo: RemoteDeviceRepository,
@@ -63,6 +85,7 @@ export class RemoteMobileService {
   dispose(): void {
     this.active = false;
     this.activePairing = null;
+    this.pairingFailures.clear();
   }
 
   generatePairingCode(ttlMs = 5 * 60_000): ActivePairingCode {
@@ -76,7 +99,7 @@ export class RemoteMobileService {
 
   getActivePairing(): ActivePairingCode | null {
     if (!this.activePairing) return null;
-    if (Date.now() > this.activePairing.expiresAt) {
+    if (Date.now() >= this.activePairing.expiresAt) {
       this.activePairing = null;
       return null;
     }
@@ -89,10 +112,13 @@ export class RemoteMobileService {
     platform: RemoteDevicePlatform,
   ): { device: PairedDevice; token: string } {
     const active = this.getActivePairing();
-    if (!active || active.code !== code.trim()) {
+    if (!active || !timingSafeEquals(active.code, code.trim())) {
       throw new Error('Invalid or expired pairing code');
     }
-    this.activePairing = null;
+    return this.issueDevice(deviceName, platform);
+  }
+
+  private issueDevice(deviceName: string, platform: RemoteDevicePlatform): { device: PairedDevice; token: string } {
     const rawToken = `hmd_${crypto.randomBytes(24).toString('base64url')}`;
     const tokenHash = hashToken(rawToken);
     const device = this.repo.createDevice({
@@ -102,7 +128,75 @@ export class RemoteMobileService {
       tokenHash,
       createdAt: Date.now(),
     });
+    this.activePairing = null;
     return { device, token: rawToken };
+  }
+
+  exchangeFromRequest(
+    address: string | undefined,
+    headers: { host?: string; origin?: string; 'sec-fetch-site'?: string | string[] },
+    body: unknown,
+  ): { status: number; headers: Record<string, string>; body: unknown } {
+    const responseHeaders: Record<string, string> = { 'cache-control': 'no-store' };
+    if ((headers.origin !== undefined || headers['sec-fetch-site'] !== undefined)
+      && (!isLoopbackAddress(address) || !isLocalBrowserRequest(headers))) {
+      return { status: 403, headers: responseHeaders, body: { error: 'Pairing origin is not allowed' } };
+    }
+    const source = pairingSource(address);
+    if (!source) return { status: 400, headers: responseHeaders, body: { error: 'Pairing source is unavailable' } };
+
+    const now = performance.now();
+    const cutoff = now - PAIRING_FAILURE_WINDOW_MS;
+    if (now >= this.nextPairingCleanupAt) {
+      for (const [ip, entry] of this.pairingFailures) {
+        if (entry.blockedUntil <= now && (entry.timestamps.at(-1) ?? -Infinity) <= cutoff) {
+          this.pairingFailures.delete(ip);
+        }
+      }
+      this.nextPairingCleanupAt = now + PAIRING_FAILURE_WINDOW_MS;
+    }
+
+    const previous = this.pairingFailures.get(source);
+    if (previous && previous.blockedUntil > now) {
+      responseHeaders['retry-after'] = String(Math.ceil((previous.blockedUntil - now) / 1_000));
+      return { status: 429, headers: responseHeaders, body: { error: 'Pairing temporarily rate limited' } };
+    }
+    if (!previous && this.pairingFailures.size >= MAX_TRACKED_PAIRING_SOURCES) {
+      responseHeaders['retry-after'] = String(Math.max(1, Math.ceil((this.nextPairingCleanupAt - now) / 1_000)));
+      return { status: 429, headers: responseHeaders, body: { error: 'Pairing temporarily rate limited' } };
+    }
+
+    const parsed = PairExchangeRequestSchema.safeParse(body);
+    const active = this.getActivePairing();
+    if (parsed.success && active && timingSafeEquals(active.code, parsed.data.pairingCode.trim())) {
+      const { device, token } = this.issueDevice(parsed.data.deviceName, parsed.data.platform);
+      return {
+        status: 201,
+        headers: responseHeaders,
+        body: {
+          protocolVersion: PROTOCOL_VERSION,
+          desktopId: this.runtime.config.desktopId,
+          desktopName: this.runtime.config.desktopName,
+          device,
+          token,
+        },
+      };
+    }
+
+    const timestamps = previous?.timestamps.filter((failure) => failure > cutoff) ?? [];
+    timestamps.push(now);
+    if (timestamps.length >= MAX_PAIRING_FAILURES) {
+      this.activePairing = null;
+      this.pairingFailures.set(source, { timestamps: [], blockedUntil: now + PAIRING_FAILURE_WINDOW_MS });
+      responseHeaders['retry-after'] = String(PAIRING_FAILURE_WINDOW_MS / 1_000);
+      return { status: 429, headers: responseHeaders, body: { error: 'Pairing temporarily rate limited' } };
+    }
+    this.pairingFailures.set(source, { timestamps, blockedUntil: 0 });
+    return {
+      status: parsed.success ? 401 : 400,
+      headers: responseHeaders,
+      body: { error: parsed.success ? 'Invalid or expired pairing code' : 'Invalid pairing payload' },
+    };
   }
 
   listDevices(): PairedDevice[] {
@@ -122,25 +216,27 @@ export class RemoteMobileService {
     return this.repo.findActiveByTokenHash(hashToken(token));
   }
 
-  buildStatus(restartRequired?: boolean): RemoteAccessStatusDto {
-    const { lanAddresses, tailscaleAddresses } = discoverNetworkAddresses();
-    const active = this.getActivePairing();
+  buildStatus(includeInvitation = false, restartRequired?: boolean): RemoteAccessStatusDto {
+    const active = includeInvitation ? this.getActivePairing() : null;
     const port = this.runtime.getBoundPort();
     const { config } = this.runtime;
-    const allHosts = [...tailscaleAddresses, ...lanAddresses].map((ip) => `${ip}:${port}`);
+    const remoteUrl = this.runtime.getRemoteUrl();
     return {
       protocolVersion: PROTOCOL_VERSION,
       desktopId: config.desktopId,
       desktopName: config.desktopName,
       port,
       lanEnabled: config.lanEnabled,
-      lanAddresses,
-      tailscaleAddresses,
+      lanAddresses: [],
+      tailscaleAddresses: [],
+      remoteTlsConfigured: this.runtime.remoteTlsConfigured,
+      ...(remoteUrl ? { remoteUrl } : {}),
       activePairing: active
         ? {
             code: active.code,
             expiresAt: active.expiresAt,
-            qrUri: `harnessmate://pair?hosts=${encodeURIComponent(allHosts.join(','))}&code=${active.code}&fp=${encodeURIComponent(config.desktopId)}&name=${encodeURIComponent(config.desktopName)}`,
+            // Old scanners assume HTTP for bare hosts. Never issue a plaintext pairing URL.
+            qrUri: '',
           }
         : null,
       pairedDevices: this.listDevices() as RemoteDeviceDto[],
@@ -149,11 +245,21 @@ export class RemoteMobileService {
   }
 
   updateLanEnabled(lanEnabled: boolean): RemoteAccessStatusDto {
-    const { config, paths, getBoundHost } = this.runtime;
+    const { config, paths, remoteTlsConfigured, getRemoteUrl, stopRemoteAccess } = this.runtime;
+    if (lanEnabled && !remoteTlsConfigured) {
+      throw new PluginApiError('E_NOT_SUPPORTED', '请先配置受信任的 HTTPS 地址、证书和私钥，再开启局域网访问');
+    }
+    const previous = config.lanEnabled;
     config.lanEnabled = lanEnabled;
-    saveConfig(paths.configPath, config);
-    const restartRequired = (getBoundHost() === '127.0.0.1') === config.lanEnabled;
-    return this.buildStatus(restartRequired);
+    try { saveConfig(paths.configPath, config); } catch (error) {
+      config.lanEnabled = previous;
+      throw error;
+    }
+    if (!lanEnabled) {
+      this.activePairing = null;
+      void stopRemoteAccess();
+    }
+    return this.buildStatus(true, lanEnabled && !getRemoteUrl());
   }
 }
 
@@ -171,9 +277,11 @@ export function apply(ctx: HostPluginContext): void {
     config: DaemonPersistedConfig;
     paths: DaemonRuntimePaths;
     getBoundPort: () => number;
-    getBoundHost: () => string;
+    getRemoteUrl: () => string | undefined;
+    remoteTlsConfigured: boolean;
+    stopRemoteAccess: () => Promise<void>;
   }>;
-  if (!kernel.config || !kernel.paths || !kernel.getBoundPort || !kernel.getBoundHost) {
+  if (!kernel.config || !kernel.paths || !kernel.getBoundPort || !kernel.getRemoteUrl || !kernel.stopRemoteAccess) {
     throw new Error('core.remote-mobile requires generic host startup config context');
   }
 
@@ -187,7 +295,9 @@ export function apply(ctx: HostPluginContext): void {
     config: kernel.config,
     paths: kernel.paths,
     getBoundPort: kernel.getBoundPort,
-    getBoundHost: kernel.getBoundHost,
+    getRemoteUrl: kernel.getRemoteUrl,
+    remoteTlsConfigured: Boolean(kernel.remoteTlsConfigured),
+    stopRemoteAccess: kernel.stopRemoteAccess,
   };
 
   const svc = new RemoteMobileService(repo, runtimeCtx, (deviceId, reason) => {
@@ -214,14 +324,15 @@ export function apply(ctx: HostPluginContext): void {
 
   const peerService: RemoteAccessServiceV1 = {
     async getStatus() {
-      return peerOk(svc.buildStatus());
+      // The remote-management UI peer route is local-only and scoped to its trusted provider.
+      return peerOk(svc.buildStatus(true));
     },
     async updateConfig(input) {
       return peerOk(svc.updateLanEnabled(Boolean(input.lanEnabled)));
     },
     async createPairing(input) {
       svc.generatePairingCode(input?.ttlMs);
-      return peerOk(svc.buildStatus());
+      return peerOk(svc.buildStatus(true));
     },
     async exchangePairing(input) {
       try {
@@ -269,7 +380,11 @@ export function apply(ctx: HostPluginContext): void {
   // NEVER return localToken in any response!
   ctx.routes?.register(
     '/status',
-    () => ({ status: 200, body: svc.buildStatus() }),
+    (request) => ({
+      status: 200,
+      headers: { 'cache-control': 'no-store' },
+      body: svc.buildStatus(request.principal?.kind === 'local'),
+    }),
     { auth: 'authenticated' },
   );
   ctx.routes?.register(
@@ -291,36 +406,14 @@ export function apply(ctx: HostPluginContext): void {
         return { status: 403, body: { error: 'Pairing codes can only be generated from Desktop' } };
       }
       svc.generatePairingCode();
-      return { status: 200, body: svc.buildStatus() };
+      return { status: 200, headers: { 'cache-control': 'no-store' }, body: svc.buildStatus(true) };
     },
     { auth: 'local' },
   );
   ctx.routes?.register(
     '/pair/exchange',
     (req: PluginRouteRequest) => {
-      const parsed = PairExchangeRequestSchema.safeParse(req.body);
-      if (!parsed.success) {
-        return { status: 400, body: { error: parsed.error.issues[0]?.message ?? 'Invalid pairing payload' } };
-      }
-      try {
-        const { device, token } = svc.exchangePairingCode(
-          parsed.data.pairingCode,
-          parsed.data.deviceName,
-          parsed.data.platform,
-        );
-        return {
-          status: 201,
-          body: {
-            protocolVersion: PROTOCOL_VERSION,
-            desktopId: runtimeCtx.config.desktopId,
-            desktopName: runtimeCtx.config.desktopName,
-            device,
-            token,
-          },
-        };
-      } catch (err) {
-        return { status: 401, body: { error: err instanceof Error ? err.message : 'Pairing failed' } };
-      }
+      return svc.exchangeFromRequest(req.remoteAddress, req.headers, req.body);
     },
     { auth: 'public' },
   );
@@ -345,7 +438,10 @@ export function apply(ctx: HostPluginContext): void {
   ctx.http?.registerRoute(
     'GET',
     '/api/v1/remote/status',
-    async () => svc.buildStatus(),
+    async (request, reply) => {
+      reply.header('cache-control', 'no-store');
+      return svc.buildStatus(getRequestPrincipal(request)?.kind === 'local');
+    },
     { auth: 'authenticated' },
   );
   ctx.http?.registerRoute(
@@ -371,7 +467,8 @@ export function apply(ctx: HostPluginContext): void {
         return reply.code(403).send({ error: 'Pairing codes can only be generated from Desktop' });
       }
       svc.generatePairingCode();
-      return svc.buildStatus();
+      reply.header('cache-control', 'no-store');
+      return svc.buildStatus(true);
     },
     { auth: 'local' },
   );
@@ -379,26 +476,8 @@ export function apply(ctx: HostPluginContext): void {
     'POST',
     '/api/v1/pair/exchange',
     async (request, reply) => {
-      const parsed = PairExchangeRequestSchema.safeParse(request.body);
-      if (!parsed.success) {
-        return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? 'Invalid pairing payload' });
-      }
-      try {
-        const { device, token } = svc.exchangePairingCode(
-          parsed.data.pairingCode,
-          parsed.data.deviceName,
-          parsed.data.platform,
-        );
-        return reply.code(201).send({
-          protocolVersion: PROTOCOL_VERSION,
-          desktopId: runtimeCtx.config.desktopId,
-          desktopName: runtimeCtx.config.desktopName,
-          device,
-          token,
-        });
-      } catch (err) {
-        return reply.code(401).send({ error: err instanceof Error ? err.message : 'Pairing failed' });
-      }
+      const result = svc.exchangeFromRequest(request.socket.remoteAddress, request.headers, request.body);
+      return reply.headers(result.headers).code(result.status).send(result.body);
     },
     { auth: 'public' },
   );

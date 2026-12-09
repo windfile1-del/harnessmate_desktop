@@ -29,3 +29,5 @@ win:
         - x64
 portable:
   artifactName: HarnessMate-Desktop-${version}-portable.exe
+  unpackDirName: true
+  useZip: true

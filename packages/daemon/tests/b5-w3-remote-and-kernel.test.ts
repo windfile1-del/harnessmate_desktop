@@ -5,8 +5,8 @@ import { WebSocket } from 'ws';
 import { KERNEL_TABLES } from '../src/db/kernel-db.js';
 import { createTestDaemon as createDaemon, type DaemonWithTestStore as DaemonInstance } from './support/test-daemon.js';
 
-const TEMP_ROOT = 'D:/HarnessMate/b5-tmp/w3/daemon-tests';
 const REPO_ROOT = path.resolve(__dirname, '../../..');
+const TEMP_ROOT = process.env.HARNESSMATE_TEST_TMP ?? path.join(REPO_ROOT, '.tmp', 'b5', 'daemon-tests');
 const BUNDLED_DIR = path.join(REPO_ROOT, 'plugins', 'bundled');
 const REMOTE_LITE_DIR = path.join(REPO_ROOT, 'plugins', 'examples', 'hm.plugin.remote-lite');
 
@@ -94,12 +94,13 @@ describe('B5-W3: Remote Decoupling, Minimal Kernel, Per-Domain SQL & Legacy Comp
     expect(statusBody.activePairing?.code).toMatch(/^\d{6}$/);
     expect(JSON.stringify(statusBody)).not.toContain(daemon.config.localToken);
 
-    // 3. Exchange pairing code from a non-loopback remote client (public route)
+    // 3. Exercise the legacy public-route protocol on the loopback fixture. Real remote clients now use TLS.
+    expect(statusBody.activePairing?.qrUri).toBe('');
     const exchangeRes = await daemon.app.inject({
       method: 'POST',
       url: '/api/v1/pair/exchange',
-      remoteAddress: '192.168.1.50',
-      headers: { host: '192.168.1.50:4789' },
+      remoteAddress: '127.0.0.1',
+      headers: { host: '127.0.0.1' },
       payload: {
         pairingCode: statusBody.activePairing.code,
         deviceName: 'Pixel-Test',
@@ -123,33 +124,33 @@ describe('B5-W3: Remote Decoupling, Minimal Kernel, Per-Domain SQL & Legacy Comp
     });
     expect(maskedAttempt.statusCode).toBe(401);
 
-    // 5. Valid device token works from non-loopback for normal authenticated routes, but is 403 on local-only management routes
+    // 5. An explicit device token remains a device, even on the loopback fixture.
     const devSessions = await daemon.app.inject({
       method: 'GET',
       url: '/api/v1/sessions',
-      remoteAddress: '192.168.1.50',
-      headers: { host: '192.168.1.50:4789', authorization: `Bearer ${deviceToken}` },
+      remoteAddress: '127.0.0.1',
+      headers: { host: '127.0.0.1', authorization: `Bearer ${deviceToken}` },
     });
     expect(devSessions.statusCode).toBe(200);
 
     const devCompositionBlocked = await daemon.app.inject({
       method: 'GET',
       url: '/api/v1/plugins/composition',
-      remoteAddress: '192.168.1.50',
-      headers: { host: '192.168.1.50:4789', authorization: `Bearer ${deviceToken}` },
+      remoteAddress: '127.0.0.1',
+      headers: { host: '127.0.0.1', authorization: `Bearer ${deviceToken}` },
     });
     expect(devCompositionBlocked.statusCode).toBe(403);
 
     const devRevokeBlocked = await daemon.app.inject({
       method: 'DELETE',
       url: `/api/v1/remote/devices/${deviceId}`,
-      remoteAddress: '192.168.1.50',
-      headers: { host: '192.168.1.50:4789', authorization: `Bearer ${deviceToken}` },
+      remoteAddress: '127.0.0.1',
+      headers: { host: '127.0.0.1', authorization: `Bearer ${deviceToken}` },
     });
     expect(devRevokeBlocked.statusCode).toBe(403);
 
     // 6. Device connects over WebSocket, then desktop revokes device -> WS closes immediately (4001) & HTTP returns 401 (even on loopback!)
-    const ws = await openWs(`ws://127.0.0.1:${port}/api/v1/ws?token=${encodeURIComponent(deviceToken)}`);
+    const ws = await openWs(`ws://127.0.0.1:${port}/api/v1/ws`, { Authorization: `Bearer ${deviceToken}` });
     const closePromise = waitForClose(ws);
 
     const revokeRes = await daemon.app.inject({
@@ -180,12 +181,12 @@ describe('B5-W3: Remote Decoupling, Minimal Kernel, Per-Domain SQL & Legacy Comp
     const ex2 = await daemon.app.inject({
       method: 'POST',
       url: '/api/v1/pair/exchange',
-      remoteAddress: '192.168.1.51',
-      headers: { host: '192.168.1.51:4789' },
+      remoteAddress: '127.0.0.1',
+      headers: { host: '127.0.0.1' },
       payload: { pairingCode: create2.json().activePairing.code, deviceName: 'Phone-2', platform: 'ios' },
     });
     const token2 = ex2.json().token as string;
-    const ws2 = await openWs(`ws://127.0.0.1:${port}/api/v1/ws?token=${encodeURIComponent(token2)}`);
+    const ws2 = await openWs(`ws://127.0.0.1:${port}/api/v1/ws`, { Authorization: `Bearer ${token2}` });
     const close2 = waitForClose(ws2);
 
     await daemon.pluginManager.togglePlugin('core.remote-mobile', false);
@@ -347,9 +348,16 @@ describe('B5-W3: Remote Decoupling, Minimal Kernel, Per-Domain SQL & Legacy Comp
       expectedDigest: preview.digest,
       trustCode: true,
     });
-    // Grant declared permissions via public permission store / API
-    daemon.store.setPluginPermission('__global__', 'hm.plugin.remote-lite', 'storage:plugin', 'allow');
-    daemon.store.setPluginPermission('__global__', 'hm.plugin.remote-lite', 'session:read', 'allow');
+    // Use the current permission API: grants are linked to the installed digest.
+    // The retired four-argument store call did not persist a usable authorization.
+    const grantGlobal = (capability: string) => daemon.app.inject({
+      method: 'PUT',
+      url: '/api/v1/plugins/hm.plugin.remote-lite/permissions',
+      headers: { host: '127.0.0.1' },
+      payload: { workspaceId: '__global__', capability, digest: preview.digest, granted: true },
+    });
+    const storageGrant = await grantGlobal('storage:plugin');
+    expect(storageGrant.statusCode, storageGrant.body).toBe(200);
     await daemon.pluginManager.togglePlugin('core.remote-mobile', false);
     await daemon.pluginManager.setCompositionBinding('remote.access.v1', 'hm.plugin.remote-lite');
 
@@ -363,12 +371,12 @@ describe('B5-W3: Remote Decoupling, Minimal Kernel, Per-Domain SQL & Legacy Comp
     expect(pairCreate.statusCode).toBe(200);
     const code = pairCreate.json().activePairing.code as string;
 
-    // Exchange via remote-lite public route from non-loopback
+    // Exchange via remote-lite public route on the loopback fixture
     const pairEx = await daemon.app.inject({
       method: 'POST',
       url: '/api/v1/plugin-instances/hm.plugin.remote-lite/routes/pair/exchange',
-      remoteAddress: '192.168.1.77',
-      headers: { host: '192.168.1.77:4789' },
+      remoteAddress: '127.0.0.1',
+      headers: { host: '127.0.0.1' },
       payload: { pairingCode: code, deviceName: 'LitePhone', platform: 'android' },
     });
     expect(pairEx.statusCode).toBe(201);
@@ -377,17 +385,27 @@ describe('B5-W3: Remote Decoupling, Minimal Kernel, Per-Domain SQL & Legacy Comp
     expect(liteToken).toMatch(/^hmrl_/);
     expect(JSON.stringify(pairEx.json())).not.toContain(daemon.config.localToken);
 
-    // Authenticated device accesses remote-lite /sync/sessions & opens WS
-    const syncRes = await daemon.app.inject({
+    // The authenticated device is still subject to the plugin's own session-read grant.
+    const sync = (remoteAddress = '127.0.0.1') => daemon.app.inject({
       method: 'GET',
       url: '/api/v1/plugin-instances/hm.plugin.remote-lite/routes/sync/sessions',
-      remoteAddress: '192.168.1.77',
-      headers: { host: '192.168.1.77:4789', authorization: `Bearer ${liteToken}` },
+      remoteAddress,
+      headers: { host: '127.0.0.1', authorization: `Bearer ${liteToken}` },
     });
-    expect(syncRes.statusCode).toBe(200);
+    const notGranted = await sync();
+    expect(notGranted.statusCode).toBe(403);
+    expect(notGranted.json().code).toBe('E_PERMISSION_DENIED');
+    const readGrant = await grantGlobal('session:read');
+    expect(readGrant.statusCode, readGrant.body).toBe(200);
+
+    const syncRes = await sync();
+    expect(syncRes.statusCode, syncRes.body).toBe(200);
+    const plaintextBlocked = await sync('192.0.2.18');
+    expect(plaintextBlocked.statusCode).toBe(403);
+    expect(plaintextBlocked.json().code).toBe('SECURE_TRANSPORT_REQUIRED');
     expect(syncRes.json().principalKind).toBe('device');
 
-    const liteWs = await openWs(`ws://127.0.0.1:${port}/api/v1/ws?token=${encodeURIComponent(liteToken)}`);
+    const liteWs = await openWs(`ws://127.0.0.1:${port}/api/v1/ws`, { Authorization: `Bearer ${liteToken}` });
     const liteClose = waitForClose(liteWs);
 
     // Revoke device on remote-lite -> WS immediately dropped (4001)

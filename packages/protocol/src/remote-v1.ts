@@ -386,6 +386,14 @@ export const PreviewPluginProgramRequestSchema = z.object({
 }).strict();
 export type PreviewPluginProgramRequest = z.infer<typeof PreviewPluginProgramRequestSchema>;
 
+const McpHttpHeadersSchema = z.record(
+  z.string().regex(/^[!#$%&'*+.^_\x60|~0-9A-Za-z-]+$/, 'Invalid HTTP header name'),
+  z.string().regex(/^[\t\x20-\x7e\x80-\xff]*$/, 'Invalid HTTP header value'),
+).refine((headers) => {
+  const names = Object.keys(headers);
+  return new Set(names.map((name) => name.toLowerCase())).size === names.length;
+}, 'HTTP header names must be unique (case-insensitive)');
+
 export const AddMcpServerRequestSchema = z.object({
   targetHarnesses: z.array(z.string().min(1).max(96)).min(1),
   name: z.string().min(1).max(64).regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/),
@@ -394,6 +402,15 @@ export const AddMcpServerRequestSchema = z.object({
   args: z.array(z.string()).default([]),
   url: z.string().optional(),
   env: z.record(z.string()).optional(),
+  headers: McpHttpHeadersSchema.optional(),
+  bearerTokenEnvVar: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'Invalid Bearer token environment variable name').optional(),
+}).superRefine(({ transport, headers, bearerTokenEnvVar }, ctx) => {
+  if (transport === 'stdio' && (Object.keys(headers ?? {}).length || bearerTokenEnvVar)) {
+    ctx.addIssue({ code: 'custom', message: 'HTTP authentication options require HTTP or SSE transport' });
+  }
+  if (bearerTokenEnvVar && Object.keys(headers ?? {}).some((name) => name.toLowerCase() === 'authorization')) {
+    ctx.addIssue({ code: 'custom', message: 'Choose either an Authorization header or a Bearer token environment variable' });
+  }
 });
 export type AddMcpServerRequest = z.infer<typeof AddMcpServerRequestSchema>;
 
@@ -422,6 +439,9 @@ export const RemoteAccessStatusSchema = z.object({
   desktopName: z.string(),
   port: z.number().int(),
   lanEnabled: z.boolean(),
+  remoteTlsConfigured: z.boolean().optional(),
+  remoteUrl: z.string().url().refine((url) => url.startsWith('https://')).optional(),
+  restartRequired: z.boolean().optional(),
   lanAddresses: z.array(z.string()),
   tailscaleAddresses: z.array(z.string()),
   activePairing: z
@@ -442,6 +462,13 @@ export const SessionDataStreamIdentitySchema = z.object({
   streamId: z.string().min(1),
   runId: z.string().min(1).optional(),
 });
+
+// Authentication is a handshake frame, separate from the post-authentication control frames.
+export const WsAuthenticateFrameSchema = z.object({
+  op: z.literal('authenticate'),
+  token: z.string().min(1).max(4096).optional(),
+}).strict();
+export type WsAuthenticateFrame = z.infer<typeof WsAuthenticateFrameSchema>;
 
 export const WsClientFrameSchema = z.discriminatedUnion('op', [
   z.object({

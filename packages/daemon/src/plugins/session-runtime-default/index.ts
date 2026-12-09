@@ -116,6 +116,9 @@ function hashSendRequest(req: SendTurnRuntimeRequest, resolvedHarnessId: string)
         sessionId: req.sessionId,
         text: req.text,
         harnessId: resolvedHarnessId,
+        ...(req.requireCurrentHarness ? { requireCurrentHarness: true } : {}),
+        ...(req.renewDriverConnection ? { renewDriverConnection: true } : {}),
+        ...(req.driverProviderInstanceId ? { driverProviderInstanceId: req.driverProviderInstanceId } : {}),
         model: req.model ?? null,
         turnOptions: req.turnOptions ?? null,
         cliCommand: req.cliCommand ?? null,
@@ -145,6 +148,7 @@ interface LiveHandleEntry {
   generation: number;
   disposed: boolean;
   requestedPermissionMode: PermissionMode;
+  strictReadOnly: boolean;
   lastConfirmedConfig?: {
     model?: string | null;
     thoughtLevel?: string | null;
@@ -178,6 +182,7 @@ interface ActiveTurnMeta {
 
 export interface SessionRuntimeDefaultController {
   isActive(): boolean;
+  withSessionOperation?<T>(sessionId: string, operation: () => Promise<T>): Promise<T>;
   sendTurnWithLegacyOptions(
     req: SendTurnRuntimeRequest,
     legacyOpts?: LegacyRuntimeTurnOptions,
@@ -1076,6 +1081,10 @@ export function createDefaultSessionRuntimePlugin(
             }
 
             case 'approval.requested': {
+              if (entry.strictReadOnly) {
+                await entry.handle.resolveApproval(ev.nativeRequestId, 'deny', 'Read-only delegation').catch(() => {});
+                break;
+              }
               const inferredKind =
                 ev.kind ??
                 (ev.toolKind === 'file_edit'
@@ -1118,6 +1127,15 @@ export function createDefaultSessionRuntimePlugin(
               });
               entry.nativeToGlobalApprovalId.set(ev.nativeRequestId, approval.id);
               deps.collabPort.notifyOrchestratorChildApproval(sessionModel.id, approval.id, approval.toolName);
+              break;
+            }
+
+            case 'approval.withdrawn': {
+              const requestId = entry.nativeToGlobalApprovalId.get(ev.nativeRequestId);
+              if (requestId) {
+                entry.nativeToGlobalApprovalId.delete(ev.nativeRequestId);
+                deps.requestPort.withdrawRequest?.(sessionId, requestId);
+              }
               break;
             }
 
@@ -1172,6 +1190,8 @@ export function createDefaultSessionRuntimePlugin(
                     turnId: ev.turnId,
                     payload: {
                       stopReason: ev.stopReason ?? 'end_turn',
+                      ...(ev.nativeTurnId ? { nativeTurnId: ev.nativeTurnId } : {}),
+                      ...(ev.nativeThreadId ? { nativeThreadId: ev.nativeThreadId } : {}),
                       harnessId: eventHarnessId,
                       harnessKind: eventHarnessKind,
                       model: activeTurnModel,
@@ -1417,6 +1437,23 @@ export function createDefaultSessionRuntimePlugin(
         });
       };
 
+      const resolveCurrentAdapter = (session: SessionRecordDto, harnessId = session.harnessId) => {
+        const adapter = deps.driverPort.getAdapter(harnessId, {
+          sessionId: session.id,
+          workspaceId: session.workspaceId,
+          currentHarnessId: session.harnessId,
+        });
+        if (!adapter) throw new PluginApiError('E_SERVICE_UNAVAILABLE', `Harness 驱动实例 ${harnessId} 未注册`);
+        return adapter;
+      };
+
+      const canUseBinding = (session: SessionRecordDto, harnessId: string, adapter: HarnessAdapter) =>
+        deps.driverPort.canUseNativeBinding?.(session.id, harnessId, adapter.providerInstanceId, session.harnessId) ?? true;
+
+      const sameDriver = (entry: LiveHandleEntry, adapter: HarnessAdapter) =>
+        entry.adapter === adapter && entry.providerInstanceId === adapter.providerInstanceId &&
+        entry.providerRunId === adapter.providerRunId;
+
       const ensureLiveHandle = async (
         sessionDto: SessionRecordDto,
         dataService: SessionDataServiceV1,
@@ -1424,20 +1461,24 @@ export function createDefaultSessionRuntimePlugin(
         harnessId: string,
         handoffContinuity: boolean,
         refreshPluginTools = false,
+        expectedProviderInstanceId?: string,
+        renewDriverConnection = false,
       ): Promise<LiveHandleEntry> => {
         const key = handleKey(sessionDto.id, harnessId);
         const existing = liveHandles.get(key);
-        const scope = {
-          sessionId: sessionDto.id,
-          workspaceId: sessionDto.workspaceId,
-          driverProviderInstanceId: existing?.providerInstanceId,
-        };
-        const adapter = deps.driverPort.getAdapter(harnessId, scope);
-        if (!adapter) {
-          throw new PluginApiError('E_SERVICE_UNAVAILABLE', `Harness 驱动实例 ${harnessId} 未注册`);
+        // Never let a cached connection choose which provider will receive the next turn.
+        const adapter = resolveCurrentAdapter(sessionDto, harnessId);
+        const strictReadOnly = deps.collabPort.isReadOnlyDelegation?.(sessionDto.id) === true;
+        if (strictReadOnly && adapter.supportsStrictReadOnly !== true) {
+          throw new PluginApiError('E_PERMISSION_DENIED', '当前驱动无法提供只读沙箱，未启动子任务');
+        }
+        if (expectedProviderInstanceId && adapter.providerInstanceId !== expectedProviderInstanceId) {
+          throw new PluginApiError('E_CONFLICT', '当前会话的驱动提供方已切换');
         }
         const sessionModel = toSessionModel(sessionDto);
-        const toolInfo = deps.collabPort.prepareModelTools(sessionModel, harnessId, adapter);
+        const toolInfo = strictReadOnly
+          ? { pluginToolKey: '', lease: undefined, isLeaseActive: () => false }
+          : deps.collabPort.prepareModelTools(sessionModel, harnessId, adapter);
         const toolChanged =
           refreshPluginTools &&
           Boolean(adapter.pluginMcpTransport) &&
@@ -1447,7 +1488,9 @@ export function createDefaultSessionRuntimePlugin(
               (existing.pluginToolLease && !toolInfo.isLeaseActive(existing.pluginToolLease))),
           );
 
-        if (existing && !existing.disposed && !toolChanged && existing.dataInstanceId === dataInstanceId) {
+        if (existing && !existing.disposed && existing.handle.isReusable?.() !== false &&
+          sameDriver(existing, adapter) && existing.strictReadOnly === strictReadOnly &&
+          !renewDriverConnection && !toolChanged && existing.dataInstanceId === dataInstanceId) {
           existing.lastUsedAt = Date.now();
           toolInfo.lease?.release();
           return existing;
@@ -1462,9 +1505,23 @@ export function createDefaultSessionRuntimePlugin(
           sessionId: sessionDto.id,
           harnessId,
         });
-        const binding = bindingRes.ok ? bindingRes.value.binding : null;
-        const nativeSessionId =
-          binding?.nativeSessionId ?? (sessionDto.harnessId === harnessId ? sessionDto.nativeSessionId : null);
+        const storedBinding = bindingRes.ok ? bindingRes.value.binding : null;
+        const bindingTrusted = canUseBinding(sessionDto, harnessId, adapter);
+        const binding = bindingTrusted ? storedBinding : null;
+        const boundNativeId = sessionDto.harnessId === harnessId ? sessionDto.nativeSessionId : null;
+        const nativeSessionId = bindingTrusted ? binding?.nativeSessionId ?? boundNativeId : null;
+        if (!bindingTrusted && (storedBinding || boundNativeId)) {
+          await enqueueSessionCommit(sessionDto.id, async () =>
+            commitToData(sessionDto.id, dataInstanceId, {
+              sessionId: sessionDto.id,
+              ...(sessionDto.harnessId === harnessId ? { sessionPatch: { nativeSessionId: null } } : {}),
+              bindingUpsert: {
+                sessionId: sessionDto.id, harnessId, harnessKind: adapter.kind,
+                nativeSessionId: null, lastModel: sessionDto.model, lastActualModel: null,
+                lastEffort: sessionDto.reasoningEffort, syncedUpToSeq: 0, driverUsed: null, updatedAt: Date.now(),
+              },
+            }));
+        }
         let nativeHistory: { source?: string; sourcePath?: string } | null = null;
         if (nativeSessionId && typeof dataService.getNativeHistory === 'function') {
           const histRes = await dataService.getNativeHistory({ sessionId: sessionDto.id, nativeSessionId }).catch(() => null);
@@ -1513,11 +1570,12 @@ export function createDefaultSessionRuntimePlugin(
           cwd: sessionDto.cwd,
           model: sessionDto.model,
           reasoningEffort: (sessionDto.reasoningEffort as ReasoningEffort | null) ?? null,
-          permissionMode: sessionDto.permissionMode as PermissionMode,
+          permissionMode: strictReadOnly ? 'plan' : sessionDto.permissionMode as PermissionMode,
+          strictReadOnly,
           nativeSessionId,
           nativeHistorySource: nativeHistory?.source as AdapterSessionConfig['nativeHistorySource'],
           nativeHistoryPath: nativeHistory?.sourcePath,
-          requireNativeResume: Boolean(nativeHistory || (existing && nativeSessionId)),
+          requireNativeResume: Boolean(nativeHistory || ((existing || renewDriverConnection) && nativeSessionId)),
           handoffContinuity: handoffContinuity && (adapter.kind === 'codex' || adapter.kind === 'claude'),
           onContinuityNotice: (channel, text) => {
             void enqueueSessionCommit(sessionDto.id, async () => {
@@ -1545,6 +1603,7 @@ export function createDefaultSessionRuntimePlugin(
         const openScope = {
           sessionId: sessionDto.id,
           workspaceId: sessionDto.workspaceId,
+          currentHarnessId: sessionDto.harnessId,
           driverProviderInstanceId: adapter.providerInstanceId,
         };
         try {
@@ -1586,7 +1645,17 @@ export function createDefaultSessionRuntimePlugin(
           generation: generationCounter,
           disposed: false,
           requestedPermissionMode: config.permissionMode,
+          strictReadOnly,
         };
+        try {
+          if (adapter.providerInstanceId) {
+            deps.driverPort.recordNativeBindingOwner?.(sessionDto.id, harnessId, adapter.providerInstanceId, sessionDto.workspaceId);
+          }
+        } catch (error) {
+          lease?.release();
+          await handle.dispose().catch(() => {});
+          throw error;
+        }
         // Register live handle BEFORE handle.onEvent() so synchronously replayed earlyBuffer events
         // pass the liveHandles ownership fence instead of being dropped.
         liveHandles.set(key, entry);
@@ -1639,8 +1708,13 @@ export function createDefaultSessionRuntimePlugin(
           const dataInstanceId = found.provider.instanceId;
           const dataService = found.provider.service;
           let sessionDto = found.session;
+          const strictReadOnly = deps.collabPort.isReadOnlyDelegation?.(sessionDto.id) === true;
+          if (strictReadOnly && (req.cliCommand || legacyOpts?.cliCommand || req.nativeSkill || legacyOpts?.nativeSkill ||
+              req.mode || legacyOpts?.mode || legacyOpts?.expectedNativeHandle)) {
+            throw new PluginApiError('E_PERMISSION_DENIED', '只读委派不允许执行原生命令、技能或插件开发任务');
+          }
 
-          const effectiveHarnessId = sessionDto.status === 'running'
+          const effectiveHarnessId = req.requireCurrentHarness && req.harnessId ? req.harnessId : sessionDto.status === 'running'
             ? sessionDto.harnessId
             : (req.harnessId ?? legacyOpts?.harnessId ?? sessionDto.harnessId);
           const requestId = req.requestId ?? legacyOpts?.requestId;
@@ -1674,10 +1748,25 @@ export function createDefaultSessionRuntimePlugin(
             }
           }
 
+          if (req.requireCurrentHarness && req.harnessId !== sessionDto.harnessId) {
+            throw new PluginApiError('E_CONFLICT', '当前会话的引擎已切换');
+          }
+          if (req.requireCurrentHarness && sessionDto.status === 'archived') {
+            throw new PluginApiError('E_CONFLICT', '请在可继续的会话中启动原生轮次');
+          }
+          const targetAdapter = resolveCurrentAdapter(sessionDto, effectiveHarnessId);
+          if (req.driverProviderInstanceId && targetAdapter.providerInstanceId !== req.driverProviderInstanceId) {
+            throw new PluginApiError('E_CONFLICT', '当前会话的驱动提供方已切换');
+          }
+          if (strictReadOnly && targetAdapter.supportsStrictReadOnly !== true) {
+            throw new PluginApiError('E_PERMISSION_DENIED', '当前驱动无法提供只读沙箱，未发送消息');
+          }
           deps.driverPort.assertDispatchTarget(
             effectiveHarnessId,
-            sessionDto.harnessKind,
+            targetAdapter.kind,
             legacyOpts?.dispatchProvenance,
+            { sessionId: sessionDto.id, workspaceId: sessionDto.workspaceId, currentHarnessId: sessionDto.harnessId,
+              driverProviderInstanceId: targetAdapter.providerInstanceId },
           );
 
           const expectedNativeHandle = legacyOpts?.expectedNativeHandle;
@@ -1695,16 +1784,16 @@ export function createDefaultSessionRuntimePlugin(
 
           // Active steering path when a turn is already running
           if (sessionDto.status === 'running') {
-            const adapter = deps.driverPort.getAdapter(sessionDto.harnessId);
             const liveEntry = liveHandles.get(handleKey(sessionDto.id, sessionDto.harnessId));
             const canSteer = Boolean(
               !legacyOpts?.cliCommand &&
                 !req.cliCommand &&
                 !legacyOpts?.nativeSkill &&
                 !req.nativeSkill &&
-                adapter?.capabilitiesV2?.supportsActiveSteering &&
+                targetAdapter.capabilitiesV2?.supportsActiveSteering &&
                 liveEntry?.handle.steerTurn &&
-                !liveEntry.disposed &&
+                !liveEntry.disposed && sameDriver(liveEntry, targetAdapter) &&
+                liveEntry.strictReadOnly === strictReadOnly &&
                 !(sessionDto.harnessKind === 'agy' && deps.nativePort.isNativeLifecycleEnabled()),
             );
             if (!canSteer || !liveEntry?.handle.steerTurn) {
@@ -1712,7 +1801,18 @@ export function createDefaultSessionRuntimePlugin(
             }
             const activeMeta = activeTurnMeta.get(sessionDto.id);
             const steerTurnId = activeMeta?.turnId ?? `turn_${crypto.randomBytes(6).toString('hex')}`;
+            if (req.driverProviderInstanceId && liveEntry.providerInstanceId !== req.driverProviderInstanceId) {
+              throw new PluginApiError('E_CONFLICT', '当前会话的驱动提供方已切换');
+            }
             await enqueueSessionCommit(sessionDto.id, async () => {
+              await liveEntry.handle.steerTurn!({
+                turnId: steerTurnId,
+                text: req.text,
+                attachments: req.attachments as never,
+                model: sessionDto.model,
+                reasoningEffort: (sessionDto.reasoningEffort as ReasoningEffort | null) ?? null,
+                permissionMode: strictReadOnly ? 'plan' : sessionDto.permissionMode as PermissionMode,
+              });
               await commitToData(sessionDto.id, dataInstanceId, {
                 sessionId: sessionDto.id,
                 events: [
@@ -1749,14 +1849,6 @@ export function createDefaultSessionRuntimePlugin(
                 ],
               });
             });
-            await liveEntry.handle.steerTurn({
-              turnId: steerTurnId,
-              text: req.text,
-              attachments: req.attachments as never,
-              model: sessionDto.model,
-              reasoningEffort: (sessionDto.reasoningEffort as ReasoningEffort | null) ?? null,
-              permissionMode: sessionDto.permissionMode as PermissionMode,
-            });
             // Flush any commits synchronously queued by the driver during sendTurn
             const pendingCommit = sessionCommitQueues.get(sessionDto.id);
             if (pendingCommit) {
@@ -1782,17 +1874,12 @@ export function createDefaultSessionRuntimePlugin(
           const requestedHarnessId = req.harnessId ?? legacyOpts?.harnessId;
           const requestedModel = req.model !== undefined ? req.model : legacyOpts?.model;
           if ((requestedHarnessId && requestedHarnessId !== sessionDto.harnessId) || requestedModel !== undefined) {
-            const targetHarness = requestedHarnessId ?? sessionDto.harnessId;
-            const targetAdapter = deps.driverPort.getAdapter(targetHarness, {
-              sessionId: sessionDto.id,
-              workspaceId: sessionDto.workspaceId,
-            });
-            if (!targetAdapter) {
-              throw new PluginApiError('E_INVALID_INPUT', `Harness 驱动实例不存在: ${targetHarness}`);
-            }
+            const targetHarness = requestedHarnessId ? targetAdapter.id : sessionDto.harnessId;
+            const changingHarness = targetHarness !== sessionDto.harnessId;
             const nextPatch: Parameters<SessionDataServiceV1['updateSession']>[0]['patch'] = {
               harnessId: targetHarness,
               harnessKind: targetAdapter.kind,
+              ...(changingHarness ? { nativeSessionId: null } : {}),
               participatingHarnesses: Array.from(new Set([...(sessionDto.participatingHarnesses ?? []), targetHarness])),
               ...(requestedModel !== undefined
                 ? {
@@ -1802,12 +1889,24 @@ export function createDefaultSessionRuntimePlugin(
                   }
                 : {}),
             };
-            const updRes = await dataService.updateSession({
+            const discardTargetBinding = changingHarness && !canUseBinding(sessionDto, targetHarness, targetAdapter);
+            if (discardTargetBinding) await disposeLiveHandle(sessionDto.id, targetHarness);
+            const updRes = await dataService.commitBatch({
               sessionId: sessionDto.id,
-              patch: nextPatch,
+              sessionPatch: nextPatch,
+              ...(discardTargetBinding ? {
+                bindingUpsert: {
+                  sessionId: sessionDto.id, harnessId: targetHarness, harnessKind: targetAdapter.kind,
+                  nativeSessionId: null, syncedUpToSeq: 0, driverUsed: null, updatedAt: Date.now(),
+                },
+              } : {}),
             });
-            if (updRes.ok && updRes.value.session) {
-              sessionDto = updRes.value.session;
+            if (!updRes.ok || !updRes.value.session) {
+              throw new PluginApiError('E_CONFLICT', '无法更新当前会话的引擎或模型，消息未发送');
+            }
+            sessionDto = updRes.value.session;
+            if (changingHarness) {
+              deps.driverPort.recordSessionDriverOwner?.(sessionDto.id, targetAdapter.providerInstanceId, sessionDto.workspaceId);
             }
           }
 
@@ -1975,7 +2074,8 @@ export function createDefaultSessionRuntimePlugin(
               sessionId: sessionDto.id,
               harnessId: sessionDto.harnessId,
             });
-            const binding = bindingRes.ok ? bindingRes.value.binding : null;
+            const binding = bindingRes.ok && canUseBinding(sessionDto, sessionDto.harnessId, targetAdapter)
+              ? bindingRes.value.binding : null;
             const compiled = await deps.collabPort.prepareTurnHandoff({
               session: sessionModel,
               harnessId: sessionDto.harnessId,
@@ -2008,13 +2108,20 @@ export function createDefaultSessionRuntimePlugin(
                   sessionDto.harnessId,
                   Boolean(compiled?.syncNeeded && !cliCmd),
                   true,
+                  req.driverProviderInstanceId ?? targetAdapter.providerInstanceId,
+                  req.renewDriverConnection,
                 );
-            if (!entry || (expectedNativeHandle && entry.handle !== expectedNativeHandle)) {
-              throw new PluginApiError('E_CONFLICT', 'The bound AGY connection changed before dispatch');
+            if (!entry || !sameDriver(entry, targetAdapter) ||
+                (expectedNativeHandle && entry.handle !== expectedNativeHandle)) {
+              throw new PluginApiError('E_CONFLICT', 'The bound driver connection changed before dispatch');
+            }
+            if (req.driverProviderInstanceId && entry.providerInstanceId !== req.driverProviderInstanceId) {
+              throw new PluginApiError('E_CONFLICT', '当前会话的驱动提供方已切换');
             }
             legacyOpts?.verifyNativeDispatch?.();
 
             const bufferedPreSendEvents: Array<{ type: string; payload: Record<string, unknown> }> = [];
+            const releaseDispatch = entry.handle.acquireTurnDispatch?.();
             dispatchStarted = true;
             const finalDriver = await dispatchTurn(
               entry.handle,
@@ -2028,7 +2135,7 @@ export function createDefaultSessionRuntimePlugin(
                   : {
                       model: sessionDto.model,
                       reasoningEffort: (sessionDto.reasoningEffort as ReasoningEffort | null) ?? null,
-                      permissionMode: sessionDto.permissionMode as PermissionMode,
+                      permissionMode: strictReadOnly ? 'plan' : sessionDto.permissionMode as PermissionMode,
                     }),
                 ...((req.turnOptions ?? legacyOpts?.turnOptions)
                   ? { turnOptions: (req.turnOptions ?? legacyOpts?.turnOptions) as never }
@@ -2040,7 +2147,7 @@ export function createDefaultSessionRuntimePlugin(
               (type, payload) => {
                 bufferedPreSendEvents.push({ type, payload });
               },
-            );
+            ).finally(() => releaseDispatch?.());
 
             if (bufferedPreSendEvents.length > 0 || (compiled?.syncNeeded && !cliCmd)) {
               await enqueueSessionCommit(sessionDto.id, async () => {
@@ -2335,6 +2442,10 @@ export function createDefaultSessionRuntimePlugin(
           const found = await findSessionWithProvider(pluginManager, req.sessionId);
           if (!found) return peerErr('not_found', `会话不存在: ${req.sessionId}`);
           const current = found.session;
+          if (deps.collabPort.isReadOnlyDelegation?.(req.sessionId) &&
+              req.patch.permissionMode !== undefined && req.patch.permissionMode !== 'plan') {
+            return peerErr('permission_denied', '只读委派的沙箱不能切换为可写');
+          }
           const updRes = await found.provider.service.updateSession({
             sessionId: req.sessionId,
             patch: {
@@ -2681,6 +2792,7 @@ export function createDefaultSessionRuntimePlugin(
 
       const controller: SessionRuntimeDefaultController = {
         isActive: () => active,
+        withSessionOperation: withSessionStartup,
         sendTurnWithLegacyOptions: (req, legacyOpts) => executeSendTurn(req, legacyOpts),
         hasLiveHandle: (sessionId, harnessId, expectedHandle) => {
           const entry = liveHandles.get(handleKey(sessionId, harnessId));
@@ -2692,8 +2804,9 @@ export function createDefaultSessionRuntimePlugin(
           return entry && !entry.disposed ? entry.handle : undefined;
         },
         ensureLiveHandleForCommand: async (sessionId, harnessId) => {
-          const existing = liveHandles.get(handleKey(sessionId, harnessId));
-          if (existing && !existing.disposed) return existing.handle;
+          if (deps.collabPort.isReadOnlyDelegation?.(sessionId)) {
+            throw new PluginApiError('E_PERMISSION_DENIED', '只读委派不能执行原生命令');
+          }
           const found = await findSessionWithProvider(pluginManager, sessionId);
           if (!found) throw new PluginApiError('E_INVALID_INPUT', `Session not found: ${sessionId}`);
           const entry = await ensureLiveHandle(

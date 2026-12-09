@@ -184,7 +184,8 @@ describe('NP-16 T18 · Scale Bounds, Pagination, WS Overflow & Concurrent Reques
     // WebSocket replay from afterSeq=0 over > 10,000 backlog must surface native_resync_required instead of silent truncation
     const wsFrame = await new Promise<NativeWsServerFrame>((resolve, reject) => {
       const client = new WebSocket(
-        `ws://127.0.0.1:${port}/api/v1/sessions/${session.id}/native/ws?token=${encodeURIComponent(daemon.config.localToken)}`,
+        `ws://127.0.0.1:${port}/api/v1/sessions/${session.id}/native/ws`,
+        { headers: { Authorization: `Bearer ${daemon.config.localToken}` } },
       );
       client.on('error', reject);
       client.on('message', (data) => {

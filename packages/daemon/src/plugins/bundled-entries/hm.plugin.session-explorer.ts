@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { SessionDataClient } from '../../core/session-data-client.js';
+import { resolveDriverForScope } from '../../core/driver-peer-router.js';
 import type { SessionManager } from '../../core/session-manager.js';
 import type { HostPluginContext } from '../../plugin-host/runtime/lifecycle.js';
 import {
@@ -71,11 +72,33 @@ export function apply(ctx: HostPluginContext, config: Readonly<Record<string, un
           createdAt: created.workspace.createdAt,
         };
       },
-      tryNativeFork: async (source) => {
+      tryNativeFork: async (source, fromTurnSeq, explicitBoundary) => {
         const sm = getSm();
         const handle = sm?.getRuntimeController()?.getLiveHandle(source.id, source.harnessId);
+        let lastTurnId: string | undefined;
+        if (source.harnessKind === 'codex') {
+          if (!source.nativeSessionId || source.status === 'running' || source.status === 'awaiting_approval') return null;
+          if (explicitBoundary) {
+            if (!fromTurnSeq) return null;
+            const { events } = await dataClient.listEvents({ sessionId: source.id,
+              afterSeq: fromTurnSeq - 1, throughSeq: fromTurnSeq, limit: 1 });
+            const boundary = events[0];
+            if (boundary?.type !== 'turn.completed' || boundary.payload.nativeThreadId !== source.nativeSessionId ||
+              typeof boundary.payload.nativeTurnId !== 'string') return null;
+            lastTurnId = boundary.payload.nativeTurnId;
+          }
+          const { adapter } = resolveDriverForScope(kernel.pluginManager, kernel.registry, {
+            harnessId: source.harnessId, currentHarnessId: source.harnessId, sessionId: source.id,
+            workspaceId: source.workspaceId, store: kernel.kernelDb,
+          });
+          if (adapter.forkStoredSession) {
+            const history = await dataClient.getNativeHistory(source.id, source.nativeSessionId);
+            return adapter.forkStoredSession({ cwd: source.cwd, nativeSessionId: source.nativeSessionId,
+              nativeHistoryPath: history?.sourcePath ?? undefined, lastTurnId });
+          }
+        }
         if (handle?.runNativeCommand) {
-          const out = await handle.runNativeCommand('fork', source.nativeSessionId ?? '');
+          const out = await handle.runNativeCommand('fork', source.harnessKind === 'codex' ? lastTurnId ?? '' : source.nativeSessionId ?? '');
           const text = typeof out === 'string' ? out : out.output;
           const trimmed = text.trim();
           if (trimmed && !/\s/.test(trimmed)) return trimmed;

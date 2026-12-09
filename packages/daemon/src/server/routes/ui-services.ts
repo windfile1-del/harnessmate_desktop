@@ -1,9 +1,14 @@
 import type { FastifyInstance } from 'fastify';
-import { isReservedServiceName, PluginApiError } from '@harnessmate/plugin-api';
+import { PEER_CONTRACTS, PluginApiError } from '@harnessmate/plugin-api';
 import type { PluginManager } from '../../plugins/plugin-manager.js';
-import { isHostHarnessOperation } from '../../plugin-host/service-access.js';
+import {
+  isCallablePeerMethod, isHostHarnessOperation, isHostPrivateService, requiresResourcePeerAuthorization,
+} from '../../plugin-host/service-access.js';
+import { getRequestPrincipal } from '../auth.js';
 
-/** The page has the same public peer-service transport as an isolated plugin. */
+const remoteUiMethods = new Set(['getStatus', 'updateConfig', 'createPairing', 'listDevices', 'revokeDevice']);
+
+/** Local page transport. The isolate-friendly bridge does not grant raw desktop resource access. */
 export function registerUiServices(app: FastifyInstance, plugins: PluginManager): void {
   app.post('/api/v1/plugin-instances/:instanceId/services/call', async (request, reply) => {
     const { instanceId } = request.params as { instanceId: string };
@@ -15,9 +20,18 @@ export function registerUiServices(app: FastifyInstance, plugins: PluginManager)
     }
     const contract = typeof body.contract === 'string' ? body.contract : '';
     const method = typeof body.method === 'string' ? body.method : '';
-    if (!contract || !method || isReservedServiceName(contract) || isHostHarnessOperation(contract, method)
-      || ['__proto__', 'prototype', 'constructor', 'then', 'toString', 'valueOf'].includes(method)) {
+    if (!contract || !isCallablePeerMethod(method) || isHostPrivateService(contract) || isHostHarnessOperation(contract, method)) {
       return reply.code(400).send({ code: 'E_INVALID_INPUT', error: '需要公开契约与方法' });
+    }
+    if (requiresResourcePeerAuthorization(contract)
+      && (getRequestPrincipal(request)?.kind !== 'local' || !plugins.isTrustedLocalUiCaller(instanceId))) {
+      return reply.code(403).send({ code: 'E_PERMISSION_DENIED', error: '该资源操作仅对受信任的本机桌面页面开放' });
+    }
+    if (contract === PEER_CONTRACTS.remoteAccess) {
+      if (body.instanceId !== instanceId || !remoteUiMethods.has(method)) {
+        return reply.code(403).send({ code: 'E_PERMISSION_DENIED', error: '仅本机远程访问管理页可调用配对管理方法' });
+      }
+      reply.header('cache-control', 'no-store');
     }
     try {
       return await plugins.invokeServiceSelection(contract, method,

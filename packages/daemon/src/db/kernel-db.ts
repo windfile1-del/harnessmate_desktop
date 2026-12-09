@@ -161,14 +161,27 @@ export class KernelDatabase {
 
   constructor(readonly dbPath: string) {
     this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec('PRAGMA foreign_keys = ON;');
-    this.db.exec('PRAGMA synchronous = NORMAL;');
-    this.db.exec('PRAGMA busy_timeout = 5000;');
-    this.migrateKernelTables();
+    try {
+      this.db.exec('PRAGMA journal_mode = WAL;');
+      this.db.exec('PRAGMA foreign_keys = ON;');
+      this.db.exec('PRAGMA synchronous = NORMAL;');
+      this.db.exec('PRAGMA busy_timeout = 5000;');
+      this.runInImmediateTransaction(() => this.migrateKernelTables());
+    } catch (err) {
+      this.db.close();
+      throw err;
+    }
   }
 
   private migrateKernelTables(): void {
+    // Older builds issued each permission-table swap statement outside a transaction.
+    // If the source table was dropped but the replacement was not yet renamed, its
+    // staged copy is authoritative. Recover it before CREATE IF NOT EXISTS can make
+    // a new, empty source table. If both already exist and the source no longer has
+    // the legacy foreign key, do NOT resurrect potentially revoked grants from v2.
+    if (!tableExists(this.db, 'plugin_permissions') && tableExists(this.db, 'plugin_permissions_v2')) {
+      this.db.exec('ALTER TABLE plugin_permissions_v2 RENAME TO plugin_permissions;');
+    }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS component_schema_migrations (
         component TEXT PRIMARY KEY,
@@ -238,12 +251,12 @@ export class KernelDatabase {
     if (!permCols.has('declared_permissions_json')) {
       this.db.exec('ALTER TABLE plugin_permissions ADD COLUMN declared_permissions_json TEXT;');
     }
-    const permTableSql = (
-      this.db
-        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'plugin_permissions'")
-        .get() as { sql?: string } | undefined
-    )?.sql;
-    if (permTableSql && /REFERENCES\s+workspaces/i.test(permTableSql)) {
+    const permissionForeignKeys = this.db.prepare('PRAGMA foreign_key_list(plugin_permissions)').all();
+    if (permissionForeignKeys.some((fk) => String(fk.table).toLowerCase() === 'workspaces')) {
+      // The legacy source still exists and is authoritative. Discard any stale
+      // staging copy from a prior interrupted swap; the transaction preserves
+      // both the source and staging tables if the new migration fails.
+      this.db.exec('DROP TABLE IF EXISTS plugin_permissions_v2;');
       this.db.exec(`
         CREATE TABLE plugin_permissions_v2 (
           workspace_id TEXT NOT NULL,

@@ -414,17 +414,20 @@ clearLastRevert: (sessionId) =>
  });
  const migratedDomainActions: Partial<AppState> = {
    refreshAll: async () => {
-     try {
-       const [hRes, wRes, sRes] = await Promise.all([
-         daemonApi.listHarnesses(false),
-         daemonApi.listWorkspaces(),
-         daemonApi.listSessions(),
-       ]);
-       set({ harnesses: hRes.harnesses, workspaces: wRes.workspaces, sessions: sRes.sessions });
-     } catch {
-       // ignore
-     }
+     await Promise.all([
+       daemonApi.listWorkspaces().then((wRes) => set({ workspaces: wRes.workspaces })).catch(() => {}),
+       daemonApi.listSessions().then((sRes) => set({ sessions: sRes.sessions })).catch(() => {}),
+     ]);
+     void daemonApi.listHarnesses(false).then((hRes) => set({ harnesses: hRes.harnesses })).catch(() => {});
    },
+  refreshHarnesses: async () => {
+    try {
+      const { harnesses } = await daemonApi.listHarnesses(false);
+      set({ harnesses });
+    } catch {
+      // Keep current harness state when the passive catalog is temporarily unavailable.
+    }
+  },
    focusCheckpointDiff: (sessionId, fromCheckpointId, toCheckpointId) => {
      void getActiveBridge().call('ui.navigate', {
        target: { kind: 'panel', pageId: 'git' },
@@ -609,19 +612,94 @@ inspectorFileError: null,
 historyMetaBySession: {},
 loadEarlierHistory: (sessionId: string) => triggerLoadEarlierHistory(sessionId),
   ...shell, ...migratedDomainActions, ...actions,
- openInspectorFile: (sessionId: string,path: string,line?: number)=>{ void getActiveBridge().navigateToFile({sessionId,path,line}); return {opened:true}; },
- navigateToFile: (request: NavigateToFileRequest)=>{ void getActiveBridge().navigateToFile(request); return {opened:true}; },
+ openInspectorFile: (sessionId: string, path: string, line?: number) => {
+   const req = { sessionId, path, line, openInspector: true, preserveSession: true };
+   const bridge = getActiveBridge();
+   const fallbackDispatch = () => {
+     if (typeof window !== 'undefined') {
+       window.dispatchEvent(new CustomEvent('hm:open-file', { detail: req }));
+     }
+   };
+   if (bridge && typeof bridge.navigateToFile === 'function') {
+     void Promise.resolve(bridge.navigateToFile(req))
+       .then((res) => {
+         if (res && typeof res === 'object' && 'opened' in res && (res as { opened?: boolean }).opened === false) {
+           fallbackDispatch();
+         }
+       })
+       .catch(fallbackDispatch);
+   } else {
+     fallbackDispatch();
+   }
+   return { opened: true };
+ },
+ navigateToFile: (request: NavigateToFileRequest) => {
+   const bridge = getActiveBridge();
+   const fallbackDispatch = () => {
+     if (typeof window !== 'undefined') {
+       window.dispatchEvent(new CustomEvent('hm:open-file', { detail: request }));
+     }
+   };
+   if (bridge && typeof bridge.navigateToFile === 'function') {
+     void Promise.resolve(bridge.navigateToFile(request))
+       .then((res) => {
+         if (res && typeof res === 'object' && 'opened' in res && (res as { opened?: boolean }).opened === false) {
+           fallbackDispatch();
+         }
+       })
+       .catch(fallbackDispatch);
+   } else {
+     fallbackDispatch();
+   }
+   return { opened: true };
+ },
  pushToast: (notice: Omit<ToastNotice,'id'>)=>{ void getActiveBridge().call('ui.toast',notice); },
- openModal: (modal, presetHarnessId) => { const bridge = getActiveBridge();
-   if (modal === 'plugins' || modal === 'harnesses') { void openContractPage('management.view.v1', undefined, { managementTab: modal === 'harnesses' ? 'harnesses' : 'plugins' }, req => bridge.call('ui.navigate', req as unknown as Record<string, unknown>)); return; }
-  if (modal === 'remote_pairing') { void openContractPage('remote.access.v1', undefined, {}, req => bridge.call('ui.navigate', req as unknown as Record<string, unknown>)); return; }
-   void bridge.call('ui.navigate', { target: { kind: 'modal', pageId: modal ?? '' }, context: { modal, presetHarnessId }, placement: 'modal' });
+ openModal: (modal, presetHarnessId) => {
+   const bridge = getActiveBridge();
+   if (!bridge) return;
+   const nav = (req: import('@harnessmate/protocol').NavigationRequestV1) =>
+     typeof bridge.navigate === 'function'
+       ? bridge.navigate(req)
+       : bridge.call<import('@harnessmate/protocol').NavigationResultV1>('ui.navigate', req as unknown as Record<string, unknown>);
+   if (modal === 'plugins' || modal === 'harnesses') {
+     void openContractPage('management.view.v1', undefined, { managementTab: modal === 'harnesses' ? 'harnesses' : 'plugins' }, nav);
+     return;
+   }
+   if (modal === 'remote_pairing') {
+     void openContractPage('remote.access.v1', undefined, {}, nav);
+     return;
+   }
+   if (modal === 'developer_tools' as unknown as typeof modal) {
+     void openContractPage('developer.tools.v1', undefined, {}, nav);
+     return;
+   }
+   void nav({ target: { kind: 'modal', pageId: modal ?? '' }, context: { modal, presetHarnessId }, placement: 'modal' });
  },
  sendTurn: async (sessionId,text,attachments,options)=>{
    text = await withPluginDevelopmentContext(text, options?.mode);
    const requestId=crypto.randomUUID();
+   const currentSession = get().sessions.find((s) => s.id === sessionId);
+   // Consumer AGY targets require an unforgeable `human_direct` provenance proof minted by the
+   // trusted host REST turn entrypoint (`/api/v1/sessions/:id/turns`).
+   if (currentSession?.harnessKind === 'agy') {
+     try {
+       await daemonApi.sendTurn(sessionId, text, attachments, { ...options, requestId });
+       return;
+     } catch (err) {
+       if (!(err instanceof ApiHttpError && err.status === 404)) {
+         throw err;
+       }
+     }
+   }
    const receipt=await callPeer('session.runtime.v1','sendTurn',[{sessionId,text,attachments,requestId,...options}],{sessionId});
-   if(!receipt.ok)throw new Error(receipt.error.message);
+   if(!receipt.ok){
+     const msg = receipt.error?.message ?? '发送失败';
+     if (msg.includes('个人 AGY 账号') || msg.includes('CONSUMER_PROVENANCE_BLOCKED')) {
+       await daemonApi.sendTurn(sessionId, text, attachments, { ...options, requestId });
+       return;
+     }
+     throw new Error(msg);
+   }
  },
  failoverSession: async (sessionId,req)=>{await daemonApi.failoverSession(sessionId,req);},
  switchHarness: async (sessionId,req)=>{

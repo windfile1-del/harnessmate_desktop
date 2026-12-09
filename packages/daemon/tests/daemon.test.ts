@@ -306,7 +306,7 @@ describe('Real stdio Mock CLI Adapters + Daemon + HM-Remote v1', () => {
     expect(events.some((e) => e.type === 'turn.completed')).toBe(true);
 
     // Verify HM-Remote v1 WebSocket cursor replay (afterSeq)
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws?token=${encodeURIComponent(mobileToken)}`);
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws`, { headers: { Authorization: `Bearer ${mobileToken}` } });
     const frames: Array<Record<string, unknown>> = [];
     await new Promise<void>((resolve, reject) => {
       ws.on('open', () => {

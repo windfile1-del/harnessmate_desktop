@@ -275,10 +275,10 @@ export class SessionDataClient {
   async listTurnItems(
     req: Parameters<SessionDataServiceV1['listTurnItems']>[0],
     scope?: SessionDataScopeOptions,
-  ): Promise<{ items: PublicTurnBlock[]; nextSeq: number | null }> {
+  ): Promise<{ items: PublicTurnBlock[]; nextSeq: number | null; nextItemId?: string | null }> {
     const { service } = this.resolveProvider({ ...scope, sessionId: req.sessionId });
     const val = unwrapPeerResult(await service.listTurnItems(req), 'session.data.v1.listTurnItems');
-    return { items: val.items, nextSeq: val.nextSeq };
+    return { items: val.items, nextSeq: val.nextSeq, nextItemId: val.nextItemId };
   }
 
   async getTurnItem(

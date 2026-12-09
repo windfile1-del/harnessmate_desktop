@@ -258,7 +258,7 @@ export function PluginStudioModal({ onClose, bridge }: { onClose: () => void; br
           <PillTab active={tab === 'install'} onClick={() => { setEditing(undefined); setTab('install'); }}>
             安装 / 创建插件
           </PillTab>
-          <button type="button" onClick={() => void openDeveloperTools()}>AI 插件开发</button>
+          <button type="button" className="hm-ui-button" onClick={() => void openDeveloperTools()}>AI 插件开发</button>
           <PillTab active={tab === 'logs'} onClick={() => setTab('logs')}>
             日志
           </PillTab>
@@ -279,7 +279,7 @@ export function PluginStudioModal({ onClose, bridge }: { onClose: () => void; br
         </button>
       </div>
 
-      <div className="max-h-[480px] overflow-y-auto p-5">
+      <div className="min-w-0 p-5">
         {composition?.safeMode && (
           <p role="status" className="mb-3 text-[12px] text-[var(--text-secondary)]">
             安全模式正在使用内置组合。恢复完成后，可从托盘重新正常启动。

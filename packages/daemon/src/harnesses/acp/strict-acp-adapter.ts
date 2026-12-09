@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import type {
   ApprovalDecision,
   DiscoveredCliSession,
@@ -111,6 +112,46 @@ export interface AcpLiveProbeSnapshot {
 const VALID_ACP_EFFORTS = new Set<ReasoningEffort>(['low', 'medium', 'high', 'xhigh', 'max']);
 const DEFAULT_SESSION_LOAD_REPLAY_IDLE_MS = 2000;
 const RESERVED_ENV_SET = new Set<string>(DEFAULT_STRIP_ENV_KEYS);
+const VERSION_CACHE_TTL_MS = 5 * 60_000;
+
+interface CachedVersionEntry {
+  result: { stdout: string; stderr: string; exitCode: number };
+  expiresAt: number;
+}
+const binaryVersionCache = new Map<string, CachedVersionEntry>();
+const binaryVersionInflight = new Map<string, Promise<{ stdout: string; stderr: string; exitCode: number }>>();
+
+async function probeBinaryVersionDeduplicated(
+  binaryPath: string,
+  opts: { env?: Record<string, string | undefined>; unsetEnv?: readonly string[] },
+  timeoutMs = 20_000,
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  const key = path.resolve(binaryPath).toLowerCase();
+  const cached = binaryVersionCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.result;
+  }
+  const existing = binaryVersionInflight.get(key);
+  if (existing) {
+    return existing;
+  }
+  const run = execCliQuick(binaryPath, ['--version'], timeoutMs, {
+    env: opts.env,
+    unsetEnv: opts.unsetEnv,
+    input: '',
+  })
+    .then((res) => {
+      if (res.exitCode === 0) {
+        binaryVersionCache.set(key, { result: res, expiresAt: Date.now() + VERSION_CACHE_TTL_MS });
+      }
+      return res;
+    })
+    .finally(() => {
+      binaryVersionInflight.delete(key);
+    });
+  binaryVersionInflight.set(key, run);
+  return run;
+}
 
 export function isAcpAuthRequiredError(err: unknown): boolean {
   if (err instanceof JsonRpcResponseError && err.code === -32000) {
@@ -453,7 +494,7 @@ export class AcpAdapter implements HarnessAdapter {
 
     const env = this.buildSpawnEnv();
     const unsetEnv = this.getUnsetEnv();
-    const verRes = await execCliQuick(binaryPath, ['--version'], 10_000, { env, unsetEnv, input: '' });
+    const verRes = await probeBinaryVersionDeduplicated(binaryPath, { env, unsetEnv }, 20_000);
     const verText = `${verRes.stdout}\n${verRes.stderr}`.trim();
     let version = verText.match(/(\d+\.\d+\.\d+[\w.-]*)/)?.[1] ?? (verText.split(/\r?\n/)[0] || null);
     if (version) {
@@ -684,6 +725,23 @@ export class AcpAdapter implements HarnessAdapter {
       onEmbeddedContextSupportChanged: (supported) => {
         this.lastSupportsEmbeddedContext = supported;
       },
+      onSessionCatalogObserved: (sessRes) => {
+        const parsed = parseAcpModelCatalog(sessRes, (id) =>
+          this.flavorPolicy.classifyModelGroup(id),
+        );
+        if (parsed.models.length > 0) {
+          this.cachedSessionProbe = {
+            snapshot: {
+              models: parsed.models,
+              defaultModelId: parsed.defaultModelId,
+              tierName: this.flavorPolicy.extractTierName(sessRes),
+              serverVersion: this.cachedSessionProbe?.snapshot.serverVersion ?? null,
+              ...(Array.isArray(sessRes?.configOptions) ? { configOptions: sessRes.configOptions } : {}),
+            },
+            fetchedAt: Date.now(),
+          };
+        }
+      },
     });
     try {
       await handle.initialize();
@@ -899,6 +957,7 @@ export interface AcpSessionRuntimeOptions {
   ) => void;
   onVersionObserved?: (version: string) => void;
   onEmbeddedContextSupportChanged?: (supported: boolean) => void;
+  onSessionCatalogObserved?: (res: AcpSessionNewResult) => void;
 }
 
 export class AcpSessionHandle implements AdapterSessionHandle {
@@ -1227,6 +1286,7 @@ export class AcpSessionHandle implements AdapterSessionHandle {
     if (Array.isArray(res.models?.availableModels)) {
       this.availableVariantIds = new Set(res.models.availableModels.map((m) => m.modelId));
     }
+    this.runtimeOpts.onSessionCatalogObserved?.(res);
     const modelOpt = this.configOptions.find((c) => c.id === 'model' || c.category === 'model');
     const effortOpt = this.configOptions.find(
       (c) => c.id === 'thought_level' || c.category === 'thought_level',

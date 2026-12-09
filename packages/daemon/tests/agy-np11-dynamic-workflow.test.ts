@@ -857,7 +857,8 @@ describe('G3 integrated workflow observation', () => {
 
     const { port } = await daemon.start();
     const socket = new WebSocket(
-      `ws://127.0.0.1:${port}${url}/ws?token=${encodeURIComponent(daemon.config.localToken)}`,
+      `ws://127.0.0.1:${port}${url}/ws`,
+      { headers: { Authorization: `Bearer ${daemon.config.localToken}` } },
     );
     try {
       const observed = await new Promise<NativeCanonicalEvent>((resolve, reject) => {

@@ -2,6 +2,20 @@ import { useEffect, useState, useRef } from 'react';
 import type { PluginSettingsDescriptorV1 } from '@harnessmate/protocol';
 import type { TrustedModulePageBridge } from '../../slots/TrustedPluginModuleHost';
 import { daemonApi } from '../../api/client';
+import {
+  ATMOSPHERES,
+  applyAtmosphereToDocument,
+  dispatchHmUiEvent,
+  getSavedAtmosphere,
+  getSavedParticleLevel,
+  getSavedSfxEnabled,
+  playCrystalSfx,
+  setSavedParticleLevel,
+  setSavedSfxEnabled,
+  subscribeAtmosphere,
+  type AtmosphereId,
+  type ParticleLevel,
+} from '../../lib/atmosphere';
 import { useManagementStore } from './store';
 const field = 'w-full rounded-lg border border-[var(--border-hairline)] bg-transparent p-2';
 function SettingsEditor({ item, onSaved }: { item: PluginSettingsDescriptorV1; onSaved(): void }) {
@@ -38,16 +52,54 @@ export function SettingsView({ bridge }: { bridge: TrustedModulePageBridge }) {
   const [items, setItems] = useState<PluginSettingsDescriptorV1[]>([]); const [error, setError] = useState('');
   const [host, setHost] = useState<{ port: number; dataRoot: string }>({ port: 4789, dataRoot: '' });
   const [settingsViews, setSettingsViews] = useState(() => bridge.contributions.query({ kind: 'settings' }));
+  const [atm, setAtm] = useState<AtmosphereId>(getSavedAtmosphere);
+  const [pLevel, setPLevel] = useState<ParticleLevel>(getSavedParticleLevel);
+  const [sfxOn, setSfxOn] = useState<boolean>(getSavedSfxEnabled);
+  useEffect(() => subscribeAtmosphere(() => { setAtm(getSavedAtmosphere()); setPLevel(getSavedParticleLevel()); setSfxOn(getSavedSfxEnabled()); }), []);
   useEffect(() => bridge.contributions.subscribe(() => setSettingsViews(bridge.contributions.query({ kind: 'settings' }))), [bridge]);
   const [restart, setRestart] = useState<unknown>(); const { harnesses, refreshPlugins } = useManagementStore();
   const load = () => { void daemonApi.listPluginSettings().then(r => setItems(r.settings)).catch(e => setError(String(e))); };
   useEffect(() => { load(); void daemonApi.getHostConfig().then(setHost).catch(e => setError(String(e))); }, []);
   return <div className="space-y-4 p-5 text-sm">
-    <h2>设置 · 按实例所有者保存</h2>
-    <section className="space-y-2 rounded border p-3"><h3>宿主启动</h3>
-      <label>监听端口<input type="number" value={host.port} onChange={e => setHost({ ...host, port: Number(e.target.value) })} className={field} /></label>
-      <label>数据根<input value={host.dataRoot} onChange={e => setHost({ ...host, dataRoot: e.target.value })} className={field} /></label>
-      <button onClick={() => void daemonApi.saveHostConfig(host).then(setRestart).catch(e => setError(String(e)))}>保存启动参数</button>
+    <h2 className="text-lg font-semibold">实例设置</h2>
+    <section className="hm-section-card space-y-3">
+      <h3>液态玻璃外观与互动体验</h3>
+      <div className="flex flex-wrap gap-2">
+        {ATMOSPHERES.map(item => (
+          <button
+            key={item.id}
+            type="button"
+            className={`hm-ui-button inline-flex items-center gap-1.5 text-xs ${atm === item.id ? 'hm-primary' : ''}`}
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect();
+              const meta = applyAtmosphereToDocument(item.id, { x: r.left + r.width / 2, y: r.top + r.height / 2 });
+              bridge.kernel.setTheme(meta.baseTheme);
+              playCrystalSfx('tap');
+            }}
+          >
+            <span>{item.icon}</span><span>{item.label}</span>
+          </button>
+        ))}
+      </div>
+      <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
+        <span className="text-[var(--text-secondary)]">背景星尘粒子：</span>
+        {([['rich', '丰富'], ['soft', '轻柔'], ['off', '静态节能']] as const).map(([val, lbl]) => (
+          <button key={val} type="button" className={`hm-ui-button text-xs ${pLevel === val ? 'hm-primary' : ''}`} onClick={() => { setSavedParticleLevel(val); playCrystalSfx('tap'); }}>{lbl}</button>
+        ))}
+        <button type="button" className={`hm-ui-button text-xs ${sfxOn ? 'hm-primary' : ''}`} onClick={() => { const next = !sfxOn; setSavedSfxEnabled(next); if (next) playCrystalSfx('purr'); }}>
+          {sfxOn ? '🔊 水晶微音效：开' : '🔇 水晶微音效：关'}
+        </button>
+        <button type="button" className="hm-ui-button text-xs" onClick={() => dispatchHmUiEvent('hm:loomi-toggle')}>
+          🐿️ 显隐星鼯 Loomi
+        </button>
+      </div>
+    </section>
+    <section className="hm-section-card space-y-3"><h3>宿主启动</h3>
+      <div className="hm-form-grid">
+        <label>监听端口<input type="number" value={host.port} onChange={e => setHost({ ...host, port: Number(e.target.value) })} className={field} /></label>
+        <label>数据目录<input value={host.dataRoot} onChange={e => setHost({ ...host, dataRoot: e.target.value })} className={field} /></label>
+      </div>
+      <button type="button" className="hm-ui-button hm-primary" onClick={() => void daemonApi.saveHostConfig(host).then(setRestart).catch(e => setError(String(e)))}>保存启动参数</button>
       {restart != null && <div><pre className="overflow-auto">{JSON.stringify(restart, null, 2)}</pre><p>退出当前进程后，按上方 executable / args / env 启动；数据根由启动环境选择。</p></div>}
     </section>
     {settingsViews.filter(view => view.owner.instanceId !== bridge.instanceId).map(view => <button key={view.key} onClick={() => void bridge.contributions.execute(view.key).then(result => { if (!result.ok) setError(result.message ?? result.code ?? '设置视图不可用'); }).catch(e => setError(String(e)))}>{view.title} · {view.owner.instanceId}</button>)}

@@ -15,6 +15,7 @@
 - `browser.v1`
 - `chat.view.v1`
 - `checkpoints`
+- `codex.runtime.v1`
 - `compressor`
 - `developer.tools.v1`
 - `failover`

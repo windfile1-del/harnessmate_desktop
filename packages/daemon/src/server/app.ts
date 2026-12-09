@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
+import type { IncomingMessage } from 'node:http';
 import cors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -50,11 +52,15 @@ import { PluginCapabilities } from '../plugins/plugin-capabilities.js';
 import { PluginManager, PluginRevisionConflictError } from '../plugins/plugin-manager.js';
 import { SANDBOX_IFRAME_CSP, buildSandboxedPluginHtml, resolvePluginUiAsset } from '../plugins/plugin-ui.js';
 import type { RemoteMobileService } from '../plugins/remote-mobile/index.js';
-import { KernelAuthRegistry, isLocalBrowserRequest, isLoopbackAddress } from './auth.js';
+import {
+  KernelAuthRegistry, getRequestPrincipal, isAllowedDesktopTransport, isDesktopOrigin, isEncryptedSocket,
+  isLocalBrowserRequest, isLoopbackAddress, readBearerHeader,
+} from './auth.js';
 import { KernelHttpRouter } from './kernel-http-router.js';
 import { registerPluginSettings } from './routes/plugin-settings.js';
 import { registerUiServices } from './routes/ui-services.js';
 import { WsGateway } from './ws.js';
+import { loadRemoteTlsConfig } from './remote-tls.js';
 
 export interface CreateDaemonOptions {
   dataDir?: string;
@@ -104,6 +110,10 @@ export interface DaemonInstance {
 const PLUGIN_INSTANCE_ROUTE_RE = /^\/api\/v1\/plugin-instances\/([^/]+)\/routes(\/.*)?$/;
 
 export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
+  const boundHost = opts.hostOverride ?? '127.0.0.1';
+  if (!isLoopbackAddress(boundHost)) {
+    throw new Error('Desktop HTTP must bind to loopback; configure the HTTPS LAN listener for remote access');
+  }
   const paths = resolveRuntimePaths(opts.dataDir);
   if (opts.webDistDir !== undefined) {
     paths.webDistDir = opts.webDistDir;
@@ -129,10 +139,48 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
   const httpRouter = new KernelHttpRouter();
 
   let boundPort = config.port;
-  const boundHost = opts.hostOverride ?? (config.lanEnabled ? '0.0.0.0' : '127.0.0.1');
+  const remoteTls = loadRemoteTlsConfig();
+  let remoteHttps: HttpsServer | undefined;
+  const getRemoteUrl = () => config.lanEnabled && remoteHttps?.listening ? remoteTls?.origin : undefined;
+  const allowsTransport = (request: IncomingMessage): boolean => {
+    const encrypted = isEncryptedSocket(request.socket);
+    return isAllowedDesktopTransport(request.socket.remoteAddress, encrypted) && (!encrypted || Boolean(getRemoteUrl()));
+  };
   let wsGateway: WsGateway;
 
   const app = Fastify({ logger: false, bodyLimit: 24 * 1024 * 1024 });
+
+  async function startRemoteAccess(): Promise<void> {
+    if (!config.lanEnabled || !remoteTls) return;
+    // A separate TLS listener uses the same Fastify routing and authorization. The Electron URL remains loopback HTTP.
+    const server = createHttpsServer({
+      cert: remoteTls.cert, key: remoteTls.key, minVersion: 'TLSv1.2',
+      handshakeTimeout: 10_000, headersTimeout: 15_000, requestTimeout: 30_000,
+    }, app.routing);
+    server.on('upgrade', (req, socket, head) => wsGateway.handleUpgrade(req, socket, head));
+    server.on('error', (error) => app.log.error(error));
+    remoteHttps = server;
+    const started = await new Promise<boolean>((resolve) => {
+      const failed = () => resolve(false);
+      server.once('error', failed);
+      server.listen(remoteTls.port, remoteTls.host, () => {
+        server.off('error', failed);
+        resolve(true);
+      });
+    });
+    if (!started && remoteHttps === server) remoteHttps = undefined;
+  }
+
+  async function stopRemoteAccess(): Promise<void> {
+    const server = remoteHttps;
+    remoteHttps = undefined;
+    wsGateway.closeRemote();
+    if (!server) return;
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+  }
 
   const pluginManager = new PluginManager(
     paths.pluginsDir,
@@ -176,6 +224,7 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
     desktopName: config.desktopName,
     auth: authRegistry,
     pluginManager,
+    allowTransport: allowsTransport,
   });
 
   pluginManager.host.setKernelResources({
@@ -197,6 +246,9 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
       nativeFeatureFlags: opts.nativeFeatureFlags,
       getBoundPort: () => boundPort,
       getBoundHost: () => boundHost,
+      getRemoteUrl,
+      remoteTlsConfigured: remoteTls !== undefined,
+      stopRemoteAccess,
       onConfigSave: () => saveConfig(paths.configPath, config),
       report: (error: unknown) => app.log.error(error),
     },
@@ -209,9 +261,18 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
     if (capability === FILE_PREVIEW_PERMISSION) wsGateway.notifyPluginsChanged();
   });
 
+  app.addHook('onRequest', async (request, reply) => {
+    if (!allowsTransport(request.raw)) {
+      return reply.code(403).send({ code: 'SECURE_TRANSPORT_REQUIRED', error: 'Remote access requires configured HTTPS' });
+    }
+    if (isEncryptedSocket(request.socket) && !request.url.startsWith('/api/v1/')) {
+      return reply.code(404).send({ error: 'Not found' });
+    }
+  });
+
   void app.register(cors, {
-    origin: true,
-    credentials: true,
+    origin: (origin, callback) => callback(null, origin !== undefined && isDesktopOrigin(origin, boundPort)),
+    methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'],
   });
 
   app.addHook('onRequest', async (request, reply) => {
@@ -239,13 +300,13 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
       return;
     }
 
-    const authHeader = request.headers.authorization;
-    const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
-    const principal = await authRegistry.authenticate(request.socket.remoteAddress, token);
+    const principal = await authRegistry.authenticate(
+      request.socket.remoteAddress, readBearerHeader(request.headers.authorization),
+    );
     if (!principal) {
       return reply.code(401).send({ error: 'Unauthorized', code: 'AUTH_REQUIRED' });
     }
-    if (principal.kind === 'local' && !isLocalBrowserRequest(request.headers)) {
+    if (principal.kind === 'local' && (isEncryptedSocket(request.socket) || !isLocalBrowserRequest(request.headers))) {
       return reply.code(403).send({ error: 'Local API origin or host is not allowed' });
     }
     if (
@@ -297,7 +358,7 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
     desktopId: config.desktopId,
     desktopName: config.desktopName,
     port: boundPort,
-    lanEnabled: config.lanEnabled,
+    lanEnabled: Boolean(getRemoteUrl()),
     uptimeSec: Math.floor(process.uptime()),
   }));
 
@@ -309,6 +370,7 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
     setTimeout(() => {
       void (async () => {
         wsGateway.close();
+        await stopRemoteAccess();
         await app.close();
         await pluginManager.close();
         kernelDb.close();
@@ -674,7 +736,7 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
 
   app.all('/api/v1/plugin-instances/:instanceId/routes/*', async (request, reply) => {
     const { instanceId, '*': wildcardPath } = request.params as { instanceId: string; '*': string };
-    const principal = (request as unknown as { principal?: AuthPrincipalV1 }).principal;
+    const principal = getRequestPrincipal(request);
     try {
       const routePath = `/${(wildcardPath ?? '').replace(/^\/+/, '')}`;
       const query: Record<string, string> = {};
@@ -1088,10 +1150,12 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
       if (addrObj && typeof addrObj === 'object') {
         boundPort = addrObj.port;
       }
+      await startRemoteAccess();
       return { port: boundPort, host: boundHost };
     },
     async stop() {
       wsGateway.close();
+      await stopRemoteAccess();
       await app.close();
       const sm = pluginManager.host.get<SessionManager>('session.manager.internal');
       if (sm && typeof sm.shutdown === 'function') {

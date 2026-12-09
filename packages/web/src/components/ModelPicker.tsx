@@ -1,8 +1,9 @@
 import type { HarnessModelInfo } from '@harnessmate/protocol';
-import { Check, ChevronDown, Search, Sparkles } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Check, ChevronDown, RefreshCw, Search } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { daemonApi } from '../api/client';
 import { useAppStore } from '../stores/app-store';
+import { BrandIcon, inferBrandKind } from './BrandMark';
 
 export function ModelPicker({
   models: driverModels,
@@ -25,20 +26,51 @@ export function ModelPicker({
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
-  const [catalog, setCatalog] = useState<Awaited<ReturnType<typeof daemonApi.getModelCandidates>>>();
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadedCatalog, setLoadedCatalog] = useState<{
+    sessionId: string;
+    data: Awaited<ReturnType<typeof daemonApi.getModelCandidates>>;
+  }>();
   const plugins = useAppStore((state) => state.plugins);
   const containerRef = useRef<HTMLDivElement>(null);
+  const catalogRequestRef = useRef<AbortController>(null);
+
+  const loadCatalog = useCallback((refresh: boolean) => {
+    if (!sessionId || !harnessInstanceId) return;
+    catalogRequestRef.current?.abort();
+    const controller = new AbortController();
+    catalogRequestRef.current = controller;
+    setRefreshing(refresh);
+    void daemonApi.getModelCandidates(sessionId, controller.signal, refresh)
+      .then((response) => {
+        if (!controller.signal.aborted && response.harnessInstanceId === harnessInstanceId) {
+          setLoadedCatalog({ sessionId, data: response });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (catalogRequestRef.current === controller) {
+          catalogRequestRef.current = null;
+          setRefreshing(false);
+        }
+      });
+  }, [sessionId, harnessInstanceId]);
 
   useEffect(() => {
-    setCatalog(undefined);
-    if (!open || !sessionId || !harnessInstanceId) return;
-    const controller = new AbortController();
-    void daemonApi.getModelCandidates(sessionId, controller.signal).then((response) => {
-      if (!controller.signal.aborted && response.harnessInstanceId === harnessInstanceId) setCatalog(response);
-    }).catch(() => {});
-    return () => controller.abort();
-  }, [open, sessionId, harnessInstanceId, plugins]);
+    if (!open) return;
+    loadCatalog(false);
+    return () => {
+      catalogRequestRef.current?.abort();
+      catalogRequestRef.current = null;
+    };
+  }, [open, loadCatalog, plugins]);
 
+  const handleForceRefreshModels = () => {
+    if (!refreshing) loadCatalog(true);
+  };
+
+  const catalog = loadedCatalog?.sessionId === sessionId && loadedCatalog?.data.harnessInstanceId === harnessInstanceId
+    ? loadedCatalog?.data : undefined;
   const models = catalog?.models ?? driverModels;
   const defaultModelId = catalog ? catalog.defaultModelId : driverDefaultModelId;
 
@@ -88,6 +120,16 @@ export function ModelPicker({
         ? `默认 (${models.find((m) => m.id === defaultModelId)?.displayName ?? defaultModelId})`
         : 'CLI 默认模型';
 
+  const activeBrand = useMemo(
+    () =>
+      inferBrandKind({
+        model: selectedModel?.id ?? value ?? defaultModelId,
+        label: selectedModel?.displayName ?? selectedModel?.group,
+        harnessId: harnessInstanceId,
+      }),
+    [selectedModel, value, defaultModelId, harnessInstanceId],
+  );
+
   return (
     <div ref={containerRef} className="relative">
       <button
@@ -97,13 +139,13 @@ export function ModelPicker({
           setOpen(!open);
           setQuery('');
         }}
-        className="inline-flex max-w-[230px] cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+        className="inline-flex h-7 max-w-[215px] cursor-pointer items-center gap-1.5 rounded-lg px-2 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-50"
         style={{
           backgroundColor: 'var(--bg-elevated)',
           border: `1px solid ${open ? 'var(--border-focus)' : 'var(--border-hairline)'}`,
         }}
       >
-        <Sparkles size={11.5} className="shrink-0 text-[var(--accent-indigo)]" />
+        <BrandIcon brand={activeBrand} size={13} />
         <span className="truncate">{buttonLabel}</span>
         <ChevronDown size={11.5} className="shrink-0 text-[var(--text-muted)]" />
       </button>
@@ -114,7 +156,7 @@ export function ModelPicker({
             placement === 'top' ? 'bottom-full mb-2' : 'top-full mt-1.5'
           }`}
           style={{
-            backgroundColor: 'var(--bg-surface)',
+            backgroundColor: 'var(--bg-surface-solid)',
             border: '1px solid var(--border-strong)',
             boxShadow: 'var(--shadow-float)',
           }}
@@ -127,10 +169,21 @@ export function ModelPicker({
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder={`搜索 ${models.length} 个实时探测模型...`}
+              placeholder={`搜索 ${models.length} 个模型...`}
               autoFocus
               className="w-full bg-transparent text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
             />
+            {sessionId && (
+              <button
+                type="button"
+                onClick={handleForceRefreshModels}
+                disabled={refreshing}
+                title="刷新当前实例的模型目录"
+                className="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              >
+                <RefreshCw size={12} className={refreshing ? 'animate-spin' : ''} />
+              </button>
+            )}
           </div>
 
           <div className="max-h-[300px] overflow-y-auto p-1.5">
@@ -162,6 +215,11 @@ export function ModelPicker({
                   </div>
                   {items.map((m) => {
                     const active = value === m.id;
+                    const itemBrand = inferBrandKind({
+                      model: m.id,
+                      label: `${m.displayName} ${m.group ?? ''}`,
+                      harnessId: harnessInstanceId,
+                    });
                     return (
                       <button
                         key={m.id}
@@ -177,6 +235,7 @@ export function ModelPicker({
                       >
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
+                            <BrandIcon brand={itemBrand} size={13.5} />
                             <span
                               className="truncate text-[12.2px] font-medium"
                               style={{

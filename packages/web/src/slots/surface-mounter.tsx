@@ -139,8 +139,7 @@ function SlotItemWrapper({
   props?: Record<string, unknown>;
   registry: SlotRegistry;
 }) {
-  const items = registry.getItems(slot, { hasSession: Boolean(session) });
-  const item = items.find((candidate) => candidate.pluginId === instanceId && candidate.id === slotId);
+  const item = registry.getItem(slot, instanceId, slotId, Boolean(session));
   if (!item) {
     return (
       <div

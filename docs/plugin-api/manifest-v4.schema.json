@@ -113,6 +113,7 @@
                   "agy.runtime.v1",
                   "agy.accounts.v1",
                   "agy.workbench.v1",
+                  "codex.runtime.v1",
                   "remote.access.v1"
                 ]
               },

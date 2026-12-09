@@ -1,0 +1,10 @@
+@import "tailwindcss";
+@import "../../styles/theme.css";
+@import "../../styles/desktop.css";
+
+/*
+ * External Liquid Studio plugin stylesheet.
+ * Compiled inline into ui/shell-module.mjs and ui/chat-module.mjs and injected
+ * into <head> on mount (removed on unmount) so all CSS & Tailwind edits
+ * hot-reload inside the packaged Desktop EXE without repacking!
+ */

@@ -19,8 +19,10 @@ import {
 } from '../../../../plugins/harness-agy-default/index.js';
 import {
   isLocalBrowserRequest,
+  readBearerHeader,
   type KernelAuthRegistry,
 } from '../../../../server/auth.js';
+import { WS_MESSAGE_BYTES } from '../../../../server/ws-limits.js';
 import { encodeNativeCursor } from './persistence.js';
 import type { AgyNativeRuntimeRegistry } from './registry.js';
 
@@ -59,7 +61,7 @@ export class NativeWsFeedGateway {
   private readonly maxBufferedBytes: number;
 
   constructor(private readonly deps: NativeWsFeedGatewayDeps) {
-    this.wss = new WebSocketServer({ noServer: true });
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: WS_MESSAGE_BYTES, perMessageDeflate: false });
     this.maxReplayEvents = deps.maxReplayEvents ?? DEFAULT_MAX_REPLAY_EVENTS;
     this.maxLiveBuffer = deps.maxLiveBuffer ?? DEFAULT_MAX_LIVE_BUFFER;
     this.maxBufferedBytes = deps.maxBufferedBytes ?? DEFAULT_MAX_BUFFERED_BYTES;
@@ -93,12 +95,16 @@ export class NativeWsFeedGateway {
       return true;
     }
 
-    const authHeader = request.headers.authorization;
-    const headerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
-    const queryToken = url.searchParams.get('token') ?? undefined;
-
+    if ([...url.searchParams.keys()].some((key) => key.toLowerCase() === 'token')) {
+      socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      return true;
+    }
+    if (request.headers.origin !== undefined && !isLocalBrowserRequest(request.headers)) {
+      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      return true;
+    }
     void Promise.resolve(
-      this.deps.auth.authenticate(request.socket.remoteAddress, headerToken ?? queryToken),
+      this.deps.auth.authenticate(request.socket.remoteAddress, readBearerHeader(request.headers.authorization)),
     )
       .then(async (principal) => {
         if (!principal) {
