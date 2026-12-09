@@ -1,4 +1,4 @@
-import { TaskLedgerSurface } from '../slots/TaskLedgerSurface';
+import { isBoundTaskLedgerPanel, TaskLedgerSurface } from '../slots/TaskLedgerSurface';
 import { useBoundSessionPlugin } from '../slots/BoundSessionSurface';
 import { useShallow } from 'zustand/react/shallow';
 import type { Session, WorkspaceFileEntry } from '@harnessmate/protocol';
@@ -916,13 +916,15 @@ export function InspectorDrawer({
                   registry={slotRegistry}
                   item={selectedSlotItem}
                 >
-                  {selectedSlotItem.render({
-                    session,
-                    harness: sessionHarness && {
-                      id: sessionHarness.id,
-                      providerInstanceId: sessionHarness.providerInstanceId,
-                    },
-                  })}
+                  {isBoundTaskLedgerPanel(selectedSlotItem, ledgerPlugin)
+                    ? <TaskLedgerSurface session={session} plugin={ledgerPlugin} />
+                    : selectedSlotItem.render({
+                        session,
+                        harness: sessionHarness && {
+                          id: sessionHarness.id,
+                          providerInstanceId: sessionHarness.providerInstanceId,
+                        },
+                      })}
                 </SlotErrorBoundary>
               ) : (
                 <EmptyBox text="暂无已启用的插件面板" />

@@ -9,6 +9,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { dispatchHmUiEvent, playCrystalSfx } from '../../lib/atmosphere';
+import { canStartHarness, describeHarnessAvailability } from '../../lib/harness-availability';
 import {
   formatRelativeTime,
   resolveContextWindowMeter,
@@ -22,6 +23,7 @@ export function MissionControlView({
   workspaces,
   onSelectSession,
   onNewSession,
+  onOpenHarnessSettings,
   onForkSession,
   onOpenWorkbench,
 }: {
@@ -30,6 +32,7 @@ export function MissionControlView({
   workspaces: Workspace[];
   onSelectSession: (sessionId: string) => void;
   onNewSession: (harnessId?: string) => void;
+  onOpenHarnessSettings: () => void;
   onForkSession: (sessionId: string) => void;
   onOpenWorkbench: (sessionId: string) => void;
 }) {
@@ -40,7 +43,7 @@ export function MissionControlView({
   const approvalCount = sessions.filter(
     (s) => s.status === 'awaiting_approval' || s.pendingApprovalCount > 0,
   ).length;
-  const readyHarnesses = harnesses.filter((h) => h.health === 'ready').length;
+  const readyHarnesses = harnesses.filter(canStartHarness).length;
 
   const sortedSessions = [...sessions].sort((a, b) => {
     const score = (s: Session) =>
@@ -95,12 +98,13 @@ export function MissionControlView({
               type="button"
               onClick={() => {
                 playCrystalSfx('tap');
-                onNewSession();
+                if (readyHarnesses > 0) onNewSession();
+                else onOpenHarnessSettings();
               }}
               className="hm-primary inline-flex cursor-pointer items-center gap-1.5 rounded-full px-4 py-1.5 text-[12px] font-semibold"
             >
               <Plus size={14} />
-              <span>新建会话</span>
+              <span>{readyHarnesses > 0 ? '新建会话' : '配置 CLI 引擎'}</span>
             </button>
           </div>
         </section>
@@ -120,7 +124,7 @@ export function MissionControlView({
             <div className="hm-liquid-glass rounded-3xl p-10 text-center text-[var(--text-secondary)]">
               <p className="text-[13.5px] font-medium">暂无活跃会话</p>
               <p className="mt-1 text-[12px] text-[var(--text-muted)]">
-                点击下方任意就绪引擎，或右上角「新建会话」开始你的多引擎协作。
+                {readyHarnesses > 0 ? '点击下方任意就绪引擎，或右上角「新建会话」。' : '暂无就绪引擎，请先完成 CLI 配置和探测。'}
               </p>
             </div>
           ) : (
@@ -264,30 +268,37 @@ export function MissionControlView({
               快速启动 CLI 引擎
             </h2>
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-              {harnesses.map((h) => (
-                <button
-                  key={h.id}
-                  type="button"
-                  onClick={() => {
-                    playCrystalSfx('tap');
-                    onNewSession(h.id);
-                  }}
-                  className="hm-liquid-glass hm-glint flex cursor-pointer items-center justify-between gap-2 rounded-2xl px-4 py-3 text-left transition-transform hover:-translate-y-0.5"
-                >
-                  <div className="min-w-0">
-                    <HarnessBadge kind={h.kind} label={h.displayName} presentation={h.presentation} compact />
-                    <div className="mt-1.5 truncate text-[11px] text-[var(--text-muted)]">
-                      {h.models.length > 0 ? `${h.models.length} 个实时模型` : h.protocolLabel}
-                    </div>
-                  </div>
-                  <span
-                    className="font-mono-code shrink-0 text-[10.5px] font-semibold"
-                    style={{ color: h.health === 'ready' ? 'var(--accent-emerald)' : 'var(--text-muted)' }}
+              {harnesses.map((h) => {
+                const ready = canStartHarness(h);
+                const status = describeHarnessAvailability(h);
+                return (
+                  <button
+                    key={h.id}
+                    type="button"
+                    aria-label={ready ? `启动 ${h.displayName}` : `${h.displayName}：${status.label}，打开 CLI 引擎设置`}
+                    title={ready ? status.hint : h.healthMessage || status.hint}
+                    onClick={() => {
+                      playCrystalSfx('tap');
+                      if (ready) onNewSession(h.id);
+                      else onOpenHarnessSettings();
+                    }}
+                    className="hm-liquid-glass hm-glint flex cursor-pointer items-center justify-between gap-2 rounded-2xl px-4 py-3 text-left transition-transform hover:-translate-y-0.5"
                   >
-                    {h.health === 'ready' ? '就绪 →' : '未就绪'}
-                  </span>
-                </button>
-              ))}
+                    <div className="min-w-0 [overflow-wrap:anywhere]">
+                      <HarnessBadge kind={h.kind} label={h.displayName} presentation={h.presentation} compact />
+                      <div className="mt-1.5 truncate text-[11px] text-[var(--text-muted)]">
+                        {ready ? (h.models.length > 0 ? `${h.models.length} 个模型` : h.protocolLabel) : status.label}
+                      </div>
+                    </div>
+                    <span
+                      className="font-mono-code shrink-0 text-[10.5px] font-semibold"
+                      style={{ color: ready ? 'var(--accent-emerald)' : 'var(--text-muted)' }}
+                    >
+                      {ready ? '启动 →' : '去设置 →'}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </section>
         )}

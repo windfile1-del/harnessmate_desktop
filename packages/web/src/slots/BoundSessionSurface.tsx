@@ -82,6 +82,8 @@ export function BoundSessionSurface({
   const instanceId = getPluginInstanceId(plugin);
   const revision = plugin.runId ?? plugin.packageDigest ?? plugin.version;
   const normalizedSlot = contribution.slot === 'inspector.tab' ? 'inspector.tabs' : contribution.slot;
+  // Inspector panels live in the drawer's scrolling document, not in a toolbar popover.
+  const compact = normalizedSlot !== 'inspector.tabs';
   const surfaceKey = PERSISTENT_SURFACES.has(surface)
     ? `${instanceId}:${revision}:${surface}`
     : `${instanceId}:${revision}:${session?.id ?? ''}:${surface}`;
@@ -102,7 +104,7 @@ export function BoundSessionSurface({
         props={props}
         onAction={onAction}
         defaultHeight={defaultHeight}
-        compact
+        compact={compact}
         onLoadError={onLoadError}
       />
     );
@@ -123,7 +125,7 @@ export function BoundSessionSurface({
       props={props}
       onAction={onAction}
       defaultHeight={defaultHeight}
-      compact
+      compact={compact}
       onLoadError={onLoadError}
     />
   );

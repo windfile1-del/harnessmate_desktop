@@ -8,6 +8,12 @@ const PANE_GAP = 12;
 const RESIZE_TRACK = 4;
 const SIDEBAR_BORDERS = 2;
 
+/** A plugin workpage / dashboard owns the whole stage. Suspending the chat
+ * inspector here preserves its tab and open preference when the user returns. */
+export function showSessionInspector(open: boolean, hasSession: boolean, mode: string, pluginPage: string | null): boolean {
+  return open && !pluginPage && (mode === 'workbench' || (mode === 'focus' && hasSession));
+}
+
 export function computeDesktopPaneLayout(
   viewportWidth: number,
   sidebarPinned: boolean,
@@ -20,8 +26,10 @@ export function computeDesktopPaneLayout(
     + (sidebarPinned ? RESIZE_TRACK + SIDEBAR_BORDERS : MINI_DOCK_WIDTH);
   const inspectorSpace = baseSpace + PANE_GAP + RESIZE_TRACK;
   const inspectorBudget = viewportWidth - stageMinimum - inspectorSpace;
-  const inspectorOverlay = inspectorOpen && inspectorBudget <
-    MIN_INSPECTOR_PANE_WIDTH + (sidebarPinned ? MIN_PINNED_SIDEBAR_WIDTH : 0);
+  // A merely non-zero composer is not a usable composer: leave compact windows
+  // a full conversation column and show the inspector as a dismissible overlay.
+  const inspectorOverlay = inspectorOpen && (viewportWidth <= 1024 || inspectorBudget <
+    MIN_INSPECTOR_PANE_WIDTH + (sidebarPinned ? MIN_PINNED_SIDEBAR_WIDTH : 0));
   const needDockedInspectorRoom = inspectorOpen && !inspectorOverlay;
   const sidebarBudget = needDockedInspectorRoom
     ? inspectorBudget - MIN_INSPECTOR_PANE_WIDTH

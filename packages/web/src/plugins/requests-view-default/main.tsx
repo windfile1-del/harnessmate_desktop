@@ -4,8 +4,17 @@ import type { RuntimeRequestDto } from '@harnessmate/plugin-api';
 import { ComposerPendingRequestBar, RiskRulesModal, RuntimeRequestReceiptBlock } from './ApprovalCenter';
 import { NativeRequestDetailCard } from './native/NativeRequestDetailCard';
 import type { NativeRequestViewItem } from './native/types';
-import { getActiveRequestBridge, requestCall, startRequestView, useRequestViewStore } from './store';
+import { getActiveRequestBridge, requestCall, startRequestView, useRequestViewStore, type RequestViewBridge } from './store';
 import '../../styles/theme.css';
+
+// A global editor can coexist with the chat queue in another root on the
+// same page. Its calls must use this mount's bridge, never the queue singleton.
+export function RequestViewSurface({ bridge }: { bridge?: RequestViewBridge }) {
+  if (bridge?.slotId === 'requests-rules') return <section aria-label="风险规则编辑" className="h-full min-h-0 overflow-y-auto bg-[var(--bg-surface-solid)]">
+    <RiskRulesModal bridge={bridge} />
+  </section>;
+  return <RequestQueue />;
+}
 
 export function nativeViewItem(fact: RuntimeRequestDto): NativeRequestViewItem {
   const meta = fact.presentation as any;

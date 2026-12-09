@@ -13,12 +13,12 @@ const linksEl = document.getElementById('links');
 
 if (instanceBadge) instanceBadge.textContent = window.harnessMate.instanceId || window.harnessMate.pluginId;
 
-function applyResponse(res) {
+function applyResponse(res, syncUrl) {
   if (!res) return;
   if (workerBadge && res.pid) workerBadge.textContent = `PID ${res.pid}`;
   const state = res.state;
   if (!state) return;
-  if (state.currentUrl && urlInput) urlInput.value = state.currentUrl;
+  if (syncUrl && state.currentUrl && urlInput) urlInput.value = state.currentUrl;
   if (titleEl) titleEl.textContent = state.title || state.currentUrl || '无头浏览器就绪';
   if (bodyEl) bodyEl.textContent = state.textContent || '';
   if (echoEl) echoEl.textContent = state.inputValue ? `当前输入缓冲: ${state.inputValue}` : '';
@@ -45,14 +45,34 @@ function applyResponse(res) {
   }
 }
 
-async function runAction(payload) {
-  try {
-    const res = await window.harnessMate.sendToPlugin(payload);
-    applyResponse(res);
-  } catch (err) {
-    if (statusEl) statusEl.textContent = err && err.message ? err.message : String(err);
-  }
+let actionTail = Promise.resolve();
+let latestAction = 0;
+let urlEdits = 0;
+const urlChangingActions = new Set(['getState', 'navigate', 'back', 'forward', 'reload']);
+
+function runAction(payload) {
+  const action = ++latestAction;
+  const urlEdit = urlEdits;
+  if (payload.type === 'navigate' && statusEl) statusEl.textContent = '正在访问…';
+
+  // Keep the worker's state mutations in click order (e.g. Clear before Visit).
+  // A late response must not replace the status of the user's newer action.
+  actionTail = actionTail.then(async () => {
+    try {
+      const res = await window.harnessMate.sendToPlugin(payload);
+      if (action !== latestAction) return;
+      if (res?.error && !res.state) throw new Error(res.error);
+      applyResponse(res, urlEdit === urlEdits && urlChangingActions.has(payload.type));
+    } catch (err) {
+      if (action === latestAction && statusEl) {
+        statusEl.textContent = err && err.message ? err.message : String(err);
+      }
+    }
+  });
+  return actionTail;
 }
+
+urlInput?.addEventListener('input', () => { urlEdits += 1; });
 
 openBtn?.addEventListener('click', () => {
   if (!urlInput?.value.trim()) return;

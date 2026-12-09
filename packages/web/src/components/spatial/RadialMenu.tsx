@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { playCrystalSfx } from '../../lib/atmosphere';
 
 export interface RadialMenuItem {
@@ -27,10 +27,22 @@ export function RadialMenu({
 }) {
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
 
+  const opener = useRef<HTMLElement | null>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const open = pos !== null;
+  const closeAndRestore = () => {
+    setPos(null);
+    if (opener.current?.isConnected) opener.current.focus({ preventScroll: true });
+  };
+  useEffect(() => {
+    if (open) closeButton.current?.focus({ preventScroll: true });
+  }, [open]);
   useEffect(() => {
     const openAt = (x: number, y: number) => {
       const cx = Math.max(165, Math.min(window.innerWidth - 165, x));
       const cy = Math.max(132, Math.min(window.innerHeight - 132, y));
+      if (document.activeElement instanceof HTMLElement &&
+          !document.activeElement.closest('[data-hm-radial-menu]')) opener.current = document.activeElement;
       setPos({ x: cx, y: cy });
       playCrystalSfx('tap');
     };
@@ -39,7 +51,7 @@ export function RadialMenu({
       const target = e.target as HTMLElement | null;
       if (
         !target ||
-        target.closest('input, textarea, select, a, [contenteditable="true"], [data-no-radial]')
+        target.closest('input, textarea, select, a, button, [role="dialog"], [role="tab"], [role="menu"], [contenteditable="true"], [data-no-radial]')
       ) {
         return;
       }
@@ -50,46 +62,50 @@ export function RadialMenu({
     };
 
     const onOpenEvent = (e: Event) => {
+      if (open) { closeAndRestore(); return; }
       const detail = (e as CustomEvent<{ x?: number; y?: number }>).detail;
       openAt(detail?.x ?? window.innerWidth / 2, detail?.y ?? window.innerHeight / 2);
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPos(null);
-      if (e.altKey && e.code === 'Space') {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape' && open) {
         e.preventDefault();
-        openAt(window.innerWidth / 2, window.innerHeight / 2);
+        closeAndRestore();
+      } else if (e.altKey && e.code === 'Space') {
+        e.preventDefault();
+        if (open) closeAndRestore();
+        else openAt(window.innerWidth / 2, window.innerHeight / 2);
       }
     };
+    const onOutside = (e: PointerEvent) => {
+      if (e.target instanceof Element && !e.target.closest('[data-hm-radial-menu], [data-hm-radial-toggle]')) setPos(null);
+    };
+    if (open) document.addEventListener('pointerdown', onOutside, true);
 
     window.addEventListener('contextmenu', onContextMenu);
     window.addEventListener('hm:open-radial', onOpenEvent);
-    window.addEventListener('keydown', onKeyDown);
+    document.addEventListener('keydown', onKeyDown);
     return () => {
+      document.removeEventListener('pointerdown', onOutside, true);
       window.removeEventListener('contextmenu', onContextMenu);
       window.removeEventListener('hm:open-radial', onOpenEvent);
-      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('keydown', onKeyDown);
     };
-  }, []);
+  }, [open]);
 
   if (!pos) return null;
 
   return (
     <>
       <div
-        className="fixed inset-0 z-50"
-        onClick={() => setPos(null)}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          setPos(null);
-        }}
-      />
-      <div
         role="menu"
+        data-hm-radial-menu=""
         aria-label="星轨快捷轮盘"
-        className="pointer-events-none fixed z-50 h-0 w-0"
-        style={{ left: pos.x, top: pos.y }}
+        className="pointer-events-none fixed z-50 h-[232px] w-[312px]"
+        style={{ left: pos.x - 156, top: pos.y - 116 }}
       >
+        <div className="absolute top-1/2 left-1/2">
         {/* Subtle orbital ring guide */}
         <div
           aria-hidden="true"
@@ -99,12 +115,14 @@ export function RadialMenu({
         {/* Center close star */}
         <button
           type="button"
-          onClick={() => setPos(null)}
-          title="关闭星轮"
+          ref={closeButton}
+          onClick={closeAndRestore}
+          aria-label="关闭星轮"
+          title="关闭星轮 (Esc)"
           style={{ left: -24, top: -24 }}
-          className="hm-liquid-strong pointer-events-auto absolute grid h-12 w-12 cursor-pointer place-items-center rounded-full text-[16px] text-[var(--accent-star)] transition-transform hover:scale-110"
+          className="hm-liquid-strong pointer-events-auto absolute grid h-12 w-12 cursor-pointer place-items-center rounded-full text-xs font-semibold text-[var(--text-primary)] transition-transform hover:scale-110"
         >
-          ✦
+          关闭
         </button>
 
         {/* Positioned via left/top (never transform) so pop/hover animations can never collapse items */}
@@ -134,6 +152,7 @@ export function RadialMenu({
             </button>
           );
         })}
+        </div>
       </div>
     </>
   );

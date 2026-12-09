@@ -19,6 +19,7 @@ const HIDDEN_STORAGE_KEY = 'hm_loomi_minimized';
 
 interface LoomiCompanionProps {
   session: Session | null;
+  suspended?: boolean;
   onCompact?: () => void;
   onToggleScratchpad?: () => void;
   onOpenUsage?: () => void;
@@ -26,6 +27,7 @@ interface LoomiCompanionProps {
 
 export function LoomiCompanion({
   session,
+  suspended = false,
   onCompact,
   onToggleScratchpad,
   onOpenUsage,
@@ -233,7 +235,7 @@ export function LoomiCompanion({
 
   // Adaptive Procedural Physics & FX Loop (~28fps idle, 60fps during active interaction/FX)
   useEffect(() => {
-    if (minimized || typeof window === 'undefined') return;
+    if (suspended || minimized || typeof window === 'undefined') return;
     const fxCanvas = fxCanvasRef.current;
     const fxc = fxCanvas?.getContext('2d') ?? null;
     let rafId = 0;
@@ -464,8 +466,11 @@ export function LoomiCompanion({
       document.removeEventListener('click', onOutsideClick);
       document.removeEventListener('visibilitychange', onVis);
     };
-  }, [minimized]);
+  }, [minimized, suspended]);
 
+  // Preserve the user’s position/minimize preference without an invisible hit
+  // target or a running canvas behind a document, dialog, or overlay.
+  if (suspended) return null;
   if (minimized) {
     return (
       <button

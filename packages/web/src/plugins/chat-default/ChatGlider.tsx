@@ -3,7 +3,6 @@ import { Activity, ArrowUpRight, ChevronUp, X } from 'lucide-react';
 import { useId, useRef } from 'react';
 import type { ContextWindowMeter } from '../../lib/harness-meta';
 import { isImeComposing } from '../../lib/ime';
-import gliderImage from './assets/glider.webp?inline';
 
 const STATUS_LABELS: Record<Session['status'], string> = {
   idle: '待命',
@@ -39,12 +38,8 @@ export function ChatGlider({ session, engineName, contextMeter, onOpenUsage }: {
       closePanel();
     }}>
       <button ref={trigger} type="button" className="hm-chat-glider-trigger" popoverTarget={panelId}>
-        <span className="hm-chat-glider-perch" aria-hidden="true">
-          <img src={gliderImage} alt="" width={496} height={540} decoding="async" />
-          <span className="hm-chat-glider-spark">✦</span>
-        </span>
         <span className="hm-chat-glider-indicator" aria-hidden="true" />
-        <span>飞鼠助手</span>
+        <span>会话状态 · {status}</span>
         <ChevronUp size={12} aria-hidden="true" className="hm-chat-glider-chevron" />
       </button>
 
@@ -54,7 +49,7 @@ export function ChatGlider({ session, engineName, contextMeter, onOpenUsage }: {
             <span className="hm-chat-glider-indicator" aria-hidden="true" />
             <h2 id={titleId}>{status}</h2>
           </div>
-          <button type="button" className="hm-chat-glider-close" aria-label="关闭飞鼠助手" onClick={closePanel}>
+          <button type="button" className="hm-chat-glider-close" aria-label="关闭会话状态" onClick={closePanel}>
             <X size={14} aria-hidden="true" />
           </button>
         </header>

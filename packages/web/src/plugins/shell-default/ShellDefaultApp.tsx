@@ -30,7 +30,7 @@ import {
   dispatchHmUiEvent,
   getSavedAtmosphere,
 } from '../../lib/atmosphere';
-import { computeDesktopPaneLayout, MAX_PINNED_SIDEBAR_WIDTH, MIN_PINNED_SIDEBAR_WIDTH } from '../../lib/desktop-pane-layout';
+import { computeDesktopPaneLayout, showSessionInspector, MAX_PINNED_SIDEBAR_WIDTH, MIN_PINNED_SIDEBAR_WIDTH } from '../../lib/desktop-pane-layout';
 import type { DiagnosticEntry } from '../../lib/projector';
 import { isTriageEnabled, nextAttentionSession } from '../../lib/triage';
 import { createDefaultShellNavigationHandler, VALID_DEFAULT_INSPECTOR_TABS } from './navigation';
@@ -215,6 +215,18 @@ export function ShellDefaultApp({ bridge }: { bridge?: TrustedModulePageBridge }
   });
   const [drawerOpen, setDrawerOpen] = useState(false);
   const pinnedSidebarRef = useRef<HTMLDivElement>(null);
+  // The keyboard/menu handlers live for the lifetime of this layout; resolve
+  // the current pinned state without re-registering every contribution.
+  const sidebarPinnedRef = useRef(sidebarPinned);
+  sidebarPinnedRef.current = sidebarPinned;
+  const toggleSidebar = useCallback(() => {
+    if (sidebarPinnedRef.current) {
+      setSidebarPinned(false);
+      useAppStore.getState().setSidebarCollapsed(true);
+    } else {
+      setDrawerOpen(open => !open);
+    }
+  }, []);
   const [workspaceWidth, setWorkspaceWidth] = useState(() => typeof window === 'undefined' ? 1360 : window.innerWidth);
   useEffect(() => {
     const sync = () => setWorkspaceWidth(window.innerWidth);
@@ -403,9 +415,27 @@ export function ShellDefaultApp({ bridge }: { bridge?: TrustedModulePageBridge }
     [sessions, selectedSessionId],
   );
 
-  const showSplit = splitOpen && spatialMode === 'focus';
-  const showInspector = inspectorOpen && (selectedSession !== null || spatialMode === 'workbench');
+  const showSplit = splitOpen && spatialMode === 'focus' && !activePluginPage;
+  const showInspector = showSessionInspector(inspectorOpen, selectedSession !== null, spatialMode, activePluginPage);
   const paneLayout = computeDesktopPaneLayout(workspaceWidth, sidebarPinned, showSplit, showInspector);
+  useEffect(() => {
+    if (!drawerOpen && !paneLayout.inspectorOverlay) return;
+    const dismiss = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229 ||
+          useAppStore.getState().activeModal || document.querySelector('[data-hm-radial-menu], :popover-open')) return;
+      if (drawerOpen) {
+        setDrawerOpen(false);
+        document.querySelector<HTMLElement>('[aria-controls="hm-floating-sessions"]')?.focus();
+      } else {
+        setInspectorOpen(false);
+        document.querySelector<HTMLElement>('[data-testid="chat-inspector-toggle"]')?.focus();
+      }
+      e.preventDefault();
+    };
+    // Bubble after focused controls, before the window-level Escape command.
+    document.addEventListener('keydown', dismiss);
+    return () => document.removeEventListener('keydown', dismiss);
+  }, [drawerOpen, paneLayout.inspectorOverlay, setInspectorOpen]);
 
   useEffect(() => {
     if (!selectedSessionId) return;
@@ -414,6 +444,11 @@ export function ShellDefaultApp({ bridge }: { bridge?: TrustedModulePageBridge }
     );
     if (!sidebarPinned) setDrawerOpen(false);
   }, [selectedSessionId, sidebarPinned]);
+
+  // A transient navigation drawer should not obscure the destination it just opened.
+  useEffect(() => {
+    if (activePluginPage && !sidebarPinned) setDrawerOpen(false);
+  }, [activePluginPage, sidebarPinned]);
 
   const attentionCount = useMemo(
     () =>
@@ -810,10 +845,7 @@ export function ShellDefaultApp({ bridge }: { bridge?: TrustedModulePageBridge }
         title: '切换侧栏',
         shortcut: 'Mod+B',
         order: 20,
-        execute: () => {
-          const s = useAppStore.getState();
-          s.setSidebarCollapsed(!s.sidebarCollapsed);
-        },
+        execute: toggleSidebar,
       }),
       bridge.contributions.register({
         id: 'shortcut.toggle-inspector',
@@ -855,10 +887,7 @@ export function ShellDefaultApp({ bridge }: { bridge?: TrustedModulePageBridge }
         title: '切换左侧栏',
         shortcut: 'Mod+B',
         order: 20,
-        execute: () => {
-          const s = useAppStore.getState();
-          s.setSidebarCollapsed(!s.sidebarCollapsed);
-        },
+        execute: toggleSidebar,
       }),
       bridge.contributions.register({
         id: 'tray.toggle-inspector',
@@ -1001,14 +1030,7 @@ export function ShellDefaultApp({ bridge }: { bridge?: TrustedModulePageBridge }
             spatialMode={activePluginPage?.includes('developer-tools') ? 'studio' : spatialMode === 'studio' ? 'focus' : spatialMode}
             splitOpen={splitOpen}
             sidebarCollapsed={!sidebarPinned && !drawerOpen}
-            onToggleSidebar={() => {
-              if (sidebarPinned) {
-                setSidebarPinned(false);
-                setSidebarCollapsed(true);
-              } else {
-                setDrawerOpen((v) => !v);
-              }
-            }}
+            onToggleSidebar={toggleSidebar}
             onToggleSplit={() => {
               setSplitOpen((prev) => {
                 const next = !prev;
@@ -1095,10 +1117,13 @@ export function ShellDefaultApp({ bridge }: { bridge?: TrustedModulePageBridge }
                 {drawerOpen && (
                   <>
                     <div
-                      className="fixed inset-0 z-30"
+                      className="absolute inset-0 z-[24]"
+                      aria-hidden="true"
                       onClick={() => setDrawerOpen(false)}
                     />
                     <div
+                      id="hm-floating-sessions"
+                      role="region" aria-label="悬浮会话与工作区"
                       data-testid="floating-session-drawer"
                       className="hm-peek-drawer hm-liquid-strong hm-drawer-enter absolute top-1 bottom-3 left-[78px] z-40 flex flex-col overflow-hidden rounded-[26px]"
                     >
@@ -1119,6 +1144,7 @@ export function ShellDefaultApp({ bridge }: { bridge?: TrustedModulePageBridge }
                           <button
                             type="button"
                             onClick={() => setDrawerOpen(false)}
+                            aria-label="关闭悬浮会话抽屉" title="关闭悬浮会话抽屉 (Esc)"
                             className="cursor-pointer rounded-full p-1 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                           >
                             <X size={13} />
@@ -1161,6 +1187,7 @@ export function ShellDefaultApp({ bridge }: { bridge?: TrustedModulePageBridge }
                         void selectSession(sid);
                       }}
                       onNewSession={(hid) => openModal('new_session', hid)}
+                      onOpenHarnessSettings={() => openModal('harnesses')}
                       onForkSession={(sid) => void forkSession(sid, {})}
                       onOpenWorkbench={(sid) => {
                         void selectSession(sid);
@@ -1197,6 +1224,10 @@ export function ShellDefaultApp({ bridge }: { bridge?: TrustedModulePageBridge }
               />
             )}
 
+            {paneLayout.inspectorOverlay && <div
+              className="absolute inset-0 z-[19] bg-black/15" aria-hidden="true"
+              onClick={() => setInspectorOpen(false)}
+            />}
             {showInspector && (
               <div
                 data-inspector-placement={paneLayout.inspectorOverlay ? 'overlay' : 'docked'}
@@ -1333,6 +1364,7 @@ export function ShellDefaultApp({ bridge }: { bridge?: TrustedModulePageBridge }
           />
 
           <LoomiCompanion
+            suspended={Boolean(activePluginPage || activeModal || paneLayout.inspectorOverlay || drawerOpen || (selectedSession && spatialMode !== 'mission' && workspaceWidth <= 1024))}
             session={selectedSession}
             onToggleScratchpad={() => toggleWidget('note')}
             onOpenUsage={() => openModal('usage')}

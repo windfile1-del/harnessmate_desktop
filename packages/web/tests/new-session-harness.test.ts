@@ -21,7 +21,8 @@ describe('new session engine selection', () => {
     expect(resolveNewSessionHarness([codex], 'removed', 'unknown')).toBe(codex);
   });
 
-  it('preserves the registry fallback when no installed engine is ready', () => {
-    expect(resolveNewSessionHarness([claude], null, null)).toBe(claude);
+  it('never defaults to an unavailable engine or silently switches an explicit selection', () => {
+    expect(resolveNewSessionHarness([claude], null, null)).toBeUndefined();
+    expect(resolveNewSessionHarness([claude, codex], claude.id, null)).toBe(claude);
   });
 });

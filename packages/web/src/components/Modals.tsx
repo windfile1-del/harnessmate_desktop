@@ -10,10 +10,12 @@ import {
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { trapDialogTab } from '../lib/dialog-focus';
+import { canStartHarness, describeHarnessAvailability } from '../lib/harness-availability';
 import { formatRelativeTime, PERMISSION_MODE_LABELS } from '../lib/harness-meta';
 import { isImeComposing } from '../lib/ime';
 import { resolveNewSessionHarness } from '../lib/new-session-harness';
 import { Slot } from '../slots';
+import { BoundSessionSurface, useBoundSessionPlugin } from '../slots/BoundSessionSurface';
 import { useAppStore, type ActiveModal } from '../stores/app-store';
 import { HarnessBadge } from './BrandMark';
 import { CommandPaletteModal, KeyboardShortcuts } from './CommandPalette';
@@ -32,6 +34,7 @@ const modalTitles: Partial<Record<NonNullable<ActiveModal>, string>> = {
   add_workspace: '添加工作区',
   mcp: '跨 CLI MCP 管理',
   usage: '配额与用量',
+  risk_rules: '审批规则',
   handoff: '会话交接',
   context_preview: '上下文预览',
   keyboard_shortcuts: '快捷键',
@@ -96,6 +99,7 @@ export function ModalHost() {
           openModal(null);
         }}
       >
+        {activeModal === 'risk_rules' && <RiskRulesDialog onClose={() => openModal(null)} />}
         {activeModal === 'new_session' && <NewSessionModal onClose={() => openModal(null)} />}
         {activeModal === 'add_workspace' && <AddWorkspaceModal onClose={() => openModal(null)} />}
         {(activeModal === 'mcp' || activeModal === 'usage') && (
@@ -117,6 +121,22 @@ export function ModalHost() {
       </div>
     </div>
   );
+}
+
+// Resolve the same requests-view peer as the chat entry, without importing
+// its implementation or borrowing a chat surface's session/authorization.
+function RiskRulesDialog({ onClose }: { onClose: () => void }) {
+  const session = useAppStore(s => s.sessions.find(item => item.id === s.selectedSessionId) ?? null);
+  const plugin = useBoundSessionPlugin('runtime.requests.view.v1', session);
+  const available = plugin?.contributes.slots?.some(item => item.id === 'requests-rules' && item.slot === 'workspace.pages' && item.ui);
+  return <>
+    <ModalHeader title="审批规则" onClose={onClose} />
+    {available ? <div className="flex h-[min(68dvh,600px)] min-h-0 flex-col">
+      <BoundSessionSurface plugin={plugin} session={session} surface="requests-rules" />
+    </div> : <p role="status" className="p-5 text-sm text-[var(--text-secondary)]">
+      当前审批视图未提供独立的规则编辑页。请在会话中打开「风险规则」，或在插件中心检查审批视图绑定。
+    </p>}
+  </>;
 }
 
 function ModalHeader({
@@ -163,6 +183,7 @@ function NewSessionModal({ onClose }: { onClose: () => void }) {
     importNativeSession,
     addWorkspace,
     openHistoryImportPage,
+    openModal,
     pushToast,
   } = useAppStore();
 
@@ -188,6 +209,11 @@ function NewSessionModal({ onClose }: { onClose: () => void }) {
   // Discovery can finish after the dialog opens. Only user choices live in state.
   const selectedHarness = resolveNewSessionHarness(harnesses, engineChoice.harnessId, newSessionPresetHarnessId);
   const harnessId = selectedHarness?.id;
+  const engineReady = canStartHarness(selectedHarness);
+  const openHarnessSettings = () => {
+    onClose();
+    openModal('harnesses');
+  };
   const model = harnessId === engineChoice.harnessId ? engineChoice.model : null;
   const effort = harnessId === engineChoice.harnessId ? engineChoice.effort : '';
   const selectedWorkspace = workspaces.find((w) => w.id === workspaceId);
@@ -217,8 +243,8 @@ function NewSessionModal({ onClose }: { onClose: () => void }) {
     }
   };
 
-  const handleSubmit = async () => {
-    if (submitting || !harnessId) return;
+  const handleSubmit = async (draftOnly = false) => {
+    if (submitting || !harnessId || (draftOnly ? engineReady : !engineReady)) return;
     setSubmitting(true);
     try {
       let targetWsId = workspaceId;
@@ -234,11 +260,11 @@ function NewSessionModal({ onClose }: { onClose: () => void }) {
       await createSession({
         workspaceId: targetWsId,
         harnessId,
-        model: model || null,
-        reasoningEffort: effort || null,
-        permissionMode,
-        createWorktree: createWorktree && Boolean(selectedWorkspace?.isGitRepo),
-        worktreeBranch: worktreeBranch.trim() || undefined,
+        model: draftOnly ? null : model || null,
+        reasoningEffort: draftOnly ? null : effort || null,
+        permissionMode: draftOnly ? 'plan' : permissionMode,
+        createWorktree: !draftOnly && createWorktree && Boolean(selectedWorkspace?.isGitRepo),
+        worktreeBranch: draftOnly ? undefined : worktreeBranch.trim() || undefined,
       });
     } catch (err) {
       pushToast({
@@ -358,16 +384,20 @@ function NewSessionModal({ onClose }: { onClose: () => void }) {
             <label className="mb-1.5 block text-[11.5px] font-medium text-[var(--text-secondary)]">
               初始执笔引擎（随时可在会话内无缝切换）
             </label>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid gap-2" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(132px, 100%), 1fr))' }}>
               {harnesses.map((h) => {
                 const active = harnessId === h.id;
-                const ready = h.health === 'ready';
+                const ready = canStartHarness(h);
+                const status = describeHarnessAvailability(h);
                 return (
                   <button
                     key={h.id}
                     type="button"
+                    aria-pressed={active}
+                    aria-label={ready ? undefined : `${h.displayName}：${status.label}，仅可用于本地草稿`}
+                    title={ready ? status.hint : h.healthMessage || status.hint}
                     onClick={() => setEngineChoice({ harnessId: h.id, model: null, effort: '' })}
-                    className="flex cursor-pointer flex-col gap-1.5 rounded-xl p-3 text-left transition-all"
+                    className="min-w-0 flex cursor-pointer flex-col gap-1.5 rounded-xl p-3 text-left transition-all [overflow-wrap:anywhere]"
                     style={{
                       backgroundColor: active ? 'var(--bg-active)' : 'var(--bg-elevated)',
                       border: `1px solid ${active ? 'var(--border-focus)' : 'var(--border-hairline)'}`,
@@ -376,14 +406,20 @@ function NewSessionModal({ onClose }: { onClose: () => void }) {
                   >
                     <HarnessBadge kind={h.kind} label={h.displayName} presentation={h.presentation} compact />
                     <span className="font-mono-code text-[10.5px] text-[var(--text-muted)]">
-                      {ready ? `v${h.version ?? 'ready'} · ${h.models.length} 模型` : '未安装'}
+                      {ready ? `就绪${h.version ? ` · v${h.version}` : ''} · ${h.models.length} 模型` : `${status.label} · 仅草稿`}
                     </span>
                   </button>
                 );
               })}
             </div>
-            {!selectedHarness && (
-              <p className="mt-2 text-[11px] text-[var(--text-muted)]">暂时没有可选引擎，暂不能创建会话。</p>
+            {!engineReady && (
+              <p className="mt-2 text-[11px] text-[var(--text-muted)]">
+                {selectedHarness
+                  ? `${selectedHarness.displayName} ${describeHarnessAvailability(selectedHarness).label}。仍可只创建本地草稿，不会启动 CLI 或创建工作树。`
+                  : '暂时没有就绪的引擎。可以先安装或登录，也可以选择一个已注册的引擎来创建本地草稿。'}
+                {' '}
+                <button type="button" className="underline text-[var(--accent-indigo)]" onClick={openHarnessSettings}>打开 CLI 引擎设置</button>
+              </p>
             )}
           </div>
 
@@ -393,6 +429,7 @@ function NewSessionModal({ onClose }: { onClose: () => void }) {
               <label className="mb-1 block text-[11px] text-[var(--text-muted)]">实时模型目录</label>
               <ModelPicker
                 models={selectedHarness?.models ?? []}
+                disabled={!engineReady}
                 value={model}
                 defaultModelId={selectedHarness?.defaultModelId}
                 placement="bottom"
@@ -405,6 +442,7 @@ function NewSessionModal({ onClose }: { onClose: () => void }) {
               <label className="mb-1 block text-[11px] text-[var(--text-muted)]">推理强度</label>
               <select
                 value={effort}
+                disabled={!engineReady}
                 onChange={(e) => {
                   if (harnessId) setEngineChoice({ harnessId, model, effort: e.target.value as ReasoningEffort | '' });
                 }}
@@ -426,6 +464,7 @@ function NewSessionModal({ onClose }: { onClose: () => void }) {
               <label className="mb-1 block text-[11px] text-[var(--text-muted)]">权限策略</label>
               <select
                 value={permissionMode}
+                disabled={!engineReady}
                 onChange={(e) => setPermissionMode(e.target.value as PermissionMode)}
                 className="w-full rounded-xl px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] focus:outline-none"
                 style={{
@@ -445,7 +484,7 @@ function NewSessionModal({ onClose }: { onClose: () => void }) {
           </div>
 
           {/* Optional Git Worktree Isolation */}
-          {selectedWorkspace?.isGitRepo && (
+          {engineReady && selectedWorkspace?.isGitRepo && (
             <div
               className="rounded-xl p-3"
               style={{
@@ -479,7 +518,17 @@ function NewSessionModal({ onClose }: { onClose: () => void }) {
             </div>
           )}
 
-          <div className="flex justify-end gap-2 pt-2">
+          <div className="flex flex-wrap justify-end gap-2 pt-2">
+            {!engineReady && selectedHarness && (
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => void handleSubmit(true)}
+                className="hm-ui-button text-[12px] disabled:opacity-40"
+              >
+                仅创建本地草稿
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}
@@ -489,12 +538,12 @@ function NewSessionModal({ onClose }: { onClose: () => void }) {
             </button>
             <button
               type="button"
-              disabled={submitting || !harnessId}
+              disabled={submitting || !engineReady}
               onClick={() => void handleSubmit()}
               className="cursor-pointer rounded-xl px-4 py-2 text-[12.5px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-40"
               style={{ backgroundColor: 'var(--accent-indigo)' }}
             >
-              {submitting ? '启动中...' : '创建并进入对话'}
+              {submitting ? '创建中…' : '创建并进入对话'}
             </button>
           </div>
         </div>

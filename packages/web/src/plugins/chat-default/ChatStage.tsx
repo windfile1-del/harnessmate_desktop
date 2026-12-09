@@ -67,6 +67,7 @@ import { AttachmentImage } from './AttachmentImage';
 import { ChatGlider } from './ChatGlider';
 import { dispatchHmUiEvent, playCrystalSfx } from '../../lib/atmosphere';
 import { copyText } from '../../lib/clipboard';
+import { canStartHarness, describeHarnessAvailability } from '../../lib/harness-availability';
 import {
   AGY_WORKBENCH_CONTRACT,
   SESSION_ATTACHMENTS_CONTRACT,
@@ -860,6 +861,7 @@ export function ChatStage() {
         harnesses={harnesses}
         hasWorkspaces={workspaces.length > 0}
         onStartHarness={(harnessId) => openModal('new_session', harnessId)}
+        onOpenHarnessSettings={() => openModal('harnesses')}
         onAddWorkspace={() => openModal('add_workspace')}
         onOpenPlugins={() => openModal('plugins')}
         onOpenPluginStudio={() => openModal('developer_tools' as unknown as Parameters<typeof openModal>[0])}
@@ -1262,7 +1264,7 @@ export function ChatStage() {
                   if (e.key === 'Escape') setEditingTitle(false);
                 }}
                 autoFocus
-                className="w-[220px] rounded-md px-2 py-0.5 text-[13.5px] font-medium text-[var(--text-primary)] focus:outline-none"
+                className="w-[220px] max-w-full rounded-md px-2 py-0.5 text-[13.5px] font-medium text-[var(--text-primary)] focus:outline-none"
                 style={{
                   backgroundColor: 'var(--bg-elevated)',
                   border: '1px solid var(--border-focus)',
@@ -1345,7 +1347,7 @@ export function ChatStage() {
             )}
           </div>
 
-          <div className="app-no-drag flex shrink-0 items-center gap-1.5">
+          <div className="hm-chat-actions app-no-drag flex min-w-0 items-center gap-1.5">
             {nativeWorkbenchActive && (
               <button
                 ref={workbenchTriggerRef}
@@ -1527,6 +1529,7 @@ export function ChatStage() {
                     dispatchHmUiEvent('hm:toggle-inspector', { open: targetOpen });
                   });
               }}
+              aria-label="检视" aria-expanded={inspectorOpen}
               title="切换右侧检视抽屉（变更/文件/终端/日志）"
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium transition-colors"
               style={{
@@ -2933,6 +2936,7 @@ function AtelierWelcome({
   harnesses,
   hasWorkspaces,
   onStartHarness,
+  onOpenHarnessSettings,
   onAddWorkspace,
   onOpenPlugins,
   onOpenPluginStudio,
@@ -2944,13 +2948,17 @@ function AtelierWelcome({
   harnesses: import('@harnessmate/protocol').HarnessInfo[];
   hasWorkspaces: boolean;
   onStartHarness: (harnessId?: string) => void;
+  onOpenHarnessSettings: () => void;
   onAddWorkspace: () => void;
   onOpenPlugins: () => void;
   onOpenPluginStudio: () => void;
   onOpenUsage: () => void;
   onOpenPairing: () => void;
 }) {
-  const readyCount = harnesses.filter((harness) => harness.health === 'ready').length;
+  const readyCount = harnesses.filter(canStartHarness).length;
+  const startAction = !hasWorkspaces ? onAddWorkspace : readyCount ? () => onStartHarness() : onOpenHarnessSettings;
+  const startLabel = !hasWorkspaces ? '添加本地工作区' : readyCount ? '新建会话' : '配置 CLI 引擎';
+  const StartIcon = !hasWorkspaces ? FolderGit2 : readyCount ? SquarePen : Wrench;
   return (
     <div className="hm-welcome relative flex h-full min-w-0 flex-1 flex-col overflow-y-auto">
       {sidebarCollapsed && (
@@ -2975,9 +2983,9 @@ function AtelierWelcome({
           <div className="hm-hero-copy">
             <h1>你的 Agent<br />工作台<span>。</span></h1>
             <p>选择 CLI 引擎和本地工作区，开始新的会话。</p>
-            <button type="button" className="hm-hero-action" onClick={hasWorkspaces ? () => onStartHarness() : onAddWorkspace}>
-              {hasWorkspaces ? <SquarePen size={16} /> : <FolderGit2 size={16} />}
-              {hasWorkspaces ? '新建会话' : '添加本地工作区'}
+            <button type="button" className="hm-hero-action" onClick={startAction}>
+              <StartIcon size={16} />
+              {startLabel}
               <ArrowUpRight size={15} />
             </button>
           </div>
@@ -2990,16 +2998,19 @@ function AtelierWelcome({
 
         <section aria-labelledby="launch-heading" className="hm-welcome-section">
           <h2 id="launch-heading">启动会话</h2>
-          {!harnesses.length && <p className="hm-launch-empty">暂无可用的 CLI。可在插件中心配置引擎。</p>}
+          {!harnesses.length && <p className="hm-launch-empty">暂无已注册的 CLI 引擎。<button type="button" className="underline" onClick={onOpenHarnessSettings}>打开 CLI 引擎设置</button></p>}
           <div className="hm-launch-grid">
           {harnesses.map((h) => {
             const meta = resolveHarnessMeta({ harness: h }, harnesses);
-            const ready = h.health === 'ready';
+            const ready = canStartHarness(h);
+            const status = describeHarnessAvailability(h);
             return (
               <button
                 key={h.id}
                 type="button"
-                onClick={() => onStartHarness(h.id)}
+                aria-label={ready ? `启动 ${h.displayName}` : `${h.displayName}：${status.label}，打开 CLI 引擎设置`}
+                title={ready ? status.hint : h.healthMessage || status.hint}
+                onClick={ready ? () => onStartHarness(h.id) : onOpenHarnessSettings}
                 className="hm-launch-card hm-glint group"
               >
                 <div>
@@ -3011,11 +3022,11 @@ function AtelierWelcome({
                         color: ready ? 'var(--accent-emerald)' : 'var(--text-muted)',
                       }}
                     >
-                      {ready ? (h.version ? `v${h.version}` : '就绪') : '未就绪'}
+                      {ready && h.version ? `就绪 · v${h.version}` : status.label}
                     </span>
                   </div>
                   <p className="mt-3 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-                    {h.accountSummary || h.protocolLabel}
+                    {ready ? h.accountSummary || h.protocolLabel : status.hint}
                   </p>
                 </div>
 
@@ -3024,13 +3035,13 @@ function AtelierWelcome({
                   style={{ borderTop: '1px solid var(--border-hairline)' }}
                 >
                   <span className="text-[var(--text-muted)]">
-                    {h.models.length > 0 ? `${h.models.length} 个实时模型` : '默认配置'}
+                    {ready ? (h.models.length > 0 ? `${h.models.length} 个模型` : '使用 CLI 默认模型') : '应用管理 · CLI 引擎'}
                   </span>
                   <span
                     className="font-medium transition-transform group-hover:translate-x-0.5"
                     style={{ color: meta.accentColor }}
                   >
-                    开始 <ArrowUpRight size={13} className="inline" />
+                    {ready ? '开始' : '去设置'} <ArrowUpRight size={13} className="inline" />
                   </span>
                 </div>
               </button>

@@ -2,7 +2,8 @@ import { create } from 'zustand';
 import type { RuntimeRequestDto, RequestModeReceiptDto, ServiceResolutionV1 } from '@harnessmate/plugin-api';
 import type { Session } from '@harnessmate/protocol';
 
-type Bridge = {
+export type RequestViewBridge = {
+  readonly slotId?: string;
   session: Session | null;
   call<T = unknown>(method: string, params?: unknown): Promise<T>;
   onContext(fn: (session: Session | null) => void): () => void;
@@ -11,6 +12,7 @@ type Bridge = {
     subscribe(options: unknown, fn: (batch: unknown) => void): Promise<() => void>;
   };
 };
+type Bridge = RequestViewBridge;
 let activeRequestBridgeOverride: Bridge | undefined;
 export function setRequestViewBridge(bridge?: Bridge) {
   activeRequestBridgeOverride = bridge;
@@ -19,8 +21,7 @@ export function getActiveRequestBridge(): Bridge | undefined {
   return activeRequestBridgeOverride ?? (typeof window === 'undefined' ? undefined : (window as unknown as { harnessMate?: Bridge }).harnessMate);
 }
 export const requestBridge = typeof window === 'undefined' ? undefined : (window as unknown as { harnessMate?: Bridge }).harnessMate;
-export async function requestCall<T>(method: string, input: unknown): Promise<T> {
-  const active = getActiveRequestBridge();
+export async function requestCall<T>(method: string, input: unknown, active = getActiveRequestBridge()): Promise<T> {
   if (!active) throw new Error('请求插件连接不可用');
   const response = await active.services.call('runtime.requests.v1', method, [input]);
   const result = response.value as { ok: boolean; value: T; error?: { message: string } };

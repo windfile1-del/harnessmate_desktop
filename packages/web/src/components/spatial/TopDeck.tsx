@@ -101,7 +101,7 @@ export function TopDeck({
   return (
     <header className="hm-top-deck app-drag" data-testid="shell-top-deck">
       {/* Left: Sidebar Toggle + Brand + Live Open Session Tabs */}
-      <div className="app-no-drag flex min-w-0 items-center gap-2">
+      <div className="hm-deck-sessions app-no-drag flex min-w-0 items-center gap-2">
         <button
           type="button"
           onClick={() => {
@@ -137,6 +137,12 @@ export function TopDeck({
               <div
                 key={s.id}
                 role="tab"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                    e.preventDefault(); onSelectTab(s.id);
+                  }
+                }}
                 aria-selected={active}
                 data-active={active ? 'true' : 'false'}
                 className="hm-session-tab group"
@@ -204,10 +210,11 @@ export function TopDeck({
       <nav aria-label="空间视图模式" className="hm-mode-island hm-liquid-pill app-no-drag">
         <div
           className="hm-mode-pill-bg"
-          style={{ transform: `translateX(${modeIdx * 100}px)` }}
+          style={{ transform: `translateX(calc(${modeIdx} * (100% + 2px)))` }}
         />
         <button
           type="button"
+          aria-pressed={spatialMode === 'focus'}
           data-active={spatialMode === 'focus' ? 'true' : 'false'}
           onClick={() => {
             playCrystalSfx('tap');
@@ -220,6 +227,7 @@ export function TopDeck({
         </button>
         <button
           type="button"
+          aria-pressed={spatialMode === 'mission'}
           data-active={spatialMode === 'mission' ? 'true' : 'false'}
           onClick={() => {
             playCrystalSfx('tap');
@@ -232,6 +240,7 @@ export function TopDeck({
         </button>
         <button
           type="button"
+          aria-pressed={spatialMode === 'workbench'}
           data-active={spatialMode === 'workbench' ? 'true' : 'false'}
           onClick={() => {
             playCrystalSfx('tap');
@@ -245,6 +254,7 @@ export function TopDeck({
         <button
           type="button"
           data-testid="enter-plugin-studio-mode"
+          aria-pressed={spatialMode === 'studio'}
           data-active={spatialMode === 'studio' ? 'true' : 'false'}
           onClick={() => {
             playCrystalSfx('tap');
@@ -259,7 +269,7 @@ export function TopDeck({
       </nav>
 
       {/* Right: Split, Particles, Radial Wheel, Palette, 4-Atmosphere Switcher, SFX */}
-      <div className="app-no-drag flex items-center justify-end gap-1.5">
+      <div className="hm-deck-actions app-no-drag flex items-center justify-end gap-1.5">
         <button
           type="button"
           data-testid="toggle-split-view"
@@ -267,6 +277,8 @@ export function TopDeck({
             playCrystalSfx('tap');
             onToggleSplit();
           }}
+          aria-label="分屏"
+          aria-pressed={splitOpen}
           title="一键左右双开分屏，同时对比/运行两个会话"
           className={`hm-liquid-pill inline-flex h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] font-semibold transition-all hover:text-[var(--text-primary)] ${
             splitOpen
@@ -294,6 +306,9 @@ export function TopDeck({
 
         <button
           type="button"
+          data-hm-radial-toggle=""
+          aria-label="星轮"
+          aria-haspopup="menu"
           onClick={() => dispatchHmUiEvent('hm:open-radial')}
           title="打开星轨快捷轮盘（也可在空白处右键或 Alt+Space）"
           className="hm-liquid-pill hidden h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] lg:inline-flex"
@@ -308,6 +323,7 @@ export function TopDeck({
             playCrystalSfx('tap');
             onOpenPalette();
           }}
+          aria-label="全局命令面板"
           title="全局命令面板 (Ctrl+K)"
           className="hm-liquid-pill inline-flex h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
         >

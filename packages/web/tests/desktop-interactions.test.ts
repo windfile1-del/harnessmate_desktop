@@ -4,8 +4,8 @@ import { trapDialogTab } from '../src/lib/dialog-focus';
 import { isNearTimelineTail, syncTimelineTail } from '../src/lib/timeline-follow';
 
 describe('desktop pane budget', () => {
-  it('reserves a conversation column with a pinned sidebar and inspector at native minimum', () => {
-    const layout = computeDesktopPaneLayout(944, true, false, true);
+  it('reserves a conversation column with a pinned sidebar and inspector above the compact-window breakpoint', () => {
+    const layout = computeDesktopPaneLayout(1080, true, false, true);
     expect(layout.inspectorOverlay).toBe(false);
     expect(layout.sidebarMaxWidth).toBeLessThan(440);
     expect(layout.inspectorBudget - layout.sidebarMaxWidth).toBeGreaterThanOrEqual(280);

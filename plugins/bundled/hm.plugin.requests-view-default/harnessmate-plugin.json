@@ -21,6 +21,13 @@
         "ui": "ui/index.html",
         "module": "ui/module.mjs",
         "height": 48
+      },
+      {
+        "slot": "workspace.pages",
+        "id": "requests-rules",
+        "title": "审批风险规则",
+        "ui": "ui/index.html",
+        "module": "ui/module.mjs"
       }
     ]
   },

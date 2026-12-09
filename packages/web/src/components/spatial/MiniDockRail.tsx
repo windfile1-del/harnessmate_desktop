@@ -64,6 +64,9 @@ export function MiniDockRail({
 
       <button
         type="button"
+        aria-label="悬浮会话抽屉"
+        aria-expanded={drawerOpen}
+        aria-controls={drawerOpen ? 'hm-floating-sessions' : undefined}
         data-active={drawerOpen ? 'true' : 'false'}
         onClick={() => {
           playCrystalSfx('tap');

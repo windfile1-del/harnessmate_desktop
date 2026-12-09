@@ -4,6 +4,7 @@ import { RefreshCw, Plus, Trash2, X } from 'lucide-react';
 import type { TrustedModulePageBridge } from '../../slots/TrustedPluginModuleHost';
 import { SettingsSurface } from './SettingsView';
 import { HarnessBadge } from '../../components/BrandMark';
+import { canStartHarness, describeHarnessAvailability } from '../../lib/harness-availability';
 import { useManagementStore as useAppStore } from './store';
 function ModalHeader({
   title,
@@ -83,7 +84,11 @@ export function CustomHarnessArguments({
   );
 }
 
-export function HarnessCenterModal({ onClose, bridge }: { onClose: () => void; bridge: TrustedModulePageBridge }) {
+export function HarnessCenterModal({ onClose, onOpenSettings, bridge }: {
+  onClose: () => void;
+  onOpenSettings: () => void;
+  bridge: TrustedModulePageBridge;
+}) {
   const { harnesses, harnessesLoading, harnessesError, refreshHarnesses, registerCustomHarness, deleteCustomHarness, pushToast } =
     useAppStore();
   const [refreshing, setRefreshing] = useState(false);
@@ -247,7 +252,8 @@ export function HarnessCenterModal({ onClose, bridge }: { onClose: () => void; b
             </div>
           )}
           {harnesses.map((h) => {
-            const ready = h.health === 'ready';
+            const ready = canStartHarness(h);
+            const status = describeHarnessAvailability(h);
             return (
               <div
                 key={h.id}
@@ -258,7 +264,7 @@ export function HarnessCenterModal({ onClose, bridge }: { onClose: () => void; b
                 }}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2 [overflow-wrap:anywhere]">
                     <HarnessBadge kind={h.kind} label={h.displayName} presentation={h.presentation} />
                     <span
                       className="text-[11.5px] font-medium"
@@ -266,7 +272,7 @@ export function HarnessCenterModal({ onClose, bridge }: { onClose: () => void; b
                         color: ready ? 'var(--accent-emerald)' : 'var(--accent-rose)',
                       }}
                     >
-                      {ready ? `就绪 · v${h.version ?? 'ok'} · ${h.models.length} 模型` : '不可用'}
+                      {status.label}{h.version ? ` · v${h.version}` : ''}{ready ? ` · ${h.models.length} 模型` : ''}
                     </span>
                   </div>
                   {h.isCustom && (
@@ -289,9 +295,22 @@ export function HarnessCenterModal({ onClose, bridge }: { onClose: () => void; b
                     </div>
                   )}
                   {h.accountSummary && <div>账号 / 网关：{h.accountSummary}</div>}
-                  <div className="font-mono-code truncate text-[11px] text-[var(--text-muted)]">
-                    路径：{h.binaryPath ?? h.healthMessage ?? '未找到'}
+                  <div className="break-all font-mono-code text-[11px] text-[var(--text-muted)]">
+                    可执行路径：{h.binaryPath ?? '未检测到'}
                   </div>
+                  {!ready && (
+                    <div className="space-y-1">
+                      <p>{status.hint}</p>
+                      {h.healthMessage && <p className="break-words text-[var(--text-muted)]">{h.healthMessage}</p>}
+                      <button
+                        type="button"
+                        onClick={onOpenSettings}
+                        className="underline text-[var(--accent-indigo)]"
+                      >
+                        打开实例配置
+                      </button>
+                    </div>
+                  )}
                 </div>
                 <div className="mt-2.5">
                   <SettingsSurface bridge={bridge} harness={h} onRefresh={() => void handleRefresh()} />

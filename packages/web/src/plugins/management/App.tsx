@@ -35,7 +35,7 @@ export function ManagementApp({ bridge }: { bridge: TrustedModulePageBridge }) {
         {tab === 'plugins' && <PluginStudioModal onClose={close} bridge={bridge} />}
         {tab === 'settings' && <SettingsView bridge={bridge} />}
         {tab === 'instances' && <InstanceEditor />}
-        {tab === 'harnesses' && <HarnessCenterModal onClose={close} bridge={bridge} />}
+        {tab === 'harnesses' && <HarnessCenterModal onClose={close} onOpenSettings={() => setTab('settings')} bridge={bridge} />}
       </div>
     </section>
   );

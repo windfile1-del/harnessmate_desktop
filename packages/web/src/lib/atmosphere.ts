@@ -123,7 +123,7 @@ export function getSavedParticleLevel(): ParticleLevel {
   } catch {
     // ignore
   }
-  return 'rich';
+  return 'soft';
 }
 
 export function setSavedParticleLevel(level: ParticleLevel): void {

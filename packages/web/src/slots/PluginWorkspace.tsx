@@ -237,7 +237,7 @@ export function PluginWorkspaceLinks() {
               onClick={() => openSessionSearchPage({ instanceId: searchResolution.instanceId })}
               className="cursor-pointer text-[10.5px] text-[var(--accent-indigo)] hover:underline"
             >
-              {searchResolution.status === 'ready' ? '打开工作页' : '查看状态'}
+              {searchResolution.status === 'ready' ? '打开会话搜索' : '查看搜索状态'}
             </button>
           </div>
           {(searchResolution.candidates.length > 0 || searchResolution.instanceId) && (
@@ -289,7 +289,7 @@ export function PluginWorkspaceLinks() {
               onClick={() => openHistoryImportPage({ instanceId: importResolution.instanceId })}
               className="cursor-pointer text-[10.5px] text-[var(--accent-indigo)] hover:underline"
             >
-              {importResolution.status === 'ready' ? '打开工作页' : '查看状态'}
+              {importResolution.status === 'ready' ? '打开历史导入' : '查看导入状态'}
             </button>
           </div>
           {(importResolution.candidates.length > 0 || importResolution.instanceId) && (
@@ -341,7 +341,7 @@ export function PluginWorkspaceLinks() {
                 onClick={() => open(pageKey(boundPage))}
                 className="cursor-pointer text-[10.5px] text-[var(--accent-indigo)] hover:underline"
               >
-                打开工作页
+                打开会话浏览器
               </button>
             )}
           </div>

@@ -21,13 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { requestCall } from './store';
-const daemonApi = {
-  listRiskRules: () => requestCall<{ rules: CustomRiskRule[] }>('listRules', {}),
-  addRiskRule: (input: Record<string, unknown>) => requestCall<{ rules: CustomRiskRule[] }>('addRule', input),
-  deleteRiskRule: (id: string) => requestCall<{ rules: CustomRiskRule[] }>('deleteRule', { id }),
-};
-import { useRequestViewStore as useAppStore } from './store';
+import { requestCall, type RequestViewBridge } from './store';
 
 const DECISION_LABELS: Record<string, string> = {
   allow_once: '允许本次',
@@ -686,8 +680,9 @@ export function RuntimeRequestReceiptBlock({
   );
 }
 
-export function RiskRulesModal({ onClose }: { onClose: () => void }) {
-  const { pushToast } = useAppStore();
+export function RiskRulesModal({ onClose, bridge }: { onClose?: () => void; bridge?: RequestViewBridge }) {
+  const [notice, setNotice] = useState<{ error: boolean; text: string } | null>(null);
+  const [reload, setReload] = useState(0);
   const [rules, setRules] = useState<CustomRiskRule[]>([]);
   const [name, setName] = useState('');
   const [pattern, setPattern] = useState('');
@@ -697,35 +692,32 @@ export function RiskRulesModal({ onClose }: { onClose: () => void }) {
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    void daemonApi
-      .listRiskRules()
-      .then((res) => setRules(res.rules))
-      .catch(() => {});
-  }, []);
+    let active = true;
+    void requestCall<{ rules: CustomRiskRule[] }>('listRules', {}, bridge)
+      .then(res => { if (active) { setRules(res.rules); setNotice(null); } })
+      .catch(err => { if (active) setNotice({ error: true, text: '规则加载失败：' + String(err?.message ?? err) }); });
+    return () => { active = false; };
+  }, [bridge, reload]);
 
   const handleAdd = async () => {
     if (!name.trim() || !pattern.trim() || !reason.trim()) return;
     setSaving(true);
     try {
-      const res = await daemonApi.addRiskRule({
+      const res = await requestCall<{ rules: CustomRiskRule[] }>('addRule', {
         name: name.trim(),
         pattern: pattern.trim(),
         severity,
         target,
         reason: reason.trim(),
         enabled: true,
-      });
+      }, bridge);
       setRules(res.rules);
       setName('');
       setPattern('');
       setReason('');
-      pushToast({ kind: 'success', title: '已添加自定义风险规则' });
+      setNotice({ error: false, text: '已添加自定义风险规则' });
     } catch (err) {
-      pushToast({
-        kind: 'error',
-        title: '添加规则失败',
-        body: err instanceof Error ? err.message : String(err),
-      });
+      setNotice({ error: true, text: '添加规则失败：' + (err instanceof Error ? err.message : String(err)) });
     } finally {
       setSaving(false);
     }
@@ -746,17 +738,21 @@ export function RiskRulesModal({ onClose }: { onClose: () => void }) {
             基于 V4 approval.annotate 静态扫描命令、越界写入与 MCP 调用；仅提供只读风险标注，绝不自动批准
           </p>
         </div>
-        <button
+        {onClose && <button
           type="button"
           onClick={onClose}
           aria-label="关闭风险规则"
           className="cursor-pointer rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
         >
           <X size={16} />
-        </button>
+        </button>}
       </div>
 
       <div className="space-y-4 p-5">
+        {notice && <p role={notice.error ? 'alert' : 'status'} className="text-[12px] text-[var(--text-secondary)]">
+          {notice.text}
+          {notice.error && <button type="button" className="ml-2 underline" onClick={() => setReload(n => n + 1)}>重新加载</button>}
+        </p>}
         {/* Add Custom Rule Form */}
         <div className="space-y-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3.5">
           <div className="text-[12px] font-semibold text-[var(--text-primary)]">新增自定义正则规则</div>
@@ -856,9 +852,15 @@ export function RiskRulesModal({ onClose }: { onClose: () => void }) {
                 <button
                   type="button"
                   onClick={async () => {
-                    const res = await daemonApi.deleteRiskRule(rule.id);
-                    setRules(res.rules);
+                    try {
+                      const res = await requestCall<{ rules: CustomRiskRule[] }>('deleteRule', { id: rule.id }, bridge);
+                      setRules(res.rules);
+                      setNotice({ error: false, text: '已删除自定义风险规则' });
+                    } catch (err) {
+                      setNotice({ error: true, text: '删除规则失败：' + (err instanceof Error ? err.message : String(err)) });
+                    }
                   }}
+                  aria-label={`删除规则 ${rule.name}`}
                   className="shrink-0 cursor-pointer rounded p-1 text-[var(--text-muted)] hover:text-[var(--accent-rose)]"
                 >
                   <Trash2 size={13} />
