@@ -49,6 +49,35 @@ it('loads the actual React resource and invokes view state across the public tra
   expect((await call(old, 'readViewState', [{ sessionId: 'old' }])).statusCode).toBe(409);
 });
 
+it('supports the bundled chat on the local browser without giving it general resource access', async () => {
+  const { daemon, port } = await start();
+  const id = 'hm.plugin.chat-default';
+  const doc = await daemon.app.inject({ url: `/api/v1/plugins/${id}/ui-doc?path=ui/index.html` });
+  expect(doc.statusCode, doc.body).toBe(200);
+  const sessionId = 'qa-chat-scope';
+  const call = (contract: string, method: string, args: unknown[], origin = `http://127.0.0.1:${port}`) => daemon.app.inject({
+    method: 'POST', url: `/api/v1/plugin-instances/${id}/services/call`,
+    headers: { host: `127.0.0.1:${port}`, origin },
+    payload: { runId: doc.json().runId, contract, method, args, sessionId },
+  });
+  expect(daemon.pluginManager.isTrustedLocalUiCaller(id)).toBe(false);
+  const info = await call('session.data.v1', 'getStreamInfo', []);
+  expect(info.statusCode, info.body).toBe(200);
+  expect(info.json().value).toMatchObject({ ok: true, value: { stream: expect.any(Object) } });
+  const read = await call('session.data.v1', 'getSession', [{ sessionId }]);
+  expect(read.statusCode, read.body).toBe(200);
+  const events = await call('session.data.v1', 'listEvents', [{ sessionId, afterSeq: 0, limit: 10 }]);
+  expect(events.statusCode, events.body).toBe(200);
+  // An unregistered session cannot execute a turn, but this request should reach
+  // the runtime service rather than fail the UI permission check.
+  const send = await call('session.runtime.v1', 'sendTurn', [{ sessionId, requestId: 'qa-turn', text: 'QA' }]);
+  expect(send.statusCode, send.body).toBe(200);
+  expect(send.json().value).toMatchObject({ ok: false });
+  expect((await call('session.data.v1', 'getSession', [{ sessionId: 'other' }])).statusCode).toBe(403);
+  expect((await call('session.data.v1', 'listWorkspaces', [])).statusCode).toBe(403);
+  expect((await call('session.data.v1', 'getStreamInfo', [], 'https://example.invalid')).statusCode).toBe(403);
+});
+
 it('acknowledges before snapshot, batches service events, isolates instances and cancels on the shared websocket', async () => {
   const { daemon, port } = await start();
   const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws`, { headers: { Authorization: `Bearer ${daemon.config.localToken}` } });

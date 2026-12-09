@@ -1288,6 +1288,12 @@ export class PluginManager {
       && (info.executionMode === 'in-process' || BUNDLED_TRUSTED_LOCAL_IDS.has(info.id))));
   }
 
+  isBundledDefaultChatUi(instanceId: string): boolean {
+    if (instanceId !== 'hm.plugin.chat-default') return false;
+    const info = (this.instances.get(instanceId) ?? this.plugins.get(instanceId))?.info;
+    return info?.id === instanceId && info.sourceKind === 'bundled';
+  }
+
   isInstanceEnabled(instanceId: string): boolean {
     const rec = this.instances.get(instanceId) ?? this.plugins.get(instanceId);
     return Boolean(rec?.info.enabled && this.host.status(instanceId)?.state === 'ACTIVE' && !rec.runtime?.failed);
