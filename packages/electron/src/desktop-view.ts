@@ -174,6 +174,11 @@ export function registerDesktopViewKernel(
       const key = ['Left', 'Right', 'Up', 'Down'].includes(input.key) ? `Arrow${input.key}` : input.key;
       const params = { key, code: key, windowsVirtualKeyCode: KEY_CODES[input.key] };
       await inputDriver.sendCommand('Input.dispatchKeyEvent', { ...params, type: 'rawKeyDown' });
+      // Enter is a character-producing key in Chromium; rawKeyDown alone
+      // does not trigger an input's default form submission in an offscreen guest.
+      if (key === 'Enter') {
+        await inputDriver.sendCommand('Input.dispatchKeyEvent', { ...params, type: 'char', text: '\r', unmodifiedText: '\r' });
+      }
       await inputDriver.sendCommand('Input.dispatchKeyEvent', { ...params, type: 'keyUp' });
       return;
     }

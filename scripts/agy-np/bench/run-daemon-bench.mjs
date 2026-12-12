@@ -319,7 +319,8 @@ async function runEnabledSample(opts, tempDirs, runIndex) {
       const wsStart = performance.now();
       await new Promise((resolve, reject) => {
         const ws = new WebSocket(
-          `ws://127.0.0.1:${port}/api/v1/sessions/${sess.id}/native/ws?token=${encodeURIComponent(daemon.config.localToken)}`,
+          `ws://127.0.0.1:${port}/api/v1/sessions/${sess.id}/native/ws`,
+          { headers: { Authorization: `Bearer ${daemon.config.localToken}` } },
         );
         ws.on('error', reject);
         ws.on('message', (raw) => {

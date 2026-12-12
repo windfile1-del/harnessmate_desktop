@@ -1,40 +1,28 @@
 // Live portable EXE acceptance & B4 -> B5 -> B4 rollback verification.
-// Runs strictly against isolated D:/HarnessMate/b5-tmp/w3/acceptance/ directories (never touches user data).
-import { execFileSync, spawn } from 'node:child_process';
+// Writes each run to a new subdirectory under the requested acceptance parent.
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { createAcceptanceWorkspace, stopAcceptanceProcess } from '../lib/exe-acceptance.mjs';
 
 const WS = createRequire(new URL('../../packages/daemon/package.json', import.meta.url))('ws');
 
 const b5Exe = process.argv[2] || 'D:/HarnessMate/b5-tmp/w3/HarnessMate-Desktop-B5-portable.exe';
 const b4Exe = process.argv[3] || 'D:/HarnessMate/b4-tmp/w3/HarnessMate-Desktop-B4-portable.exe';
-const accRoot = process.argv[4] || 'D:/HarnessMate/b5-tmp/w3/acceptance';
-const outFile = process.argv[5] || path.join(accRoot, 'exe-acceptance-summary.json');
+const acceptanceParent = process.argv[4] || 'D:/HarnessMate/b5-tmp/w3/acceptance';
 
 if (!fs.existsSync(b5Exe)) throw new Error(`Missing B5 EXE: ${b5Exe}`);
 if (!fs.existsSync(b4Exe)) throw new Error(`Missing B4 EXE: ${b4Exe}`);
 
+const workspace = createAcceptanceWorkspace(acceptanceParent);
+const accRoot = workspace.root;
+const outFile = process.argv[5] || path.join(accRoot, 'exe-acceptance-summary.json');
+console.log('Acceptance workspace:', accRoot);
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sha256 = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-
-const TASKKILL = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
-
-function killTree(pid) {
-  if (pid) {
-    try {
-      execFileSync(TASKKILL, ['/F', '/T', '/PID', String(pid)], { stdio: 'ignore' });
-    } catch {
-      try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
-    }
-  }
-  try {
-    execFileSync(TASKKILL, ['/F', '/T', '/IM', 'HarnessMate Desktop.exe'], { stdio: 'ignore' });
-  } catch {
-    // ignore
-  }
-}
 
 async function waitForHealth(apiPort, cdpPort, timeoutMs = 90_000) {
   const deadline = Date.now() + timeoutMs;
@@ -107,18 +95,22 @@ async function launchExe({ exe, name, dataDir, apiPort, cdpPort }) {
       TMP: tempDir,
     },
   });
-  await waitForHealth(apiPort, cdpPort);
-  await sleep(1500);
-  return {
-    pid: child.pid,
-    base: `http://127.0.0.1:${apiPort}`,
-    stop: async () => {
-      killTree(child.pid);
-      await sleep(2000);
-      try { fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
-      try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
-    },
+  const stop = async () => {
+    stopAcceptanceProcess(child);
+    await sleep(2000);
+    for (const dir of [tempDir, userDataDir]) {
+      try { workspace.removeOwnedChild(dir); }
+      catch (error) { console.warn('Acceptance cleanup skipped:', error.message); }
+    }
   };
+  try {
+    await waitForHealth(apiPort, cdpPort);
+    await sleep(1500);
+    return { pid: child.pid, base: `http://127.0.0.1:${apiPort}`, stop };
+  } catch (error) {
+    await stop();
+    throw error;
+  }
 }
 
 async function api(base, route, opts = {}) {
@@ -147,9 +139,6 @@ const KERNEL_TABLES = [
   'plugin_permissions',
   'resource_owners',
 ];
-
-fs.rmSync(accRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-fs.mkdirSync(accRoot, { recursive: true });
 
 const report = {
   generatedAt: new Date().toISOString(),
@@ -232,7 +221,7 @@ const report = {
     });
     assert(devSess.status === 200, `Valid device token failed: ${devSess.status}`);
 
-    const ws = new WS(`ws://127.0.0.1:14911/api/v1/ws?token=${encodeURIComponent(token)}`);
+    const ws = new WS(`ws://127.0.0.1:14911/api/v1/ws`, { headers: { Authorization: `Bearer ${token}` } });
     await new Promise((res, rej) => { ws.once('open', res); ws.once('error', rej); });
     const closePromise = new Promise((res) => ws.once('close', (c) => res(c)));
     const revRes = await api(inst.base, `/api/v1/remote/devices/${deviceId}`, { method: 'DELETE' });

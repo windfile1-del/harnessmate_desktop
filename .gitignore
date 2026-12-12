@@ -1,4 +1,5 @@
 node_modules/
+.pnpm-store/
 .tmp/
 dist/
 dist-electron/
@@ -28,3 +29,4 @@ plugins/bundled/hm.plugin.agy-workbench-default/ui/
 /plugins/bundled/hm.plugin.developer-tools/ui/
 plugins/bundled/*/runtime/
 /plugins/bundled/core.remote-mobile/ui/module.mjs
+/plugins/bundled/hm.plugin.v10-html-native/ui/

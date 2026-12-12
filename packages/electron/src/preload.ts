@@ -7,11 +7,21 @@ import type {
   PluginBrowserStatus,
 } from '@harnessmate/plugin-api';
 
-const daemonPort = process.env.HARNESSMATE_PORT || '4789';
+const daemonPortArg = process.argv.find(arg => arg.startsWith('--harnessmate-daemon-port='))
+  ?.slice('--harnessmate-daemon-port='.length);
+function usablePort(raw: string | undefined): string | undefined {
+  if (!raw || !/^\d{1,5}$/.test(raw)) return undefined;
+  const port = Number(raw);
+  return port >= 1 && port <= 65535 ? String(port) : undefined;
+}
+const daemonPort = usablePort(daemonPortArg) ?? usablePort(process.env.HARNESSMATE_PORT) ?? '4789';
 
 contextBridge.exposeInMainWorld('harnessMateBridge', {
+  buildId: process.env.HARNESSMATE_SOURCE_RUN === '1' ? process.env.HARNESSMATE_BUILD_ID : undefined,
   daemonUrl: `http://127.0.0.1:${daemonPort}`,
   pickDirectory: (): Promise<string | null> => ipcRenderer.invoke('dialog:pickDirectory'),
+  pluginLocalFolder: (owner: string, method: string, data?: Record<string, unknown>): Promise<unknown> =>
+    ipcRenderer.invoke('plugin-local-folder:call', owner, method, data),
   openExternal: (url: string): Promise<void> => ipcRenderer.invoke('shell:openExternal', url),
   notify: (title: string, body: string): void => {
     ipcRenderer.send('desktop:notify', { title, body });

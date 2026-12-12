@@ -1,6 +1,6 @@
 {
   "name": "@harnessmate/electron",
-  "version": "0.6.0",
+  "version": "0.6.2",
   "private": true,
   "description": "HarnessMate Desktop — Unified Multi-Harness Manager & Mobile Remote Hub",
   "author": "HarnessMate",
@@ -10,7 +10,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "dev": "tsc -p tsconfig.json && electron .",
     "stage": "node scripts/stage-bundle.mjs",
-    "pack:exe": "node scripts/stage-bundle.mjs && electron-builder --win portable --x64",
+    "pack:exe": "node scripts/pack-portable.mjs",
+    "pack:nsis": "node scripts/pack-portable.mjs --target nsis",
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {},

@@ -1,0 +1,1926 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>HarnessMate Desktop · 液态玻璃星织空间 3.5</title>
+<style>
+/* ==========================================================================
+   1. LIQUID GLASS DESIGN SYSTEM — 4 PRISMATIC ATMOSPHERES
+   ========================================================================== */
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-base: #060812;
+  /* True high-translucency Liquid Glass layers */
+  --lg-surface: linear-gradient(145deg, rgba(255, 255, 255, 0.115) 0%, rgba(255, 255, 255, 0.042) 48%, rgba(168, 198, 255, 0.075) 100%);
+  --lg-surface-strong: linear-gradient(145deg, rgba(30, 36, 62, 0.68) 0%, rgba(16, 20, 38, 0.78) 100%);
+  --lg-pill: linear-gradient(180deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.05) 100%);
+  --lg-elevated: rgba(255, 255, 255, 0.075);
+  --lg-hover: rgba(255, 255, 255, 0.125);
+  --lg-active: linear-gradient(135deg, rgba(165, 180, 252, 0.28), rgba(103, 232, 249, 0.22));
+  --lg-code: rgba(5, 8, 18, 0.56);
+
+  /* Specular crystal rim shadows */
+  --lg-border: rgba(255, 255, 255, 0.18);
+  --lg-border-strong: rgba(255, 255, 255, 0.30);
+  --lg-rim-shadow:
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.36),
+    inset 1px 0 1px rgba(255, 255, 255, 0.14),
+    inset 0 -1.5px 2px rgba(125, 211, 252, 0.14),
+    inset 0 0 28px rgba(255, 255, 255, 0.03),
+    0 24px 56px -14px rgba(0, 2, 12, 0.68);
+  --lg-card-shadow:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.32),
+    inset 0 -1px 1px rgba(167, 139, 250, 0.12),
+    0 14px 36px -10px rgba(0, 2, 14, 0.54);
+
+  --text-primary: rgba(248, 250, 255, 0.96);
+  --text-secondary: rgba(214, 224, 245, 0.80);
+  --text-muted: rgba(168, 182, 212, 0.62);
+
+  --accent-primary: #a5b4fc;
+  --accent-cyan: #67e8f9;
+  --accent-star: #fcd34d;
+  --accent-emerald: #5eead4;
+  --accent-rose: #fb7185;
+  --accent-soft: rgba(165, 180, 252, 0.18);
+  --accent-star-soft: rgba(252, 211, 77, 0.16);
+  --accent-emerald-soft: rgba(94, 234, 212, 0.16);
+  --accent-rose-soft: rgba(251, 113, 133, 0.16);
+
+  --grad-action: linear-gradient(135deg, rgba(129, 140, 248, 0.92) 0%, rgba(56, 189, 248, 0.88) 55%, rgba(192, 132, 252, 0.92) 100%);
+  --glint-color: rgba(255, 255, 255, 0.24);
+  --border-focus: rgba(125, 211, 252, 0.72);
+}
+
+[data-theme="aurora"] {
+  color-scheme: dark;
+  --bg-base: #020a10;
+  --lg-surface: linear-gradient(145deg, rgba(165, 243, 252, 0.13) 0%, rgba(255, 255, 255, 0.04) 48%, rgba(167, 243, 208, 0.085) 100%);
+  --lg-surface-strong: linear-gradient(145deg, rgba(8, 30, 44, 0.70) 0%, rgba(6, 18, 32, 0.82) 100%);
+  --lg-pill: linear-gradient(180deg, rgba(165, 243, 252, 0.16) 0%, rgba(255, 255, 255, 0.05) 100%);
+  --lg-elevated: rgba(125, 211, 252, 0.09);
+  --lg-hover: rgba(125, 211, 252, 0.16);
+  --lg-active: linear-gradient(135deg, rgba(56, 189, 248, 0.30), rgba(52, 211, 153, 0.25));
+  --lg-code: rgba(2, 10, 18, 0.62);
+
+  --lg-border: rgba(165, 243, 252, 0.22);
+  --lg-border-strong: rgba(165, 243, 252, 0.36);
+  --lg-rim-shadow:
+    inset 0 1.5px 1px rgba(224, 242, 254, 0.44),
+    inset 1px 0 1px rgba(103, 232, 249, 0.22),
+    inset 0 -1.5px 2px rgba(52, 211, 153, 0.22),
+    inset 0 0 32px rgba(56, 189, 248, 0.05),
+    0 26px 60px -14px rgba(0, 8, 18, 0.76);
+  --lg-card-shadow:
+    inset 0 1px 0.5px rgba(224, 242, 254, 0.38),
+    inset 0 -1px 1px rgba(52, 211, 153, 0.18),
+    0 14px 36px -10px rgba(0, 8, 20, 0.62);
+
+  --text-primary: #f0fdff;
+  --text-secondary: rgba(196, 232, 245, 0.84);
+  --text-muted: rgba(138, 186, 204, 0.68);
+
+  --accent-primary: #38bdf8;
+  --accent-cyan: #22d3ee;
+  --accent-star: #fbbf24;
+  --accent-emerald: #34d399;
+  --accent-rose: #fb7185;
+  --accent-soft: rgba(56, 189, 248, 0.20);
+  --accent-star-soft: rgba(251, 191, 36, 0.18);
+  --accent-emerald-soft: rgba(52, 211, 153, 0.18);
+  --accent-rose-soft: rgba(251, 113, 133, 0.18);
+
+  --grad-action: linear-gradient(135deg, #06b6d4 0%, #34d399 52%, #a855f7 100%);
+  --glint-color: rgba(165, 243, 252, 0.32);
+  --border-focus: rgba(56, 189, 248, 0.82);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --bg-base: #dce8fb;
+  --lg-surface: linear-gradient(145deg, rgba(255, 255, 255, 0.66) 0%, rgba(255, 255, 255, 0.38) 52%, rgba(235, 244, 255, 0.52) 100%);
+  --lg-surface-strong: linear-gradient(145deg, rgba(255, 255, 255, 0.84) 0%, rgba(244, 248, 255, 0.74) 100%);
+  --lg-pill: linear-gradient(180deg, rgba(255, 255, 255, 0.78) 0%, rgba(255, 255, 255, 0.44) 100%);
+  --lg-elevated: rgba(255, 255, 255, 0.52);
+  --lg-hover: rgba(255, 255, 255, 0.76);
+  --lg-active: linear-gradient(135deg, rgba(99, 102, 241, 0.18), rgba(14, 165, 233, 0.16));
+  --lg-code: rgba(240, 244, 255, 0.68);
+
+  --lg-border: rgba(255, 255, 255, 0.78);
+  --lg-border-strong: rgba(255, 255, 255, 0.94);
+  --lg-rim-shadow:
+    inset 0 2px 1.5px rgba(255, 255, 255, 0.98),
+    inset 1px 0 1px rgba(255, 255, 255, 0.72),
+    inset 0 -1.5px 2px rgba(99, 102, 241, 0.14),
+    0 22px 48px -14px rgba(34, 52, 108, 0.18);
+  --lg-card-shadow:
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.96),
+    inset 0 -1px 1px rgba(99, 102, 241, 0.10),
+    0 12px 28px -10px rgba(34, 52, 108, 0.14);
+
+  --text-primary: #141b34;
+  --text-secondary: rgba(34, 46, 82, 0.78);
+  --text-muted: rgba(66, 82, 124, 0.66);
+
+  --accent-primary: #4f46e5;
+  --accent-cyan: #0284c7;
+  --accent-star: #c27803;
+  --accent-emerald: #059669;
+  --accent-rose: #e11d48;
+  --accent-soft: rgba(79, 70, 229, 0.13);
+  --accent-star-soft: rgba(217, 119, 6, 0.14);
+  --accent-emerald-soft: rgba(5, 150, 105, 0.13);
+  --accent-rose-soft: rgba(225, 29, 72, 0.12);
+
+  --grad-action: linear-gradient(135deg, #4f46e5 0%, #0ea5e9 55%, #8b5cf6 100%);
+  --glint-color: rgba(255, 255, 255, 0.85);
+  --border-focus: rgba(79, 70, 229, 0.65);
+}
+
+[data-theme="rose"] {
+  color-scheme: dark;
+  --bg-base: #130914;
+  --lg-surface: linear-gradient(145deg, rgba(255, 228, 230, 0.13) 0%, rgba(255, 255, 255, 0.04) 48%, rgba(253, 186, 116, 0.085) 100%);
+  --lg-surface-strong: linear-gradient(145deg, rgba(44, 22, 42, 0.72) 0%, rgba(26, 13, 28, 0.84) 100%);
+  --lg-pill: linear-gradient(180deg, rgba(255, 228, 230, 0.16) 0%, rgba(255, 255, 255, 0.05) 100%);
+  --lg-elevated: rgba(255, 210, 220, 0.085);
+  --lg-hover: rgba(255, 210, 220, 0.15);
+  --lg-active: linear-gradient(135deg, rgba(244, 114, 182, 0.28), rgba(251, 146, 60, 0.24));
+  --lg-code: rgba(18, 8, 20, 0.60);
+
+  --lg-border: rgba(255, 220, 228, 0.20);
+  --lg-border-strong: rgba(255, 220, 228, 0.34);
+  --lg-rim-shadow:
+    inset 0 1.5px 1px rgba(255, 241, 242, 0.40),
+    inset 1px 0 1px rgba(253, 186, 116, 0.20),
+    inset 0 -1.5px 2px rgba(244, 114, 182, 0.22),
+    inset 0 0 30px rgba(251, 146, 60, 0.04),
+    0 24px 58px -14px rgba(14, 2, 12, 0.72);
+  --lg-card-shadow:
+    inset 0 1px 0.5px rgba(255, 241, 242, 0.34),
+    inset 0 -1px 1px rgba(251, 146, 60, 0.16),
+    0 14px 36px -10px rgba(14, 2, 12, 0.58);
+
+  --text-primary: #fff7f9;
+  --text-secondary: rgba(246, 216, 226, 0.82);
+  --text-muted: rgba(206, 168, 184, 0.64);
+
+  --accent-primary: #f9a8d4;
+  --accent-cyan: #fdba74;
+  --accent-star: #fde047;
+  --accent-emerald: #6ee7b7;
+  --accent-rose: #fb7185;
+  --accent-soft: rgba(249, 168, 212, 0.19);
+  --accent-star-soft: rgba(253, 224, 71, 0.16);
+  --accent-emerald-soft: rgba(110, 231, 183, 0.16);
+  --accent-rose-soft: rgba(251, 113, 133, 0.18);
+
+  --grad-action: linear-gradient(135deg, #f472b6 0%, #fb923c 55%, #c084fc 100%);
+  --glint-color: rgba(255, 228, 230, 0.28);
+  --border-focus: rgba(249, 168, 212, 0.78);
+}
+
+:root {
+  --ease-snappy: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-bouncy: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --font-sans: "SF Pro Display", "Inter", "Segoe UI Variable Display", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, monospace;
+}
+
+::view-transition-old(root), ::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
+::view-transition-new(root) { animation: theme-ripple 0.58s var(--ease-snappy) both; }
+@keyframes theme-ripple {
+  from { clip-path: circle(0px at var(--rx, 50%) var(--ry, 50%)); }
+  to   { clip-path: circle(160vmax at var(--rx, 50%) var(--ry, 50%)); }
+}
+
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; width: 100%; height: 100%;
+  background: var(--bg-base); color: var(--text-primary);
+  font-family: var(--font-sans); overflow: hidden;
+  -webkit-font-smoothing: antialiased; user-select: none;
+}
+button, input, textarea { font-family: inherit; color: inherit; }
+.selectable { user-select: text; }
+.mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+::-webkit-scrollbar { width: 5px; height: 5px; }
+::-webkit-scrollbar-thumb { background: var(--lg-border-strong); border-radius: 99px; }
+
+/* ==========================================================================
+   2. LIQUID GLASS SURFACE PRIMITIVES & SPECULAR GLINT PHYSICS
+   ========================================================================== */
+.space-root {
+  position: relative; width: 100vw; height: 100vh; overflow: hidden;
+  display: flex; flex-direction: column; isolation: isolate;
+}
+#bgCanvas {
+  position: fixed; inset: 0; z-index: -2; pointer-events: none;
+}
+#fxCanvas {
+  position: fixed; inset: 0; z-index: 82; pointer-events: none;
+}
+
+/* Primary Liquid Glass Material */
+.liquid-glass {
+  position: relative;
+  background: var(--lg-surface);
+  backdrop-filter: blur(28px) saturate(195%) brightness(1.06);
+  -webkit-backdrop-filter: blur(28px) saturate(195%) brightness(1.06);
+  border: 1px solid var(--lg-border);
+  box-shadow: var(--lg-rim-shadow);
+}
+.liquid-glass-strong {
+  position: relative;
+  background: var(--lg-surface-strong);
+  backdrop-filter: blur(34px) saturate(200%) brightness(1.04);
+  -webkit-backdrop-filter: blur(34px) saturate(200%) brightness(1.04);
+  border: 1px solid var(--lg-border-strong);
+  box-shadow: var(--lg-rim-shadow);
+}
+.liquid-pill {
+  background: var(--lg-pill);
+  backdrop-filter: blur(24px) saturate(190%);
+  -webkit-backdrop-filter: blur(24px) saturate(190%);
+  border: 1px solid var(--lg-border);
+  box-shadow: var(--lg-card-shadow);
+}
+
+/* Refractive Pointer-Following Specular Glint on Glass Cards */
+.glint-card {
+  position: relative; overflow: hidden;
+  transition: transform 0.24s var(--ease-snappy), border-color 0.22s, box-shadow 0.24s;
+}
+.glint-card::before {
+  content: ""; position: absolute; inset: 0; pointer-events: none; opacity: 0;
+  transition: opacity 0.28s ease;
+  background: radial-gradient(300px circle at var(--mx, 50%) var(--my, 50%), var(--glint-color), transparent 64%);
+}
+.glint-card::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none; border-radius: inherit;
+  background: linear-gradient(125deg, rgba(255,255,255,0.20) 0%, transparent 28%, transparent 72%, rgba(255,255,255,0.08) 100%);
+  opacity: 0.65;
+}
+.glint-card:hover::before { opacity: 1; }
+.glint-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--lg-border-strong);
+}
+
+/* ==========================================================================
+   3. FLOATING LIQUID DYNAMIC ISLAND TOP DECK
+   ========================================================================== */
+.top-deck {
+  flex-shrink: 0; padding: 11px 16px 6px;
+  display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px;
+  z-index: 40;
+}
+.deck-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.brand-chip {
+  display: inline-flex; align-items: center; gap: 8px; height: 36px; padding: 0 13px 0 8px;
+  border-radius: 999px; cursor: pointer; flex-shrink: 0;
+  transition: transform 0.22s var(--ease-bouncy), border-color 0.2s;
+}
+.brand-chip:hover { transform: scale(1.04); border-color: var(--lg-border-strong); }
+
+.tab-strip {
+  display: flex; align-items: center; gap: 4px; padding: 3px;
+  border-radius: 999px; overflow-x: auto; max-width: 100%; scrollbar-width: none;
+}
+.tab-strip::-webkit-scrollbar { display: none; }
+.session-tab {
+  display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 11px;
+  border-radius: 999px; border: 1px solid transparent; background: transparent;
+  color: var(--text-secondary); font-size: 11.5px; font-weight: 600; cursor: pointer;
+  white-space: nowrap; transition: all 0.2s var(--ease-snappy);
+}
+.session-tab:hover { background: var(--lg-hover); color: var(--text-primary); }
+.session-tab.active {
+  background: var(--lg-active); color: var(--text-primary);
+  border-color: var(--lg-border-strong);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.40), 0 4px 14px -4px rgba(0,0,0,0.28);
+}
+.tab-add { width: 27px; height: 27px; border-radius: 999px; border: 0; background: transparent; color: var(--text-muted); cursor: pointer; display: grid; place-items: center; }
+.tab-add:hover { background: var(--lg-hover); color: var(--text-primary); }
+
+/* Center Liquid Lens Mode Switcher */
+.mode-island {
+  position: relative; display: inline-flex; align-items: center; gap: 2px; padding: 4px;
+  border-radius: 999px;
+}
+.mode-pill-bg {
+  position: absolute; top: 4px; bottom: 4px; left: 4px; width: 108px;
+  border-radius: 999px; background: var(--grad-action);
+  box-shadow: inset 0 1.5px 1px rgba(255,255,255,0.48), 0 8px 22px -4px color-mix(in srgb, var(--accent-primary) 70%, transparent);
+  transition: transform 0.34s var(--ease-bouncy); pointer-events: none;
+}
+.mode-btn {
+  position: relative; z-index: 1; width: 108px; height: 30px; border: 0; border-radius: 999px;
+  background: transparent; color: var(--text-secondary); font-size: 12px; font-weight: 650;
+  cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  transition: color 0.2s;
+}
+.mode-btn.active { color: #ffffff; text-shadow: 0 1px 6px rgba(0,0,0,0.25); }
+
+.deck-right { display: flex; align-items: center; justify-content: flex-end; gap: 7px; }
+.pill-btn {
+  height: 34px; padding: 0 12px; border-radius: 999px;
+  color: var(--text-secondary); font-size: 11.5px; font-weight: 650;
+  cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+  transition: transform 0.2s var(--ease-bouncy), border-color 0.18s, color 0.18s, background 0.18s;
+}
+.pill-btn:hover { border-color: var(--lg-border-strong); color: var(--text-primary); transform: translateY(-1px); }
+.pill-btn.active { background: var(--lg-active); border-color: var(--lg-border-strong); color: var(--text-primary); }
+
+.theme-bar { display: inline-flex; gap: 2px; padding: 3px; border-radius: 999px; }
+.theme-dot {
+  width: 26px; height: 26px; border-radius: 999px; border: 1px solid transparent;
+  background: transparent; cursor: pointer; display: grid; place-items: center; font-size: 12.5px;
+  transition: transform 0.22s var(--ease-bouncy), background 0.18s;
+}
+.theme-dot:hover { transform: scale(1.18); background: var(--lg-hover); }
+.theme-dot.active { background: var(--lg-active); border-color: var(--lg-border-strong); box-shadow: inset 0 1px 0 rgba(255,255,255,0.45); }
+
+/* ==========================================================================
+   4. FLOATING LIQUID GLASS MAGNETIC DOCK + SLIDE-OVER DRAWER
+   ========================================================================== */
+.workspace-canvas {
+  flex: 1; min-height: 0; display: flex; gap: 12px;
+  padding: 6px 16px 14px; position: relative; overflow: hidden;
+}
+.float-dock {
+  width: 60px; flex-shrink: 0; align-self: center;
+  padding: 10px 7px; border-radius: 28px;
+  display: flex; flex-direction: column; align-items: center; gap: 8px;
+  z-index: 35;
+}
+.dock-ico {
+  position: relative; width: 44px; height: 44px; border-radius: 16px;
+  border: 1px solid transparent; background: transparent; color: var(--text-secondary);
+  cursor: pointer; display: grid; place-items: center; font-size: 17px;
+  transition: transform 0.24s var(--ease-bouncy), background 0.2s, border-color 0.2s, box-shadow 0.2s;
+}
+.dock-ico:hover {
+  transform: scale(1.18) translateX(4px);
+  background: var(--lg-hover); color: var(--text-primary);
+  border-color: var(--lg-border-strong);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.45), 0 8px 20px -6px rgba(0,0,0,0.32);
+}
+.dock-ico.active { background: var(--lg-active); color: var(--text-primary); border-color: var(--lg-border-strong); }
+.dock-ico.primary {
+  background: var(--grad-action); color: #fff;
+  box-shadow: inset 0 1.5px 1px rgba(255,255,255,0.5), 0 10px 24px -6px color-mix(in srgb, var(--accent-primary) 75%, transparent);
+}
+.dock-ico::after {
+  content: attr(data-tip); position: absolute; left: calc(100% + 14px); top: 50%; transform: translateY(-50%) translateX(-5px);
+  padding: 6px 11px; border-radius: 11px; background: var(--lg-surface-strong); border: 1px solid var(--lg-border-strong);
+  backdrop-filter: blur(22px); color: var(--text-primary); font-size: 11.5px; font-weight: 600; white-space: nowrap;
+  opacity: 0; pointer-events: none; transition: all 0.18s var(--ease-snappy); box-shadow: var(--lg-card-shadow);
+}
+.dock-ico:hover::after { opacity: 1; transform: translateY(-50%) translateX(0); }
+.dock-badge {
+  position: absolute; top: 4px; right: 4px; min-width: 16px; height: 16px; padding: 0 4px;
+  border-radius: 99px; background: var(--accent-star); color: #1b1104;
+  font-size: 9.5px; font-weight: 800; display: grid; place-items: center;
+  box-shadow: 0 2px 8px rgba(252,211,77,0.5);
+}
+.dock-sep { width: 26px; height: 1px; background: var(--lg-border); margin: 2px 0; }
+
+.peek-drawer {
+  position: absolute; left: 86px; top: 10px; bottom: 16px; width: 300px;
+  border-radius: 26px; z-index: 45; display: flex; flex-direction: column; padding: 16px; gap: 11px;
+  opacity: 0; pointer-events: none; transform: translateX(-20px) scale(0.96);
+  transition: all 0.28s var(--ease-snappy);
+}
+.peek-drawer.open { opacity: 1; pointer-events: auto; transform: translateX(0) scale(1); }
+
+/* ==========================================================================
+   5. THREE LIQUID GLASS SPATIAL MODES
+   ========================================================================== */
+.stage-container { flex: 1; min-width: 0; min-height: 0; position: relative; display: flex; overflow: hidden; }
+.spatial-view {
+  position: absolute; inset: 0; display: flex; gap: 12px;
+  opacity: 0; pointer-events: none; transform: scale(0.985) translateY(8px);
+  transition: opacity 0.28s ease, transform 0.34s var(--ease-snappy);
+}
+.spatial-view.active { opacity: 1; pointer-events: auto; transform: none; }
+
+.chat-pane {
+  flex: 1; min-width: 0; display: flex; flex-direction: column;
+  border-radius: 28px; overflow: hidden; position: relative;
+}
+.chat-pane.secondary-pane { display: none; }
+.stage-split .chat-pane.secondary-pane { display: flex; animation: pane-in 0.32s var(--ease-snappy); }
+@keyframes pane-in { from { opacity: 0; transform: translateX(20px) scale(0.97); } }
+
+.pane-head {
+  height: 50px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
+  padding: 0 18px; border-bottom: 1px solid var(--lg-border); gap: 8px;
+  background: linear-gradient(180deg, rgba(255,255,255,0.06), transparent);
+}
+.engine-badge {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 700; cursor: pointer; border: 1px solid var(--lg-border);
+  backdrop-filter: blur(12px); transition: all 0.18s var(--ease-bouncy);
+}
+.engine-badge:hover { transform: scale(1.05); border-color: var(--lg-border-strong); }
+.stream-scroll { flex: 1; overflow-y: auto; padding: 20px 24px 12px; display: flex; flex-direction: column; gap: 16px; }
+
+/* Liquid Glass Message Bubbles & Hover Ribbon */
+.turn-wrap { position: relative; display: flex; flex-direction: column; gap: 8px; animation: msg-rise 0.3s var(--ease-snappy); }
+@keyframes msg-rise { from { opacity: 0; transform: translateY(12px); } }
+.turn-actions {
+  position: absolute; top: -11px; right: 8px; z-index: 6;
+  display: inline-flex; gap: 3px; padding: 4px; border-radius: 999px;
+  opacity: 0; transform: translateY(5px); transition: all 0.18s var(--ease-snappy); pointer-events: none;
+}
+.turn-wrap:hover .turn-actions { opacity: 1; transform: translateY(0); pointer-events: auto; }
+.ta-btn {
+  border: 0; background: transparent; padding: 3.5px 9px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 600; color: var(--text-secondary); cursor: pointer;
+}
+.ta-btn:hover { background: var(--lg-active); color: var(--text-primary); }
+
+.bubble-user {
+  align-self: flex-end; max-width: 80%; padding: 12px 17px; border-radius: 22px 22px 6px 22px;
+  background: var(--lg-active); border: 1px solid var(--lg-border-strong);
+  backdrop-filter: blur(20px);
+  box-shadow: inset 0 1.5px 1px rgba(255,255,255,0.38), 0 12px 28px -10px rgba(0,0,0,0.34);
+  font-size: 13.5px; line-height: 1.62;
+}
+.bubble-agent {
+  padding: 15px 18px; border-radius: 22px;
+  background: var(--lg-elevated); border: 1px solid var(--lg-border);
+  box-shadow: inset 0 1px 0.5px rgba(255,255,255,0.22);
+  font-size: 13.6px; line-height: 1.72;
+}
+.code-card {
+  margin-top: 10px; border-radius: 16px; overflow: hidden;
+  background: var(--lg-code); border: 1px solid var(--lg-border);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.14);
+}
+.code-card-top {
+  display: flex; align-items: center; justify-content: space-between; padding: 7px 12px;
+  background: rgba(255,255,255,0.045); border-bottom: 1px solid var(--lg-border);
+  font-size: 11px; color: var(--text-muted);
+}
+.code-card pre { margin: 0; padding: 12px 14px; font-family: var(--font-mono); font-size: 11.8px; line-height: 1.65; overflow-x: auto; }
+
+/* Liquid Capsule Omni-Composer */
+.omni-composer-wrap { padding: 8px 18px 16px; flex-shrink: 0; position: relative; }
+.omni-composer {
+  position: relative; border-radius: 24px; padding: 11px 14px 10px;
+  transition: border-color 0.22s, box-shadow 0.22s;
+}
+.omni-composer:focus-within {
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 3px var(--accent-soft), var(--lg-rim-shadow);
+}
+.omni-composer textarea { width: 100%; border: 0; background: transparent; resize: none; outline: none; font-size: 13.6px; line-height: 1.55; min-height: 40px; max-height: 120px; }
+.omni-composer textarea::placeholder { color: var(--text-muted); }
+.omni-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 7px; padding-top: 8px; border-top: 1px solid var(--lg-border); }
+.mini-chip {
+  height: 28px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--lg-border);
+  background: var(--lg-elevated); color: var(--text-secondary); font-size: 11px; font-weight: 600;
+  cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+  backdrop-filter: blur(12px); transition: all 0.18s var(--ease-bouncy);
+}
+.mini-chip:hover { border-color: var(--lg-border-strong); color: var(--text-primary); background: var(--lg-hover); transform: translateY(-1px); }
+.mini-chip.magic {
+  background: var(--lg-active); color: var(--text-primary); border-color: var(--lg-border-strong);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.36);
+}
+.send-orb {
+  width: 36px; height: 36px; border-radius: 999px; border: 0; cursor: pointer;
+  background: var(--grad-action); color: #fff; font-size: 16px; font-weight: 700;
+  display: grid; place-items: center;
+  box-shadow: inset 0 1.5px 1px rgba(255,255,255,0.52), 0 8px 22px -4px color-mix(in srgb, var(--accent-primary) 75%, transparent);
+  transition: transform 0.22s var(--ease-bouncy);
+}
+.send-orb:hover { transform: scale(1.1); }
+.send-orb:active { transform: scale(0.92); }
+
+/* --- MODE B: LIQUID BENTO MISSION CONTROL --- */
+.bento-wall {
+  flex: 1; overflow-y: auto; padding: 4px 2px 16px;
+  display: grid; grid-template-columns: repeat(12, 1fr); grid-auto-rows: minmax(154px, auto); gap: 13px;
+  align-content: start;
+}
+.bento-card {
+  border-radius: 26px; padding: 18px 20px;
+  display: flex; flex-direction: column; justify-content: space-between; gap: 11px;
+}
+.span-6 { grid-column: span 6; }
+.span-4 { grid-column: span 4; }
+.span-12 { grid-column: span 12; }
+.bento-live-bar { height: 6px; border-radius: 99px; background: rgba(255,255,255,0.09); overflow: hidden; }
+.bento-live-fill { height: 100%; border-radius: 99px; background: var(--grad-action); box-shadow: 0 0 12px var(--accent-primary); transition: width 0.5s var(--ease-snappy); }
+.bento-card.running-glow { border-color: color-mix(in srgb, var(--accent-emerald) 48%, var(--lg-border)); }
+.bento-card.approval-glow { border-color: color-mix(in srgb, var(--accent-star) 58%, var(--lg-border)); }
+
+/* --- MODE C: UNIFIED LIQUID WORKBENCH --- */
+.wb-grid { flex: 1; display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 12px; min-height: 0; }
+.wb-col { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+.wb-panel { flex: 1; min-height: 0; border-radius: 26px; display: flex; flex-direction: column; overflow: hidden; }
+.diff-row { font-family: var(--font-mono); font-size: 11.5px; padding: 3.5px 14px; display: grid; grid-template-columns: 36px 1fr; gap: 10px; }
+.diff-row.add { background: var(--accent-emerald-soft); color: var(--accent-emerald); }
+.diff-row.del { background: var(--accent-rose-soft); color: var(--accent-rose); }
+
+/* ==========================================================================
+   6. DRAGGABLE LIQUID GLASS FLOATING WIDGETS
+   ========================================================================== */
+.floating-widget {
+  position: fixed; z-index: 60; width: 262px; border-radius: 24px;
+  display: none; flex-direction: column; overflow: hidden;
+  animation: pop-in 0.26s var(--ease-bouncy);
+}
+.floating-widget.open { display: flex; }
+.fw-head {
+  padding: 10px 14px; display: flex; align-items: center; justify-content: space-between;
+  border-bottom: 1px solid var(--lg-border); cursor: grab;
+  background: rgba(255,255,255,0.05); font-size: 12px; font-weight: 700;
+}
+.fw-head:active { cursor: grabbing; }
+.fw-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; font-size: 12px; }
+.fw-note {
+  width: 100%; height: 106px; border-radius: 14px; padding: 10px 11px;
+  background: var(--lg-code); border: 1px solid var(--lg-border);
+  font-size: 12px; line-height: 1.55; resize: none; outline: none;
+}
+.fw-note:focus { border-color: var(--border-focus); }
+
+/* ==========================================================================
+   7. SELECTION BAR & LIQUID RADIAL PIE WHEEL
+   ========================================================================== */
+.selection-bar {
+  position: fixed; z-index: 95; display: none; align-items: center; gap: 3px;
+  padding: 5px; border-radius: 999px; transform: translate(-50%, -100%);
+  animation: pop-in 0.18s var(--ease-bouncy);
+}
+.selection-bar.show { display: inline-flex; }
+
+.radial-backdrop { position: fixed; inset: 0; z-index: 88; display: none; }
+.radial-backdrop.open { display: block; }
+.radial-menu { position: fixed; z-index: 90; width: 0; height: 0; pointer-events: none; }
+.radial-hub {
+  position: absolute; left: -26px; top: -26px; width: 52px; height: 52px; border-radius: 50%;
+  display: grid; place-items: center; font-size: 18px; pointer-events: auto; cursor: pointer;
+  transform: scale(0); transition: transform 0.24s var(--ease-bouncy);
+}
+.radial-menu.open .radial-hub { transform: scale(1); }
+.radial-node {
+  position: absolute; left: -48px; top: -20px; width: 96px; height: 40px; border-radius: 999px;
+  display: flex; align-items: center; justify-content: center; gap: 5px;
+  font-size: 11.5px; font-weight: 650; color: var(--text-primary);
+  cursor: pointer; pointer-events: auto; opacity: 0;
+  transform: translate(0, 0) scale(0.35);
+  transition: transform 0.3s var(--ease-bouncy), opacity 0.18s, border-color 0.15s;
+}
+.radial-menu.open .radial-node { opacity: 1; transform: translate(var(--rx), var(--ry)) scale(1); }
+.radial-node:hover { background: var(--lg-active); border-color: var(--lg-border-strong); transform: translate(var(--rx), var(--ry)) scale(1.12) !important; }
+
+/* ==========================================================================
+   8. ARTICULATED PHYSICS MASCOT 「星鼯 LOOMI 2.0」
+   ========================================================================== */
+.loomi-stage {
+  position: fixed; z-index: 85; width: 124px; height: 124px;
+  left: calc(100vw - 158px); top: calc(100vh - 170px);
+  cursor: grab; touch-action: none; user-select: none;
+}
+.loomi-stage:active { cursor: grabbing; }
+.loomi-rig { width: 100%; height: 100%; position: relative; transform-origin: 50% 65%; will-change: transform; }
+.loomi-svg { width: 124px; height: 124px; overflow: visible; filter: drop-shadow(0 16px 20px rgba(4, 2, 22, 0.45)); }
+.loomi-speech-bubble {
+  position: absolute; bottom: 120px; right: 6px; min-width: 150px; max-width: 255px;
+  padding: 9px 13px; border-radius: 18px 18px 4px 18px;
+  font-size: 11.5px; line-height: 1.5; color: var(--text-primary);
+  pointer-events: none; opacity: 0; transform: translateY(8px) scale(0.92);
+  transition: all 0.25s var(--ease-bouncy);
+}
+.loomi-speech-bubble.show { opacity: 1; transform: translateY(0) scale(1); }
+.pet-meter {
+  position: absolute; top: -12px; left: 50%; transform: translateX(-50%);
+  display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 700; color: #f472b6;
+  opacity: 0; pointer-events: none; transition: opacity 0.2s, transform 0.2s;
+}
+.pet-meter.show { opacity: 1; transform: translateX(-50%) translateY(-6px); }
+.loomi-ring-actions { position: absolute; inset: 0; pointer-events: none; }
+.loomi-orb-btn {
+  position: absolute; left: 50%; top: 50%; margin: -18px 0 0 -18px;
+  width: 36px; height: 36px; border-radius: 50%;
+  display: grid; place-items: center; font-size: 15px; cursor: pointer;
+  opacity: 0; pointer-events: none; transform: translate(0, 0) scale(0.3);
+  transition: transform 0.32s var(--ease-bouncy), opacity 0.2s, border-color 0.15s;
+}
+.loomi-stage.menu-open .loomi-orb-btn { opacity: 1; pointer-events: auto; transform: translate(var(--ox), var(--oy)) scale(1); }
+.loomi-orb-btn:hover { background: var(--lg-active); border-color: var(--lg-border-strong); transform: translate(var(--ox), var(--oy)) scale(1.2) !important; }
+.loomi-orb-btn::after {
+  content: attr(data-tip); position: absolute; bottom: calc(100% + 7px); left: 50%; transform: translateX(-50%);
+  padding: 4px 8px; border-radius: 8px; background: var(--lg-surface-strong); border: 1px solid var(--lg-border-strong);
+  font-size: 10px; font-weight: 650; white-space: nowrap; opacity: 0; pointer-events: none; transition: opacity 0.14s;
+}
+.loomi-orb-btn:hover::after { opacity: 1; }
+.loomi-status-pill {
+  position: absolute; bottom: -10px; left: 50%; transform: translateX(-50%);
+  padding: 3px 10px; border-radius: 999px; white-space: nowrap;
+  font-size: 10.5px; font-weight: 700; color: var(--text-primary);
+  display: inline-flex; align-items: center; gap: 5px; pointer-events: none;
+}
+
+/* Status Dot, Toasts, Palette */
+.dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; display: inline-block; }
+.dot.pulse { animation: pulse-ring 1.8s ease-out infinite; }
+@keyframes pulse-ring { 0% { box-shadow: 0 0 0 0 currentColor; } 70% { box-shadow: 0 0 0 6px transparent; } }
+.toast-stack { position: fixed; left: 50%; top: 62px; transform: translateX(-50%); z-index: 120; display: flex; flex-direction: column; gap: 7px; align-items: center; pointer-events: none; }
+.toast-pill {
+  pointer-events: auto; padding: 9px 18px; border-radius: 999px; font-size: 12px; font-weight: 650;
+  display: inline-flex; align-items: center; gap: 8px; animation: pop-in 0.26s var(--ease-bouncy);
+}
+@keyframes pop-in { from { opacity: 0; transform: translateY(8px) scale(0.94); } to { opacity: 1; transform: none; } }
+
+.modal-bg { position: fixed; inset: 0; z-index: 105; display: none; place-items: center; background: rgba(4, 6, 18, 0.42); backdrop-filter: blur(12px); }
+.modal-bg.open { display: grid; }
+.palette-card { width: min(550px, 92vw); border-radius: 26px; overflow: hidden; animation: pop-in 0.24s var(--ease-snappy); }
+.pal-row { width: 100%; border: 0; background: transparent; padding: 10px 14px; display: flex; align-items: center; justify-content: space-between; cursor: pointer; font-size: 12.5px; border-radius: 13px; text-align: left; }
+.pal-row:hover, .pal-row.active { background: var(--lg-active); color: var(--text-primary); }
+
+@media (max-width: 900px) {
+  .top-deck { grid-template-columns: auto 1fr auto; }
+  .span-6, .span-4 { grid-column: span 12; }
+  .wb-grid { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+}
+</style>
+</head>
+<body>
+<div class="space-root">
+  <!-- L0 Interactive Fluid Mesh + Bokeh + Constellation Particle Canvas -->
+  <canvas id="bgCanvas"></canvas>
+  <!-- Foreground Interactive Ripple / Stardust Trail / Star-Treat Canvas -->
+  <canvas id="fxCanvas"></canvas>
+
+  <!-- ======================================================================
+       TOP FLOATING LIQUID DYNAMIC ISLAND & LIVE SESSION TABS
+       ====================================================================== -->
+  <header class="top-deck">
+    <div class="deck-left">
+      <button class="brand-chip liquid-pill" id="btnToggleDrawer" title="展开/收起液态玻璃会话抽屉">
+        <svg width="20" height="20" viewBox="0 0 32 32" fill="none">
+          <rect x="2" y="2" width="28" height="28" rx="9" fill="rgba(255,255,255,0.12)" stroke="var(--lg-border-strong)"/>
+          <ellipse cx="16" cy="16" rx="10" ry="4.6" transform="rotate(-30 16 16)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+          <path d="M16 9.5L17.4 14.6L22.5 16L17.4 17.4L16 22.5L14.6 17.4L9.5 16L14.6 14.6L16 9.5Z" fill="var(--accent-star)"/>
+        </svg>
+        <strong style="font-size:12.5px;letter-spacing:-0.02em;">HarnessMate</strong>
+      </button>
+
+      <div class="tab-strip liquid-pill" id="tabStrip">
+        <button class="session-tab active" data-tab="s1"><span class="dot pulse" style="background:var(--accent-emerald);color:var(--accent-emerald)"></span>液态玻璃 3.5</button>
+        <button class="session-tab" data-tab="s2"><span class="dot pulse" style="background:var(--accent-star);color:var(--accent-star)"></span>构建审批 <span class="mono" style="color:var(--accent-star)">1</span></button>
+        <button class="session-tab" data-tab="s3"><span class="dot" style="background:var(--accent-primary)"></span>AGY 联调</button>
+        <button class="tab-add" id="btnAddTab" title="新建标签会话">＋</button>
+      </div>
+    </div>
+
+    <!-- Center 3-Mode Liquid Lens Dynamic Island -->
+    <nav class="mode-island liquid-pill" aria-label="空间视图模式">
+      <div class="mode-pill-bg" id="modePillBg"></div>
+      <button class="mode-btn active" data-mode="focus">✦ 专注对话</button>
+      <button class="mode-btn" data-mode="mission">⊞ 并行总控</button>
+      <button class="mode-btn" data-mode="workbench">◫ 融合工作台</button>
+    </nav>
+
+    <!-- Right Controls -->
+    <div class="deck-right">
+      <button class="pill-btn liquid-pill" id="btnSplitToggle" title="一键左右双开分屏">◫ 分屏</button>
+      <button class="pill-btn liquid-pill active" id="btnParticlesMode" title="切换背景星尘粒子密度：丰富 / 轻柔 / 静态">✨ 粒子: 丰富</button>
+      <button class="pill-btn liquid-pill" id="btnRadialTrigger" title="呼出右键星轨快捷轮盘">☸ 星轮</button>
+      <button class="pill-btn liquid-pill" id="btnPalette" title="全局命令面板 (Ctrl+K)">⌘K</button>
+      <div class="theme-bar liquid-pill">
+        <button class="theme-dot active" data-theme-pick="dark" title="晶曜深蓝 (Crystal Obsidian)">💎</button>
+        <button class="theme-dot" data-theme-pick="aurora" title="极光琉璃 (Prismatic Aurora)">🌌</button>
+        <button class="theme-dot" data-theme-pick="light" title="冰晶白昼 (Frosted Crystal)">🧊</button>
+        <button class="theme-dot" data-theme-pick="rose" title="晚霞蔷薇 (Rose Quartz)">🌸</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- ======================================================================
+       WORKSPACE CANVAS: FLOATING LIQUID DOCK + 3 SPATIAL VIEWS
+       ====================================================================== -->
+  <div class="workspace-canvas" id="workspaceCanvas">
+    <!-- Floating Magnetic Liquid Glass Dock -->
+    <aside class="float-dock liquid-glass">
+      <button class="dock-ico primary" id="dockNew" data-tip="新建多引擎会话">✦</button>
+      <button class="dock-ico" id="dockDrawer" data-tip="全部会话与工作区抽屉">🗂️</button>
+      <div class="dock-sep"></div>
+      <button class="dock-ico" data-toggle-fw="fwNote" data-tip="液态玻璃悬浮便签">📝</button>
+      <button class="dock-ico" data-toggle-fw="fwPomo" data-tip="悬浮番茄钟表盘">🍅</button>
+      <button class="dock-ico" data-toggle-fw="fwTelemetry" data-tip="实时上下文能量仪表">◯</button>
+      <button class="dock-ico" data-toggle-fw="fwGit" data-tip="悬浮 Git & 检查点">⎇<span class="dock-badge">3</span></button>
+      <div class="dock-sep"></div>
+      <button class="dock-ico" id="dockFeedLoomi" data-tip="给星鼯 Loomi 投喂一颗星糖！">🌟</button>
+      <button class="dock-ico" id="dockSfx" data-tip="开启/关闭水晶微交互音效">🔇</button>
+    </aside>
+
+    <!-- Slide-Over Liquid Glass Drawer -->
+    <div class="peek-drawer liquid-glass-strong" id="peekDrawer">
+      <div style="display:flex;align-items:center;justify-content:space-between;">
+        <strong style="font-size:13px;">🗂️ 工作区与会话</strong>
+        <button class="mini-chip" id="btnCloseDrawer">✕</button>
+      </div>
+      <div style="display:flex;gap:5px;flex-wrap:wrap;">
+        <button class="mini-chip magic">全部 (3)</button>
+        <button class="mini-chip">📁 harnessmate</button>
+        <button class="mini-chip">🎨 starloom-ui</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:6px;flex:1;overflow-y:auto;" id="drawerList"></div>
+      <div style="padding-top:8px;border-top:1px solid var(--lg-border);font-size:11px;color:var(--text-muted);display:flex;justify-content:space-between;">
+        <span>💎 液态玻璃浮层 · 零常驻占宽</span><span>Esc</span>
+      </div>
+    </div>
+
+    <!-- STAGE CONTAINER -->
+    <main class="stage-container" id="stageContainer">
+
+      <!-- ==================== MODE 1: FOCUS + DUAL SPLIT ==================== -->
+      <section class="spatial-view active" id="viewFocus">
+        <div class="chat-pane liquid-glass glint-card">
+          <div class="pane-head">
+            <div style="display:flex;align-items:center;gap:9px;min-width:0;">
+              <button class="engine-badge" id="primaryEngineBadge" style="background:rgba(251,146,60,0.18);color:#fdba74;" title="点击一键轮换执行引擎">● Claude Code ⇄</button>
+              <strong id="primaryTitle" style="font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">液态玻璃星织空间 3.5</strong>
+              <span class="mono" style="font-size:10.5px;color:var(--accent-emerald);background:var(--accent-emerald-soft);padding:2.5px 8px;border-radius:99px;border:1px solid rgba(94,234,212,0.28);">✓ sonnet-4.6</span>
+            </div>
+            <span style="font-size:11px;color:var(--text-muted);">💎 移动鼠标感受流体光幕、星尘连线与玻璃镜面高光</span>
+          </div>
+
+          <div class="stream-scroll selectable" id="primaryStream"></div>
+
+          <div class="omni-composer-wrap">
+            <div class="omni-composer liquid-glass-strong">
+              <textarea id="mainInput" rows="2" placeholder="输入指令直接回车体验流式回复 · 也可以点击「✨ 润色提示词」· 试试切换右上 💎🌌🧊🌸 四套液态玻璃光幕..."></textarea>
+              <div class="omni-bar">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <button class="mini-chip magic" id="btnPolishPrompt">✨ 润色提示词</button>
+                  <button class="mini-chip" data-quick="/review 检查液态玻璃对比度与 GPU 合成性能">/review</button>
+                  <button class="mini-chip" data-quick="@packages/web/src/styles/theme.css ">@文件</button>
+                  <button class="mini-chip" id="btnOpenNoteQuick">📝 便签</button>
+                  <span class="mono" id="tokenEst" style="font-size:10.5px;color:var(--text-muted);margin-left:3px;">~0 tok</span>
+                </div>
+                <button class="send-orb" id="btnSendMain" title="发送 (Enter)">↑</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Secondary Split Pane -->
+        <div class="chat-pane secondary-pane liquid-glass glint-card" id="secondaryPane">
+          <div class="pane-head">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="engine-badge" style="background:var(--accent-emerald-soft);color:var(--accent-emerald);">● Codex CLI</span>
+              <strong style="font-size:13px;">并行分屏 · 构建与单测</strong>
+            </div>
+            <button class="mini-chip" id="btnCloseSplit">✕ 退出分屏</button>
+          </div>
+          <div class="stream-scroll selectable" id="secondaryStream">
+            <div class="turn-wrap"><div class="bubble-user">并行校验 11 个 Vite 入口的内核隔离与液态玻璃样式构建。</div></div>
+            <div class="turn-wrap">
+              <div class="bubble-agent">
+                <div style="font-size:11.5px;color:var(--accent-emerald);font-weight:700;margin-bottom:6px;">⚡ Codex CLI · 并行分屏运行中</div>
+                左右两块通透液态玻璃各自持有独立会话上下文，透出底层流动的极光丝带与星尘粒子！
+                <div class="code-card">
+                  <div class="code-card-top"><span class="mono">terminal · 0 violations</span><span style="color:var(--accent-emerald)">✓ PASS</span></div>
+                  <pre>✓ b5-w1-shell-decoupling.test.tsx (14/14)
+✓ kernel-root-ownership-check (0 leaks)</pre>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="omni-composer-wrap">
+            <div class="omni-composer liquid-glass-strong">
+              <textarea id="secInput" rows="1" placeholder="直接向右侧 Codex 下达并行指令，回车发送..."></textarea>
+              <div class="omni-bar">
+                <span class="mono" style="font-size:10.5px;color:var(--accent-emerald);">● 并行独立上下文 · worktree/test</span>
+                <button class="send-orb" id="btnSendSec">↑</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== MODE 2: MISSION CONTROL BENTO ==================== -->
+      <section class="spatial-view" id="viewMission">
+        <div class="bento-wall">
+          <div class="bento-card liquid-glass glint-card span-12" style="flex-direction:row;align-items:center;flex-wrap:wrap;min-height:94px;">
+            <div>
+              <div style="font-size:11.5px;color:var(--accent-cyan);font-weight:700;">⊞ 并行多 Agent 液态玻璃总控大屏</div>
+              <h2 style="margin:4px 0 0;font-size:21px;letter-spacing:-0.03em;">3 个并发工作流 · 2 运行中 · <span id="bentoAppCount" style="color:var(--accent-star)">1 待审批</span></h2>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="pill-btn liquid-pill active" id="btnBentoSplit">◫ 一键双开分屏</button>
+              <button class="pill-btn liquid-pill" id="btnBentoFeed">🌟 奖励 Loomi 星糖</button>
+            </div>
+          </div>
+
+          <div class="bento-card liquid-glass glint-card running-glow span-6">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <span class="engine-badge" style="background:rgba(251,146,60,0.18);color:#fdba74;">● Claude Code · 运行中</span>
+              <span class="mono" style="font-size:11px;color:var(--accent-emerald);">上下文 42% · 1.4s</span>
+            </div>
+            <div>
+              <h3 style="margin:0 0 6px;font-size:15.5px;">液态玻璃星织空间 3.5</h3>
+              <p style="margin:0;font-size:12.5px;color:var(--text-secondary);line-height:1.58;">高透折射磨砂层、多重物理镜面高光边与底层流体极光 + 交互星尘连线粒子已全部就绪。</p>
+            </div>
+            <div>
+              <div class="bento-live-bar"><div class="bento-live-fill" style="width:82%"></div></div>
+              <div style="display:flex;justify-content:space-between;margin-top:9px;">
+                <span class="mono" style="font-size:11px;color:var(--text-muted);">视觉 & 粒子层完成</span>
+                <button class="mini-chip magic" data-jump-focus="s1">进入专注视图 →</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="bento-card liquid-glass glint-card approval-glow span-6" id="bentoApprovalCard">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <span class="engine-badge" style="background:var(--accent-star-soft);color:var(--accent-star);">🛡️ Codex CLI · 等待审批</span>
+              <span class="mono" style="font-size:11px;color:var(--accent-star);">中风险 Shell</span>
+            </div>
+            <div>
+              <h3 style="margin:0 0 6px;font-size:15.5px;">全量构建与内核隔离校验</h3>
+              <div class="mono" style="font-size:11.5px;padding:9px 11px;border-radius:12px;background:var(--lg-code);border:1px solid var(--lg-border);color:var(--text-secondary);">pnpm --filter @harnessmate/web build && pnpm test</div>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span style="font-size:11.5px;color:var(--text-muted);">总控屏原地审批，免切页</span>
+              <div style="display:flex;gap:6px;" id="bentoAppActions">
+                <button class="mini-chip" style="background:var(--accent-emerald);color:#04291e;border:0;" id="btnBentoApprove">✓ 原地允许</button>
+                <button class="mini-chip" style="background:var(--accent-rose-soft);color:var(--accent-rose);" id="btnBentoDeny">✕ 拒绝</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="bento-card liquid-glass glint-card span-4">
+            <div style="display:flex;justify-content:space-between;">
+              <span class="engine-badge" style="background:var(--accent-soft);color:var(--accent-primary);">● AGY Native</span>
+              <span class="mono" style="font-size:11px;color:var(--text-muted);">就绪</span>
+            </div>
+            <div>
+              <h3 style="margin:0 0 5px;font-size:14.5px;">多子代理协议联调</h3>
+              <p style="margin:0;font-size:12px;color:var(--text-secondary);">2 个子代理调研完毕，等待下达下一步指令。</p>
+            </div>
+            <button class="mini-chip" style="align-self:flex-end;" data-jump-focus="s3">打开会话 →</button>
+          </div>
+
+          <div class="bento-card liquid-glass glint-card span-4">
+            <strong style="font-size:13.5px;">⚡ 一键速发指令模板</strong>
+            <div style="display:flex;flex-direction:column;gap:7px;">
+              <button class="mini-chip" style="justify-content:space-between;height:32px;" data-bento-fire="/review 全面检查本次改动"><span>/review 全面代码评审</span><span>发射 →</span></button>
+              <button class="mini-chip" style="justify-content:space-between;height:32px;" data-bento-fire="/test 运行所有回归测试"><span>/test 运行单测回归</span><span>发射 →</span></button>
+            </div>
+          </div>
+
+          <div class="bento-card liquid-glass glint-card span-4">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <strong style="font-size:13.5px;">💎 本地守护 & 统计</strong>
+              <span class="mono" style="color:var(--accent-emerald);font-size:11px;">● 4ms</span>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:9px;">
+              <div style="padding:10px;border-radius:14px;background:var(--lg-elevated);border:1px solid var(--lg-border);"><div style="font-size:10.5px;color:var(--text-muted)">今日轮次</div><div class="mono" style="font-size:20px;font-weight:800;color:var(--accent-cyan)">28</div></div>
+              <div style="padding:10px;border-radius:14px;background:var(--lg-elevated);border:1px solid var(--lg-border);"><div style="font-size:10.5px;color:var(--text-muted)">Cache 命中</div><div class="mono" style="font-size:20px;font-weight:800;color:var(--accent-emerald)">88%</div></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== MODE 3: UNIFIED WORKBENCH ==================== -->
+      <section class="spatial-view" id="viewWorkbench">
+        <div class="wb-grid">
+          <div class="wb-panel liquid-glass">
+            <div class="pane-head">
+              <div style="display:flex;align-items:center;gap:8px;">
+                <strong style="font-size:13px;">📄 全尺寸实时 Diff 检视</strong>
+                <span class="mono" style="font-size:11px;color:var(--accent-cyan)">packages/web/src/styles/theme.css</span>
+              </div>
+              <button class="mini-chip magic" id="btnWbCkpt">📸 创建检查点</button>
+            </div>
+            <div style="flex:1;overflow-y:auto;padding:12px 0;background:var(--lg-code);" class="selectable">
+              <div class="diff-row"><span>14</span><span>.liquid-glass {</span></div>
+              <div class="diff-row del"><span>15</span><span>-   background: rgba(24, 21, 39, 0.85);</span></div>
+              <div class="diff-row add"><span>15</span><span>+   background: linear-gradient(145deg, rgba(255,255,255,0.12), rgba(255,255,255,0.04));</span></div>
+              <div class="diff-row add"><span>16</span><span>+   backdrop-filter: blur(28px) saturate(195%) brightness(1.06);</span></div>
+              <div class="diff-row add"><span>17</span><span>+   box-shadow: inset 0 1.5px 1px rgba(255,255,255,0.38), 0 24px 56px -14px rgba(0,2,12,0.68);</span></div>
+              <div class="diff-row"><span>18</span><span>}</span></div>
+            </div>
+          </div>
+
+          <div class="wb-col">
+            <div class="wb-panel liquid-glass">
+              <div class="pane-head">
+                <strong style="font-size:12.5px;">✓ 任务状态账本 (4/4)</strong>
+                <span class="mono" style="font-size:11px;color:var(--accent-emerald)">已同步 task-ledger.md</span>
+              </div>
+              <div style="padding:13px;display:flex;flex-direction:column;gap:8px;overflow-y:auto;">
+                <div class="mini-chip" style="height:auto;padding:9px 11px;justify-content:flex-start;">✅ 真液态玻璃多层镜面高光与通透折射</div>
+                <div class="mini-chip" style="height:auto;padding:9px 11px;justify-content:flex-start;">✅ 底层流动极光丝带 + 鼠标引力星尘连线粒子</div>
+                <div class="mini-chip" style="height:auto;padding:9px 11px;justify-content:flex-start;">✅ 三空间模式动态岛 + 双开分屏 + 右键星轮</div>
+                <div class="mini-chip magic" style="height:auto;padding:9px 11px;justify-content:flex-start;">✅ 星鼯 Loomi 2.0 眼球追踪 · 摸头 · 投喂星糖</div>
+              </div>
+            </div>
+            <div class="wb-panel liquid-glass">
+              <div class="pane-head">
+                <strong style="font-size:12.5px;">⌨️ 实时工作区终端</strong>
+                <button class="mini-chip" id="btnRunMockTest">▶ 运行校验</button>
+              </div>
+              <pre id="wbTermOut" class="mono selectable" style="margin:0;padding:13px;flex:1;overflow:auto;background:var(--lg-code);font-size:11.5px;line-height:1.65;color:var(--text-secondary);">$ pnpm --filter @harnessmate/web typecheck
+✓ 0 TypeScript errors
+$ pnpm --filter @harnessmate/web build
+✓ kernel-root-ownership-check passed (0 violations)</pre>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ======================================================================
+       DRAGGABLE LIQUID GLASS FLOATING WIDGETS
+       ====================================================================== -->
+  <div class="floating-widget liquid-glass-strong" id="fwNote" style="left:94px;bottom:24px;">
+    <div class="fw-head"><span>📝 悬浮灵感便签</span><button class="mini-chip" style="height:22px;" data-close-fw="fwNote">✕</button></div>
+    <div class="fw-body">
+      <textarea class="fw-note" id="fwNoteText" placeholder="随手记灵感，拖动标题栏可停靠任意角落..."></textarea>
+      <div style="display:flex;gap:6px;">
+        <button class="mini-chip magic" style="flex:1;justify-content:center;" id="btnNoteInsert">↳ 插入输入框</button>
+        <button class="mini-chip" id="btnAddSnippet">+ 存模板</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="floating-widget liquid-glass-strong" id="fwPomo" style="left:372px;bottom:24px;width:232px;">
+    <div class="fw-head"><span>🍅 专注时钟表盘</span><button class="mini-chip" style="height:22px;" data-close-fw="fwPomo">✕</button></div>
+    <div class="fw-body" style="align-items:center;">
+      <div style="position:relative;width:106px;height:106px;display:grid;place-items:center;">
+        <svg width="106" height="106" viewBox="0 0 106 106" style="transform:rotate(-90deg);">
+          <circle cx="53" cy="53" r="44" fill="none" stroke="var(--lg-border)" stroke-width="7"/>
+          <circle id="pomoArc" cx="53" cy="53" r="44" fill="none" stroke="var(--accent-cyan)" stroke-width="7" stroke-linecap="round" stroke-dasharray="276.46" stroke-dashoffset="0" style="transition:stroke-dashoffset .4s;"/>
+        </svg>
+        <div class="mono" id="pomoClock" style="position:absolute;font-size:21px;font-weight:800;">25:00</div>
+      </div>
+      <div style="display:flex;gap:6px;width:100%;">
+        <button class="mini-chip magic" style="flex:1;justify-content:center;" id="btnPomoStart">▶ 开始</button>
+        <button class="mini-chip" id="btnPomo5s">5秒演练</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="floating-widget liquid-glass-strong" id="fwTelemetry" style="right:178px;top:66px;width:248px;">
+    <div class="fw-head"><span>◯ 上下文能量仪表</span><button class="mini-chip" style="height:22px;" data-close-fw="fwTelemetry">✕</button></div>
+    <div class="fw-body">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;">
+        <span style="color:var(--text-secondary)">当前窗口占用</span>
+        <strong class="mono" id="fwCtxVal" style="font-size:21px;color:var(--accent-cyan);">42%</strong>
+      </div>
+      <div class="bento-live-bar"><div class="bento-live-fill" id="fwCtxBar" style="width:42%"></div></div>
+      <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-muted);">
+        <span>Cache 命中 88%</span><span class="mono">84k / 200k</span>
+      </div>
+      <button class="mini-chip magic" style="justify-content:center;height:31px;" id="btnFwCompact">⚡ 一键 /compact 瘦身</button>
+    </div>
+  </div>
+
+  <div class="floating-widget liquid-glass-strong" id="fwGit" style="right:178px;top:254px;width:248px;">
+    <div class="fw-head"><span>⎇ Git & 检查点</span><button class="mini-chip" style="height:22px;" data-close-fw="fwGit">✕</button></div>
+    <div class="fw-body">
+      <div class="mono" style="display:flex;justify-content:space-between;font-size:11.5px;">
+        <span style="color:var(--accent-cyan)">feat/liquid-glass</span>
+        <span><span style="color:var(--accent-emerald)">+148</span> <span style="color:var(--accent-rose)">-32</span></span>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <button class="mini-chip magic" style="flex:1;justify-content:center;" id="btnFwCkpt">📸 存检查点</button>
+        <button class="mini-chip" id="btnFwJumpDiff">看 Diff →</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Selection Floating Bar & Liquid Radial Pie Wheel -->
+  <div class="selection-bar liquid-glass-strong" id="selectionBar">
+    <button class="ta-btn" id="selAskLoomi">🐿️ 问 Loomi</button>
+    <button class="ta-btn" id="selExplain">✨ 解释选中</button>
+    <button class="ta-btn" id="selToNote">📝 存便签</button>
+    <button class="ta-btn" id="selCopy">📋 复制</button>
+  </div>
+
+  <div class="radial-backdrop" id="radialBackdrop"></div>
+  <div class="radial-menu" id="radialMenu">
+    <button class="radial-hub liquid-glass-strong" id="radialClose" title="关闭星轮">✦</button>
+    <button class="radial-node liquid-glass-strong" style="--rx:0px;--ry:-84px;" data-rad="split">◫ 分屏双开</button>
+    <button class="radial-node liquid-glass-strong" style="--rx:86px;--ry:-44px;" data-rad="mission">⊞ 总控大屏</button>
+    <button class="radial-node liquid-glass-strong" style="--rx:86px;--ry:44px;" data-rad="feed">🌟 喂星糖</button>
+    <button class="radial-node liquid-glass-strong" style="--rx:0px;--ry:84px;" data-rad="note">📝 悬浮便签</button>
+    <button class="radial-node liquid-glass-strong" style="--rx:-86px;--ry:44px;" data-rad="theme">💎 换液态色</button>
+    <button class="radial-node liquid-glass-strong" style="--rx:-86px;--ry:-44px;" data-rad="workbench">◫ 代码台</button>
+  </div>
+
+  <!-- ======================================================================
+       ARTICULATED PHYSICS MASCOT 「星鼯 LOOMI 2.0」
+       ====================================================================== -->
+  <div class="loomi-stage" id="loomiStage" title="在头顶来回抚摸可撸鼠！按住拖拽展翼滑翔！单击展开快捷星环！">
+    <div class="pet-meter liquid-pill" id="petMeter">💖 亲密度 <span id="petPct">0%</span></div>
+    <div class="loomi-speech-bubble liquid-glass-strong show" id="loomiBubble">💎 液态玻璃 + 粒子光幕上线啦！点击任意空白处看水波纹粒子，摸我头顶或拖着我飞吧~</div>
+
+    <div class="loomi-ring-actions">
+      <button class="loomi-orb-btn liquid-glass-strong" style="--ox:-68px;--oy:-48px;" data-l-act="feed" data-tip="扔一颗星糖喂我！">🌟</button>
+      <button class="loomi-orb-btn liquid-glass-strong" style="--ox:-80px;--oy:8px;" data-l-act="mood" data-tip="切换表情姿态">🎭</button>
+      <button class="loomi-orb-btn liquid-glass-strong" style="--ox:-56px;--oy:60px;" data-l-act="polish" data-tip="润色当前输入">✨</button>
+      <button class="loomi-orb-btn liquid-glass-strong" style="--ox:0px;--oy:-76px;" data-l-act="compact" data-tip="瘦身上下文">⚡</button>
+      <button class="loomi-orb-btn liquid-glass-strong" style="--ox:60px;--oy:-50px;" data-l-act="nap" data-tip="打个小盹">💤</button>
+    </div>
+
+    <div class="loomi-rig" id="loomiRig">
+      <svg class="loomi-svg" viewBox="-20 -20 160 160" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <radialGradient id="furMain" cx="42%" cy="32%" r="68%">
+            <stop offset="0%" stop-color="#c4b5fd"/><stop offset="55%" stop-color="#8b74c9"/><stop offset="100%" stop-color="#5b4696"/>
+          </radialGradient>
+          <radialGradient id="furBelly" cx="50%" cy="35%" r="65%">
+            <stop offset="0%" stop-color="#fff9f5"/><stop offset="100%" stop-color="#eadcf7"/>
+          </radialGradient>
+          <linearGradient id="earInner" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#fbcfe8"/><stop offset="100%" stop-color="#f4a6c2"/>
+          </linearGradient>
+          <linearGradient id="wingGrad" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#a5b4fc" stop-opacity="0.92"/><stop offset="100%" stop-color="#6366f1" stop-opacity="0.88"/>
+          </linearGradient>
+          <linearGradient id="starGold" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#fef08a"/><stop offset="100%" stop-color="#fb923c"/>
+          </linearGradient>
+          <linearGradient id="visorGrad" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.75"/><stop offset="50%" stop-color="#a78bfa" stop-opacity="0.58"/><stop offset="100%" stop-color="#34d399" stop-opacity="0.75"/>
+          </linearGradient>
+        </defs>
+        <circle id="loomiHalo" cx="60" cy="62" r="56" stroke="var(--accent-cyan)" stroke-width="1.6" stroke-dasharray="6 6" opacity="0" />
+        <g id="loomiTail" transform="translate(88, 86)">
+          <path d="M0 0 C22 -4, 38 -24, 30 -44 C24 -58, 4 -52, 8 -34 C10 -24, 18 -14, -2 -6 Z" fill="url(#furMain)" stroke="#4c3880" stroke-width="1.2"/>
+          <path d="M18 -38 C23 -32, 22 -22, 13 -14" stroke="#e9d5ff" stroke-width="2.5" stroke-linecap="round" opacity="0.55"/>
+        </g>
+        <g id="loomiWings" transform="translate(60, 74)">
+          <path d="M-16 -6 C-42 -12, -52 10, -24 24 C-14 26, -10 14, -10 4 Z" fill="url(#wingGrad)" stroke="#e0e7ff" stroke-width="1.4"/>
+          <path d="M16 -6 C42 -12, 52 10, 24 24 C14 26, 10 14, 10 4 Z" fill="url(#wingGrad)" stroke="#e0e7ff" stroke-width="1.4"/>
+        </g>
+        <ellipse cx="60" cy="84" rx="25" ry="23" fill="url(#furMain)" stroke="#4c3880" stroke-width="1.2"/>
+        <ellipse cx="60" cy="86" rx="16" ry="17" fill="url(#furBelly)"/>
+        <g>
+          <ellipse cx="42" cy="80" rx="6.5" ry="5" transform="rotate(-18 42 80)" fill="#fce7f3" stroke="#9d85d6" stroke-width="1"/>
+          <ellipse cx="78" cy="80" rx="6.5" ry="5" transform="rotate(18 78 80)" fill="#fce7f3" stroke="#9d85d6" stroke-width="1"/>
+          <ellipse cx="49" cy="103" rx="6.5" ry="4.5" fill="#fce7f3" stroke="#9d85d6" stroke-width="1"/>
+          <ellipse cx="71" cy="103" rx="6.5" ry="4.5" fill="#fce7f3" stroke="#9d85d6" stroke-width="1"/>
+        </g>
+        <path d="M40 69 Q60 79 80 69" stroke="#6366f1" stroke-width="5" stroke-linecap="round" fill="none"/>
+        <path d="M60 66 L62.4 71.2 L68 72 L63.8 75.8 L65 81.2 L60 78.4 L55 81.2 L56.2 75.8 L52 72 L57.6 71.2 Z" fill="url(#starGold)" stroke="#fff7ed" stroke-width="0.9"/>
+        <g id="loomiHead">
+          <g id="earL" transform="translate(32, 29)">
+            <ellipse cx="0" cy="0" rx="14" ry="16" transform="rotate(-24)" fill="url(#furMain)" stroke="#4c3880" stroke-width="1.2"/>
+            <ellipse cx="1" cy="1" rx="8.5" ry="10.5" transform="rotate(-24)" fill="url(#earInner)"/>
+          </g>
+          <g id="earR" transform="translate(88, 29)">
+            <ellipse cx="0" cy="0" rx="14" ry="16" transform="rotate(24)" fill="url(#furMain)" stroke="#4c3880" stroke-width="1.2"/>
+            <ellipse cx="-1" cy="1" rx="8.5" ry="10.5" transform="rotate(24)" fill="url(#earInner)"/>
+          </g>
+          <ellipse cx="60" cy="46" rx="31" ry="26" fill="url(#furMain)" stroke="#4c3880" stroke-width="1.2"/>
+          <path d="M33 49 C33 34, 47 32, 60 40 C73 32, 87 34, 87 49 C87 63, 75 70, 60 70 C45 70, 33 63, 33 49 Z" fill="url(#furBelly)"/>
+          <path d="M60 20 C62.5 28, 62.5 34, 60 40 C57.5 34, 57.5 28, 60 20 Z" fill="#523e8a" opacity="0.72"/>
+          <ellipse id="blushL" cx="38" cy="56" rx="6.5" ry="3.6" fill="#fb7185" opacity="0.32"/>
+          <ellipse id="blushR" cx="82" cy="56" rx="6.5" ry="3.6" fill="#fb7185" opacity="0.32"/>
+          <g id="eyesNormal">
+            <ellipse cx="46" cy="47" rx="8.2" ry="8.8" fill="#18122b"/>
+            <ellipse cx="74" cy="47" rx="8.2" ry="8.8" fill="#18122b"/>
+            <g id="pupilsGroup">
+              <circle cx="46" cy="47" r="4.6" fill="#312456"/><circle cx="74" cy="47" r="4.6" fill="#312456"/>
+              <circle cx="43.5" cy="44" r="2.7" fill="#ffffff"/><circle cx="71.5" cy="44" r="2.7" fill="#ffffff"/>
+              <circle cx="48.5" cy="50" r="1.2" fill="#fde68a"/><circle cx="76.5" cy="50" r="1.2" fill="#fde68a"/>
+            </g>
+          </g>
+          <g id="eyesHappy" opacity="0">
+            <path d="M38 49 Q46 39 54 49" stroke="#241a42" stroke-width="3.4" stroke-linecap="round" fill="none"/>
+            <path d="M66 49 Q74 39 82 49" stroke="#241a42" stroke-width="3.4" stroke-linecap="round" fill="none"/>
+          </g>
+          <g id="eyesSleep" opacity="0">
+            <path d="M39 48 Q46 53 53 48" stroke="#392b63" stroke-width="2.6" stroke-linecap="round" fill="none"/>
+            <path d="M67 48 Q74 53 81 48" stroke="#392b63" stroke-width="2.6" stroke-linecap="round" fill="none"/>
+          </g>
+          <g id="accVisor" opacity="0">
+            <rect x="33" y="38" width="54" height="17" rx="8" fill="url(#visorGrad)" stroke="#67e8f9" stroke-width="1.4"/>
+            <line x1="40" y1="43" x2="54" y2="43" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round" opacity="0.8"/>
+          </g>
+          <path d="M57.8 53.5 Q60 55.8 62.2 53.5 Q60 51.6 57.8 53.5 Z" fill="#f472b6"/>
+          <path id="loomiMouth" d="M55.5 57.5 Q60 61.5 64.5 57.5" stroke="#4c3880" stroke-width="2" stroke-linecap="round" fill="none"/>
+        </g>
+        <g id="accLantern" opacity="0" transform="translate(88, 60)">
+          <circle cx="8" cy="14" r="13" fill="rgba(252,211,77,0.34)"/>
+          <rect x="2" y="6" width="12" height="16" rx="5" fill="#fde68a" stroke="#f59e0b" stroke-width="1.4"/>
+          <path d="M8 10 L9.2 13 L12 14 L9.2 15 L8 18 L6.8 15 L4 14 L6.8 13 Z" fill="#ea580c"/>
+        </g>
+      </svg>
+    </div>
+
+    <div class="loomi-status-pill liquid-pill" id="loomiStatusPill">
+      <span class="dot" id="loomiDot" style="background:var(--accent-emerald)"></span>
+      <span id="loomiMoodText">Loomi · 跟着你看</span>
+    </div>
+  </div>
+
+  <!-- Spotlight Command Palette -->
+  <div class="modal-bg" id="paletteBg">
+    <div class="palette-card liquid-glass-strong">
+      <div style="display:flex;align-items:center;gap:10px;padding:14px 18px;border-bottom:1px solid var(--lg-border);">
+        <span>✦</span>
+        <input id="palInput" style="flex:1;border:0;background:transparent;outline:none;font-size:14px;" placeholder="搜命令：分屏 / 总控 / 工作台 / 喂星糖 / 冰晶 / 极光 / 粒子..." />
+        <span class="mono" style="font-size:10.5px;color:var(--text-muted)">ESC</span>
+      </div>
+      <div style="padding:7px;max-height:300px;overflow-y:auto;" id="palList"></div>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toastStack"></div>
+</div>
+
+<script>
+(() => {
+  const $ = s => document.querySelector(s);
+  const $$ = s => [...document.querySelectorAll(s)];
+
+  /* ========================================================================
+     1. STATE & OPTIONAL CRYSTAL AUDIO
+     ======================================================================== */
+  const state = {
+    theme: 'dark',
+    particleLevel: 'rich', // rich | soft | off
+    sfx: false,
+    mode: 'focus',
+    split: false,
+    activeTab: 's1',
+    ctxPct: 42,
+    pomoSec: 25 * 60,
+    pomoRun: false,
+    petScore: 0,
+    loomiMood: 'idle',
+    sessions: {
+      s1: {
+        title: '液态玻璃星织空间 3.5',
+        engine: 'Claude Code', color: '#fdba74',
+        msgs: [
+          { role: 'user', text: '把底层风格彻底重做为通透高级的液态玻璃（Liquid Glass），并加上细腻流畅的交互粒子效果！' },
+          { role: 'agent', engine: 'Claude Code', text: '已全新重构底层光学材质与粒子引擎！现在每块面板都采用 **高透液态玻璃折射 + 多重镜面高光描边 + 鼠标追光玻璃反光**，底层铺设实时流动的 **流体极光光幕** 与 **三层景深交互星尘粒子**（靠近光标自动编织星轨连线，点击空白处触发液态水波纹与微光散射）。', code: `/* 试玩指南 · Liquid Glass + Particles */\n1. 切换右上 💎晶曜 / 🌌极光 / 🧊冰晶白昼 / 🌸晚霞蔷薇 看液态光幕折射\n2. 在任意位置移动鼠标或点击 → 感受星尘连线与水波纹散射\n3. 点「✨ 粒子」可实时切换 丰富 / 轻柔 / 静态 三档节能模式` }
+        ]
+      },
+      s2: {
+        title: '全量构建与内核隔离校验',
+        engine: 'Codex CLI', color: '#5eead4',
+        msgs: [
+          { role: 'user', text: '校验液态玻璃重构后是否依然 100% 符合最小内核隔离边界。' },
+          { role: 'agent', engine: 'Codex CLI', text: '全部 11 个 Vite 入口通过校验，零 `app-store` 泄漏！去顶部 **「⊞ 并行总控」** 可原地批准构建指令。' }
+        ]
+      },
+      s3: {
+        title: 'AGY 多子代理协议联调',
+        engine: 'AGY Native', color: '#a5b4fc',
+        msgs: [
+          { role: 'user', text: '检查 Canvas 粒子层在标签页隐藏或 reduced-motion 下的功耗表现。' },
+          { role: 'agent', engine: 'AGY Native', text: '已接入自动节流：支持一键切换粒子密度，页面隐藏或开启减少动态时自动暂停重绘，保证流畅丝滑且低功耗！' }
+        ]
+      }
+    }
+  };
+
+  let actx = null;
+  function sfx(type = 'tap') {
+    if (!state.sfx) return;
+    try {
+      actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+      const t = actx.currentTime, o = actx.createOscillator(), g = actx.createGain();
+      o.connect(g); g.connect(actx.destination);
+      if (type === 'tap') { o.frequency.setValueAtTime(680, t); o.frequency.exponentialRampToValueAtTime(980, t + 0.055); g.gain.setValueAtTime(0.028, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.08); o.start(t); o.stop(t + 0.09); }
+      else if (type === 'purr') { o.type = 'triangle'; o.frequency.setValueAtTime(520, t); o.frequency.setValueAtTime(680, t + 0.05); o.frequency.setValueAtTime(880, t + 0.11); g.gain.setValueAtTime(0.038, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.24); o.start(t); o.stop(t + 0.25); }
+      else if (type === 'nom') { o.type = 'sine'; o.frequency.setValueAtTime(560, t); o.frequency.setValueAtTime(820, t + 0.07); o.frequency.setValueAtTime(1120, t + 0.14); g.gain.setValueAtTime(0.042, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.30); o.start(t); o.stop(t + 0.32); }
+    } catch {}
+  }
+
+  function toast(msg) {
+    const el = document.createElement('div');
+    el.className = 'toast-pill liquid-glass-strong';
+    el.textContent = msg;
+    $('#toastStack').appendChild(el);
+    setTimeout(() => { el.style.opacity = '0'; el.style.transform = 'translateY(-6px)'; el.style.transition = 'all .2s'; setTimeout(() => el.remove(), 210); }, 2500);
+  }
+
+  // Refractive Specular Glint Tracking on Liquid Glass Cards
+  document.addEventListener('pointermove', e => {
+    const c = e.target.closest('.glint-card');
+    if (!c) return;
+    const r = c.getBoundingClientRect();
+    c.style.setProperty('--mx', (e.clientX - r.left) + 'px');
+    c.style.setProperty('--my', (e.clientY - r.top) + 'px');
+  });
+
+  /* ========================================================================
+     2. BACKGROUND FLUID MESH + CONSTELLATION PARTICLE ENGINE (#bgCanvas)
+     ======================================================================== */
+  const bgCanvas = $('#bgCanvas');
+  const bgc = bgCanvas.getContext('2d');
+  const fxCanvas = $('#fxCanvas');
+  const fxc = fxCanvas.getContext('2d');
+
+  const BG_PALETTES = {
+    dark: {
+      base: ['#050712', '#0a1026', '#0d0920'],
+      blobs: [
+        { c: 'rgba(99, 102, 241, 0.56)', x: 0.22, y: 0.22, r: 0.42, sx: 0.42, sy: 0.31 },
+        { c: 'rgba(14, 165, 233, 0.46)', x: 0.78, y: 0.26, r: 0.38, sx: -0.35, sy: 0.44 },
+        { c: 'rgba(192, 132, 252, 0.42)', x: 0.52, y: 0.80, r: 0.44, sx: 0.30, sy: -0.36 },
+        { c: 'rgba(52, 211, 153, 0.24)', x: 0.14, y: 0.78, r: 0.32, sx: 0.28, sy: 0.26 },
+      ],
+      dust: ['#e0e7ff', '#67e8f9', '#c4b5fd', '#fde68a'],
+      line: 'rgba(165, 180, 252, '
+    },
+    aurora: {
+      base: ['#010810', '#041724', '#080e24'],
+      blobs: [
+        { c: 'rgba(6, 182, 212, 0.62)', x: 0.24, y: 0.20, r: 0.44, sx: 0.46, sy: 0.30 },
+        { c: 'rgba(16, 185, 129, 0.52)', x: 0.74, y: 0.32, r: 0.40, sx: -0.38, sy: 0.42 },
+        { c: 'rgba(168, 85, 247, 0.48)', x: 0.48, y: 0.82, r: 0.42, sx: 0.33, sy: -0.34 },
+        { c: 'rgba(56, 189, 248, 0.36)', x: 0.86, y: 0.78, r: 0.34, sx: -0.25, sy: -0.28 },
+      ],
+      dust: ['#a5f3fc', '#6ee7b7', '#e9d5ff', '#fde047'],
+      line: 'rgba(103, 232, 249, '
+    },
+    light: {
+      base: ['#dbeafe', '#eef2ff', '#f5f3ff'],
+      blobs: [
+        { c: 'rgba(129, 140, 248, 0.46)', x: 0.20, y: 0.22, r: 0.44, sx: 0.38, sy: 0.28 },
+        { c: 'rgba(56, 189, 248, 0.44)', x: 0.80, y: 0.24, r: 0.42, sx: -0.34, sy: 0.36 },
+        { c: 'rgba(244, 114, 182, 0.32)', x: 0.54, y: 0.84, r: 0.40, sx: 0.30, sy: -0.30 },
+        { c: 'rgba(167, 243, 208, 0.44)', x: 0.16, y: 0.76, r: 0.36, sx: 0.26, sy: 0.24 },
+      ],
+      dust: ['#6366f1', '#0284c7', '#ec4899', '#ffffff'],
+      line: 'rgba(99, 102, 241, '
+    },
+    rose: {
+      base: ['#120714', '#220e24', '#180c18'],
+      blobs: [
+        { c: 'rgba(244, 114, 182, 0.54)', x: 0.22, y: 0.24, r: 0.44, sx: 0.40, sy: 0.32 },
+        { c: 'rgba(251, 146, 60, 0.46)', x: 0.78, y: 0.28, r: 0.40, sx: -0.36, sy: 0.38 },
+        { c: 'rgba(168, 85, 247, 0.44)', x: 0.50, y: 0.82, r: 0.44, sx: 0.32, sy: -0.34 },
+        { c: 'rgba(253, 224, 71, 0.22)', x: 0.85, y: 0.78, r: 0.32, sx: -0.24, sy: -0.26 },
+      ],
+      dust: ['#fbcfe8', '#fed7aa', '#fef08a', '#e9d5ff'],
+      line: 'rgba(249, 168, 212, '
+    }
+  };
+
+  let W = 0, H = 0;
+  const bgDust = [];
+  const ripples = [];
+  function initDust() {
+    bgDust.length = 0;
+    for (let i = 0; i < 88; i++) {
+      const depth = 0.4 + Math.random() * 0.9;
+      bgDust.push({
+        x: Math.random() * W, y: Math.random() * H,
+        vx: (Math.random() - 0.5) * 0.38 * depth,
+        vy: (Math.random() - 0.5) * 0.34 * depth - 0.08,
+        r: (0.9 + Math.random() * 2.1) * depth,
+        depth, phase: Math.random() * Math.PI * 2,
+        ci: i % 4
+      });
+    }
+  }
+  function resizeAll() {
+    W = bgCanvas.width = fxCanvas.width = window.innerWidth;
+    H = bgCanvas.height = fxCanvas.height = window.innerHeight;
+    if (bgDust.length === 0) initDust();
+  }
+  resizeAll(); window.addEventListener('resize', resizeAll);
+
+  // Subtle liquid ripple + micro crystal sparks on any canvas click!
+  document.addEventListener('pointerdown', e => {
+    if (state.particleLevel === 'off') return;
+    ripples.push({ x: e.clientX, y: e.clientY, r: 4, maxR: 62, alpha: 0.46 });
+    if (!e.target.closest('button, input, textarea')) {
+      burstFX(e.clientX, e.clientY, 5, 'star');
+    }
+  });
+
+  /* ========================================================================
+     3. SPATIAL MODES, TABS, SPLIT, THEME RIPPLE & PARTICLE LEVEL
+     ======================================================================== */
+  function setMode(mode) {
+    state.mode = mode;
+    const idx = { focus: 0, mission: 1, workbench: 2 }[mode];
+    $('#modePillBg').style.transform = `translateX(${idx * 110}px)`;
+    $$('.mode-btn').forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
+    $('#viewFocus').classList.toggle('active', mode === 'focus');
+    $('#viewMission').classList.toggle('active', mode === 'mission');
+    $('#viewWorkbench').classList.toggle('active', mode === 'workbench');
+    sfx('tap');
+  }
+  $$('.mode-btn').forEach(b => b.onclick = () => setMode(b.dataset.mode));
+
+  function toggleSplit(force) {
+    state.split = typeof force === 'boolean' ? force : !state.split;
+    if (state.split && state.mode !== 'focus') setMode('focus');
+    $('#stageContainer').classList.toggle('stage-split', state.split);
+    $('#btnSplitToggle').classList.toggle('active', state.split);
+    sfx('tap');
+    toast(state.split ? '◫ 已开启双 Agent 液态分屏' : '已切换回单窗专注模式');
+  }
+  $('#btnSplitToggle').onclick = () => toggleSplit();
+  $('#btnCloseSplit').onclick = () => toggleSplit(false);
+  $('#btnBentoSplit').onclick = () => toggleSplit(true);
+
+  const themeOrder = ['dark', 'aurora', 'light', 'rose'];
+  const themeNames = { dark: '晶曜深蓝', aurora: '极光琉璃', light: '冰晶白昼', rose: '晚霞蔷薇' };
+  function setTheme(next, originEl) {
+    if (next === state.theme) return;
+    state.theme = next; sfx('tap');
+    const apply = () => {
+      document.documentElement.setAttribute('data-theme', next);
+      $$('.theme-dot').forEach(b => b.classList.toggle('active', b.dataset.themePick === next));
+    };
+    if (originEl && document.startViewTransition) {
+      const r = originEl.getBoundingClientRect();
+      document.documentElement.style.setProperty('--rx', (r.left + r.width / 2) + 'px');
+      document.documentElement.style.setProperty('--ry', (r.top + r.height / 2) + 'px');
+      document.startViewTransition(apply);
+    } else apply();
+    toast(`💎 液态玻璃氛围：${themeNames[next]}`);
+  }
+  $$('.theme-dot').forEach(b => b.onclick = () => setTheme(b.dataset.themePick, b));
+
+  // Particle Density Switcher
+  const pOrder = ['rich', 'soft', 'off'];
+  const pLabels = { rich: '✨ 粒子: 丰富', soft: '✨ 粒子: 轻柔', off: '✨ 粒子: 静态' };
+  $('#btnParticlesMode').onclick = () => {
+    state.particleLevel = pOrder[(pOrder.indexOf(state.particleLevel) + 1) % pOrder.length];
+    $('#btnParticlesMode').textContent = pLabels[state.particleLevel];
+    $('#btnParticlesMode').classList.toggle('active', state.particleLevel !== 'off');
+    sfx('tap');
+    toast(`已切换粒子模式：${pLabels[state.particleLevel]}`);
+  };
+
+  // Drawer & Tabs
+  function toggleDrawer(force) {
+    const d = $('#peekDrawer');
+    const open = typeof force === 'boolean' ? force : !d.classList.contains('open');
+    d.classList.toggle('open', open);
+    $('#dockDrawer').classList.toggle('active', open);
+  }
+  $('#btnToggleDrawer').onclick = () => toggleDrawer();
+  $('#dockDrawer').onclick = () => toggleDrawer();
+  $('#btnCloseDrawer').onclick = () => toggleDrawer(false);
+
+  function renderChat() {
+    const s = state.sessions[state.activeTab];
+    $('#primaryTitle').textContent = s.title;
+    $('#primaryEngineBadge').textContent = `● ${s.engine} ⇄`;
+    $('#primaryEngineBadge').style.color = s.color;
+    $$('.session-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === state.activeTab));
+
+    $('#primaryStream').innerHTML = s.msgs.map((m, i) => `
+      <div class="turn-wrap">
+        <div class="turn-actions liquid-glass-strong">
+          <button class="ta-btn" data-tact="fork" data-i="${i}">⑂ 分叉</button>
+          <button class="ta-btn" data-tact="rerun" data-i="${i}">↻ 换引擎重跑</button>
+          <button class="ta-btn" data-tact="note" data-i="${i}">📌 存便签</button>
+        </div>
+        ${m.role === 'user' ? `<div class="bubble-user">${m.text}</div>` : `
+          <div class="bubble-agent">
+            <div style="font-size:11.5px;font-weight:700;color:${s.color};margin-bottom:6px;">✦ ${m.engine}</div>
+            <div>${m.text.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>').replace(/`(.*?)`/g, '<code class="mono" style="background:var(--lg-elevated);padding:1.5px 6px;border-radius:6px;border:1px solid var(--lg-border);color:var(--accent-cyan)">$1</code>')}</div>
+            ${m.code ? `<div class="code-card"><div class="code-card-top"><span class="mono">glass-tips · 可划词选中体验</span><button class="ta-btn" onclick="this.textContent='✓ 已复制'">📋 复制</button></div><pre>${m.code}</pre></div>` : ''}
+          </div>
+        `}
+      </div>
+    `).join('');
+
+    $$('[data-tact]').forEach(b => b.onclick = () => {
+      const act = b.dataset.tact, msg = s.msgs[Number(b.dataset.i)];
+      sfx('tap');
+      if (act === 'note') { $('#fwNoteText').value += `\n· ${msg.text.slice(0, 48)}`; $('#fwNote').classList.add('open'); toast('📌 已摘录至悬浮便利贴'); }
+      else if (act === 'fork') toast('⑂ 已从此轮创建独立分叉子会话');
+      else { cycleEngine(); toast('↻ 已切换引擎并准备重跑此轮'); }
+    });
+
+    $('#drawerList').innerHTML = Object.entries(state.sessions).map(([id, item]) => `
+      <button class="mini-chip" style="height:auto;padding:10px 12px;border-radius:15px;justify-content:space-between;background:${id === state.activeTab ? 'var(--lg-active)' : 'var(--lg-elevated)'}" data-pick-s="${id}">
+        <span style="text-align:left;"><strong style="display:block;font-size:12px;">${item.title}</strong><span style="font-size:10.5px;color:${item.color}">● ${item.engine}</span></span>
+        <span>→</span>
+      </button>
+    `).join('');
+    $$('[data-pick-s]').forEach(b => b.onclick = () => { state.activeTab = b.dataset.pickS; setMode('focus'); renderChat(); toggleDrawer(false); });
+    $('#primaryStream').scrollTop = $('#primaryStream').scrollHeight;
+  }
+
+  $$('.session-tab').forEach(t => t.onclick = () => { state.activeTab = t.dataset.tab; setMode('focus'); renderChat(); });
+  $$('[data-jump-focus]').forEach(b => b.onclick = () => { state.activeTab = b.dataset.jumpFocus; setMode('focus'); renderChat(); });
+
+  const engines = [
+    { name: 'Claude Code', color: '#fdba74' },
+    { name: 'Codex CLI', color: '#5eead4' },
+    { name: 'AGY Native', color: '#a5b4fc' }
+  ];
+  function cycleEngine() {
+    const s = state.sessions[state.activeTab];
+    const next = engines[(engines.findIndex(e => e.name === s.engine) + 1) % engines.length];
+    s.engine = next.name; s.color = next.color;
+    renderChat(); loomiSpeak(`星轨接力！已无损切换至 ${next.name} ✦`);
+  }
+  $('#primaryEngineBadge').onclick = cycleEngine;
+
+  $('#mainInput').oninput = e => {
+    const len = e.target.value.trim().length;
+    $('#tokenEst').textContent = `~${Math.ceil(len * 0.7)} tok`;
+    if (len > 0) setLoomiMood('thinking', '耳朵竖起来啦~ 正在看你打字 👀');
+  };
+  $('#btnPolishPrompt').onclick = () => {
+    const cur = $('#mainInput').value.trim() || '帮我优化液态玻璃与粒子光效';
+    sfx('purr');
+    setLoomiMood('working', '✨ 正在为你结构化润色提示词…');
+    $('#mainInput').value = `【目标】${cur}\n【美学】高透液态玻璃折射 + 镜面高光描边 + 低功耗星尘连线粒子\n【验收】4 套主题高对比可读，内核隔离零越界`;
+    $('#mainInput').dispatchEvent(new Event('input'));
+    toast('✨ 提示词已结构化润色');
+    setTimeout(() => setLoomiMood('happy', '润色好啦！回车即可发送 ✨'), 900);
+  };
+  $$('[data-quick]').forEach(b => b.onclick = () => { $('#mainInput').value = b.dataset.quick; $('#mainInput').focus(); });
+
+  function sendMain(forced) {
+    const txt = (forced ?? $('#mainInput').value).trim();
+    if (!txt) return;
+    const s = state.sessions[state.activeTab];
+    s.msgs.push({ role: 'user', text: txt });
+    $('#mainInput').value = ''; $('#tokenEst').textContent = '~0 tok';
+    renderChat(); sfx('tap');
+    setLoomiMood('working', '戴上全息护目镜！飞速响应中 ⚡');
+    setTimeout(() => {
+      s.msgs.push({ role: 'agent', engine: s.engine, text: `收到！已由 **${s.engine}** 完成处理：「${txt.slice(0, 32)}${txt.length > 32 ? '…' : ''}」。试试右上切换 **🧊 冰晶白昼** 或 **🌸 晚霞蔷薇**，感受完全不同的液态折射质感！` });
+      updateCtx(Math.min(94, state.ctxPct + 6));
+      renderChat(); sfx('nom');
+      setLoomiMood('happy', '搞定啦！奖励我一颗星糖吧 🌟');
+      burstFX(loomi.x + 62, loomi.y + 50, 14, 'star');
+    }, 900);
+  }
+  $('#btnSendMain').onclick = () => sendMain();
+  $('#mainInput').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendMain(); } };
+  $('#btnSendSec').onclick = () => {
+    const t = $('#secInput').value.trim(); if (!t) return;
+    $('#secondaryStream').innerHTML += `<div class="turn-wrap"><div class="bubble-user">${t}</div></div><div class="turn-wrap"><div class="bubble-agent"><strong style="color:var(--accent-emerald)">⚡ Codex CLI</strong><div style="margin-top:4px;">并行分屏已执行「${t}」，全部校验通过 ✓</div></div></div>`;
+    $('#secInput').value = ''; $('#secondaryStream').scrollTop = 99999; sfx('tap');
+  };
+  $('#secInput').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('#btnSendSec').click(); } };
+
+  // Bento & Workbench actions
+  $('#btnBentoApprove').onclick = () => {
+    $('#bentoAppActions').innerHTML = `<span class="mono" style="color:var(--accent-emerald);font-weight:700;">✓ 已批准通过</span>`;
+    $('#bentoApprovalCard').classList.remove('approval-glow');
+    $('#bentoAppCount').textContent = '0 待审批'; $('#bentoAppCount').style.color = 'var(--accent-emerald)';
+    sfx('nom'); setLoomiMood('happy', '原地审批秒通过！🎉');
+    burstFX(window.innerWidth * 0.65, 240, 18, 'star');
+    toast('✓ 已在总控屏原地批准构建命令');
+  };
+  $('#btnBentoDeny').onclick = () => { $('#bentoAppActions').innerHTML = `<span class="mono" style="color:var(--accent-rose);">✕ 已拦截</span>`; toast('已拦截该命令'); };
+  $$('[data-bento-fire]').forEach(b => b.onclick = () => { setMode('focus'); sendMain(b.dataset.bentoFire); });
+  $('#btnWbCkpt').onclick = () => { sfx('nom'); toast('📸 已创建工作区安全检查点 #ckpt-14'); };
+  $('#btnRunMockTest').onclick = () => { $('#wbTermOut').textContent += `\n$ pnpm test --run\n✓ 42 tests passed in 1.12s ✨`; sfx('nom'); };
+
+  /* ========================================================================
+     4. SELECTION BAR, RADIAL WHEEL & DRAGGABLE FLOATING WIDGETS
+     ======================================================================== */
+  let lastSel = '';
+  document.addEventListener('mouseup', () => {
+    setTimeout(() => {
+      const sel = window.getSelection();
+      const txt = sel ? sel.toString().trim() : '';
+      const bar = $('#selectionBar');
+      if (txt.length > 2 && sel.rangeCount > 0) {
+        const rect = sel.getRangeAt(0).getBoundingClientRect();
+        if (rect.width > 0) {
+          lastSel = txt;
+          bar.style.left = (rect.left + rect.width / 2) + 'px';
+          bar.style.top = Math.max(58, rect.top - 10) + 'px';
+          bar.classList.add('show');
+          return;
+        }
+      }
+      bar.classList.remove('show');
+    }, 10);
+  });
+  $('#selAskLoomi').onclick = () => { $('#selectionBar').classList.remove('show'); setLoomiMood('happy', `已把「${lastSel.slice(0, 14)}…」送进输入框！`); $('#mainInput').value = `请分析这段内容：\n> ${lastSel}`; $('#mainInput').focus(); };
+  $('#selExplain').onclick = () => { $('#selectionBar').classList.remove('show'); sendMain(`解释一下：${lastSel.slice(0, 80)}`); };
+  $('#selToNote').onclick = () => { $('#selectionBar').classList.remove('show'); $('#fwNoteText').value += `\n· ${lastSel}`; $('#fwNote').classList.add('open'); toast('📝 已收藏到悬浮便签'); };
+  $('#selCopy').onclick = () => { navigator.clipboard?.writeText(lastSel); $('#selectionBar').classList.remove('show'); toast('📋 已复制选中内容'); };
+
+  function openRadial(x, y) {
+    $('#radialMenu').style.left = Math.max(130, Math.min(window.innerWidth - 130, x)) + 'px';
+    $('#radialMenu').style.top = Math.max(120, Math.min(window.innerHeight - 120, y)) + 'px';
+    $('#radialBackdrop').classList.add('open'); $('#radialMenu').classList.add('open'); sfx('tap');
+  }
+  function closeRadial() { $('#radialBackdrop').classList.remove('open'); $('#radialMenu').classList.remove('open'); }
+  $('#workspaceCanvas').addEventListener('contextmenu', e => { if (e.target.closest('input, textarea')) return; e.preventDefault(); openRadial(e.clientX, e.clientY); });
+  $('#btnRadialTrigger').onclick = () => openRadial(window.innerWidth / 2, window.innerHeight / 2);
+  $('#radialBackdrop').onclick = closeRadial; $('#radialClose').onclick = closeRadial;
+  $$('[data-rad]').forEach(n => n.onclick = () => {
+    const a = n.dataset.rad; closeRadial();
+    if (a === 'split') toggleSplit();
+    else if (a === 'mission') setMode('mission');
+    else if (a === 'workbench') setMode('workbench');
+    else if (a === 'note') $('#fwNote').classList.toggle('open');
+    else if (a === 'theme') setTheme(themeOrder[(themeOrder.indexOf(state.theme) + 1) % themeOrder.length], n);
+    else if (a === 'feed') launchStarTreat();
+  });
+
+  $('#fwNoteText').value = localStorage.getItem('hm_v35_note') || '· 拖动便签标题栏可停靠在屏幕任意位置\n· 切换右上角 💎🌌🧊🌸 感受 4 套液态玻璃折射\n· 空白处点击会触发水波纹与星尘微光';
+  $('#fwNoteText').oninput = e => localStorage.setItem('hm_v35_note', e.target.value);
+  $('#btnNoteInsert').onclick = () => { setMode('focus'); $('#mainInput').value = $('#fwNoteText').value; $('#mainInput').focus(); toast('↳ 已插入便签内容'); };
+  $('#btnAddSnippet').onclick = () => toast('✦ 已保存为 Prompt 模板');
+  $('#btnOpenNoteQuick').onclick = () => $('#fwNote').classList.toggle('open');
+
+  $$('[data-toggle-fw]').forEach(b => b.onclick = () => { const fw = $('#' + b.dataset.toggleFw); fw.classList.toggle('open'); b.classList.toggle('active', fw.classList.contains('open')); sfx('tap'); });
+  $$('[data-close-fw]').forEach(b => b.onclick = () => { const id = b.dataset.closeFw; $('#' + id).classList.remove('open'); const ico = $(`[data-toggle-fw="${id}"]`); if (ico) ico.classList.remove('active'); });
+  $$('.floating-widget').forEach(fw => {
+    const head = fw.querySelector('.fw-head');
+    let drag = false, ox = 0, oy = 0;
+    head.addEventListener('pointerdown', e => { if (e.target.closest('button')) return; drag = true; const r = fw.getBoundingClientRect(); ox = e.clientX - r.left; oy = e.clientY - r.top; head.setPointerCapture(e.pointerId); });
+    head.addEventListener('pointermove', e => { if (!drag) return; fw.style.left = Math.max(8, Math.min(W - fw.offsetWidth - 8, e.clientX - ox)) + 'px'; fw.style.top = Math.max(54, Math.min(H - fw.offsetHeight - 8, e.clientY - oy)) + 'px'; fw.style.right = 'auto'; fw.style.bottom = 'auto'; });
+    head.addEventListener('pointerup', () => drag = false);
+  });
+
+  function updateCtx(v) { state.ctxPct = v; $('#fwCtxVal').textContent = v + '%'; $('#fwCtxBar').style.width = v + '%'; }
+  $('#btnFwCompact').onclick = () => { updateCtx(16); sfx('nom'); setLoomiMood('happy', '上下文瘦身到 16% 啦 ⚡'); toast('⚡ 上下文压缩成功，释放 52k tokens'); };
+  $('#btnFwCkpt').onclick = () => { sfx('nom'); toast('📸 已创建 Git 安全检查点'); };
+  $('#btnFwJumpDiff').onclick = () => setMode('workbench');
+
+  function fmtT(s) { return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; }
+  let pomoMax = 25 * 60;
+  setInterval(() => {
+    if (!state.pomoRun) return;
+    if (state.pomoSec > 0) {
+      state.pomoSec--; $('#pomoClock').textContent = fmtT(state.pomoSec);
+      $('#pomoArc').style.strokeDashoffset = (276.46 * (1 - state.pomoSec / pomoMax)).toFixed(1);
+    } else {
+      state.pomoRun = false; $('#btnPomoStart').textContent = '▶ 开始';
+      sfx('nom'); setLoomiMood('happy', '🍅 番茄钟到点啦！站起来活动一下~');
+      burstFX(loomi.x + 62, loomi.y + 42, 22, 'star'); toast('🍅 专注番茄钟完成！');
+    }
+  }, 1000);
+  $('#btnPomoStart').onclick = () => { state.pomoRun = !state.pomoRun; $('#btnPomoStart').textContent = state.pomoRun ? '⏸ 暂停' : '▶ 开始'; };
+  $('#btnPomo5s').onclick = () => { pomoMax = 5; state.pomoSec = 5; state.pomoRun = true; $('#pomoClock').textContent = '00:05'; $('#btnPomoStart').textContent = '⏸ 暂停'; toast('🍅 5 秒番茄钟演练开始！'); };
+
+  /* ========================================================================
+     5. LOOMI 2.0 ARTICULATED PHYSICS + UNIFIED 60FPS RENDER LOOP
+     ======================================================================== */
+  const particles = [];
+  const treats = [];
+
+  function burstFX(x, y, count = 12, kind = 'star') {
+    const colors = kind === 'heart' ? ['#fb7185', '#f472b6', '#fda4af', '#fde68a'] : ['#67e8f9', '#a5b4fc', '#fcd34d', '#5eead4'];
+    for (let i = 0; i < count; i++) {
+      const a = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.5;
+      const spd = 2.0 + Math.random() * 4.0;
+      particles.push({
+        x, y, vx: Math.cos(a) * spd, vy: Math.sin(a) * spd - 1.5,
+        life: 1, decay: 0.018 + Math.random() * 0.015,
+        size: 5 + Math.random() * 5.5, color: colors[i % colors.length],
+        char: kind === 'heart' ? (i % 2 ? '♥' : '✦') : (i % 2 ? '✦' : '★'),
+        rot: Math.random() * 6
+      });
+    }
+  }
+  function addTrailSpark(x, y) {
+    particles.push({
+      x: x + (Math.random() - 0.5) * 16, y: y + (Math.random() - 0.5) * 16,
+      vx: (Math.random() - 0.5) * 0.8, vy: 0.35 + Math.random() * 0.7,
+      life: 0.9, decay: 0.032, size: 4 + Math.random() * 4.5,
+      color: Math.random() > 0.5 ? '#67e8f9' : '#fcd34d', char: '✦', rot: Math.random() * 6
+    });
+  }
+
+  const loomiEl = $('#loomiStage');
+  const loomi = {
+    x: window.innerWidth - 158, y: window.innerHeight - 170,
+    vx: 0, vy: 0, dragging: false, moved: false,
+    mx: window.innerWidth / 2, my: window.innerHeight / 2,
+    px: 0, py: 0, hx: 0, hy: 0,
+    scaleX: 1, scaleY: 1, vsx: 0, vsy: 0,
+    wingSpread: 0, nextBlink: 150, petHeat: 0, lastRubX: 0, rubAcc: 0, t: 0
+  };
+  function pulseSpring(sx = 1.18, sy = 0.84) { loomi.scaleX = sx; loomi.scaleY = sy; }
+  let speakT = null;
+  function loomiSpeak(txt, ms = 3600) {
+    $('#loomiBubble').textContent = txt; $('#loomiBubble').classList.add('show');
+    clearTimeout(speakT); speakT = setTimeout(() => $('#loomiBubble').classList.remove('show'), ms);
+  }
+  function setLoomiMood(mood, quote) {
+    state.loomiMood = mood;
+    const map = {
+      idle: ['跟着你看', 'var(--accent-emerald)'], happy: ['超开心 ✨', '#f472b6'],
+      thinking: ['认真思考', 'var(--accent-primary)'], working: ['全息编码中', 'var(--accent-cyan)'],
+      alert: ['等待审批 🏮', 'var(--accent-star)'], sleep: ['抱尾打盹 💤', 'var(--text-muted)'],
+    };
+    const [lbl, col] = map[mood] || map.idle;
+    $('#loomiMoodText').textContent = `Loomi · ${lbl}`; $('#loomiDot').style.background = col;
+    $('#accVisor').setAttribute('opacity', mood === 'working' ? '1' : '0');
+    $('#accLantern').setAttribute('opacity', mood === 'alert' ? '1' : '0');
+    $('#loomiHalo').setAttribute('opacity', (mood === 'thinking' || mood === 'happy') ? '0.68' : '0');
+    $('#eyesHappy').setAttribute('opacity', mood === 'happy' ? '1' : '0');
+    $('#eyesSleep').setAttribute('opacity', mood === 'sleep' ? '1' : '0');
+    $('#eyesNormal').setAttribute('opacity', (mood === 'happy' || mood === 'sleep') ? '0' : '1');
+    $('#loomiMouth').setAttribute('d', mood === 'happy' ? 'M54 57 Q60 64 66 57' : mood === 'working' ? 'M56 58 Q60 59.5 64 58' : mood === 'sleep' ? 'M57.5 58.5 Q60 57 62.5 58.5' : 'M55.5 57.5 Q60 61.5 64.5 57.5');
+    pulseSpring(1.14, 0.88);
+    if (quote) loomiSpeak(quote);
+  }
+
+  function launchStarTreat() {
+    sfx('tap');
+    const sx = Math.max(80, Math.min(W - 80, loomi.x - 190 + (Math.random() - 0.5) * 90));
+    const sy = Math.max(90, loomi.y - 120);
+    const tx = loomi.x + 62, ty = loomi.y + 52, steps = 42;
+    treats.push({ x: sx, y: sy, vx: (tx - sx) / steps, vy: (ty - sy - 0.5 * 0.38 * steps * steps) / steps, g: 0.38, rot: 0 });
+    setLoomiMood('idle', '哇！！星糖飞来啦！我接住 🌟');
+    loomiEl.classList.remove('menu-open');
+  }
+  $('#dockFeedLoomi').onclick = launchStarTreat; $('#btnBentoFeed').onclick = launchStarTreat;
+
+  window.addEventListener('pointermove', e => {
+    loomi.mx = e.clientX; loomi.my = e.clientY;
+    if (loomi.dragging) {
+      loomi.moved = true;
+      const nx = Math.max(10, Math.min(W - 134, e.clientX - loomi.dragOx));
+      const ny = Math.max(50, Math.min(H - 134, e.clientY - loomi.dragOy));
+      loomi.vx = (nx - loomi.x) * 0.65; loomi.vy = (ny - loomi.y) * 0.65;
+      loomi.x = nx; loomi.y = ny;
+      loomiEl.style.left = nx + 'px'; loomiEl.style.top = ny + 'px';
+      addTrailSpark(nx + 62, ny + 76);
+    }
+  });
+  loomiEl.addEventListener('pointermove', e => {
+    if (loomi.dragging) return;
+    const relY = e.clientY - loomiEl.getBoundingClientRect().top;
+    if (relY < 66) {
+      const dx = Math.abs(e.clientX - loomi.lastRubX); loomi.lastRubX = e.clientX;
+      if (dx > 2 && dx < 40) {
+        loomi.rubAcc += dx; loomi.petHeat = Math.min(1, loomi.petHeat + 0.045);
+        $('#petMeter').classList.add('show');
+        if (loomi.rubAcc > 38) {
+          loomi.rubAcc = 0; state.petScore = Math.min(100, state.petScore + 12);
+          $('#petPct').textContent = state.petScore + '%'; sfx('purr');
+          setLoomiMood('happy', state.petScore >= 100 ? '亲密度 MAX！全速星光加持 💖✨' : '呼噜呼噜~ 摸头最舒服啦 💖');
+          burstFX(e.clientX, e.clientY - 12, 8, 'heart');
+        }
+      }
+    }
+  });
+  loomiEl.addEventListener('pointerdown', e => {
+    if (e.target.closest('.loomi-orb-btn')) return;
+    loomi.dragging = true; loomi.moved = false;
+    loomi.dragOx = e.clientX - loomi.x; loomi.dragOy = e.clientY - loomi.y;
+    loomiEl.setPointerCapture(e.pointerId); loomiEl.classList.remove('menu-open'); pulseSpring(0.90, 1.12);
+  });
+  loomiEl.addEventListener('pointerup', () => {
+    if (!loomi.dragging) return;
+    loomi.dragging = false;
+    if (!loomi.moved) { sfx('tap'); loomiEl.classList.toggle('menu-open'); pulseSpring(1.16, 0.86); }
+    else { pulseSpring(1.22, 0.80); burstFX(loomi.x + 62, loomi.y + 84, 9, 'star'); loomiSpeak('安全着陆！液态星海滑翔超爽 ✦'); }
+  });
+  const moodCycle = ['idle', 'working', 'thinking', 'alert', 'happy', 'sleep'];
+  $$('[data-l-act]').forEach(btn => btn.onclick = e => {
+    e.stopPropagation(); const act = btn.dataset.lAct; loomiEl.classList.remove('menu-open');
+    if (act === 'feed') launchStarTreat();
+    else if (act === 'mood') { const n = moodCycle[(moodCycle.indexOf(state.loomiMood) + 1) % moodCycle.length]; sfx('tap'); setLoomiMood(n, `已切换「${n}」姿态！`); }
+    else if (act === 'polish') { setMode('focus'); $('#btnPolishPrompt').click(); }
+    else if (act === 'compact') $('#btnFwCompact').click();
+    else if (act === 'nap') { sfx('tap'); setLoomiMood('sleep', '晚安 zZz… 摸摸我随时醒来'); }
+  });
+
+  /* Unified 60fps Fluid Mesh + Constellation Particles + Loomi Physics Loop */
+  let bgTime = 0;
+  function tick() {
+    bgTime += 0.008;
+    loomi.t += 0.05;
+
+    // --- A. Render Luminous Liquid Fluid Mesh + Interactive Particles (#bgCanvas) ---
+    const pal = BG_PALETTES[state.theme] || BG_PALETTES.dark;
+    const baseGrad = bgc.createLinearGradient(0, 0, W, H);
+    baseGrad.addColorStop(0, pal.base[0]);
+    baseGrad.addColorStop(0.5, pal.base[1]);
+    baseGrad.addColorStop(1, pal.base[2]);
+    bgc.fillStyle = baseGrad;
+    bgc.fillRect(0, 0, W, H);
+
+    // Slowly breathing refractive liquid color orbs underneath the glass
+    const motionScale = state.particleLevel === 'off' ? 0 : 1;
+    for (let i = 0; i < pal.blobs.length; i++) {
+      const b = pal.blobs[i];
+      const bx = (b.x + Math.sin(bgTime * b.sx * 2.2 + i) * 0.10 * motionScale) * W + (loomi.mx - W / 2) * 0.025 * motionScale;
+      const by = (b.y + Math.cos(bgTime * b.sy * 2.2 + i * 1.4) * 0.10 * motionScale) * H + (loomi.my - H / 2) * 0.025 * motionScale;
+      const br = b.r * Math.max(W, H);
+      const rg = bgc.createRadialGradient(bx, by, 0, bx, by, br);
+      rg.addColorStop(0, b.c);
+      rg.addColorStop(1, 'rgba(0,0,0,0)');
+      bgc.fillStyle = rg;
+      bgc.beginPath(); bgc.arc(bx, by, br, 0, Math.PI * 2); bgc.fill();
+    }
+
+    // Interactive Stardust & Constellation Light-Threads
+    if (state.particleLevel !== 'off') {
+      const count = state.particleLevel === 'rich' ? bgDust.length : 38;
+      const maxLink = state.particleLevel === 'rich' ? 128 : 90;
+      for (let i = 0; i < count; i++) {
+        const d = bgDust[i];
+        d.x += d.vx; d.y += d.vy; d.phase += 0.035;
+        if (d.x < -10) d.x = W + 10; if (d.x > W + 10) d.x = -10;
+        if (d.y < -10) d.y = H + 10; if (d.y > H + 10) d.y = -10;
+
+        // Gentle magnetic cursor drift
+        const mdx = loomi.mx - d.x, mdy = loomi.my - d.y;
+        const mdist = Math.hypot(mdx, mdy);
+        if (mdist < 190 && mdist > 1) {
+          d.x += (mdx / mdist) * 0.24 * d.depth;
+          d.y += (mdy / mdist) * 0.24 * d.depth;
+          // Gossamer starlight link to cursor
+          const a = (1 - mdist / 190) * (state.theme === 'light' ? 0.28 : 0.36);
+          bgc.strokeStyle = pal.line + a.toFixed(3) + ')';
+          bgc.lineWidth = 0.85;
+          bgc.beginPath(); bgc.moveTo(d.x, d.y); bgc.lineTo(loomi.mx, loomi.my); bgc.stroke();
+        }
+
+        // Constellation links between nearby particles
+        for (let j = i + 1; j < count; j++) {
+          const d2 = bgDust[j];
+          const dd = Math.hypot(d.x - d2.x, d.y - d2.y);
+          if (dd < maxLink) {
+            const a = (1 - dd / maxLink) * (state.theme === 'light' ? 0.14 : 0.17);
+            bgc.strokeStyle = pal.line + a.toFixed(3) + ')';
+            bgc.lineWidth = 0.7;
+            bgc.beginPath(); bgc.moveTo(d.x, d.y); bgc.lineTo(d2.x, d2.y); bgc.stroke();
+          }
+        }
+
+        // Glowing bokeh dot
+        const tw = 0.45 + 0.55 * Math.sin(d.phase);
+        bgc.globalAlpha = tw * (state.theme === 'light' ? 0.72 : 0.88);
+        bgc.fillStyle = pal.dust[d.ci];
+        bgc.beginPath(); bgc.arc(d.x, d.y, d.r, 0, Math.PI * 2); bgc.fill();
+        if (d.r > 2.0) {
+          bgc.globalAlpha = tw * 0.18;
+          bgc.beginPath(); bgc.arc(d.x, d.y, d.r * 3.4, 0, Math.PI * 2); bgc.fill();
+        }
+      }
+      bgc.globalAlpha = 1;
+    }
+
+    // --- B. Loomi 2.0 Procedural Physics ---
+    loomi.vsx += (1 - loomi.scaleX) * 0.22; loomi.vsx *= 0.72; loomi.scaleX += loomi.vsx;
+    loomi.vsy += (1 - loomi.scaleY) * 0.22; loomi.vsy *= 0.72; loomi.scaleY += loomi.vsy;
+
+    if (!loomi.dragging && (Math.abs(loomi.vx) > 0.2 || Math.abs(loomi.vy) > 0.2)) {
+      loomi.x = Math.max(10, Math.min(W - 134, loomi.x + loomi.vx));
+      loomi.y = Math.max(50, Math.min(H - 134, loomi.y + loomi.vy));
+      loomi.vx *= 0.88; loomi.vy *= 0.88;
+      loomiEl.style.left = loomi.x + 'px'; loomiEl.style.top = loomi.y + 'px';
+      addTrailSpark(loomi.x + 62, loomi.y + 76);
+    } else if (!loomi.dragging) { loomi.vx *= 0.7; loomi.vy *= 0.7; }
+
+    const focusX = treats.length ? treats[0].x : loomi.mx;
+    const focusY = treats.length ? treats[0].y : loomi.my;
+    const cx = loomi.x + 62, cy = loomi.y + 47;
+    const ang = Math.atan2(focusY - cy, focusX - cx);
+    const dist = Math.min(1, Math.hypot(focusX - cx, focusY - cy) / 240);
+    loomi.px += (Math.cos(ang) * 3.1 * dist - loomi.px) * 0.18;
+    loomi.py += (Math.sin(ang) * 2.5 * dist - loomi.py) * 0.18;
+    loomi.hx += (loomi.px * 0.75 - loomi.hx) * 0.12;
+    loomi.hy += (loomi.py * 0.65 - loomi.hy) * 0.12;
+    $('#pupilsGroup').setAttribute('transform', `translate(${loomi.px.toFixed(2)}, ${loomi.py.toFixed(2)})`);
+    $('#loomiHead').setAttribute('transform', `translate(${loomi.hx.toFixed(2)}, ${loomi.hy.toFixed(2)}) rotate(${(loomi.hx * 1.4).toFixed(2)} 60 48)`);
+
+    if (state.loomiMood !== 'happy' && state.loomiMood !== 'sleep') {
+      loomi.nextBlink--;
+      if (loomi.nextBlink <= 0) {
+        $('#eyesNormal').setAttribute('transform', 'translate(0, 47) scale(1, 0.1) translate(0, -47)');
+        if (loomi.nextBlink <= -6) { $('#eyesNormal').removeAttribute('transform'); loomi.nextBlink = 140 + Math.floor(Math.random() * 160); }
+      }
+    }
+    const wagS = state.loomiMood === 'happy' || loomi.petHeat > 0.2 ? 3.2 : state.loomiMood === 'sleep' ? 0.4 : 1.1;
+    const wagA = state.loomiMood === 'happy' ? 18 : state.loomiMood === 'sleep' ? 3 : 8;
+    $('#loomiTail').setAttribute('transform', `translate(88, 86) rotate(${(Math.sin(loomi.t * wagS) * wagA).toFixed(1)})`);
+    const earW = Math.sin(loomi.t * (loomi.petHeat > 0.2 ? 3.6 : 0.7)) * (loomi.petHeat > 0.2 ? 9 : 2.5);
+    $('#earL').setAttribute('transform', `translate(32, 29) rotate(${(-earW).toFixed(1)})`);
+    $('#earR').setAttribute('transform', `translate(88, 29) rotate(${earW.toFixed(1)})`);
+    const spd = Math.hypot(loomi.vx, loomi.vy);
+    loomi.wingSpread += (((loomi.dragging || spd > 1.5) ? 1 : 0) - loomi.wingSpread) * 0.18;
+    $('#loomiWings').setAttribute('transform', `translate(60, 74) scale(${(1 + loomi.wingSpread * 0.38).toFixed(2)}, ${(1 + loomi.wingSpread * 0.1).toFixed(2)})`);
+    loomi.petHeat = Math.max(0, loomi.petHeat - 0.005);
+    const bOp = (0.30 + loomi.petHeat * 0.65 + (state.loomiMood === 'happy' ? 0.35 : 0)).toFixed(2);
+    $('#blushL').setAttribute('opacity', bOp); $('#blushR').setAttribute('opacity', bOp);
+    if (loomi.petHeat <= 0.01) $('#petMeter').classList.remove('show');
+    const bobY = state.loomiMood === 'sleep' ? Math.sin(loomi.t * 0.5) * 1.5 + 4 : Math.sin(loomi.t * 0.9) * 4.5;
+    const bank = Math.max(-24, Math.min(24, loomi.vx * 1.6));
+    $('#loomiRig').style.transform = `translate3d(0, ${bobY.toFixed(1)}px, 0) rotate(${bank.toFixed(1)}deg) scale(${loomi.scaleX.toFixed(3)}, ${loomi.scaleY.toFixed(3)})`;
+    $('#loomiHalo').setAttribute('transform', `rotate(${(loomi.t * 14).toFixed(1)} 60 62)`);
+
+    // --- C. Foreground Interactive Ripples, Star-Treats & Spark Particles (#fxCanvas) ---
+    fxc.clearRect(0, 0, W, H);
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      const rp = ripples[i];
+      rp.r += 2.6; rp.alpha *= 0.92;
+      if (rp.alpha < 0.02 || rp.r > rp.maxR) { ripples.splice(i, 1); continue; }
+      fxc.strokeStyle = state.theme === 'light' ? `rgba(79,70,229,${rp.alpha.toFixed(3)})` : `rgba(165,243,252,${rp.alpha.toFixed(3)})`;
+      fxc.lineWidth = 1.4;
+      fxc.beginPath(); fxc.arc(rp.x, rp.y, rp.r, 0, Math.PI * 2); fxc.stroke();
+    }
+    for (let i = treats.length - 1; i >= 0; i--) {
+      const tr = treats[i];
+      tr.x += tr.vx; tr.y += tr.vy; tr.vy += tr.g; tr.rot += 0.18;
+      fxc.save(); fxc.translate(tr.x, tr.y); fxc.rotate(tr.rot);
+      fxc.font = '24px sans-serif'; fxc.textAlign = 'center'; fxc.textBaseline = 'middle';
+      fxc.shadowColor = '#fde047'; fxc.shadowBlur = 16; fxc.fillText('🌟', 0, 0); fxc.restore();
+      addTrailSpark(tr.x, tr.y);
+      if (Math.hypot(tr.x - (loomi.x + 62), tr.y - (loomi.y + 56)) < 36) {
+        treats.splice(i, 1); sfx('nom'); pulseSpring(1.28, 0.78);
+        state.petScore = Math.min(100, state.petScore + 20); $('#petPct').textContent = state.petScore + '%';
+        $('#petMeter').classList.add('show'); loomi.petHeat = 0.9;
+        setLoomiMood('happy', '咔嚓咔嚓~ 星糖超甜！能量满格 🌟💖');
+        burstFX(loomi.x + 62, loomi.y + 52, 18, 'star');
+      } else if (tr.y > H + 40) treats.splice(i, 1);
+    }
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.x += p.vx; p.y += p.vy; p.vy += 0.045; p.life -= p.decay;
+      if (p.life <= 0) { particles.splice(i, 1); continue; }
+      fxc.save(); fxc.globalAlpha = p.life; fxc.translate(p.x, p.y); fxc.rotate(p.rot);
+      fxc.fillStyle = p.color; fxc.font = `${p.size * 1.85}px sans-serif`;
+      fxc.textAlign = 'center'; fxc.textBaseline = 'middle'; fxc.fillText(p.char, 0, 0); fxc.restore();
+    }
+
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+
+  /* ========================================================================
+     6. COMMAND PALETTE, SFX, SHORTCUTS
+     ======================================================================== */
+  $('#dockSfx').onclick = () => {
+    state.sfx = !state.sfx; $('#dockSfx').textContent = state.sfx ? '🔊' : '🔇';
+    $('#dockSfx').classList.toggle('active', state.sfx); sfx('purr');
+    toast(state.sfx ? '🔊 已开启水晶微交互音效' : '🔇 已静音');
+  };
+  $('#dockNew').onclick = () => $('#btnAddTab').click();
+  $('#btnAddTab').onclick = () => {
+    const id = 's' + (Object.keys(state.sessions).length + 1);
+    state.sessions[id] = { title: '新液态会话 #' + Object.keys(state.sessions).length, engine: 'Claude Code', color: '#fdba74', msgs: [{ role: 'agent', engine: 'Claude Code', text: '全新液态玻璃会话已就绪！随时分屏对比或切换空间模式。' }] };
+    const btn = document.createElement('button');
+    btn.className = 'session-tab'; btn.dataset.tab = id;
+    btn.innerHTML = `<span class="dot" style="background:#fdba74"></span>新会话`;
+    btn.onclick = () => { state.activeTab = id; setMode('focus'); renderChat(); };
+    $('#tabStrip').insertBefore(btn, $('#btnAddTab'));
+    state.activeTab = id; setMode('focus'); renderChat(); toast('✦ 已新建液态玻璃标签会话');
+  };
+
+  const cmds = [
+    { t: '💎 切换液态玻璃主题：晶曜深蓝', run: () => setTheme('dark', $('#btnPalette')) },
+    { t: '🌌 切换液态玻璃主题：极光琉璃', run: () => setTheme('aurora', $('#btnPalette')) },
+    { t: '🧊 切换液态玻璃主题：冰晶白昼', run: () => setTheme('light', $('#btnPalette')) },
+    { t: '🌸 切换液态玻璃主题：晚霞蔷薇', run: () => setTheme('rose', $('#btnPalette')) },
+    { t: '✨ 切换背景粒子密度（丰富/轻柔/静态）', run: () => $('#btnParticlesMode').click() },
+    { t: '◫ 开启 / 关闭双 Agent 分屏', run: () => toggleSplit() },
+    { t: '⊞ 切换到「并行总控」Bento 大屏', run: () => setMode('mission') },
+    { t: '◫ 切换到「融合代码工作台」', run: () => setMode('workbench') },
+    { t: '🌟 给星鼯 Loomi 投喂一颗星糖', run: launchStarTreat },
+  ];
+  function openPal() { $('#paletteBg').classList.add('open'); $('#palInput').value = ''; renderPal(''); setTimeout(() => $('#palInput').focus(), 20); }
+  function renderPal(q) {
+    const hits = cmds.filter(c => c.t.toLowerCase().includes(q.toLowerCase()));
+    $('#palList').innerHTML = hits.map((c, i) => `<button class="pal-row ${i === 0 ? 'active' : ''}" data-ci="${i}"><span>${c.t}</span><span style="opacity:.5">↵</span></button>`).join('');
+    $$('[data-ci]').forEach(b => b.onclick = () => { hits[Number(b.dataset.ci)].run(); $('#paletteBg').classList.remove('open'); });
+  }
+  $('#btnPalette').onclick = openPal;
+  $('#paletteBg').onclick = e => { if (e.target === $('#paletteBg')) $('#paletteBg').classList.remove('open'); };
+  $('#palInput').oninput = e => renderPal(e.target.value);
+  $('#palInput').onkeydown = e => { if (e.key === 'Enter') { const f = $('#palList .pal-row'); if (f) f.click(); } };
+
+  window.addEventListener('keydown', e => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openPal(); }
+    else if (e.key === 'Escape') { $('#paletteBg').classList.remove('open'); closeRadial(); toggleDrawer(false); loomiEl.classList.remove('menu-open'); }
+  });
+  document.addEventListener('click', e => {
+    if (!e.target.closest('#loomiStage')) loomiEl.classList.remove('menu-open');
+    if (!e.target.closest('#peekDrawer') && !e.target.closest('#dockDrawer') && !e.target.closest('#btnToggleDrawer')) toggleDrawer(false);
+  });
+
+  renderChat();
+})();
+</script>
+</body>
+</html>

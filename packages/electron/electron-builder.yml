@@ -29,3 +29,12 @@ win:
         - x64
 portable:
   artifactName: HarnessMate-Desktop-${version}-portable.exe
+  unpackDirName: true
+  useZip: true
+nsis:
+  artifactName: HarnessMate-Desktop-${version}-setup.exe
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
