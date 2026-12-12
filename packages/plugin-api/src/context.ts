@@ -34,6 +34,7 @@ import {
   AGY_RUNTIME_CONTRACT_VERSION,
   AGY_WORKBENCH_CONTRACT_VERSION,
 } from './agy-contracts.js';
+import { CODEX_RUNTIME_CONTRACT_VERSION } from './codex-contracts.js';
 
 export const pluginErrorCodes = [
   'E_PERMISSION_DENIED', 'E_SERVICE_UNAVAILABLE', 'E_NOT_SUPPORTED', 'E_TIMEOUT',
@@ -799,6 +800,7 @@ export const PEER_CONTRACT_VERSIONS = {
   'agy.runtime.v1': AGY_RUNTIME_CONTRACT_VERSION,
   'agy.accounts.v1': AGY_ACCOUNTS_CONTRACT_VERSION,
   'agy.workbench.v1': AGY_WORKBENCH_CONTRACT_VERSION,
+  'codex.runtime.v1': CODEX_RUNTIME_CONTRACT_VERSION,
 } as const;
 
 export interface ServiceChannelEvent<T = Record<string, unknown>> {

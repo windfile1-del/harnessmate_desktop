@@ -1138,6 +1138,7 @@ export const SubagentRunRecordSchema = z.object({
   depth: z.number().int().min(1).default(1),
   timeoutMs: z.number().int().positive().default(15 * 60 * 1000),
   failFast: z.boolean().default(false),
+  parentContinuation: z.literal('manual').optional(),
   status: SubagentStatusSchema,
   pendingApprovalCount: z.number().int().nonnegative().optional(),
   diffStat: SubagentDiffStatSchema.nullable().optional(),

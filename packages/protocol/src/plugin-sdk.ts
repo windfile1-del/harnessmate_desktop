@@ -253,6 +253,8 @@ export const BuilderV2GenerateRequestSchema = z
     harnessId: z.string().min(1),
     workspaceId: z.string().min(1),
     model: z.string().min(1).optional(),
+    reasoningEffort: z.enum(['none', 'disabled', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).optional(),
+    turnOptions: z.record(z.union([z.string(), z.boolean(), z.number()])).optional(),
     tier: PluginBuilderTierSchema.default('auto'),
     template: PluginBuilderTemplateSchema.optional(),
     pluginId: z.string().min(2).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/).optional(),

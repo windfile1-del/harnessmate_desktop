@@ -45,6 +45,7 @@ export const PEER_CONTRACTS = {
   agyRuntime: 'agy.runtime.v1',
   agyAccounts: 'agy.accounts.v1',
   agyWorkbench: 'agy.workbench.v1',
+  codexRuntime: 'codex.runtime.v1',
   remoteAccess: 'remote.access.v1',
 } as const;
 export const PEER_CONTRACT_NAMES = [
@@ -86,6 +87,7 @@ export const PEER_CONTRACT_NAMES = [
   'agy.runtime.v1',
   'agy.accounts.v1',
   'agy.workbench.v1',
+  'codex.runtime.v1',
   'remote.access.v1',
 ] as const;
 export type PeerContractName = typeof PEER_CONTRACT_NAMES[number];
@@ -113,6 +115,20 @@ export type BuiltinPublicServiceName = typeof BUILTIN_PUBLIC_SERVICES[number];
 export function isReservedServiceName(name: string): boolean {
   return name === 'harness' || (name.startsWith('harness.') && !isPeerContractName(name))
     || name === 'mcpHub' || name === 'native-commands' || name === 'failover';
+}
+
+const RESOURCE_PEER_CONTRACTS = new Set<string>([
+  PEER_CONTRACTS.sessionData, PEER_CONTRACTS.hmSessionData,
+  PEER_CONTRACTS.sessionRuntime, PEER_CONTRACTS.sessionCollaboration, PEER_CONTRACTS.sessionOrchestration,
+  PEER_CONTRACTS.sessionHandoff, PEER_CONTRACTS.sessionCompression, PEER_CONTRACTS.sessionAttachments,
+  PEER_CONTRACTS.sessionSearch, PEER_CONTRACTS.workspaceFiles, PEER_CONTRACTS.workspaceRules,
+  PEER_CONTRACTS.gitWorkspace, PEER_CONTRACTS.gitCheckpoint, PEER_CONTRACTS.terminalWorkspace,
+  PEER_CONTRACTS.terminalRunner, PEER_CONTRACTS.remoteAccess,
+]);
+
+/** Raw resource services need a caller-specific desktop or SDK authorization boundary. */
+export function requiresResourcePeerAuthorization(name: string): boolean {
+  return RESOURCE_PEER_CONTRACTS.has(name);
 }
 
 export function isBuiltinPublicService(name: string): name is BuiltinPublicServiceName {

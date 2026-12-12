@@ -795,6 +795,7 @@ export declare const PEER_CONTRACT_VERSIONS: {
     readonly 'agy.runtime.v1': "1.0.0";
     readonly 'agy.accounts.v1': "1.0.0";
     readonly 'agy.workbench.v1': "1.0.0";
+    readonly 'codex.runtime.v1': "1.0.0";
 };
 export interface ServiceChannelEvent<T = Record<string, unknown>> {
     contract: string;
@@ -2792,6 +2793,18 @@ export interface SessionDataServiceV1 {
         workspace: SessionWorkspaceDto;
         created: boolean;
     }>>;
+    updateWorkspaceSettings?(req: {
+        workspaceId: string;
+        expectedRootPath: string;
+        name?: string;
+        root?: {
+            path: string;
+            isGitRepo: boolean;
+            gitBranch: string | null;
+        };
+    }): Promise<ServiceMethodResult<{
+        workspace: SessionWorkspaceDto | null;
+    }>>;
     updateWorkspaceGit(req: {
         workspaceId: string;
         isGitRepo: boolean;
@@ -2818,6 +2831,7 @@ export interface SessionDataServiceV1 {
         session: SessionRecordDto | null;
     }>>;
     createSession(req: {
+        expectedWorkspaceRootPath?: string;
         session: Omit<SessionRecordDto, 'id' | 'lastSeq' | 'usage' | 'pendingApprovalCount' | 'createdAt' | 'updatedAt'> & {
             id?: string;
             lastSeq?: number;
@@ -2879,6 +2893,8 @@ export interface SessionDataServiceV1 {
     listTurnItems(req: {
         sessionId: string;
         afterSeq?: number;
+        /** With afterSeq, resume after the exact (seq, itemId) tuple, including other items at the same seq. */
+        afterItemId?: string;
         beforeSeq?: number;
         turnId?: string;
         blockTypes?: string[];
@@ -2886,6 +2902,8 @@ export interface SessionDataServiceV1 {
     }): Promise<ServiceMethodResult<{
         items: PublicTurnBlock[];
         nextSeq: number | null;
+        /** Optional for legacy providers. Set with nextSeq when more items remain. */
+        nextItemId?: string | null;
         stream: SessionDataStreamIdentity;
     }>>;
     getTurnItem(req: {
@@ -3120,6 +3138,8 @@ export interface SessionConfigReceiptDto {
     note?: string;
 }
 export interface SendTurnRuntimeRequest {
+    /** Only append to this live turn. A stale target must never start a new turn. */
+    expectedTurnId?: string;
     sessionId: string;
     text: string;
     requestId?: string;
@@ -3136,6 +3156,10 @@ export interface SendTurnRuntimeRequest {
         exitCode?: number | null;
     }>;
     harnessId?: string;
+    /** Reject dispatch if the session no longer uses the requested harness. */
+    requireCurrentHarness?: boolean;
+    /** Reopen the bound driver connection using the current persisted session configuration. */
+    renewDriverConnection?: boolean;
     model?: string | null;
     turnOptions?: Record<string, string | number | boolean>;
     omitHandoff?: boolean;
@@ -3150,6 +3174,8 @@ export interface SendTurnRuntimeRequest {
     driverProviderInstanceId?: string;
 }
 export interface SendTurnRuntimeReceipt {
+    /** A steer acknowledges delivery, independently of the parent turn's final outcome. */
+    steerStatus?: 'pending' | 'accepted' | 'failed' | 'unknown';
     sessionId: string;
     turnId: string;
     runId: string;
@@ -3186,6 +3212,14 @@ export interface RuntimePendingRecoveryDto {
     reason: string;
     recordedAt: number;
 }
+export interface SessionRecoveryResult {
+    dataInstanceId: string;
+    recoveredCount: number;
+    status: 'ready' | 'failed';
+    attempts: number;
+    error?: string;
+    retryable: boolean;
+}
 export interface SessionRuntimeServiceV1 {
     getRuntimeInfo(): Promise<ServiceMethodResult<{
         runtimeInstanceId: string;
@@ -3194,6 +3228,7 @@ export interface SessionRuntimeServiceV1 {
         activeTurnCount: number;
         liveHandleCount: number;
         pendingRecoveryCount: number;
+        providerRecoveries?: SessionRecoveryResult[];
     }>>;
     sendTurn(req: SendTurnRuntimeRequest): Promise<ServiceMethodResult<SendTurnRuntimeReceipt>>;
     getTurnStatus(req: {
@@ -3244,7 +3279,11 @@ export interface SessionRuntimeServiceV1 {
         dataInstanceId?: string;
     }): Promise<ServiceMethodResult<{
         recoveredCount: number;
-    }>>;
+        providers?: SessionRecoveryResult[];
+    }> & {
+        /** Also populated on partial or complete failure. */
+        providers?: SessionRecoveryResult[];
+    }>;
     switchHarness?(req: {
         sessionId: string;
         targetHarnessId: string;
@@ -4432,7 +4471,15 @@ export interface RemoteDeviceDto {
 export interface RemotePairingCodeDto {
     code: string;
     expiresAt: number;
+    /** Empty when a legacy QR invitation is not safe to issue. */
     qrUri: string;
+}
+export type RemoteTlsDiagnosticReason = 'missing_env' | 'invalid_url' | 'file_unreadable' | 'cert_mismatch' | 'cert_expired' | 'invalid_tls_pair';
+export interface RemoteTlsDiagnosticDto {
+    reason: RemoteTlsDiagnosticReason;
+    /** Env variable names only (never values or paths). */
+    missingVars?: string[];
+    hint: string;
 }
 export interface RemoteAccessStatusDto {
     protocolVersion: string;
@@ -4440,6 +4487,16 @@ export interface RemoteAccessStatusDto {
     desktopName: string;
     port: number;
     lanEnabled: boolean;
+    /** True when a usable HTTPS identity and advertised origin were configured. */
+    remoteTlsConfigured?: boolean;
+    /** HTTPS origin for remote pairing; absent until the listener is active. */
+    remoteUrl?: string;
+    /** Colon-separated SHA-256 fingerprint of the active leaf TLS certificate. */
+    tlsFingerprint256?: string;
+    /** ISO-8601 expiration timestamp of the active leaf TLS certificate. */
+    tlsValidTo?: string;
+    /** Non-sensitive diagnostic hint explaining why remote TLS is unavailable. */
+    tlsDiagnostic?: RemoteTlsDiagnosticDto;
     lanAddresses: string[];
     tailscaleAddresses: string[];
     activePairing: RemotePairingCodeDto | null;

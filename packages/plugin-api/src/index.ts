@@ -13,6 +13,7 @@ export * from './driver-contracts.js';
 export * from './collaboration-contracts.js';
 export * from './chat-contracts.js';
 export * from './agy-contracts.js';
+export * from './codex-contracts.js';
 export * from './request-contracts.js';
 export * from './remote-contracts.js';
 export * from './management-contracts.js';

@@ -50,6 +50,14 @@ export const ForkSessionRequestSchema = z.object({
 });
 export type ForkSessionRequest = z.infer<typeof ForkSessionRequestSchema>;
 
+/** Deliberately separate from full forks: a legacy daemon must fail closed. */
+export const SummaryForkSessionRequestSchema = z.object({
+  targetHarnessId: z.string().min(1).max(200).optional(),
+  title: z.string().trim().min(1).max(160).optional(),
+  summary: z.string().trim().min(1).max(12_000),
+}).strict();
+export type SummaryForkSessionRequest = z.infer<typeof SummaryForkSessionRequestSchema>;
+
 export const MergeBackRequestSchema = z.object({
   summaryOverride: z.string().max(12_000).optional(),
   includeTouchedFiles: z.boolean().optional(),
@@ -125,6 +133,15 @@ export const CreateWorkspaceRequestSchema = z.object({
   dataInstanceId: z.string().min(1).max(160).optional(),
 });
 export type CreateWorkspaceRequest = z.infer<typeof CreateWorkspaceRequestSchema>;
+
+export const UpdateWorkspaceSettingsRequestSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  rootPath: z.string().trim().min(1).max(4096).optional(),
+  expectedRootPath: z.string().min(1).max(4096),
+}).strict().refine((value) => value.name !== undefined || value.rootPath !== undefined, {
+  message: '请提供项目名称或目录',
+});
+export type UpdateWorkspaceSettingsRequest = z.infer<typeof UpdateWorkspaceSettingsRequestSchema>;
 
 export const CreateSessionRequestSchema = z.object({
   workspaceId: z.string().min(1),
@@ -280,6 +297,7 @@ export const TurnOptionsMapSchema = z.record(z.string().min(1), TurnOptionValueS
 export type TurnOptionsMap = z.infer<typeof TurnOptionsMapSchema>;
 
 export const SendTurnRequestSchema = z.object({
+  expectedTurnId: z.string().min(1).max(256).optional(),
   text: z.string().min(1),
   requestId: z.string().min(1).max(160).optional(),
   attachments: z.array(AttachmentSchema).optional(),
@@ -386,6 +404,14 @@ export const PreviewPluginProgramRequestSchema = z.object({
 }).strict();
 export type PreviewPluginProgramRequest = z.infer<typeof PreviewPluginProgramRequestSchema>;
 
+const McpHttpHeadersSchema = z.record(
+  z.string().regex(/^[!#$%&'*+.^_\x60|~0-9A-Za-z-]+$/, 'Invalid HTTP header name'),
+  z.string().regex(/^[\t\x20-\x7e\x80-\xff]*$/, 'Invalid HTTP header value'),
+).refine((headers) => {
+  const names = Object.keys(headers);
+  return new Set(names.map((name) => name.toLowerCase())).size === names.length;
+}, 'HTTP header names must be unique (case-insensitive)');
+
 export const AddMcpServerRequestSchema = z.object({
   targetHarnesses: z.array(z.string().min(1).max(96)).min(1),
   name: z.string().min(1).max(64).regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/),
@@ -394,6 +420,15 @@ export const AddMcpServerRequestSchema = z.object({
   args: z.array(z.string()).default([]),
   url: z.string().optional(),
   env: z.record(z.string()).optional(),
+  headers: McpHttpHeadersSchema.optional(),
+  bearerTokenEnvVar: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'Invalid Bearer token environment variable name').optional(),
+}).superRefine(({ transport, headers, bearerTokenEnvVar }, ctx) => {
+  if (transport === 'stdio' && (Object.keys(headers ?? {}).length || bearerTokenEnvVar)) {
+    ctx.addIssue({ code: 'custom', message: 'HTTP authentication options require HTTP or SSE transport' });
+  }
+  if (bearerTokenEnvVar && Object.keys(headers ?? {}).some((name) => name.toLowerCase() === 'authorization')) {
+    ctx.addIssue({ code: 'custom', message: 'Choose either an Authorization header or a Bearer token environment variable' });
+  }
 });
 export type AddMcpServerRequest = z.infer<typeof AddMcpServerRequestSchema>;
 
@@ -416,12 +451,32 @@ export const PairedDeviceSchema = z.object({
 });
 export type PairedDevice = z.infer<typeof PairedDeviceSchema>;
 
+export const RemoteTlsDiagnosticSchema = z.object({
+  reason: z.enum([
+    'missing_env',
+    'invalid_url',
+    'file_unreadable',
+    'cert_mismatch',
+    'cert_expired',
+    'invalid_tls_pair',
+  ]),
+  missingVars: z.array(z.string()).optional(),
+  hint: z.string(),
+});
+export type RemoteTlsDiagnostic = z.infer<typeof RemoteTlsDiagnosticSchema>;
+
 export const RemoteAccessStatusSchema = z.object({
   protocolVersion: z.literal(PROTOCOL_VERSION),
   desktopId: z.string(),
   desktopName: z.string(),
   port: z.number().int(),
   lanEnabled: z.boolean(),
+  remoteTlsConfigured: z.boolean().optional(),
+  remoteUrl: z.string().url().refine((url) => url.startsWith('https://')).optional(),
+  tlsFingerprint256: z.string().optional(),
+  tlsValidTo: z.string().optional(),
+  tlsDiagnostic: RemoteTlsDiagnosticSchema.optional(),
+  restartRequired: z.boolean().optional(),
   lanAddresses: z.array(z.string()),
   tailscaleAddresses: z.array(z.string()),
   activePairing: z
@@ -442,6 +497,13 @@ export const SessionDataStreamIdentitySchema = z.object({
   streamId: z.string().min(1),
   runId: z.string().min(1).optional(),
 });
+
+// Authentication is a handshake frame, separate from the post-authentication control frames.
+export const WsAuthenticateFrameSchema = z.object({
+  op: z.literal('authenticate'),
+  token: z.string().min(1).max(4096).optional(),
+}).strict();
+export type WsAuthenticateFrame = z.infer<typeof WsAuthenticateFrameSchema>;
 
 export const WsClientFrameSchema = z.discriminatedUnion('op', [
   z.object({
@@ -615,6 +677,12 @@ export const DelegateSubagentRequestSchema = z.object({
   baseBranch: z.string().trim().min(1).max(120).optional(),
 });
 export type DelegateSubagentRequest = z.infer<typeof DelegateSubagentRequestSchema>;
+
+/** A separate endpoint prevents an older daemon from silently enabling auto-wake. */
+export const DelegateManualReviewSubagentRequestSchema = DelegateSubagentRequestSchema.extend({
+  isolation: z.literal('worktree_write'),
+  cohortId: z.string().uuid(),
+}).strict();
 
 export const SendToSubagentRequestSchema = z.object({
   text: z.string().trim().min(1).max(40_000),

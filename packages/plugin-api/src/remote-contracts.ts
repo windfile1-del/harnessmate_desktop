@@ -17,7 +17,23 @@ export interface RemoteDeviceDto {
 export interface RemotePairingCodeDto {
   code: string;
   expiresAt: number;
+  /** Empty when a legacy QR invitation is not safe to issue. */
   qrUri: string;
+}
+
+export type RemoteTlsDiagnosticReason =
+  | 'missing_env'
+  | 'invalid_url'
+  | 'file_unreadable'
+  | 'cert_mismatch'
+  | 'cert_expired'
+  | 'invalid_tls_pair';
+
+export interface RemoteTlsDiagnosticDto {
+  reason: RemoteTlsDiagnosticReason;
+  /** Env variable names only (never values or paths). */
+  missingVars?: string[];
+  hint: string;
 }
 
 export interface RemoteAccessStatusDto {
@@ -26,6 +42,16 @@ export interface RemoteAccessStatusDto {
   desktopName: string;
   port: number;
   lanEnabled: boolean;
+  /** True when a usable HTTPS identity and advertised origin were configured. */
+  remoteTlsConfigured?: boolean;
+  /** HTTPS origin for remote pairing; absent until the listener is active. */
+  remoteUrl?: string;
+  /** Colon-separated SHA-256 fingerprint of the active leaf TLS certificate. */
+  tlsFingerprint256?: string;
+  /** ISO-8601 expiration timestamp of the active leaf TLS certificate. */
+  tlsValidTo?: string;
+  /** Non-sensitive diagnostic hint explaining why remote TLS is unavailable. */
+  tlsDiagnostic?: RemoteTlsDiagnosticDto;
   lanAddresses: string[];
   tailscaleAddresses: string[];
   activePairing: RemotePairingCodeDto | null;

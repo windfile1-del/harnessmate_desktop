@@ -342,6 +342,12 @@ export interface SessionDataServiceV1 {
     gitBranch?: string | null;
     createdAt?: number;
   }): Promise<ServiceMethodResult<{ workspace: SessionWorkspaceDto; created: boolean }>>;
+  updateWorkspaceSettings?(req: {
+    workspaceId: string;
+    expectedRootPath: string;
+    name?: string;
+    root?: { path: string; isGitRepo: boolean; gitBranch: string | null };
+  }): Promise<ServiceMethodResult<{ workspace: SessionWorkspaceDto | null }>>;
   updateWorkspaceGit(req: {
     workspaceId: string;
     isGitRepo: boolean;
@@ -357,6 +363,7 @@ export interface SessionDataServiceV1 {
   }): Promise<ServiceMethodResult<{ sessions: SessionRecordDto[]; stream: SessionDataStreamIdentity }>>;
   getSession(req: { sessionId: string }): Promise<ServiceMethodResult<{ session: SessionRecordDto | null }>>;
   createSession(req: {
+    expectedWorkspaceRootPath?: string;
     session: Omit<SessionRecordDto, 'id' | 'lastSeq' | 'usage' | 'pendingApprovalCount' | 'createdAt' | 'updatedAt'> & {
       id?: string;
       lastSeq?: number;
@@ -403,11 +410,19 @@ export interface SessionDataServiceV1 {
   listTurnItems(req: {
     sessionId: string;
     afterSeq?: number;
+    /** With afterSeq, resume after the exact (seq, itemId) tuple, including other items at the same seq. */
+    afterItemId?: string;
     beforeSeq?: number;
     turnId?: string;
     blockTypes?: string[];
     limit?: number;
-  }): Promise<ServiceMethodResult<{ items: PublicTurnBlock[]; nextSeq: number | null; stream: SessionDataStreamIdentity }>>;
+  }): Promise<ServiceMethodResult<{
+    items: PublicTurnBlock[];
+    nextSeq: number | null;
+    /** Optional for legacy providers. Set with nextSeq when more items remain. */
+    nextItemId?: string | null;
+    stream: SessionDataStreamIdentity;
+  }>>;
   getTurnItem(req: {
     sessionId: string;
     itemId: string;
@@ -599,6 +614,8 @@ export interface SessionConfigReceiptDto {
 }
 
 export interface SendTurnRuntimeRequest {
+  /** Only append to this live turn. A stale target must never start a new turn. */
+  expectedTurnId?: string;
   sessionId: string;
   text: string;
   requestId?: string;
@@ -615,6 +632,10 @@ export interface SendTurnRuntimeRequest {
     exitCode?: number | null;
   }>;
   harnessId?: string;
+  /** Reject dispatch if the session no longer uses the requested harness. */
+  requireCurrentHarness?: boolean;
+  /** Reopen the bound driver connection using the current persisted session configuration. */
+  renewDriverConnection?: boolean;
   model?: string | null;
   turnOptions?: Record<string, string | number | boolean>;
   omitHandoff?: boolean;
@@ -627,6 +648,8 @@ export interface SendTurnRuntimeRequest {
 }
 
 export interface SendTurnRuntimeReceipt {
+  /** A steer acknowledges delivery, independently of the parent turn's final outcome. */
+  steerStatus?: 'pending' | 'accepted' | 'failed' | 'unknown';
   sessionId: string;
   turnId: string;
   runId: string;
@@ -666,6 +689,15 @@ export interface RuntimePendingRecoveryDto {
   recordedAt: number;
 }
 
+export interface SessionRecoveryResult {
+  dataInstanceId: string;
+  recoveredCount: number;
+  status: 'ready' | 'failed';
+  attempts: number;
+  error?: string;
+  retryable: boolean;
+}
+
 export interface SessionRuntimeServiceV1 {
   getRuntimeInfo(): Promise<
     ServiceMethodResult<{
@@ -675,6 +707,7 @@ export interface SessionRuntimeServiceV1 {
       activeTurnCount: number;
       liveHandleCount: number;
       pendingRecoveryCount: number;
+      providerRecoveries?: SessionRecoveryResult[];
     }>
   >;
   sendTurn(req: SendTurnRuntimeRequest): Promise<ServiceMethodResult<SendTurnRuntimeReceipt>>;
@@ -703,7 +736,12 @@ export interface SessionRuntimeServiceV1 {
   closeHarnessSessions(req: { harnessId: string; reason?: string }): Promise<ServiceMethodResult<{ closedHandles: number }>>;
   listActiveTurns(req?: { workspaceId?: string }): Promise<ServiceMethodResult<{ turns: RuntimeActiveTurnStateDto[] }>>;
   listPendingRecoveries(): Promise<ServiceMethodResult<{ recoveries: RuntimePendingRecoveryDto[] }>>;
-  recoverStaleRuns(req?: { dataInstanceId?: string }): Promise<ServiceMethodResult<{ recoveredCount: number }>>;
+  recoverStaleRuns(req?: { dataInstanceId?: string }): Promise<
+    ServiceMethodResult<{ recoveredCount: number; providers?: SessionRecoveryResult[] }> & {
+      /** Also populated on partial or complete failure. */
+      providers?: SessionRecoveryResult[];
+    }
+  >;
   switchHarness?(req: {
     sessionId: string;
     targetHarnessId: string;
