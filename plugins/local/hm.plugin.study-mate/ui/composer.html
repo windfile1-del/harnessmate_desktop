@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>学习笔记</title>
+  <link rel="stylesheet" href="study.css">
+</head>
+<body class="composer">
+  <button id="toggle" aria-expanded="false" aria-controls="picker">学习笔记</button>
+  <section id="picker" hidden>
+    <div class="group-heading">
+      <form id="search" class="search" role="search">
+        <input id="query" type="search" maxlength="200" aria-label="搜索笔记" placeholder="笔记标题或正文">
+        <button id="search-notes" type="button">搜索</button>
+      </form>
+      <button id="choose-vault" hidden>选择本地笔记库</button>
+      <button id="open-page">打开 Study Mate</button>
+    </div>
+    <p id="picker-status" class="muted" role="status"></p>
+    <label for="matches">选择笔记</label>
+    <select id="matches"></select>
+    <button id="more" hidden>更多笔记</button>
+    <textarea id="excerpt" aria-label="笔记原文与选区" rows="4" readonly spellcheck="false" hidden></textarea>
+    <div class="actions">
+      <button id="append" class="primary" title="有文本选区时插入选区，否则尝试插入全文" disabled>插入到草稿</button>
+      <button id="attach" disabled>添加整篇附件</button>
+    </div>
+  </section>
+  <script src="bridge.js"></script>
+  <script src="local-notes.js"></script>
+  <script src="composer.js"></script>
+</body>
+</html>

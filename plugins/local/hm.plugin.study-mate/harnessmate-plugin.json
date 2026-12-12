@@ -1,0 +1,19 @@
+{
+  "id": "hm.plugin.study-mate",
+  "name": "Study Mate",
+  "version": "1.3.4",
+  "apiVersion": 4,
+  "engines": { "pluginApi": "^4.0" },
+  "description": "直接读取电脑上的笔记库、把笔记加入会话，并在后台分析课程视频。",
+  "category": "tool",
+  "main": "index.mjs",
+  "permissions": ["storage:plugin", "session:read", "session:send", "fs:workspace:write"],
+  "provides": ["hm.plugin.study-mate.chat.v1"],
+  "contributes": {
+    "slots": [
+      { "slot": "sidebar.tools", "id": "study-launcher", "title": "学习工作台", "ui": "ui/launcher.html", "height": 48, "order": 76 },
+      { "slot": "workspace.pages", "id": "study-mate", "title": "Study Mate", "ui": "ui/index.html", "order": 76 },
+      { "slot": "composer.actions", "id": "study-notes", "title": "学习笔记", "ui": "ui/composer.html", "height": 48, "order": 76 }
+    ]
+  }
+}

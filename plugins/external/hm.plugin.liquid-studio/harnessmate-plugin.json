@@ -1,0 +1,55 @@
+{
+  "id": "hm.plugin.liquid-studio",
+  "name": "星尘液态空间工作台 (Liquid Studio)",
+  "version": "1.0.0",
+  "apiVersion": 4,
+  "engines": {
+    "pluginApi": "^4.0"
+  },
+  "permissions": [
+    "storage:plugin"
+  ],
+  "category": "ui",
+  "main": "index.mjs",
+  "provides": [
+    "application.view.v1",
+    "chat.view.v1"
+  ],
+  "contributes": {
+    "slots": [
+      {
+        "slot": "application.shell",
+        "id": "shell",
+        "title": "星尘液态空间工作台",
+        "ui": "ui/shell.html",
+        "module": "ui/shell-module.mjs"
+      },
+      {
+        "slot": "workspace.pages",
+        "id": "chat",
+        "title": "星尘液态对话舞台",
+        "ui": "ui/chat.html",
+        "module": "ui/chat-module.mjs"
+      }
+    ],
+    "settingsVersion": 1,
+    "settings": {
+      "theme": {
+        "type": "string",
+        "description": "基础明暗主题：dark 或 light",
+        "default": "dark"
+      },
+      "atmosphere": {
+        "type": "string",
+        "description": "液态玻璃氛围：obsidian / aurora / frost / rose",
+        "default": "obsidian"
+      },
+      "particles": {
+        "type": "string",
+        "description": "背景流体粒子密度：rich / soft / off",
+        "default": "rich"
+      }
+    }
+  },
+  "description": "独立外部液态玻璃空间布局与对话插件：悬浮磁吸 Dock、滑出式会话抽屉、真双会话分屏、并行总控 Bento、代码工作台、悬浮小工具、右键 6 向轮盘与星鼯 Loomi 2.0；支持开发模式热重载，无需重新打包主程序。"
+}
