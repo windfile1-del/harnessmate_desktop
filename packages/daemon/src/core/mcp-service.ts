@@ -3,7 +3,7 @@ import type {
   McpServerEntry,
   ToggleMcpServerRequest,
 } from '@harnessmate/protocol';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { AgyAdapter } from '../harnesses/agy/agy-driver.js';
@@ -71,10 +71,12 @@ export class McpService {
       cli,
       key: process.platform === 'win32' ? key.toLowerCase() : key,
       bin,
-      run: (args: string[], timeout: number) => execCliQuick(bin!, agy?.buildCliArgs(args) ?? args, timeout, {
-        ...opts,
-        waitForTimeoutTermination: true,
-      }),
+      run: (args: string[], timeout: number, withHttpHeaders = false) => execCliQuick(
+        withHttpHeaders ? nativeMcpHeaderBinary(cli, bin!) : bin!,
+        agy?.buildCliArgs(args) ?? args,
+        timeout,
+        { ...opts, waitForTimeoutTermination: true },
+      ),
     };
   }
 
@@ -114,8 +116,10 @@ export class McpService {
       try {
         const result = await this.withConfig(target, async ({ bin, cli, run }) => {
           if (!bin) return { ok: false, message: `${target} CLI 未安装` };
-          const res = await run(buildAddMcpArgs(cli, req), 12_000);
-          const output = `${res.stdout}\n${res.stderr}`.trim();
+          const args = buildAddMcpArgs(cli, req);
+          const withHttpHeaders = Object.keys(req.headers ?? {}).length > 0;
+          const res = await run(args, 12_000, withHttpHeaders);
+          const output = mcpAddOutput(res, withHttpHeaders || Boolean(req.bearerTokenEnvVar));
           return {
             ok: res.exitCode === 0,
             message: res.exitCode === 0 ? output || '添加成功' : output || `退出码 ${res.exitCode}`,
@@ -142,7 +146,7 @@ export class McpService {
       if (!bin) return { ok: false, message: `${harnessId} CLI 未安装` };
 
       const res = await run(['mcp', 'remove', name], 10_000);
-      const out = `${res.stdout}\n${res.stderr}`.trim();
+      const out = redactAuthorization(`${res.stdout}\n${res.stderr}`).trim();
       return {
         ok: res.exitCode === 0,
         message: out || (res.exitCode === 0 ? '已移除' : `退出码 ${res.exitCode}`),
@@ -157,7 +161,7 @@ export class McpService {
       if (cli === 'agy') {
         const action = req.enabled ? 'enable' : 'disable';
         const res = await run(['mcp', action, req.name], 10_000);
-        const out = `${res.stdout}\n${res.stderr}`.trim();
+        const out = redactAuthorization(`${res.stdout}\n${res.stderr}`).trim();
         return { ok: res.exitCode === 0, message: out || (res.exitCode === 0 ? '已更新' : '更新失败') };
       }
 
@@ -195,7 +199,7 @@ export class McpService {
     if (bin) {
       const res = await run(['mcp', 'list'], 8000);
       for (const rawLine of res.stdout.split(/\r?\n/)) {
-        const line = rawLine.trim();
+        const line = redactAuthorization(rawLine).trim();
         if (!line || line.startsWith('Name') || line.startsWith('opencodex:')) continue;
         const cols = line.split(/\s{2,}/);
         if (cols.length < 3) continue;
@@ -220,7 +224,7 @@ export class McpService {
               : meta?.authStatus === 'notLoggedIn'
                 ? 'auth_required'
                 : 'enabled',
-          commandOrUrl: second,
+          commandOrUrl: isUrl ? mcpDisplayUrl(second) : second,
           args: !isUrl && cols[2] && cols[2] !== '-' ? [cols[2].trim()] : undefined,
           toolCount: meta?.tools,
           authStatus: meta?.authStatus,
@@ -253,7 +257,7 @@ export class McpService {
     const res = await run(['mcp', 'list'], 8000);
     const entries: McpServerEntry[] = [];
     for (const rawLine of res.stdout.split(/\r?\n/)) {
-      const line = rawLine.trim();
+      const line = redactAuthorization(rawLine).trim();
       if (!line || line.startsWith('NAME') || line.startsWith('No MCP')) continue;
       const cols = line.split(/\s{2,}/);
       if (cols.length < 4) continue;
@@ -268,7 +272,7 @@ export class McpService {
         name,
         transport,
         status: status === 'disabled' ? 'disabled' : 'enabled',
-        commandOrUrl: rest.join(' ').trim(),
+        commandOrUrl: transport === 'stdio' ? rest.join(' ').trim() : mcpDisplayUrl(rest[0] ?? ''),
       });
     }
     return entries;
@@ -280,40 +284,85 @@ export class McpService {
     const res = await run(['mcp', 'list'], 8000);
     const entries: McpServerEntry[] = [];
     for (const rawLine of res.stdout.split(/\r?\n/)) {
-      const line = rawLine.trim();
+      const line = redactAuthorization(rawLine).trim();
       if (!line || /No MCP servers/i.test(line) || line.startsWith('Checking')) continue;
       // Claude format: "name: command/url - ✓ Connected" or "name: url"
       const m = line.match(/^([^:\s]+):\s+(.+?)(?:\s+-\s+(.+))?$/);
       if (!m?.[1] || !m[2]) continue;
       const name = m[1].trim();
       const cmdOrUrl = m[2].trim();
+      const isUrl = /^https?:\/\//i.test(cmdOrUrl);
       const statusText = (m[3] ?? '').toLowerCase();
       entries.push({
         id: `${instanceId}:${name}`,
         harnessId: instanceId,
         harnessKind: 'claude',
         name,
-        transport: /^https?:\/\//i.test(cmdOrUrl) ? 'http' : 'stdio',
+        transport: isUrl ? 'http' : 'stdio',
         status: statusText.includes('connected')
           ? 'connected'
           : statusText.includes('failed') || statusText.includes('error')
             ? 'error'
             : 'enabled',
-        commandOrUrl: cmdOrUrl,
+        commandOrUrl: isUrl ? mcpDisplayUrl(cmdOrUrl) : cmdOrUrl,
       });
     }
     return entries;
   }
 }
 
-function buildAddMcpArgs(target: 'codex' | 'agy' | 'claude', req: AddMcpServerRequest): string[] {
+function nativeMcpHeaderBinary(cli: McpCli, bin: string): string {
+  if (process.platform !== 'win32' || !/\.(cmd|bat)$/i.test(bin)) return bin;
+
+  // The npm Claude launcher forwards via cmd.exe. Use its native executable for opaque header values.
+  if (cli === 'claude' && path.basename(bin).toLowerCase() === 'claude.cmd') {
+    const native = path.join(path.dirname(bin), 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
+    if (existsSync(native)) return native;
+  }
+  throw new Error(`Configure a native ${cli} executable to pass HTTP headers on Windows`);
+}
+
+function redactAuthorization(output: string): string {
+  return output.replace(/(?:\b(?:proxy-)?authorization["']?[ \t]*[:=]|\bbearer[ \t]+)[^\r\n]*/gi, '[redacted]');
+}
+
+function mcpDisplayUrl(value: string): string {
+  try {
+    const url = new URL(value.trim().split(/\s+/, 1)[0]!);
+    if (!['https:', 'http:'].includes(url.protocol)) return '';
+    return `${url.origin}${url.pathname}`;
+  } catch {
+    return '';
+  }
+}
+
+export function mcpAddOutput(result: { stdout: string; stderr: string }, hasHttpCredentials: boolean): string {
+  // CLI output can print raw or reformatted arguments and resolved environment values.
+  return hasHttpCredentials ? '' : redactAuthorization(`${result.stdout}\n${result.stderr}`).trim();
+}
+
+export function buildAddMcpArgs(target: McpCli, req: AddMcpServerRequest): string[] {
+  const headers = Object.entries(req.headers ?? {});
+  const bearer = req.bearerTokenEnvVar;
   if (req.transport === 'http' || req.transport === 'sse') {
     if (!req.url) throw new Error('HTTP/SSE MCP 服务器需要提供 URL');
-    if (target === 'codex') {
-      return ['mcp', 'add', req.name, '--url', req.url];
+    let endpoint: URL;
+    try { endpoint = new URL(req.url); } catch { throw new Error('Invalid HTTP/SSE MCP URL'); }
+    if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password) {
+      throw new Error('Expected an HTTP(S) MCP URL without embedded credentials');
     }
-    return ['mcp', 'add', '--transport', req.transport, req.name, req.url];
+    if (target === 'codex') {
+      if (req.transport === 'sse') throw new Error('Codex CLI only supports streamable HTTP MCP URLs');
+      if (headers.length) throw new Error('Codex CLI does not support --header when adding MCP servers');
+      return ['mcp', 'add', req.name, '--url', req.url, ...(bearer ? ['--bearer-token-env-var', bearer] : [])];
+    }
+    if (bearer) throw new Error(`${target} CLI does not support --bearer-token-env-var`);
+    if (target === 'agy' && req.transport === 'sse') throw new Error('AGY CLI only supports HTTP MCP URLs');
+    const headerFlags = headers.flatMap(([name, value]) => ['--header', `${name}: ${value}`]);
+    if (target === 'claude') return ['mcp', 'add', '--transport', req.transport, req.name, req.url, ...headerFlags];
+    return ['mcp', 'add', '--type', req.transport, ...headerFlags, req.name, req.url];
   }
+  if (headers.length || bearer) throw new Error('HTTP authentication options require HTTP or SSE transport');
 
   if (!req.command) throw new Error('Stdio MCP 服务器需要提供可执行命令');
   const envFlags: string[] = [];

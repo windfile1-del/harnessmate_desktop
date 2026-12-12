@@ -10,6 +10,9 @@ import {
   SECRET_RECEIPT_LABEL,
   type ExternalApprovalAnnotator,
 } from '../src/core/approval-center-service.js';
+import { SummaryForkSessionRequestSchema } from '@harnessmate/protocol';
+import { SessionDataClient } from '../src/core/session-data-client.js';
+import { createSessionExplorerDataPortFromClient, SessionExplorerService } from '../src/core/session-explorer-service.js';
 import { HarnessMateStore, escapeFts5Query } from './support/compat-store.js';
 import {
   clearScannerCache,
@@ -445,6 +448,59 @@ describe('Phase 2.3 · Session Explorer (FTS5, Streaming Import, Fork/MergeBack,
     expect(snapshotDirState()).toEqual(beforeState);
     expect(fs.readdirSync(sessionsDir)).toEqual([path.basename(plainPath)]);
     expect(fs.readdirSync(archivedDir)).toEqual([path.basename(zstPath)]);
+  });
+
+  it('creates a fresh, manual summary fork without native forking or copying the source record', async () => {
+    const adapter = new InteractiveTestAdapter({ id: 'summary-demo', kind: 'codex', supportsNativeFork: true });
+    const daemon = await createTestDaemon([adapter]);
+    const workspace = await daemon.sessionManager.addWorkspace(makeTempDir('hm-summary-fork-'), 'Summary Demo');
+    const parent = await daemon.sessionManager.createSession({
+      workspaceId: workspace.id, harnessId: adapter.id, permissionMode: 'auto',
+    });
+    await daemon.sessionManager.sendTurn(parent.id, 'ORIGINAL_RECORD_MUST_NOT_APPEAR');
+    const parentBefore = await daemon.sessionManager.getSessionEventsAsync(parent.id);
+    const sm = daemon.sessionManager;
+    const adapterPort = createSessionExplorerDataPortFromClient(new SessionDataClient(daemon.pluginManager));
+    const explorer = new SessionExplorerService(adapterPort, daemon.registry);
+    const hooks = {
+      createSession: sm.createSession.bind(sm),
+      deleteSession: sm.deleteSession.bind(sm),
+      emitCanonical: sm.emitCanonicalAsync.bind(sm),
+      addWorkspace: sm.addWorkspace.bind(sm),
+    };
+    explorer.attachHooks(hooks);
+    const invalid = SummaryForkSessionRequestSchema.safeParse({ summary: '   ', createWorktree: true });
+    expect(invalid.success).toBe(false);
+    const token = 'sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456';
+    const { session, worktreePath } = await explorer.forkSessionFromSummary(parent.id, {
+      title: 'Fresh summary', summary: 'Keep the conclusion, not ' + token,
+    });
+    expect(session).toMatchObject({ parentSessionId: parent.id, nativeSessionId: null, permissionMode: 'manual', workspaceId: workspace.id });
+    expect(worktreePath).toBeNull();
+    const events = await daemon.sessionManager.getSessionEventsAsync(session.id);
+    expect(events.map(event => event.type)).toEqual(['session.status', 'session.forked']);
+    expect(events[1]?.payload).toMatchObject({ seedKind: 'user_summary', summary: expect.stringContaining('Keep the conclusion') });
+    expect(JSON.stringify(events)).not.toMatch(/ORIGINAL_RECORD_MUST_NOT_APPEAR|sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456/);
+    expect(await daemon.sessionManager.getSessionTurnItemsAsync(session.id)).toEqual([]);
+    const parentAfter = await daemon.sessionManager.getSessionEventsAsync(parent.id);
+    expect(parentAfter.slice(0, parentBefore.length)).toEqual(parentBefore);
+    expect(parentAfter.slice(parentBefore.length).every(event => event.type === "task.state_updated")).toBe(true);
+    expect(adapter.nativeForkCounter).toBe(0);
+
+    let discarded: string | undefined;
+    explorer.attachHooks({
+      ...hooks,
+      createSession: async req => {
+        const child = await sm.createSession(req);
+        discarded = child.id;
+        return child;
+      },
+      emitCanonical: async () => { throw Error('synthetic storage failure'); },
+    });
+    await expect(explorer.forkSessionFromSummary(parent.id, { summary: 'Rollback check' })).rejects.toThrow('synthetic storage failure');
+    expect(discarded).toBeDefined();
+    expect(await sm.getSessionAsync(discarded!)).toBeNull();
+
   });
 
   it('supports native & portable Fork -> child progress -> merge_back, isolated Side Chat, and redacted JSON Bundle v2 roundtrip restore', async () => {

@@ -1281,6 +1281,13 @@ export class PluginManager {
     return [...remoteItems, ...builtinItems];
   }
 
+  /** Raw desktop resource services are reserved to bundled/trusted-local pages, not sandboxed plugin pages. */
+  isTrustedLocalUiCaller(instanceId: string): boolean {
+    const info = (this.instances.get(instanceId) ?? this.plugins.get(instanceId))?.info;
+    return Boolean(info?.devTrustedLocal || (info?.sourceKind === 'bundled'
+      && (info.executionMode === 'in-process' || BUNDLED_TRUSTED_LOCAL_IDS.has(info.id))));
+  }
+
   isInstanceEnabled(instanceId: string): boolean {
     const rec = this.instances.get(instanceId) ?? this.plugins.get(instanceId);
     return Boolean(rec?.info.enabled && this.host.status(instanceId)?.state === 'ACTIVE' && !rec.runtime?.failed);

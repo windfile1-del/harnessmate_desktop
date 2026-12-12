@@ -44,26 +44,31 @@ describe('B5-W1: Daemon Application Entry, Layout Switching, Draft Preservation 
 
     await env.manager.reloadAll();
 
-    // 1. Default bundled layout is active and explicitly bound to application.view.v1
+    // 1. Default bundled layout (Blue V10) is active and explicitly bound to application.view.v1
     const defaultRes = env.manager.resolveServiceSelection(APPLICATION_VIEW_CONTRACT);
     expect(defaultRes.status).toBe('ready');
-    expect(defaultRes.instanceId).toBe('hm.plugin.shell-default');
+    expect(defaultRes.instanceId).toBe('hm.plugin.v10-html-native');
     expect(defaultRes.source).toBe('composition');
 
     // Default layout exposes application.view.v1 service
     const defaultSvc = env.manager.host.getServiceByInstance<{
       getInfo: () => Promise<{ ok: boolean; value: { info: { layoutId: string } } }>;
-      writeLayoutState: (req: { scope: string; patch: Record<string, unknown> }) => Promise<{ ok: boolean; value: { state: Record<string, unknown> } }>;
       readLayoutState: (req: { scope: string }) => Promise<{ ok: boolean; value: { state: Record<string, unknown> } }>;
-    }>('hm.plugin.shell-default', APPLICATION_VIEW_CONTRACT);
+    }>('hm.plugin.v10-html-native', APPLICATION_VIEW_CONTRACT);
     expect(defaultSvc).toBeTruthy();
     const infoRes = await defaultSvc!.getInfo();
     expect(infoRes.ok).toBe(true);
-    expect(infoRes.value.info.layoutId).toBe('hm.plugin.shell-default');
+    expect(infoRes.value.info.layoutId).toBe('hm.plugin.v10-html-native');
 
-    // Persist layout preference in default layout's own storage
-    await defaultSvc!.writeLayoutState({ scope: 'default', patch: { sidebarCollapsed: true } });
-    const persisted = await defaultSvc!.readLayoutState({ scope: 'default' });
+    // Classic peer layout (hm.plugin.shell-default) remains available and persists its own layout state
+    const classicSvc = env.manager.host.getServiceByInstance<{
+      getInfo: () => Promise<{ ok: boolean; value: { info: { layoutId: string } } }>;
+      writeLayoutState: (req: { scope: string; patch: Record<string, unknown> }) => Promise<{ ok: boolean; value: { state: Record<string, unknown> } }>;
+      readLayoutState: (req: { scope: string }) => Promise<{ ok: boolean; value: { state: Record<string, unknown> } }>;
+    }>('hm.plugin.shell-default', APPLICATION_VIEW_CONTRACT);
+    expect(classicSvc).toBeTruthy();
+    await classicSvc!.writeLayoutState({ scope: 'default', patch: { sidebarCollapsed: true } });
+    const persisted = await classicSvc!.readLayoutState({ scope: 'default' });
     expect(persisted.value.state.sidebarCollapsed).toBe(true);
 
     // 2. Create a real workspace + active running session + unsent draft in chat.view.v1
@@ -119,11 +124,12 @@ describe('B5-W1: Daemon Application Entry, Layout Switching, Draft Preservation 
       expectedDigest: previewV1.digest,
     });
 
-    // Both default and external layouts are peer candidates for application.view.v1
+    // All bundled and external layouts are peer candidates for application.view.v1
     const afterInstall = env.manager.resolveServiceSelection(APPLICATION_VIEW_CONTRACT);
     expect(afterInstall.candidates.map((c) => c.instanceId).sort()).toEqual([
       'hm.plugin.shell-default',
       'hm.plugin.shell-lite',
+      'hm.plugin.v10-html-native',
     ]);
 
     // 4. Switch application.view.v1 binding to external hm.plugin.shell-lite
@@ -172,7 +178,7 @@ describe('B5-W1: Daemon Application Entry, Layout Switching, Draft Preservation 
     expect(disabledRes.status).toBe('disabled');
     expect(disabledRes.instanceId).toBe('hm.plugin.shell-lite');
 
-    // 7. Empty composition -> restore builtin restores hm.plugin.shell-default cleanly
+    // 7. Empty composition -> restore builtin restores hm.plugin.v10-html-native cleanly
     await env.manager.restoreComposition('empty');
     expect(env.manager.isEmptyComposition()).toBe(true);
     expect(env.manager.resolveServiceSelection(APPLICATION_VIEW_CONTRACT).status).toBe('unconfigured');
@@ -181,6 +187,6 @@ describe('B5-W1: Daemon Application Entry, Layout Switching, Draft Preservation 
     expect(env.manager.isEmptyComposition()).toBe(false);
     const restoredRes = env.manager.resolveServiceSelection(APPLICATION_VIEW_CONTRACT);
     expect(restoredRes.status).toBe('ready');
-    expect(restoredRes.instanceId).toBe('hm.plugin.shell-default');
+    expect(restoredRes.instanceId).toBe('hm.plugin.v10-html-native');
   });
 });

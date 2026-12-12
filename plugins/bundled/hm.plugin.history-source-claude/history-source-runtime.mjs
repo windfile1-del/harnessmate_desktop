@@ -458,10 +458,19 @@ function isCodexRolloutName(name, id) {
   return name.endsWith(`-${id}.jsonl`) || name.endsWith(`-${id}.jsonl.zst`) || name === `${id}.jsonl` || name === `${id}.jsonl.zst`;
 }
 
+// A history record can come from a different OS. Use the recorded path
+// syntax for its display label; never use this helper to authorize FS access.
+function recordedWorkspaceLabel(cwd) {
+  const syntax = /^[a-z]:[\\/]|^\\\\/i.test(cwd)
+    ? path.win32
+    : cwd.startsWith('/') ? path.posix : path;
+  return syntax.basename(cwd) || cwd;
+}
+
 function workspaceHintFromCwd(cwd) {
   if (!cwd || !cwd.trim()) return undefined;
   const trimmed = cwd.trim();
-  return { cwd: trimmed, label: path.basename(trimmed) || trimmed };
+  return { cwd: trimmed, label: recordedWorkspaceLabel(trimmed) };
 }
 
 function verifyExistingRoot(root) {
@@ -504,7 +513,7 @@ function matchesWorkspaceFilter(summary, workspaceId, workspaceCwd, recordWorksp
       return normCwd === normTarget || normCwd.startsWith(normTarget + path.sep);
     }
     if (label && label.toLowerCase() === workspaceId.toLowerCase()) return true;
-    if (cwd && path.basename(cwd).toLowerCase() === workspaceId.toLowerCase()) return true;
+    if (cwd && recordedWorkspaceLabel(cwd).toLowerCase() === workspaceId.toLowerCase()) return true;
     return false;
   }
   return true;

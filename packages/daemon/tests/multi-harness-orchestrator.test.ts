@@ -90,6 +90,7 @@ class OrchestratorMockAdapter implements HarnessAdapter {
   readonly description = 'Orchestrator mock adapter';
   readonly protocolLabel = 'mock-orch';
   readonly pluginMcpTransport = 'http' as const;
+  readonly supportsStrictReadOnly = true;
   readonly capabilities: HarnessCapabilities;
   readonly capabilitiesV2: HarnessCapabilitiesV2;
 
@@ -297,11 +298,14 @@ describe('Phase 3.2 · Multi-Harness Parallel Orchestrator (Scenario D)', { time
       requestedApprovalPolicy: 'full_auto',
     });
 
-    expect(run.effectiveApprovalPolicy).toBe('manual');
+    expect(run.effectiveApprovalPolicy).toBe('plan');
     const childSession = daemon.store.getSession(run.childSessionId)!;
-    expect(childSession.permissionMode).toBe('manual');
+    expect(childSession.permissionMode).toBe('plan');
     expect(childSession.parentSessionId).toBe(parent.id);
-    expect(childAdapter.sessions[0]!.config.permissionMode).toBe('manual');
+    expect(childAdapter.sessions[0]!.config).toMatchObject({ permissionMode: 'plan', strictReadOnly: true });
+    expect(childAdapter.sessions[0]!.config.pluginMcp).toBeUndefined();
+    await expect(daemon.sessionManager.updateSession(childSession.id, { permissionMode: 'manual' }))
+      .rejects.toMatchObject({ code: 'E_PERMISSION_DENIED' });
   });
 
   it('rejects worktree_write 100% in non-Git workspaces with zero mutations, while allowing read_only', async () => {
@@ -359,6 +363,45 @@ describe('Phase 3.2 · Multi-Harness Parallel Orchestrator (Scenario D)', { time
     expect(parsed.subagent.worktreePath).toBeNull();
   });
 
+  it('routes a same-name harness switch to a distinct provider without reusing the old native thread', async () => {
+    const rootPath = makeTempDir('hm-driver-provider-ws-');
+    const daemon = await createTestDaemon([]);
+    const a = Object.assign(new OrchestratorMockAdapter({ id: 'shared-codex', kind: 'codex' }), {
+      providerPluginId: 'fixture-a', providerInstanceId: 'fixture-a', providerRunId: 'run-a',
+    });
+    const b = Object.assign(new OrchestratorMockAdapter({ id: 'shared-codex', kind: 'codex' }), {
+      providerPluginId: 'fixture-b', providerInstanceId: 'fixture-b', providerRunId: 'run-b',
+    });
+    for (const adapter of [a, b]) {
+      daemon.registry.registerProviderDriver({
+        pluginId: adapter.providerPluginId, providerInstanceId: adapter.providerInstanceId,
+        providerRunId: adapter.providerRunId, driverId: 'codex', harnessId: adapter.id, adapter,
+      });
+    }
+
+    const workspace = await daemon.sessionManager.addWorkspace(rootPath, 'routing fixture');
+    const original = await daemon.sessionManager.createSession({
+      workspaceId: workspace.id, harnessId: a.id, driverProviderInstanceId: a.providerInstanceId, permissionMode: 'manual',
+    });
+    await daemon.sessionManager.sendTurn(original.id, 'first benign prompt');
+    const aState = await daemon.sessionManager.getSessionAsync(original.id);
+    expect(aState?.nativeSessionId).toBeTruthy();
+
+    const switched = await daemon.sessionManager.switchHarness(original.id, {
+      targetHarnessId: b.id, driverProviderInstanceId: b.providerInstanceId,
+    });
+    expect(switched.session.driverProviderInstanceId).toBe(b.providerInstanceId);
+    expect(switched.session.nativeSessionId).toBeNull();
+    expect(a.sessions[0]?.disposed).toBe(true);
+
+    await daemon.sessionManager.sendTurn(original.id, 'second benign prompt');
+    expect(a.sessions[0]?.turns).toHaveLength(1);
+    expect(b.sessions[0]?.turns[0]?.text).toContain('second benign prompt');
+    expect(b.sessions[0]?.config.nativeSessionId).toBeNull();
+    const bState = await daemon.sessionManager.getSessionAsync(original.id);
+    expect(bState?.nativeSessionId).not.toBe(aState?.nativeSessionId);
+  });
+
   it('enforces maxDepth = 1 recursion guard and maxConcurrent = 4 pool limit', async () => {
     const repo = initTempGitRepo();
     const adapter = new OrchestratorMockAdapter({ id: 'orch-eng' });
@@ -373,17 +416,20 @@ describe('Phase 3.2 · Multi-Harness Parallel Orchestrator (Scenario D)', { time
 
     const orch = daemon.sessionManager.getOrchestratorService();
 
-    // Spawn 4 active held subagents -> all 4 succeed
-    const spawned = [];
-    for (let i = 1; i <= 4; i += 1) {
-      const sub = await orch.delegateTask(parent.id, {
+    // Submit concurrently to cover the setup gap before records are persisted.
+    const requests = await Promise.allSettled(
+      Array.from({ length: 5 }, (_, i) => orch.delegateTask(parent.id, {
         targetInstanceId: 'orch-eng',
-        roleTitle: `Worker ${i}`,
-        prompt: `__HOLD__ task ${i}`,
+        roleTitle: `Worker ${i + 1}`,
+        prompt: `__HOLD__ task ${i + 1}`,
         isolation: 'read_only',
-      });
-      spawned.push(sub);
-    }
+      })),
+    );
+    const spawned = requests.flatMap((result) => result.status === 'fulfilled' ? [result.value] : []);
+    expect(spawned).toHaveLength(4);
+    expect(requests.find((result) => result.status === 'rejected')).toMatchObject({
+      reason: { code: 'E_MAX_CONCURRENT_EXCEEDED' },
+    });
     expect(orch.getBoard(parent.id).activeCount).toBe(4);
 
     // 5th concurrent subagent -> hard intercepted
@@ -703,7 +749,7 @@ describe('Phase 3.2 · Multi-Harness Parallel Orchestrator (Scenario D)', { time
       targetInstanceId: 'eng-beta',
       roleTitle: 'Approval Trigger',
       prompt: '__APPROVAL__ run risky command',
-      isolation: 'read_only',
+      isolation: 'worktree_write',
     });
     await waitForCondition(() => daemon.sessionManager.listPendingApprovals(approvalSub.childSessionId).length === 1);
     const globalPending = daemon.sessionManager.listPendingApprovals();

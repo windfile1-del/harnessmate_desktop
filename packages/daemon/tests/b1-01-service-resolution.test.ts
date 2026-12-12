@@ -514,6 +514,7 @@ it('loads distribution defaults from harnessmate-core data, preserves legacy pro
     'harness.driver.agy.v1': 'harness-agy',
     'harness.driver.claude.v1': 'harness-claude',
     'harness.driver.codex.v1': 'harness-codex',
+    'codex.runtime.v1': 'harness-codex',
     'harness.mcp-config.v1': 'core.mcp-hub',
     'harness.model-catalog.v1': 'usage',
     'harness.usage.v1': 'usage',

@@ -290,6 +290,21 @@ export function createDefaultSessionDataPlugin(
           return peerOk(outcome);
         },
 
+        async updateWorkspaceSettings(req) {
+          const denied = assertWritable();
+          if (denied) return denied;
+          const updated = repo.updateWorkspaceSettings(req.workspaceId, req.expectedRootPath, req.name, req.root);
+          if (updated) {
+            publishChannel({
+              kind: 'workspace_changed',
+              stream: streamRef(),
+              changeSeq: readLatestChangeSeq(),
+              workspaceId: updated.id,
+            });
+          }
+          return peerOk({ workspace: updated ? toWorkspaceDto(updated) : null });
+        },
+
         async updateWorkspaceGit(req) {
           const denied = assertWritable();
           if (denied) return denied;
@@ -371,6 +386,7 @@ export function createDefaultSessionDataPlugin(
             updatedAt: s.updatedAt ?? now,
           };
           const created = repo.createSession(sessionInput, {
+            expectedWorkspaceRootPath: req.expectedWorkspaceRootPath,
             ownerInstanceId: instanceId,
             initializeLegacyTaskState: true,
           });
@@ -564,18 +580,27 @@ export function createDefaultSessionDataPlugin(
           const limit = typeof req.limit === 'number' && Number.isFinite(req.limit)
             ? Math.min(2000, Math.max(1, Math.floor(req.limit)))
             : 50;
+          if (req.afterItemId !== undefined && (
+            typeof req.afterItemId !== 'string' || typeof req.afterSeq !== 'number' ||
+            !Number.isSafeInteger(req.afterSeq) || req.afterSeq < 0
+          )) {
+            return peerErr('invalid_request', 'afterItemId requires a non-negative afterSeq cursor.');
+          }
           const raw = repo.listTurnItems(req.sessionId, {
             afterSeq: req.afterSeq,
+            afterItemId: req.afterItemId,
+            beforeSeq: req.beforeSeq,
             turnId: req.turnId,
             blockTypes: req.blockTypes,
-            limit: 2000,
+            limit,
+            lookahead: true,
           });
-          const filtered = req.beforeSeq !== undefined ? raw.filter((item) => item.seq < req.beforeSeq!) : raw;
-          const sliced = filtered.slice(0, limit);
-          const nextSeq = filtered.length > limit && sliced.length > 0 ? sliced[sliced.length - 1]!.seq : null;
+          const sliced = raw.slice(0, limit);
+          const cursor = raw.length > limit ? sliced.at(-1) : undefined;
           return peerOk({
             items: sliced,
-            nextSeq,
+            nextSeq: cursor?.seq ?? null,
+            nextItemId: cursor?.itemId ?? null,
             stream: streamRef(),
           });
         },
@@ -950,13 +975,7 @@ export function createDefaultSessionDataPlugin(
             outputTokens: agg.outputTokens,
             cachedTokens: agg.cachedTokens,
             costUsd: agg.costUsd,
-            dailyBuckets: agg.dailyBuckets.map((b) => ({
-              date: b.date,
-              inputTokens: b.tokens,
-              outputTokens: 0,
-              cachedTokens: 0,
-              costUsd: 0,
-            })),
+            dailyBuckets: agg.dailyUsage,
           }));
           return peerOk({ aggregates });
         },

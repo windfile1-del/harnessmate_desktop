@@ -1,5 +1,7 @@
+import path from 'node:path';
 import {
   SESSION_DATA_CONTRACT,
+  PluginApiError,
   type Disposer,
   type PluginSqlCommitMetaV1,
   type PluginSqlResourceV1,
@@ -55,6 +57,12 @@ export interface LocalHarnessUsageAggregate {
 export interface LocalInstanceUsageAggregate extends LocalHarnessUsageAggregate {
   instanceId: string;
   dailyBuckets: DailyTokenBucket[];
+}
+
+type DailyUsage = import('@harnessmate/plugin-api').SessionUsageAggregateDto['dailyBuckets'][number];
+
+interface DetailedInstanceUsageAggregate extends LocalInstanceUsageAggregate {
+  dailyUsage: DailyUsage[];
 }
 
 export type SessionChangeKind = 'upsert_item' | 'upsert_session' | 'delete_session' | 'delete_item';
@@ -356,6 +364,12 @@ export class SessionDataRepository {
 
   ensureMigrated() {
     const status = this.db.runMigration(sessionDataMigration);
+    if (!status.compatible) {
+      throw new PluginApiError(
+        'E_SERVICE_UNAVAILABLE',
+        `Session database schema ${status.storedVersion} is newer than supported (${status.supportedVersion}). Upgrade HarnessMate to open it.`,
+      );
+    }
     if (!this.db.tableExists('session_turn_receipts')) {
       this.db.runImmediate((tx) => {
         tx.exec(`
@@ -543,6 +557,46 @@ export class SessionDataRepository {
     });
   }
 
+  updateWorkspaceSettings(
+    id: string,
+    expectedRootPath: string,
+    name?: string,
+    root?: { path: string; isGitRepo: boolean; gitBranch: string | null },
+  ): Workspace | null {
+    return this.db.runImmediate((tx) => {
+      const row = tx.get<WorkspaceRow>('SELECT * FROM workspaces WHERE id = ?', [id]);
+      if (!row) return null;
+      const current = mapWorkspace(row);
+      if (current.rootPath !== expectedRootPath) {
+        throw new PluginApiError('E_CONFLICT', '项目目录已更改，请重新打开项目设置。');
+      }
+      if (root) {
+        if (tx.get('SELECT id FROM sessions WHERE workspace_id = ? LIMIT 1', [id])) {
+          throw new PluginApiError('E_CONFLICT', '项目已有会话（包括归档和镜像），不能更改目录。');
+        }
+        const overlaps = (a: string, b: string) => {
+          const contains = (base: string, candidate: string) => {
+            const rel = path.relative(base,candidate);
+            return !rel || (rel !== '..' && !rel.startsWith('..'+path.sep) && !path.isAbsolute(rel));
+          };
+          return contains(a,b) || contains(b,a);
+        };
+        const existing = tx.query<{ root_path: string }>('SELECT root_path FROM workspaces WHERE id != ?', [id]);
+        if (existing.some(other=>overlaps(other.root_path,root.path))) {
+          throw new PluginApiError('E_CONFLICT', '目标目录与另一项目的目录重叠。');
+        }
+        tx.run('UPDATE workspaces SET name = ?, root_path = ?, is_git_repo = ?, git_branch = ? WHERE id = ?', [
+          name ?? current.name, root.path, root.isGitRepo ? 1 : 0, root.gitBranch, id,
+        ]);
+      } else if (name !== undefined) {
+        tx.run('UPDATE workspaces SET name = ? WHERE id = ?', [name, id]);
+      }
+      return {...current, name: name ?? current.name, ...(root
+        ? { rootPath: root.path, isGitRepo: root.isGitRepo, gitBranch: root.gitBranch }
+        : {})};
+    });
+  }
+
   updateWorkspaceGit(id: string, isGitRepo: boolean, gitBranch: string | null): void {
     this.db.runImmediate((tx) => {
       tx.run('UPDATE workspaces SET is_git_repo = ?, git_branch = ? WHERE id = ?', [
@@ -657,9 +711,15 @@ export class SessionDataRepository {
 
   createSession(
     session: Session,
-    opts?: { ownerInstanceId?: string; initializeLegacyTaskState?: boolean },
+    opts?: { ownerInstanceId?: string; initializeLegacyTaskState?: boolean; expectedWorkspaceRootPath?: string },
   ): Session {
     return this.db.runImmediate((tx) => {
+      if (opts?.expectedWorkspaceRootPath !== undefined) {
+        const work = tx.get<{ root_path: string }>('SELECT root_path FROM workspaces WHERE id = ?', [session.workspaceId]);
+        if (work?.root_path !== opts.expectedWorkspaceRootPath) {
+          throw new PluginApiError('E_CONFLICT', '项目目录在创建会话期间已更改，请重试。');
+        }
+      }
       const participating =
         session.participatingHarnesses && session.participatingHarnesses.length > 0
           ? session.participatingHarnesses
@@ -938,9 +998,9 @@ export class SessionDataRepository {
     });
   }
 
-  getUsageAggregatesByInstance(): Map<string, LocalInstanceUsageAggregate> {
+  getUsageAggregatesByInstance(): Map<string, DetailedInstanceUsageAggregate> {
     return this.db.runRead((tx) => {
-      const result = new Map<string, LocalInstanceUsageAggregate>();
+      const result = new Map<string, DetailedInstanceUsageAggregate>();
       if (!tx.tableExists('sessions')) return result;
       const runRows = tx.tableExists('session_runs')
         ? tx.query<{
@@ -953,7 +1013,7 @@ export class SessionDataRepository {
 
       const map = new Map<
         string,
-        LocalInstanceUsageAggregate & { _sessions: Set<string>; _daily: Map<string, number> }
+        LocalHarnessUsageAggregate & { _sessions: Set<string>; _daily: Map<string, DailyUsage> }
       >();
       const sessionsCoveredByRuns = new Set<string>();
 
@@ -961,41 +1021,44 @@ export class SessionDataRepository {
         let agg = map.get(instanceId);
         if (!agg) {
           agg = {
-            instanceId,
             harnessId: instanceId,
             sessionCount: 0,
             inputTokens: 0,
             outputTokens: 0,
             cachedTokens: 0,
             costUsd: 0,
-            dailyBuckets: [],
             _sessions: new Set<string>(),
-            _daily: new Map<string, number>(),
+            _daily: new Map<string, DailyUsage>(),
           };
           map.set(instanceId, agg);
         }
         return agg;
       };
 
-      const cutoffMs = Date.now() - 14 * 86_400_000;
+      const today = Math.floor(Date.now() / 86_400_000) * 86_400_000;
+      const cutoffMs = today - 370 * 86_400_000;
+      function recordUsage(agg: ReturnType<typeof ensure>, usage: TokenUsage, timestamp: number) {
+        const { inputTokens = 0, outputTokens = 0, costUsd = 0 } = usage;
+        const cachedTokens = usage.cachedTokens || usage.cacheReadTokens || 0;
+        agg.inputTokens += inputTokens;
+        agg.outputTokens += outputTokens;
+        agg.cachedTokens += cachedTokens;
+        agg.costUsd += costUsd;
+        if (timestamp < cutoffMs) return;
+        const date = new Date(timestamp).toISOString().slice(0, 10);
+        const bucket = agg._daily.get(date) ?? { date, inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUsd: 0 };
+        bucket.inputTokens += inputTokens;
+        bucket.outputTokens += outputTokens;
+        bucket.cachedTokens += cachedTokens;
+        bucket.costUsd += costUsd;
+        agg._daily.set(date, bucket);
+      }
       for (const row of runRows) {
         const agg = ensure(row.instance_id);
         agg._sessions.add(row.session_id);
         sessionsCoveredByRuns.add(`${row.instance_id}::${row.session_id}`);
         const usage = safeJsonParse<TokenUsage | null>(row.usage_json, null);
-        if (usage) {
-          agg.inputTokens += usage.inputTokens || 0;
-          agg.outputTokens += usage.outputTokens || 0;
-          agg.cachedTokens += usage.cachedTokens || usage.cacheReadTokens || 0;
-          agg.costUsd += usage.costUsd || 0;
-          if (row.started_at >= cutoffMs) {
-            const day = new Date(row.started_at).toISOString().slice(0, 10);
-            agg._daily.set(
-              day,
-              (agg._daily.get(day) ?? 0) + (usage.inputTokens || 0) + (usage.outputTokens || 0),
-            );
-          }
-        }
+        if (usage) recordUsage(agg, usage, row.started_at);
       }
 
       const sessionRows = tx.query<{
@@ -1010,26 +1073,14 @@ export class SessionDataRepository {
         agg._sessions.add(row.id);
         if (sessionsCoveredByRuns.has(`${row.harness_id}::${row.id}`)) continue;
         const usage = safeJsonParse<TokenUsage | null>(row.usage_json, null);
-        if (usage) {
-          agg.inputTokens += usage.inputTokens || 0;
-          agg.outputTokens += usage.outputTokens || 0;
-          agg.cachedTokens += usage.cachedTokens || usage.cacheReadTokens || 0;
-          agg.costUsd += usage.costUsd || 0;
-          if (row.updated_at >= cutoffMs) {
-            const day = new Date(row.updated_at).toISOString().slice(0, 10);
-            agg._daily.set(
-              day,
-              (agg._daily.get(day) ?? 0) + (usage.inputTokens || 0) + (usage.outputTokens || 0),
-            );
-          }
-        }
+        if (usage) recordUsage(agg, usage, row.updated_at);
       }
 
       for (const [instanceId, agg] of map.entries()) {
-        const dailyBuckets: DailyTokenBucket[] = [...agg._daily.entries()]
-          .sort(([a], [b]) => a.localeCompare(b))
-          .slice(-14)
-          .map(([date, tokens]) => ({ date, tokens }));
+        const dailyUsage = [...agg._daily.values()].sort((a, b) => a.date.localeCompare(b.date));
+        const recent = new Date(Date.now() - 14 * 86_400_000).toISOString().slice(0, 10);
+        const dailyBuckets = dailyUsage.filter((day) => day.date >= recent).slice(-14)
+          .map(({ date, inputTokens, outputTokens }) => ({ date, tokens: inputTokens + outputTokens }));
         result.set(instanceId, {
           instanceId,
           harnessId: instanceId,
@@ -1039,6 +1090,7 @@ export class SessionDataRepository {
           cachedTokens: agg.cachedTokens,
           costUsd: agg.costUsd,
           dailyBuckets,
+          dailyUsage,
         });
       }
       return result;
@@ -1657,7 +1709,7 @@ export class SessionDataRepository {
 
   upsertTurnItem(item: TurnBlockRecord): TurnBlockRecord {
     return this.db.runImmediate((tx) => {
-      tx.run(
+      const writeResult = tx.run(
         `INSERT INTO session_turn_items (
           item_id, session_id, turn_id, seq, instance_id, driver_id, block_type,
           status, title, text_body, payload_json, output_omitted, omitted_bytes,
@@ -1671,7 +1723,8 @@ export class SessionDataRepository {
           output_omitted = excluded.output_omitted,
           omitted_bytes = excluded.omitted_bytes,
           raw_ref_json = COALESCE(excluded.raw_ref_json, session_turn_items.raw_ref_json),
-          updated_at = excluded.updated_at`,
+          updated_at = excluded.updated_at
+        WHERE session_turn_items.session_id = excluded.session_id`,
         [
           item.itemId,
           item.sessionId,
@@ -1691,6 +1744,9 @@ export class SessionDataRepository {
           item.updatedAt,
         ],
       );
+      if (writeResult.changes === 0) {
+        throw new PluginApiError('E_CONFLICT', 'The turn item ID already belongs to a different session.');
+      }
       if (!isSecretTurnBlock(item.blockType, item.payload) && (item.textBody ?? '').trim()) {
         const row = tx.get<{ workspace_id?: string }>('SELECT workspace_id FROM sessions WHERE id = ?', [
           item.sessionId,
@@ -1880,14 +1936,31 @@ export class SessionDataRepository {
 
   listTurnItems(
     sessionId: string,
-    opts?: { afterSeq?: number; turnId?: string; blockTypes?: string[]; limit?: number },
+    opts?: {
+      afterSeq?: number;
+      afterItemId?: string;
+      beforeSeq?: number;
+      turnId?: string;
+      blockTypes?: string[];
+      limit?: number;
+      lookahead?: boolean;
+    },
   ): TurnBlockRecord[] {
     return this.db.runRead((tx) => {
       const clauses = ['session_id = ?'];
       const params: (string | number)[] = [sessionId];
       if (opts?.afterSeq !== undefined) {
-        clauses.push('seq > ?');
-        params.push(opts.afterSeq);
+        if (opts.afterItemId !== undefined) {
+          clauses.push('(seq, item_id) > (?, ?)');
+          params.push(opts.afterSeq, opts.afterItemId);
+        } else {
+          clauses.push('seq > ?');
+          params.push(opts.afterSeq);
+        }
+      }
+      if (opts?.beforeSeq !== undefined) {
+        clauses.push('seq < ?');
+        params.push(opts.beforeSeq);
       }
       if (opts?.turnId) {
         clauses.push('turn_id = ?');
@@ -1898,11 +1971,11 @@ export class SessionDataRepository {
         params.push(...opts.blockTypes);
       }
       const limit = Math.min(2000, Math.max(1, opts?.limit ?? 500));
-      params.push(limit);
+      params.push(limit + (opts?.lookahead ? 1 : 0));
       const rows = tx.query<TurnItemRow>(
         `SELECT * FROM session_turn_items
          WHERE ${clauses.join(' AND ')}
-         ORDER BY seq ASC, created_at ASC
+         ORDER BY seq ASC, item_id ASC
          LIMIT ?`,
         params,
       );
@@ -2101,7 +2174,12 @@ export class SessionDataRepository {
     return this.db.runImmediate((tx) => {
       const now = Date.now();
       const runningSess = tx.query<{ id: string; workspace_id: string }>(
-        "SELECT id, workspace_id FROM sessions WHERE status IN ('running', 'awaiting_approval')",
+        // Capture orphaned approval turns before marking their runs interrupted.
+        // Independent pending requests with no running turn remain owned by the request provider.
+        `SELECT id, workspace_id FROM sessions
+          WHERE status = 'running' OR (status = 'awaiting_approval' AND EXISTS (
+            SELECT 1 FROM session_runs WHERE session_id = sessions.id AND status = 'running'
+          ))`,
       );
       const settledItems = this.settleRunningTurnItems(undefined, 'interrupted');
       const runsRes = tx.run(
@@ -2114,14 +2192,6 @@ export class SessionDataRepository {
       }
       const touchedSessions: Array<{ id: string; workspaceId: string }> = [];
       for (const row of runningSess) {
-        const sess = this.getSessionInTx(tx, row.id);
-        const hasRunningRun = tx.get<{ hit?: number }>(
-          "SELECT 1 AS hit FROM session_runs WHERE session_id = ? AND status = 'running' LIMIT 1",
-          [row.id],
-        );
-        if (sess?.status === 'awaiting_approval' && !hasRunningRun?.hit) {
-          continue;
-        }
         this.updateSession(row.id, { status: 'error' });
         touchedSessions.push({ id: row.id, workspaceId: row.workspace_id });
       }

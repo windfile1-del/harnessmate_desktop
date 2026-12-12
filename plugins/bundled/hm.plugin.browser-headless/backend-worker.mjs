@@ -104,6 +104,10 @@ async function loadUrl(rawUrl, pushHistory = true, sessionId = null) {
   }
 
   const res = await fetch(parsedUrl.toString(), { signal: AbortSignal.timeout(8000) });
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error('目标网页返回 HTTP ' + res.status);
+  }
   const contentType = res.headers.get('content-type') || '';
   const rawBody = await res.text();
   const parsed = contentType.includes('html') || /^\s*</.test(rawBody)

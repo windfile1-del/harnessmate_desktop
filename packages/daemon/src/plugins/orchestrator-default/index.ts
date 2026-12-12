@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import {
   PluginApiError,
+  PEER_CONTRACTS,
   SESSION_ORCHESTRATION_CONTRACT,
   SESSION_ORCHESTRATION_CONTRACT_VERSION,
   type PluginSqlResourceV1,
@@ -19,11 +20,13 @@ import type {
   Session,
   SubagentStatus,
 } from '@harnessmate/protocol';
-import { resolveDriverForScope } from '../../core/driver-peer-router.js';
+import { recordDriverOwner, resolveDriverForScope } from '../../core/driver-peer-router.js';
 import {
   ORCHESTRATOR_PLUGIN_ID,
   OrchestratorError,
   OrchestratorService,
+  isReadOnlySubagent,
+  recordReadOnlySubagent,
   type OrchestratorStorePort,
   type OrchestratorWorktreePolicy,
 } from '../../core/orchestrator-service.js';
@@ -35,6 +38,7 @@ import {
   resolveSessionRuntimeProvider,
 } from '../../core/session-peer-router.js';
 import { SessionDataClient } from '../../core/session-data-client.js';
+import { SESSION_RUNTIME_DEFAULT_PLUGIN_ID } from '../session-runtime-default/index.js';
 import type { TaskLedgerService } from '../../core/task-ledger-service.js';
 import { resolveOptionalGitWorkspaceProvider, unwrapPeerServiceResult } from '../../core/w1-service-helpers.js';
 import type { KernelDatabase } from '../../db/kernel-db.js';
@@ -71,6 +75,7 @@ function mapOrchestratorErrCode(code: string): 'invalid_request' | 'permission_d
     case 'E_SUBAGENT_BUSY':
       return 'busy';
     case 'E_CONSUMER_PROVENANCE_BLOCKED':
+    case 'E_READ_ONLY_UNSUPPORTED':
       return 'permission_denied';
     case 'E_MERGE_CONFLICT':
     case 'E_SUBAGENT_ACTIVE':
@@ -161,6 +166,14 @@ export function createOrchestratorPlugin(params: {
       const kernelDb = params.kernelDb ?? params.store?.kernelDb;
       const repo = new OrchestratorRepository(sqlResource);
       repo.ensureMigrated();
+      // Migrate old read-only children too; restart/disable must not loosen their policy.
+      if (kernelDb) {
+        for (const run of repo.listSubagentRuns({})) {
+          if (run.isolation !== 'read_only' || isReadOnlySubagent(kernelDb, run.childSessionId)) continue;
+          const dataOwner = kernelDb.getResourceOwner('session', run.childSessionId, PEER_CONTRACTS.sessionData);
+          if (dataOwner?.workspaceId) recordReadOnlySubagent(kernelDb, run.childSessionId, dataOwner.workspaceId);
+        }
+      }
       const cfg = (settings ?? {}) as {
         maxDepth?: number;
         maxConcurrent?: number;
@@ -222,6 +235,7 @@ export function createOrchestratorPlugin(params: {
             harnessId: targetInstanceId,
             workspaceId: parentSession.workspaceId,
             sessionId: parentSession.id,
+            currentHarnessId: parentSession.harnessId,
             store: kernelDb,
           }).adapter;
         },
@@ -284,6 +298,8 @@ export function createOrchestratorPlugin(params: {
           cwd,
           worktreeBranch,
           permissionMode,
+          strictReadOnly,
+          driverProviderInstanceId,
           model,
         }) => {
           const pm = resolvePluginManager();
@@ -292,6 +308,8 @@ export function createOrchestratorPlugin(params: {
                 harnessId: targetInstanceId,
                 workspaceId: parentSession.workspaceId,
                 sessionId: parentSession.id,
+                currentHarnessId: parentSession.harnessId,
+                driverProviderInstanceId,
                 store: kernelDb,
               })
             : null;
@@ -299,10 +317,20 @@ export function createOrchestratorPlugin(params: {
           if (!adapter) {
             throw new Error(`Target harness instance not registered: ${targetInstanceId}`);
           }
+          if (strictReadOnly && (!kernelDb || adapter.supportsStrictReadOnly !== true)) {
+            throw new OrchestratorError('E_READ_ONLY_UNSUPPORTED', 'Cannot guarantee a read-only sandbox for this delegation');
+          }
           const resolvedHarnessId = driverSelection?.harnessId ?? adapter.id;
+          const providerId = driverSelection?.providerInstanceId ?? adapter.providerInstanceId;
+          const recordChildIsolation = (id: string) => {
+            if (!kernelDb) return;
+            if (strictReadOnly) recordReadOnlySubagent(kernelDb, id, parentSession.workspaceId);
+            if (providerId) recordDriverOwner(kernelDb, id, providerId, parentSession.workspaceId);
+          };
           const childId = `sess_${crypto.randomBytes(6).toString('hex')}`;
           const now = Date.now();
 
+          recordChildIsolation(childId);
           if (pm) {
             try {
               const dataProvider = resolveSessionDataProvider(pm, {
@@ -351,8 +379,7 @@ export function createOrchestratorPlugin(params: {
               );
               return childModel;
             } catch (err) {
-              if (err instanceof OrchestratorError) throw err;
-              if (!params.store?.createSession) throw err;
+              if (err instanceof OrchestratorError || !params.store?.createSession) throw err;
             }
           }
 
@@ -398,6 +425,10 @@ export function createOrchestratorPlugin(params: {
               sessionId,
               workspaceId: session?.workspaceId,
             });
+            if (kernelDb && isReadOnlySubagent(kernelDb, sessionId) &&
+                runtimeProvider.instanceId !== SESSION_RUNTIME_DEFAULT_PLUGIN_ID) {
+              throw new OrchestratorError('E_READ_ONLY_UNSUPPORTED', 'Read-only delegation requires the built-in session runtime');
+            }
             const receipt = unwrapPeerServiceResult(
               await runtimeProvider.service.sendTurn({
                 sessionId,

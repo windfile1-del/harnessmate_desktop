@@ -95,19 +95,54 @@ async function readEventsFromClient(
   return result;
 }
 
-export function startTaskLedgerProjection(options: {
+interface TaskLedgerProjectionOptions {
   kernelDb: KernelDatabase;
   dataClient: SessionDataClient;
   ledgerRepo?: TaskLedgerRepository;
-  changes?: SessionChangeFeedService;
+  changeFeed?: {
+    get(): SessionChangeFeedService | undefined;
+    subscribe(listener: () => void): () => void;
+  };
   events: DaemonEventBus;
   instanceId: string;
   ledger: TaskLedgerService;
   owns(session: Session): boolean;
   publish(state: SessionTaskState): void;
   report(error: unknown): void;
-}): () => void {
-  const { kernelDb, dataClient, ledgerRepo, changes, events, instanceId, ledger, owns, publish, report } = options;
+}
+
+export function startTaskLedgerProjection(options: TaskLedgerProjectionOptions): () => void {
+  const { changeFeed, report } = options;
+  let changes = changeFeed?.get();
+  let stopProjection: (() => void) | undefined = runProjection(options, changes);
+  let disposed = false;
+  const unsubscribe = changeFeed?.subscribe(() => {
+    if (disposed) return;
+    const current = changeFeed.get();
+    if (current === changes) return;
+    changes = current;
+    stopProjection?.();
+    stopProjection = undefined;
+    // Host notifications occur during service registration and teardown.
+    queueMicrotask(() => {
+      if (disposed || stopProjection) return;
+      try {
+        stopProjection = runProjection(options, changes);
+      } catch (error) {
+        report(error);
+      }
+    });
+  });
+
+  return () => {
+    disposed = true;
+    unsubscribe?.();
+    stopProjection?.();
+  };
+}
+
+function runProjection(options: TaskLedgerProjectionOptions, changes?: SessionChangeFeedService): () => void {
+  const { kernelDb, dataClient, ledgerRepo, events, instanceId, ledger, owns, publish, report } = options;
   const scope = GLOBAL_WORKSPACE_SCOPE;
   const pending = new Set<string>();
   const startupMirrors = new Set<string>();
@@ -123,8 +158,10 @@ export function startTaskLedgerProjection(options: {
     if (seededInitial) return;
     seededInitial = true;
     for (const provider of dataClient.listActiveProviders()) {
+      if (!active) return;
       try {
         const res = await provider.service.listSessions({ includeArchived: true });
+        if (!active) return;
         if (res.ok) {
           for (const s of res.value.sessions) {
             pending.add(s.id);
@@ -144,7 +181,7 @@ export function startTaskLedgerProjection(options: {
     } catch {
       return;
     }
-    if (!dto) return;
+    if (!active || !dto) return;
     const session = toSessionModel(dto);
     if (!owns(session)) return;
     const rawValue = kernelDb.getPluginStorageValue(scope, instanceId, cursorKey(id));
@@ -164,6 +201,7 @@ export function startTaskLedgerProjection(options: {
     const records = (await readEventsFromClient(dataClient, id, cursor, session.lastSeq)).filter(
       (event) => event.payload.maintenance !== true,
     );
+    if (!active || !kernelDb.isOpen()) return;
     if (records.length === 0) {
       if (rawValue === undefined) {
         ledger.syncSession(session);
@@ -188,6 +226,7 @@ export function startTaskLedgerProjection(options: {
           afterSeq: scanCursor,
           limit: 1000,
         });
+        if (!active) return;
         if (!page.events.length) break;
         for (const ev of page.events) {
           if (ev.seq > session.lastSeq) break;
@@ -216,7 +255,7 @@ export function startTaskLedgerProjection(options: {
       const git = event.turnId && terminalEvents.has(event.type) ? await ledger.readGitChanges(session) : [];
       if (!active || !kernelDb.isOpen()) return;
       const currentDto = await dataClient.getSession(id).catch(() => null);
-      if (!currentDto) return;
+      if (!active || !currentDto) return;
       const current = toSessionModel(currentDto);
       if (!owns(current) || current.lastSeq < event.seq) return;
       const turnEvents =
@@ -265,6 +304,7 @@ export function startTaskLedgerProjection(options: {
     const retry = new Set<string>();
     try {
       await seedAllSessions();
+      if (!active) return;
       if (changes) {
         let more = true;
         while (active && more) {
@@ -304,7 +344,13 @@ export function startTaskLedgerProjection(options: {
     } finally {
       running = false;
       for (const id of retry) pending.add(id);
-      if (active && (pending.size || deleted.size || (changes && changes.getLatestSeq() > changeSeq))) schedule(1_000);
+      if (active) {
+        try {
+          if (pending.size || deleted.size || (changes && changes.getLatestSeq() > changeSeq)) schedule(1_000);
+        } catch (error) {
+          report(error);
+        }
+      }
     }
   }
 

@@ -246,18 +246,33 @@ describe('B1-06 · Batch 1 Integrated Distribution, Compat Routes & Recovery', (
     }>;
     expect(customSessions.length).toBeGreaterThan(0);
 
-    const nativeImportRes = await daemon.app.inject({
+    const importCustom = (mode: 'attach' | 'mirror') => daemon.app.inject({
       method: 'POST',
       url: '/api/v1/plugin-instances/hm.plugin.history-import/routes/import',
       payload: {
-        input: { kind: 'native', ref: customSessions[0]!.ref, mode: 'attach' },
+        input: { kind: 'native', ref: customSessions[0]!.ref, mode },
         workspaceId: wsA.id,
-        requestId: 'b1-06-custom-import-1',
+        requestId: `b1-06-custom-import-${mode}`,
       },
     });
+
+    // The sample is history-only; the default distribution has no matching
+    // ACP driver that could resume this native session.
+    const attachRes = await importCustom('attach');
+    expect(attachRes.statusCode).toBe(200);
+    expect(attachRes.json()).toMatchObject({ ok: false, error: { code: 'not_importable' } });
+
+    const nativeImportRes = await importCustom('mirror');
     expect(nativeImportRes.statusCode).toBe(200);
-    expect(nativeImportRes.json().ok).toBe(true);
-    const customImportedSessionId = nativeImportRes.json().value.sessionId as string;
+    const nativeImport = nativeImportRes.json();
+    expect(nativeImport.ok, JSON.stringify(nativeImport.error)).toBe(true);
+    expect(nativeImport.value.mode).toBe('mirror');
+    const customImportedSessionId = nativeImport.value.sessionId as string;
+    expect(await daemon.sessionManager.getSessionAsync(customImportedSessionId)).toMatchObject({
+      workspaceId: wsA.id,
+      nativeSessionId: null,
+      importMode: 'mirror',
+    });
 
     // Import Chinese bundles through /api/v1/sessions/import-bundle (routed via hm.plugin.history-import -> core.history-session-data)
     const bundleARes = await daemon.app.inject({
@@ -382,6 +397,7 @@ describe('B1-06 · Batch 1 Integrated Distribution, Compat Routes & Recovery', (
       url: `/api/v1/sessions/${customImportedSessionId}/events`,
     });
     expect(readEventsRes.statusCode).toBe(200);
+    expect(readEventsRes.json().events).toContainEqual(expect.objectContaining({ type: 'message.user' }));
     const exportRes = await daemon.app.inject({
       method: 'GET',
       url: `/api/v1/sessions/${sessionAId}/export?format=markdown`,

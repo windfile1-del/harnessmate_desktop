@@ -307,6 +307,60 @@ describe('ClaudeStreamJsonAdapter (hm.adapter.claude) V2 & Offline NDJSON Replay
     }
   }, 25_000);
 
+  it('starts each streamed tool once with completed input, preserving parent streams and full-block fallback', async () => {
+    const tmp = makeTempDir('hm-claude-tool-replay-');
+    const tool = (id: string, input: object) => ({ type: 'tool_use', id, name: 'Read', input });
+    const stream = (event: object, parent?: string) => ({ type: 'stream_event', event, parent_tool_use_id: parent });
+    const start = (id: string, index = 0, parent?: string) =>
+      stream({ type: 'content_block_start', index, content_block: tool(id, {}) }, parent);
+    const delta = (partial_json: string, index = 0, parent?: string) =>
+      stream({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json } }, parent);
+    const stop = (index = 0, parent?: string) => stream({ type: 'content_block_stop', index }, parent);
+    const completeBlock = (id: string, input: object, parent?: string) =>
+      ({ type: 'assistant', message: { content: [tool(id, input)] }, parent_tool_use_id: parent });
+    const receipt = (id: string) => ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'local synthetic result' }] } });
+    const replay = [
+      start('split'), delta('{"file_pa'), start('split'),
+      start('child', 0, 'outer'), delta('{"file_path":"child.txt"}', 0, 'outer'), stop(0, 'outer'),
+      delta('th":"src/main.ts"}'), stop(), receipt('split'),
+      completeBlock('split', { file_path: 'src/main.ts' }),
+      completeBlock('child', { file_path: 'child.txt' }, 'outer'), receipt('child'),
+      start('malformed', 1), delta('{"file_path":', 1), stop(1),
+      completeBlock('malformed', { file_path: 'fallback.txt' }), receipt('malformed'),
+      completeBlock('plain', { file_path: 'snapshot.txt' }), receipt('plain'),
+      stream({ type: 'content_block_start', content_block: tool('unindexed', {}) }), receipt('unindexed'),
+      { type: 'result', subtype: 'success', is_error: false },
+    ];
+    const adapter = new ClaudeStreamJsonAdapter(writeReplayCliWrapper(tmp, 'mock-claude-tool-stream', `
+      import readline from 'node:readline';
+      readline.createInterface({ input: process.stdin }).on('line', (line) => {
+        if (JSON.parse(line).type === 'user') for (const event of ${JSON.stringify(replay)}) console.log(JSON.stringify(event));
+      });
+    `));
+    const handle = await adapter.createSession({ cwd: tmp, permissionMode: 'manual' });
+    const events: NormalizedAdapterEvent[] = [];
+    handle.onEvent((event) => events.push(event));
+    try {
+      await handle.sendTurn({ turnId: 't_tools', text: 'read synthetic files' });
+      await waitFor(() => events.some((event) => event.type === 'turn.completed'));
+      const starts = events.filter((event) => event.type === 'tool.call.started');
+      expect(starts.map((event) => [event.toolCallId, event.input, event.parentToolUseId])).toEqual([
+        ['child', { file_path: 'child.txt' }, 'outer'],
+        ['split', { file_path: 'src/main.ts' }, undefined],
+        ['malformed', { file_path: 'fallback.txt' }, undefined],
+        ['plain', { file_path: 'snapshot.txt' }, undefined],
+        ['unindexed', {}, undefined],
+      ]);
+      for (const first of starts) {
+        const finished = events.findIndex((event) => event.type === 'tool.call.completed' && event.toolCallId === first.toolCallId);
+        expect(finished).toBeGreaterThan(events.indexOf(first));
+        expect(events[finished]).toMatchObject({ status: 'success', output: 'local synthetic result' });
+      }
+    } finally {
+      await handle.dispose();
+    }
+  });
+
   it('replays stream-json thinking.signature redaction, cache metrics, AskUserQuestion, rate_limit_event, forkSession, and refusedBeforePrompt', async () => {
     const tmp = makeTempDir('hm-claude-replay-');
     const responsesLog = path.join(tmp, 'claude-responses.jsonl');

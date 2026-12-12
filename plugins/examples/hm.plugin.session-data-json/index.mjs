@@ -876,6 +876,17 @@ export async function apply(ctx, config = {}) {
         const now = Date.now();
         let recoveredRuns = 0;
         let recoveredItems = 0;
+        for (const receipts of Object.values(state.turnReceiptsBySession)) {
+          for (const receipt of Object.values(receipts)) {
+            if (receipt.status === 'running') Object.assign(receipt, { status: 'unknown', updatedAt: now });
+          }
+        }
+        for (const session of Object.values(state.sessions)) {
+          if (session.status === 'running' || (session.status === 'awaiting_approval' &&
+              state.runsBySession[session.id]?.some(run => run.status === 'running'))) {
+            Object.assign(session, { status: 'error', updatedAt: now });
+          }
+        }
         for (const list of Object.values(state.runsBySession)) {
           for (const run of list) {
             if (run.status === 'running') {

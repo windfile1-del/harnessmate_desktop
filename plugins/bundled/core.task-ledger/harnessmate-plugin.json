@@ -9,6 +9,9 @@
     "ledger",
     "session.ledger.v1"
   ],
+  "inject": [
+    "session.data.v1"
+  ],
   "contributes": {
     "slots": [
       {

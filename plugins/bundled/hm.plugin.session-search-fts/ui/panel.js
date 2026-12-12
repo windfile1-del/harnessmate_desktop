@@ -236,13 +236,13 @@ function renderHits(hits) {
     const meta = document.createElement('div');
     meta.className = 'hit-meta';
     const timeText = hit.createdAt ? new Date(hit.createdAt).toLocaleString('zh-CN') : '';
-    meta.textContent = [
+    const workspace = [...workspaceSelect.options].find(option => option.value === hit.workspaceId)?.textContent;
+    const blockLabel = { user_message: '提问', assistant_text: '回复' }[hit.blockType] ?? hit.blockType;
+    meta.textContent = [workspace, hit.driverId, blockLabel, timeText].filter(Boolean).join(' · ');
+    meta.title = [
       hit.workspaceId ? `ws=${hit.workspaceId}` : null,
-      hit.driverId,
-      hit.blockType,
       `turn=${hit.turnId || '-'}#${hit.turnSeq ?? 0}`,
       `item=${hit.itemId}`,
-      timeText,
     ]
       .filter(Boolean)
       .join(' · ');

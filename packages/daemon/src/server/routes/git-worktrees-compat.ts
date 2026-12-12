@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
 import {
   CreateWorktreeRequestSchema,
   DryRunMergeRequestSchema,
@@ -430,6 +431,35 @@ export function registerGitWorktreesCompatRoutes(
     } catch (err) {
       const code = err instanceof GitOperationError ? err.code : 'E_MERGE_PRECHECK_FAILED';
       return reply.code(400).send({ error: err instanceof Error ? err.message : String(err), code });
+    }
+  });
+
+  // The reviewed commits are pinned through the provider's repository lock.
+  const sha = z.string().regex(/^[a-f0-9]{40}$/);
+  const mergeRequest = z.object({
+    baseBranch: z.string().min(1), headBranch: z.string().min(1),
+    baseSha: sha, headSha: sha, treeSha: sha,
+  }).strict();
+  app.post('/api/v1/workspaces/:id/worktrees/merge', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const workspace = await sessionManager.getWorkspaceAsync(id);
+    if (!workspace) return reply.code(404).send({ error: 'Workspace not found' });
+    const parsed = mergeRequest.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: '合并前请检查两个分支的提交和预检结果。' });
+    const { baseBranch, headBranch, ...expected } = parsed.data;
+    try {
+      const { provider } = resolveGitWorkspaceProvider(pluginManager, { workspaceId: id });
+      const trees = await provider.listWorktrees(workspace.rootPath);
+      if (!trees.some(t => t.isMain && t.branch === baseBranch && t.headSha === expected.baseSha) ||
+          !trees.some(t => !t.isMain && t.branch === headBranch && t.headSha === expected.headSha)) {
+        return reply.code(409).send({ error: '来源或目标分支已变化，请重新预检。' });
+      }
+      return await provider.mergeBranchExplicit(workspace.rootPath, baseBranch, headBranch, {
+        expected, commitMessage: `Merge '${headBranch}' into '${baseBranch}'`,
+      });
+    } catch (err) {
+      const mapped = httpStatusForPluginError(err, 409);
+      return reply.code(409).send({ error: err instanceof Error ? err.message : mapped.message, code: mapped.code });
     }
   });
 

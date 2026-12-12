@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import {
   PEER_CONTRACTS,
@@ -215,7 +215,8 @@ async function openWsAndReplay(params: {
     replayComplete: { sessionId: string; afterSeq: number; lastSeq: number; stream?: { providerInstanceId: string; streamId: string } };
   }>((resolve, reject) => {
     const ws = new WebSocket(
-      `ws://127.0.0.1:${params.port}/api/v1/ws?token=${encodeURIComponent(params.token)}`,
+      `ws://127.0.0.1:${params.port}/api/v1/ws`,
+      { headers: { Authorization: `Bearer ${params.token}` } },
     );
     const replayEvents: Array<{ seq: number; type: string; turnId: string | null; payload: Record<string, unknown> }> = [];
     const timeout = setTimeout(() => {
@@ -481,6 +482,86 @@ describe('B3-W1 Acceptance: peer-owned session data & runtime', () => {
     });
     expect(postRestartSend.statusCode).toBe(202);
   }, 45_000);
+
+  it('keeps steer receipts separate and fences failed initialization, late retries and synchronous outcomes', async () => {
+    const ctrl = createDeterministicMockDriverFixture({ driverId: 'mock-stream' });
+    const adapter = wrapFixtureAsHarnessAdapter('mock-stream', ctrl);
+    const create = adapter.createSession.bind(adapter);
+    let release!: () => void;
+    const delayed = new Promise<void>(resolve => { release = resolve; });
+    const steer = vi.fn(async (input: TurnInput) => {
+      if (input.text === 'extra') await delayed;
+      if (input.text === 'lost') throw new Error('transport lost after write');
+    });
+    const sends: string[] = [];
+    const daemon = createDaemon({
+      dataDir: makeTempDir('receipt-data-'), port: 0,
+      customAdapters: [{
+        ...adapter, capabilitiesV2: { ...adapter.capabilitiesV2!, supportsActiveSteering: true },
+        async createSession(cfg) {
+          const handle = await create(cfg);
+          let emit!: (event: NormalizedAdapterEvent) => void;
+          return { ...handle, steerTurn: steer,
+            onEvent(listener) { emit = listener; return handle.onEvent(listener); },
+            async sendTurn({ turnId, text }) {
+              sends.push(text);
+              emit({ type: 'turn.started', turnId });
+              if (text === 'fail') emit({ type: 'turn.failed', turnId, message: 'failed' });
+              if (text === 'cancel') emit({ type: 'turn.cancelled', turnId });
+              if (text === 'done') emit({ type: 'turn.completed', turnId });
+              return {};
+            },
+          };
+        },
+      }],
+    });
+    activeDaemons.push(daemon);
+    await daemon.start();
+    const ws = await daemon.sessionManager.addWorkspace(makeTempDir('receipt-ws-'), 'Receipts');
+    const { id: sessionId } = await daemon.sessionManager.createSession({
+      workspaceId: ws.id, harnessId: 'mock-stream', permissionMode: 'manual',
+    });
+    const runtime = daemon.pluginManager.host.getServiceByInstance<SessionRuntimeServiceV1>(
+      SESSION_RUNTIME_DEFAULT_PLUGIN_ID, PEER_CONTRACTS.sessionRuntime)!;
+    const data = daemon.pluginManager.host.getServiceByInstance<SessionDataServiceV1>(
+      SESSION_DATA_DEFAULT_PLUGIN_ID, PEER_CONTRACTS.sessionData)!;
+    const send = (text: string, requestId = text, expectedTurnId?: string) =>
+      runtime.sendTurn({ sessionId, text, requestId, expectedTurnId });
+    const status = (requestId: string) => runtime.getTurnStatus({ sessionId, requestId });
+    const commit = data.commitBatch.bind(data);
+    const failInit = vi.spyOn(data, 'commitBatch').mockImplementation(async batch =>
+      batch.runStart ? { ok: false, error: { code: 'busy', message: 'injected failure' } } : commit(batch));
+    expect(await send('retry')).toMatchObject({ ok: false });
+    expect(await status('retry')).toMatchObject({ value: { active: null, receipt: null } });
+    expect(sends).toHaveLength(0);
+    failInit.mockRestore();
+    for (const [text, outcome] of [['fail', 'failed'], ['cancel', 'cancelled'], ['done', 'completed']] as const) {
+      const reply = await daemon.app.inject({ method: 'POST', url: '/api/v1/sessions/' + sessionId + '/turns',
+        payload: { text, requestId: text } });
+      expect(reply.json()).toMatchObject({ status: outcome });
+      expect(await status(text)).toMatchObject({ value: { active: null, receipt: { status: outcome } } });
+    }
+    const start = await send('retry');
+    if (!start.ok) throw Error(start.error.message);
+    const target = start.value.turnId;
+    const append = (text: string, id = text) => send(text, id, target);
+    const firstAppend = append('extra');
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledOnce(), { timeout: 5_000 });
+    expect(await append('extra')).toMatchObject({ value: { disposition: 'reused', steerStatus: 'pending' } });
+    release();
+    expect(await firstAppend).toMatchObject({ value: { disposition: 'steered', steerStatus: 'accepted' } });
+    expect(await append('extra')).toMatchObject({ value: { disposition: 'reused', steerStatus: 'accepted' } });
+    expect(await append('changed', 'extra')).toMatchObject({ ok: false, error: { code: 'conflict' } });
+    expect(await append('lost')).toMatchObject({ ok: false });
+    expect(await append('lost')).toMatchObject({ value: { disposition: 'reused', steerStatus: 'unknown' } });
+    expect(await status('retry')).toMatchObject({ value: { receipt: { status: 'running' } } });
+    expect(steer).toHaveBeenCalledTimes(2);
+    await runtime.interrupt({ sessionId });
+    expect(await append('extra')).toMatchObject({ value: { disposition: 'reused', steerStatus: 'accepted' } });
+    expect(await append('late')).toMatchObject({ ok: false });
+    expect(sends).toHaveLength(4);
+    expect(steer).toHaveBeenCalledTimes(2);
+  }, 120_000);
 
   it('enforces requestId idempotency, unknown-outcome non-replay, late callback fencing, and requested vs driver-confirmed config receipts', async () => {
     const dataDir = makeTempDir('idem-data-');

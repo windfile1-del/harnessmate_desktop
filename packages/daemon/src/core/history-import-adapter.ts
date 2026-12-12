@@ -412,7 +412,18 @@ export class HistoryImportAdapter {
     const inferredKind = normalizeHarnessKind(
       params.harnessKind ?? inferHarnessKindFromSourceId(params.ref.sourceId),
     );
-    const adapter = this.registry?.get(inferredKind) ?? this.registry?.listAdapters()[0];
+    const sameKind = this.registry?.get(inferredKind);
+    const matching = sameKind?.kind === inferredKind ? sameKind : undefined;
+    if (mode === 'attach' && this.registry && !matching) {
+      return {
+        ok: false,
+        error: {
+          code: 'not_importable',
+          message: `无法接管原生会话：未注册 ${inferredKind} 驱动。请安装对应驱动或选择镜像导入。`,
+        },
+      };
+    }
+    const adapter = matching ?? (mode === 'mirror' ? this.registry?.listAdapters()[0] : undefined);
     const harnessId = adapter?.id ?? inferredKind;
     const harnessKind = adapter?.kind ?? inferredKind;
 
@@ -555,7 +566,7 @@ export class HistoryImportAdapter {
         originalNativeSessionId: params.ref.nativeSessionId,
       };
       const events: Array<Omit<CanonicalEvent, 'sessionId' | 'seq'>> = [];
-      const itemsToPersist: Array<Omit<TurnBlockRecord, 'sessionId' | 'seq'>> = [];
+      const itemsToPersist: Array<Omit<TurnBlockRecord, 'sessionId'>> = [];
 
       let user: HistoryItemDto | undefined;
       let assistant: string[] = [];
@@ -575,6 +586,7 @@ export class HistoryImportAdapter {
           });
           itemsToPersist.push({
             itemId: `${sessionId}:${turnId}:user`,
+            seq: events.length,
             schemaVersion: 2,
             turnId,
             instanceId: harnessId,
@@ -601,6 +613,7 @@ export class HistoryImportAdapter {
           });
           itemsToPersist.push({
             itemId: `${sessionId}:${turnId}:assistant`,
+            seq: events.length,
             schemaVersion: 2,
             turnId,
             instanceId: harnessId,
@@ -644,12 +657,10 @@ export class HistoryImportAdapter {
       );
       this.store.insertEventsBatchInTx(created.id, events, 0);
 
-      let seqCursor = 1;
       for (const item of itemsToPersist) {
         this.store.upsertTurnItem({
           ...item,
           sessionId: created.id,
-          seq: seqCursor++,
         });
       }
 
@@ -666,7 +677,7 @@ export class HistoryImportAdapter {
           schemaVersion: 2,
           sessionId: created.id,
           turnId: 'import_notice',
-          seq: seqCursor++,
+          seq: events.length,
           instanceId: harnessId,
           driverId: harnessKind,
           blockType: 'system_notice',

@@ -773,6 +773,22 @@ interface ClaudeRuntimeEnvContext {
   mcpRegistrationTimeoutMs: number;
 }
 
+interface PendingClaudeToolInput {
+  id: string;
+  name: string;
+  input: unknown;
+  parentToolUseId?: string;
+  partial: string;
+  invalid: boolean;
+}
+
+const MAX_STREAMED_TOOL_INPUT_CHARS = 256 * 1024;
+const MAX_PENDING_STREAMED_TOOLS = 32;
+
+function isClaudeToolInputObject(input: unknown): input is Record<string, unknown> {
+  return input != null && typeof input === 'object' && !Array.isArray(input);
+}
+
 export class ClaudeSessionHandle implements AdapterSessionHandle {
   get pluginMcpAvailable(): boolean { return Boolean(this.config.pluginMcp); }
   private readonly listeners = new Set<(event: NormalizedAdapterEvent) => void>();
@@ -780,6 +796,7 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
   private readonly parser: ResilientJsonLineParser;
   private readonly pendingApprovals = new Map<string, PendingClaudeApproval>();
   private readonly seenToolUseIds = new Set<string>();
+  private readonly pendingToolInputs = new Map<string, PendingClaudeToolInput>();
   private readonly recentStderr: string[] = [];
   private _nativeSessionId: string | null = null;
   private currentTurnId: string | null = null;
@@ -1010,6 +1027,7 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
     if (this.disposed) {
       throw new Error('Claude session has been disposed');
     }
+    this.pendingToolInputs.clear();
     this.currentTurnId = input.turnId;
     this.assistantAccum = '';
     this.thinkingAccum = '';
@@ -1218,6 +1236,30 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
     }
   }
 
+  private emitToolStart(turnId: string, tool: Pick<PendingClaudeToolInput, 'id' | 'name' | 'input' | 'parentToolUseId'>): void {
+    if (this.seenToolUseIds.has(tool.id)) return;
+    this.seenToolUseIds.add(tool.id);
+    this.emit({
+      type: 'tool.call.started',
+      turnId,
+      toolCallId: tool.id,
+      toolName: tool.name,
+      toolKind: classifyClaudeToolKind(tool.name),
+      summary: summarizeClaudeTool(tool.name, tool.input),
+      input: tool.input,
+      parentToolUseId: tool.parentToolUseId,
+    });
+  }
+
+  private takePendingToolInput(id: string): PendingClaudeToolInput | undefined {
+    for (const [key, tool] of this.pendingToolInputs) {
+      if (tool.id !== id) continue;
+      this.pendingToolInputs.delete(key);
+      return tool;
+    }
+    return undefined;
+  }
+
   private handleMessage(msg: Record<string, unknown>): void {
     const type = String(msg.type ?? '');
     const turnId = this.currentTurnId ?? 'turn_bg';
@@ -1270,6 +1312,12 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
         const parentToolUseId =
           typeof msg.parent_tool_use_id === 'string' ? msg.parent_tool_use_id : undefined;
 
+        // Anthropic block indexes are scoped to a streamed message, and
+        // Claude subagent streams carry separate parent tool-use IDs.
+        const streamKey = typeof event.index === 'number' && Number.isSafeInteger(event.index) && event.index >= 0
+          ? JSON.stringify([parentToolUseId ?? null, event.index])
+          : undefined;
+
         if (evType === 'message_start') {
           const msgObj = (event.message ?? {}) as { usage?: ClaudeRawUsage };
           if (msgObj.usage) {
@@ -1282,7 +1330,17 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
           }
         } else if (evType === 'content_block_delta') {
           const delta = (event.delta ?? {}) as Record<string, unknown>;
-          if (delta.type === 'text_delta' && typeof delta.text === 'string') {
+          if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string' && streamKey !== undefined) {
+            const pending = this.pendingToolInputs.get(streamKey);
+            if (pending && !pending.invalid) {
+              if (pending.partial.length + delta.partial_json.length > MAX_STREAMED_TOOL_INPUT_CHARS) {
+                pending.invalid = true;
+                pending.partial = '';
+              } else {
+                pending.partial += delta.partial_json;
+              }
+            }
+          } else if (delta.type === 'text_delta' && typeof delta.text === 'string') {
             this.streamedDeltaThisTurn = true;
             this.assistantAccum += delta.text;
             this.emit({
@@ -1301,20 +1359,43 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
         } else if (evType === 'content_block_start') {
           const block = (event.content_block ?? {}) as Record<string, unknown>;
           if (block.type === 'tool_use' && typeof block.id === 'string') {
-            this.seenToolUseIds.add(block.id);
-            const toolName = String(block.name ?? 'Tool');
-            this.emit({
-              type: 'tool.call.started',
-              turnId,
-              toolCallId: block.id,
-              toolName,
-              toolKind: classifyClaudeToolKind(toolName),
-              summary: toolName,
-              input: block.input,
-              parentToolUseId,
-            });
+            if (this.seenToolUseIds.has(block.id)) break;
+            const tool = { id: block.id, name: String(block.name ?? 'Tool'), input: block.input, parentToolUseId };
+            if (isClaudeToolInputObject(block.input) && Object.keys(block.input).length > 0) {
+              this.takePendingToolInput(block.id);
+              this.emitToolStart(turnId, tool);
+            } else {
+              const key = streamKey ?? JSON.stringify([tool.id]);
+              const previous = this.pendingToolInputs.get(key);
+              // A duplicate start must not discard already received fragments.
+              if (previous?.id === tool.id) break;
+              if (previous) this.emitToolStart(turnId, previous);
+              else if (this.pendingToolInputs.size >= MAX_PENDING_STREAMED_TOOLS) {
+                const oldest = this.pendingToolInputs.entries().next().value;
+                if (oldest) {
+                  this.pendingToolInputs.delete(oldest[0]);
+                  this.emitToolStart(turnId, oldest[1]);
+                }
+              }
+              this.pendingToolInputs.set(key, { ...tool, partial: '', invalid: false });
+            }
           } else if (block.type === 'thinking' && typeof block.signature === 'string' && block.signature) {
             this.sawThinkingSignatureThisTurn = true;
+          }
+        } else if (evType === 'content_block_stop' && streamKey !== undefined) {
+          const pending = this.pendingToolInputs.get(streamKey);
+          if (pending?.partial && !pending.invalid) {
+            let input: unknown;
+            try {
+              input = JSON.parse(pending.partial);
+            } catch {
+              // A malformed/partial stream is not authoritative. Wait for the
+              // complete assistant block, or pair the fallback with its result.
+            }
+            if (isClaudeToolInputObject(input)) {
+              this.pendingToolInputs.delete(streamKey);
+              this.emitToolStart(turnId, { ...pending, input });
+            }
           }
         }
         break;
@@ -1356,20 +1437,10 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
               parentToolUseId,
             });
           } else if (block.type === 'tool_use' && typeof block.id === 'string') {
-            const toolName = String(block.name ?? 'Tool');
-            if (!this.seenToolUseIds.has(block.id)) {
-              this.seenToolUseIds.add(block.id);
-              this.emit({
-                type: 'tool.call.started',
-                turnId,
-                toolCallId: block.id,
-                toolName,
-                toolKind: classifyClaudeToolKind(toolName),
-                summary: summarizeClaudeTool(toolName, block.input),
-                input: block.input,
-                parentToolUseId,
-              });
-            }
+            this.takePendingToolInput(block.id);
+            this.emitToolStart(turnId, {
+              id: block.id, name: String(block.name ?? 'Tool'), input: block.input, parentToolUseId,
+            });
           }
         }
         break;
@@ -1382,6 +1453,8 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
           if (!rawBlock || typeof rawBlock !== 'object') continue;
           const block = rawBlock as Record<string, unknown>;
           if (block.type === 'tool_result' && typeof block.tool_use_id === 'string') {
+            const pending = this.takePendingToolInput(block.tool_use_id);
+            if (pending) this.emitToolStart(turnId, pending);
             const output =
               typeof block.content === 'string'
                 ? block.content
@@ -1489,6 +1562,8 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
       }
 
       case 'result': {
+        for (const pending of this.pendingToolInputs.values()) this.emitToolStart(turnId, pending);
+        this.pendingToolInputs.clear();
         this.clearMcpRegistrationTimer();
         const activeTurnId = this.currentTurnId;
         this.currentTurnId = null;

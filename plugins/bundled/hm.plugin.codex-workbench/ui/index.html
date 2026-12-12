@@ -1,0 +1,690 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codex 工作台</title>
+<style>
+  :root { color-scheme: light dark; font: 14px/1.55 system-ui, sans-serif; }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--text-primary, CanvasText); }
+  main { max-inline-size: 70rem; margin: 0 auto; padding: clamp(12px, 3vw, 24px); display: grid; gap: 12px; }
+  html[data-compact] { overflow-x: hidden; }
+  html[data-compact]:not([data-expanded]) { overflow: hidden; }
+  main.compact { padding: 0; gap: 6px; }
+  .compact #shortcuts-trigger { inline-size: 100%; min-height: 28px; height: 28px; padding: 0 5px; font-size: 11px; line-height: 26px; }
+  .compact #shortcuts { display: grid; gap: 4px; }
+  .compact #shortcuts button { width: 100%; padding: 5px 8px; text-align: start; background: var(--bg-elevated, ButtonFace); }
+  .compact #shortcuts button small { display: block; font-size: 11px; color: var(--text-secondary, CanvasText); white-space: normal; }
+  .compact #status { font-size: 11px; padding: 0 5px; }
+  h1, h2, p { margin: 0; }
+  h1 { padding: .65em .75em; font-size: clamp(1.25rem, 4vw, 2rem); line-height: 1.2; letter-spacing: -.035em; border: 1px solid var(--border-hairline); border-radius: 14px; background: radial-gradient(ellipse at 100% 0%, var(--accent-indigo-soft), transparent 68%), var(--bg-surface); }
+  .compact h1 { padding: .25em .4em; font-size: 1rem; }
+  h2 { font-size: .96rem; }
+  [hidden] { display: none !important; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .panel { padding: clamp(12px, 2vw, 17px); border: 1px solid var(--border-hairline, color-mix(in srgb, currentColor 20%, transparent)); border-radius: 13px; background: var(--bg-surface-solid, Canvas); }
+  .compact .panel { padding: 8px; }
+  .stack { display: grid; gap: 8px; }
+  label { display: grid; gap: 4px; flex: 1 1 140px; }
+  input, select, button { min-height: 33px; color: inherit; font: inherit; padding: 5px 9px; border: 1px solid var(--border-hairline, color-mix(in srgb, currentColor 30%, transparent)); border-radius: 8px; background: var(--bg-elevated, Canvas); }
+  .compact button { min-height: 26px; }
+  button:hover:not(:disabled) { border-color: var(--accent-indigo); }
+  button, summary { cursor: pointer; }
+  button:disabled { cursor: default; opacity: .55; }
+  button[data-primary] { font-weight: 650; background: var(--accent-indigo-soft, ButtonFace); color: var(--accent-indigo, ButtonText); }
+  dialog { max-width: min(28rem, calc(100% - 24px)); border: 1px solid var(--border-hairline, GrayText); border-radius: 9px; padding: 16px; background: var(--bg-surface-solid, Canvas); color: inherit; }
+  dialog::backdrop { background: rgb(6 10 22 / .6); }
+  details[open] summary { margin-bottom: 8px; }
+  #status:empty, #activity:empty, #mcp-status:empty, #history-status:empty { display: none; }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+  pre { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+  small, #status { overflow-wrap: anywhere; }
+  .panel ol { margin: 4px 0; padding-inline-start: 22px; }
+  .panel li[data-status="completed"] { opacity: .72; }
+</style>
+<main>
+  <h1 id="heading">Codex 工作台</h1>
+  <label id="session-picker" hidden>会话<select id="sessions"></select></label>
+  <button id="shortcuts-trigger" type="button" aria-expanded="false" aria-controls="shortcuts" hidden>Codex 操作</button>
+  <section id="shortcuts" aria-label="Codex 会话快捷操作" hidden>
+    <p id="shortcut-mode" aria-live="polite"></p>
+    <button type="button" data-command="/goal status">目标状态<small>查看已设置目标的进度</small></button>
+    <button type="button" data-command="/goal ">设置目标<small>在输入区补充目标，再发送</small></button>
+    <button type="button" data-command="/skills">可用技能<small>查看此工作区的原生技能</small></button>
+    <button type="button" data-command="/compact">压缩上下文<small>让 Codex 整理已有的会话上下文</small></button>
+    <button type="button" id="open-workbench">打开 Codex 工作台<small>代码审阅、计划进度、目标、历史和 MCP</small></button>
+  </section>
+  <section id="diagnostics" class="panel stack" hidden>
+    <h2>Codex CLI 诊断</h2>
+    <pre id="diagnostic-result"></pre>
+    <div class="row"><button id="probe">检查 CLI</button></div>
+  </section>
+  <section id="account" class="panel stack" hidden>
+    <h2>Codex 账号</h2>
+    <p id="account-summary">尚未检查登录状态</p>
+    <div class="row">
+      <button id="account-read" type="button">检查登录状态</button>
+      <button id="account-start" type="button" data-primary hidden>使用 ChatGPT 登录</button>
+      <button id="account-logout" type="button" hidden>退出 ChatGPT</button>
+    </div>
+    <div id="account-device" class="stack" hidden>
+      <p>在浏览器中打开 OpenAI 验证地址，登录后输入一次性设备码。</p>
+      <label>OpenAI 验证地址<input id="account-url" type="text" readonly dir="ltr"></label>
+      <label>设备码<input id="account-code" type="text" readonly dir="ltr"></label>
+      <div class="row"><button id="account-cancel" type="button">取消登录</button></div>
+    </div>
+    <p id="account-status" role="status" aria-live="polite"></p>
+    <dialog id="account-confirm" aria-labelledby="account-confirm-title">
+      <div class="stack">
+        <h2 id="account-confirm-title">退出此 Codex 实例的 ChatGPT 账号？</h2>
+        <p>使用同一 Codex 凭据目录的客户端也会受到影响。</p>
+        <div class="row">
+          <button id="account-keep" type="button">返回</button>
+          <button id="account-confirm-logout" type="button">确认退出</button>
+        </div>
+      </div>
+    </dialog>
+  </section>
+  <section id="review" class="panel stack" hidden>
+    <h2>原生代码审阅</h2>
+    <div class="stack">
+      <div class="row">
+        <label>审阅范围<select id="target">
+          <option value="uncommittedChanges">未提交的改动</option>
+          <option value="baseBranch">对比分支</option>
+          <option value="commit">指定提交</option>
+        </select></label>
+        <label id="reference-label" hidden><span id="reference-name"></span><input id="reference" autocomplete="off"></label>
+      </div>
+      <div class="row"><button id="start-review" type="button" data-primary>启动审阅</button><button id="refresh" type="button">刷新</button></div>
+    </div>
+  </section>
+  <p id="status" role="status"></p>
+  <section id="activity" class="stack" aria-label="Codex 会话活动"></section>
+  <details id="history" class="panel stack" hidden>
+    <summary>此目录的 Codex 原生历史</summary>
+    <div class="row"><label><span>历史范围</span><select id="history-filter">
+      <option value="active">活动线程</option><option value="archived">已归档线程</option>
+    </select></label><button id="history-load">读取历史</button><button id="history-more" hidden>下一页</button></div>
+    <p id="history-status" role="status"></p>
+    <div id="history-list" class="stack"></div>
+  </details>
+  <dialog id="thread-edit">
+    <div class="stack">
+      <h2 id="thread-edit-title"></h2>
+      <label id="thread-name-label">线程名称<input id="thread-name" maxlength="120"></label>
+      <div class="row"><button id="cancel-thread-edit" type="button">取消</button><button id="confirm-thread-edit" type="button" data-primary>确认</button></div>
+    </div>
+  </dialog>
+  <details id="mcp" class="panel stack" hidden>
+    <summary>Codex MCP 状态</summary>
+    <div class="row"><button id="mcp-load">检查 MCP</button><button id="mcp-more" hidden>下一页</button></div>
+    <p id="mcp-status" role="status"></p>
+    <ul id="mcp-list"></ul>
+  </details>
+</main>
+<script type="module">
+  const bridge = window.harnessMate;
+  const byId = id => document.getElementById(id);
+  const main = document.querySelector('main');
+  const status = byId('status');
+  const review = byId('review');
+  const submit = byId('start-review');
+  const target = byId('target');
+  const reference = byId('reference');
+  const settings = bridge.slot === 'harness.settings';
+  const compact = bridge.slot === 'composer.actions';
+  const standalone = bridge.slot === 'workspace.pages';
+  const sessionPicker = byId('sessions');
+  const stepLabels = { pending: '待办', inProgress: '进行中', completed: '完成' };
+  const goalLabels = { active: '进行中', paused: '已暂停', complete: '已完成', blocked: '受阻', budgetLimited: '达到预算' };
+  let busy = false;
+  let canReview = false;
+  let refreshing = false;
+  let retry;
+  let reviewReceipt;
+  let rendered;
+  let historyCursor;
+  let historyGeneration = 0;
+  let mcpCursor;
+  let mcpGeneration = 0;
+  const threadEdit = byId('thread-edit');
+  let threadChange;
+
+  function activeSession() {
+    if (!standalone) return bridge.session;
+    return bridge.props?.sessions?.find(session => session.id === sessionPicker.value) ?? null;
+  }
+
+  function updateSessionPicker() {
+    if (!standalone) return;
+    const list = (bridge.props?.sessions ?? []).filter(session => session.harnessKind === 'codex')
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const selected = sessionPicker.value || bridge.session?.id;
+    sessionPicker.replaceChildren(...list.map(session => {
+      const option = document.createElement('option');
+      option.value = session.id;
+      option.textContent = session.title;
+      return option;
+    }));
+    if (list.some(session => session.id === selected)) sessionPicker.value = selected;
+    byId('session-picker').hidden = !list.length;
+  }
+
+  async function call(contract, method, input, scope) {
+    if (contract === 'codex.runtime.v1') {
+      const session = activeSession();
+      const harness = bridge.props?.harnesses?.find(item => item.id === session?.harnessId) ?? bridge.props?.harness;
+      if (harness?.providerInstanceId && harness.id === session?.harnessId) scope = { ...scope, instanceId: harness.providerInstanceId };
+    }
+    const response = await bridge.services.call(contract, method, [input], scope);
+    if (!response.value?.ok) throw new Error(response.value?.error?.message ?? 'Codex 服务暂不可用');
+    return response.value.value;
+  }
+
+  function updateSubmit() { submit.disabled = busy || !canReview; }
+
+  function mountAccountSettings() {
+    const harness = bridge.props?.harness;
+    const accountStatus = byId('account-status');
+    const summary = byId('account-summary');
+    const read = byId('account-read');
+    const start = byId('account-start');
+    const cancel = byId('account-cancel');
+    const logout = byId('account-logout');
+    const confirm = byId('account-confirm');
+    const device = byId('account-device');
+    const url = byId('account-url');
+    const code = byId('account-code');
+    let account;
+    let flow;
+    let working = false;
+    let disposed = false;
+    let timer;
+    byId('account').hidden = false;
+
+    if (!harness?.id || !harness.providerInstanceId || !harness.providerRunId) {
+      summary.textContent = '当前 Codex 驱动实例不可用。';
+      read.disabled = true;
+      return;
+    }
+
+    const outcome = {
+      succeeded: 'ChatGPT 登录成功。',
+      failed: 'ChatGPT 登录未完成，请重试。',
+      canceled: '已取消登录。',
+      expired: '设备码已过期，请生成新码。',
+      unknown: '登录结果待确认，正在检查当前账号。',
+    };
+
+    async function request(action, flowId) {
+      const response = await bridge.call('plugin.route', {
+        instanceId: harness.providerInstanceId, path: '/account', method: 'POST',
+        body: { action, harnessId: harness.id, runId: harness.providerRunId, flowId },
+      });
+      if (!response?.ok) throw new Error(response?.error?.message ?? 'Codex 账号暂不可用。');
+      return response.value;
+    }
+
+    function render() {
+      read.disabled = working || Boolean(flow);
+      start.hidden = account?.kind !== 'signedOut' || Boolean(flow);
+      logout.hidden = account?.kind !== 'chatgpt' || Boolean(flow);
+      start.disabled = cancel.disabled = logout.disabled = working;
+      device.hidden = !flow;
+      if (!flow) url.value = code.value = '';
+      if (!account) summary.textContent = '尚未检查登录状态';
+      else if (account.kind === 'chatgpt') {
+        summary.textContent = ['ChatGPT 已登录', account.email, account.planType].filter(Boolean).join(' · ');
+      } else {
+        summary.textContent = { apiKey: '当前使用 API 密钥', other: '当前使用其他认证方式', signedOut: '当前未登录 Codex' }[account.kind];
+      }
+    }
+
+    function schedule(ms = 2000) {
+      clearTimeout(timer);
+      if (!disposed && flow) timer = setTimeout(poll, ms);
+    }
+
+    async function settle(status) {
+      flow = undefined;
+      account = undefined;
+      render();
+      accountStatus.textContent = outcome[status] ?? outcome.unknown;
+      account = await request('read');
+      if (status === 'unknown') accountStatus.textContent = '已重新检查当前账号。';
+    }
+
+    async function poll() {
+      if (disposed || !flow) return;
+      if (working) { schedule(); return; }
+      const current = flow;
+      try {
+        const next = await request('status', current.flowId);
+        if (disposed || flow !== current || working) return;
+        if (next.status === 'pending') {
+          accountStatus.textContent = '等待在 OpenAI 页面完成验证…';
+          schedule();
+          return;
+        }
+        await perform(() => settle(next.status));
+      } catch (error) {
+        if (disposed || flow !== current || working) return;
+        if (Date.now() > current.expiresAt + 10_000) await perform(() => settle('unknown'));
+        else {
+          accountStatus.textContent = error.message + ' 将自动重试。';
+          schedule(4000);
+        }
+      }
+    }
+
+    async function perform(operation) {
+      if (working || disposed) return;
+      working = true;
+      render();
+      try { await operation(); }
+      catch (error) { accountStatus.textContent = error.message; }
+      finally {
+        working = false;
+        render();
+        schedule();
+      }
+    }
+
+    read.addEventListener('click', () => perform(async () => {
+      accountStatus.textContent = '正在检查登录状态…';
+      account = await request('read');
+      accountStatus.textContent = '';
+    }));
+    start.addEventListener('click', () => perform(async () => {
+      accountStatus.textContent = '正在生成设备码…';
+      const next = await request('start');
+      if (disposed) {
+        if (next.status === 'pending') void request('cancel', next.flowId).catch(() => {});
+        return;
+      }
+      if (next.status !== 'pending') { await settle(next.status); return; }
+      flow = { flowId: next.flowId, expiresAt: next.expiresAt };
+      url.value = next.verificationUrl;
+      code.value = next.userCode;
+      accountStatus.textContent = '等待在 OpenAI 页面完成验证…';
+    }));
+    cancel.addEventListener('click', () => perform(async () => {
+      if (!flow) return;
+      accountStatus.textContent = '正在取消登录…';
+      const next = await request('cancel', flow.flowId);
+      if (next.status !== 'pending') await settle(next.status);
+    }));
+    logout.addEventListener('click', () => confirm.showModal());
+    byId('account-keep').addEventListener('click', () => confirm.close());
+    byId('account-confirm-logout').addEventListener('click', () => {
+      confirm.close();
+      void perform(async () => {
+        account = undefined;
+        render();
+        accountStatus.textContent = '正在退出 ChatGPT…';
+        account = await request('logout');
+        accountStatus.textContent = account.kind === 'chatgpt' ? 'Codex 仍报告 ChatGPT 已登录。' : '已退出 ChatGPT。';
+      });
+    });
+    for (const field of [url, code]) field.addEventListener('focus', () => field.select());
+    window.addEventListener('pagehide', () => {
+      disposed = true;
+      clearTimeout(timer);
+      url.value = code.value = '';
+      if (flow) void request('cancel', flow.flowId).catch(() => {});
+    }, { once: true });
+  }
+
+  function renderActivity(items) {
+    const fingerprint = items.map(item => `${item.itemId}:${item.updatedAt}:${item.status}`).join('|');
+    if (fingerprint === rendered) return;
+    rendered = fingerprint;
+    const rows = [];
+    const goal = items.find(item => item.kind === 'goal');
+    const plan = items.find(item => item.kind === 'plan');
+    const reviews = items.filter(item => item.kind === 'review').slice(0, 5);
+    for (const item of [goal, plan, ...reviews].filter(Boolean)) {
+      const section = document.createElement('section');
+      section.className = 'panel stack';
+      const title = document.createElement('h2');
+      title.textContent = item.title;
+      const text = document.createElement('pre');
+      text.textContent = item.text;
+      section.append(title, text);
+      if (item.kind === 'goal' && item.details.goal) {
+        const data = item.details.goal;
+        const meta = document.createElement('small');
+        const usage = Number.isFinite(data.tokensUsed)
+          ? `${data.tokensUsed.toLocaleString()}${data.tokenBudget ? ' / ' + data.tokenBudget.toLocaleString() : ''} tokens`
+          : '';
+        meta.textContent = [goalLabels[data.status] ?? data.status, usage].filter(Boolean).join(' · ');
+        section.append(meta);
+      }
+      if (Array.isArray(item.details.steps) && item.details.steps.length) {
+        const list = document.createElement('ol');
+        for (const step of item.details.steps) {
+          const row = document.createElement('li');
+          row.dataset.status = step.status;
+          row.textContent = `${stepLabels[step.status] ?? step.status} · ${step.step}`;
+          list.append(row);
+        }
+        section.append(list);
+      }
+      rows.push(section);
+    }
+    byId('activity').replaceChildren(...rows);
+  }
+
+  async function refresh() {
+    if (compact || settings || refreshing) return;
+    const session = activeSession();
+    if (session?.harnessKind !== 'codex') {
+      review.hidden = true;
+      byId('history').hidden = true;
+      byId('mcp').hidden = true;
+      renderActivity([]);
+      status.textContent = '打开一个 Codex 会话后，这里会显示计划、目标与审阅记录。';
+      return;
+    }
+    refreshing = true;
+    try {
+      const scope = { sessionId: session.id, workspaceId: session.workspaceId };
+      const state = await call('codex.runtime.v1', 'getSessionState', { sessionId: session.id }, scope);
+      if (activeSession()?.id !== session.id) return;
+      review.hidden = false;
+      byId('history').hidden = false;
+      byId('mcp').hidden = false;
+      canReview = !['running', 'awaiting_approval', 'archived'].includes(state.status);
+      updateSubmit();
+      if (!busy && reviewReceipt?.sessionId === session.id && canReview) {
+        const completed = state.activity.some(item => item.kind === 'review' && item.turnId === reviewReceipt.turnId && item.status === 'completed');
+        status.textContent = completed ? 'Codex 已完成审阅。' : '审阅轮次已结束。';
+        reviewReceipt = undefined;
+      } else if (!busy && status.dataset.kind !== 'action') {
+        status.textContent = canReview ? '' : '当前会话暂时无法启动审阅。';
+      }
+      renderActivity(state.activity);
+    } catch (error) {
+      if (activeSession()?.id !== session.id) return;
+      review.hidden = true;
+      byId('history').hidden = true;
+      byId('mcp').hidden = true;
+      renderActivity([]);
+      status.textContent = error.message;
+    } finally {
+      refreshing = false;
+      if (activeSession()?.id !== session.id) void refresh();
+    }
+  }
+
+  target.addEventListener('change', () => {
+    byId('reference-label').hidden = target.value === 'uncommittedChanges';
+    byId('reference-name').textContent = target.value === 'baseBranch' ? '分支名称' : '提交 SHA';
+    reference.value = '';
+    reference.required = target.value !== 'uncommittedChanges';
+  });
+  submit.addEventListener('click', async () => {
+    const session = activeSession();
+    if (!session || !canReview || busy || !reference.reportValidity()) return;
+    const type = target.value;
+    const value = reference.value.trim();
+    const requestTarget = type === 'baseBranch' ? { type, branch: value }
+      : type === 'commit' ? { type, sha: value } : { type };
+    const key = JSON.stringify({ sessionId: session.id, requestTarget });
+    if (retry?.key !== key) retry = { key, requestId: [...crypto.getRandomValues(new Uint32Array(4))].map(n => n.toString(16).padStart(8, '0')).join('') };
+    busy = true;
+    status.dataset.kind = 'action';
+    status.textContent = '正在提交审阅请求…';
+    updateSubmit();
+    try {
+      const receipt = await call('codex.runtime.v1', 'startReview',
+        { sessionId: session.id, requestId: retry.requestId, target: requestTarget },
+        { sessionId: session.id, workspaceId: session.workspaceId });
+      retry = undefined;
+      if (activeSession()?.id === session.id) {
+        reviewReceipt = receipt;
+        status.textContent = receipt.status === 'running' ? 'Codex 正在审阅。' : `审阅轮次状态 ${receipt.status}`;
+      }
+    } catch (error) {
+      if (activeSession()?.id === session.id) status.textContent = error.message;
+    } finally {
+      busy = false;
+      updateSubmit();
+      void refresh();
+    }
+  });
+  reference.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && !event.isComposing) submit.click();
+  });
+  byId('refresh').addEventListener('click', () => { delete status.dataset.kind; void refresh(); });
+
+  function resetHistory() {
+    historyGeneration++;
+    historyCursor = undefined;
+    byId('history-list').replaceChildren();
+    byId('history-status').textContent = '';
+    byId('history-more').hidden = true;
+  }
+
+  function openThreadEdit(thread, type, label) {
+    threadChange = { session: activeSession(), threadId: thread.id, type };
+    byId('thread-edit-title').textContent = `${label} · ${thread.name || '未命名线程'}`;
+    byId('thread-name-label').hidden = type !== 'rename';
+    byId('thread-name').required = type === 'rename';
+    byId('thread-name').value = thread.name ?? '';
+    threadEdit.returnValue = '';
+    threadEdit.showModal();
+  }
+
+  byId('cancel-thread-edit').addEventListener('click', () => threadEdit.close());
+  byId('confirm-thread-edit').addEventListener('click', () => {
+    if (byId('thread-name').reportValidity()) threadEdit.close('save');
+  });
+  byId('thread-name').addEventListener('keydown', event => {
+    if (event.key === 'Enter' && !event.isComposing) byId('confirm-thread-edit').click();
+  });
+
+  threadEdit.addEventListener('close', async () => {
+    if (threadEdit.returnValue !== 'save' || !threadChange) return;
+    const { session, threadId, type } = threadChange;
+    if (!session || activeSession()?.id !== session.id) return;
+    const update = type === 'rename' ? { type, name: byId('thread-name').value } : { type };
+    try {
+      await call('codex.runtime.v1', 'updateThread', { sessionId: session.id, threadId, update },
+        { sessionId: session.id, workspaceId: session.workspaceId });
+      if (activeSession()?.id === session.id) await loadHistory(false);
+    } catch (error) {
+      if (activeSession()?.id === session.id) byId('history-status').textContent = error.message;
+    }
+  });
+
+  async function loadHistory(more) {
+    const session = activeSession();
+    if (!session) return;
+    if (!more) resetHistory();
+    const generation = ++historyGeneration;
+    byId('history-status').textContent = '正在读取…';
+    try {
+      const archive = byId('history-filter').value === 'archived';
+      const page = await call('codex.runtime.v1', 'listThreads', { sessionId: session.id,
+        cursor: more ? historyCursor : undefined, archived: archive }, { sessionId: session.id, workspaceId: session.workspaceId });
+      if (generation !== historyGeneration || activeSession()?.id !== session.id) return;
+      for (const thread of page.threads) {
+        const row = document.createElement('section');
+        row.className = 'panel stack';
+        const title = document.createElement('h2');
+        title.textContent = thread.name || '未命名线程';
+        const preview = document.createElement('p');
+        preview.textContent = thread.preview;
+        const time = document.createElement('small');
+        time.textContent = thread.updatedAt > 0 ? new Date(thread.updatedAt).toLocaleString() : '';
+        const actions = document.createElement('div');
+        actions.className = 'row';
+        for (const [type, label] of [['rename', '重命名'], archive ? ['unarchive', '恢复'] : ['archive', '归档']]) {
+          const button = document.createElement('button');
+          button.textContent = label;
+          button.addEventListener('click', () => openThreadEdit(thread, type, label));
+          actions.append(button);
+        }
+        row.append(title, preview, time, actions);
+        byId('history-list').append(row);
+      }
+      historyCursor = page.nextCursor;
+      byId('history-more').hidden = !historyCursor;
+      byId('history-status').textContent = byId('history-list').childElementCount ? '' : '此页没有匹配的线程。';
+    } catch (error) {
+      if (generation === historyGeneration) byId('history-status').textContent = error.message;
+    }
+  }
+
+  byId('history-filter').addEventListener('change', resetHistory);
+  byId('history-load').addEventListener('click', () => void loadHistory(false));
+  byId('history-more').addEventListener('click', () => void loadHistory(true));
+
+  function resetMcp() {
+    mcpGeneration++;
+    mcpCursor = undefined;
+    byId('mcp-list').replaceChildren();
+    byId('mcp-status').textContent = '';
+    byId('mcp-more').hidden = true;
+  }
+
+  async function loadMcp(more) {
+    const session = activeSession();
+    if (!session) return;
+    if (!more) resetMcp();
+    const generation = ++mcpGeneration;
+    byId('mcp-status').textContent = '正在检查 MCP…';
+    try {
+      const page = await call('codex.runtime.v1', 'listMcpStatus', { sessionId: session.id, cursor: mcpCursor },
+        { sessionId: session.id, workspaceId: session.workspaceId });
+      if (generation !== mcpGeneration || activeSession()?.id !== session.id) return;
+      for (const server of page.servers) {
+        const row = document.createElement('li');
+        row.textContent = `${server.name} · ${server.authStatus} · ${server.toolCount} 个工具`;
+        byId('mcp-list').append(row);
+      }
+      mcpCursor = page.nextCursor;
+      byId('mcp-more').hidden = !mcpCursor;
+      byId('mcp-status').textContent = byId('mcp-list').childElementCount ? '' : 'CLI 未返回 MCP 服务器。';
+    } catch (error) {
+      if (generation === mcpGeneration) byId('mcp-status').textContent = error.message;
+    }
+  }
+
+  byId('mcp-load').addEventListener('click', () => void loadMcp(false));
+  byId('mcp-more').addEventListener('click', () => void loadMcp(true));
+
+  if (compact) {
+    main.classList.add('compact');
+    document.documentElement.dataset.compact = '';
+    byId('heading').hidden = true;
+    const launcher = byId('shortcuts-trigger');
+    const shortcuts = byId('shortcuts');
+    launcher.hidden = false;
+    function setExpanded(expanded) {
+      launcher.setAttribute('aria-expanded', String(expanded));
+      shortcuts.hidden = !expanded;
+      document.documentElement.toggleAttribute('data-expanded', expanded);
+      status.textContent = '';
+    }
+    launcher.addEventListener('click', () => setExpanded(shortcuts.hidden));
+    byId('open-workbench').addEventListener('click', async () => {
+      try {
+        const result = await bridge.navigate({ target: { kind: 'page', instanceId: bridge.instanceId, pageId: 'codex-workbench' }, placement: 'primary' });
+        if (result.status !== 'accepted') status.textContent = result.message || '当前布局无法打开 Codex 工作台。';
+      } catch (error) { status.textContent = error.message; }
+    });
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && !event.isComposing && !shortcuts.hidden) {
+        setExpanded(false);
+        launcher.focus();
+      }
+    });
+    const resizeObserver = new ResizeObserver(() => bridge.resize(Math.ceil(main.getBoundingClientRect().height)));
+    resizeObserver.observe(main);
+    window.addEventListener('pagehide', () => resizeObserver.disconnect(), { once: true });
+    let loadingDraft = false;
+    function updateShortcuts() {
+      const session = activeSession();
+      const mode = { plan: '计划 · 只读', manual: '执行 · 手动确认', accept_edits: '执行 · 按需审批', auto: '执行 · 自动' }[session?.permissionMode];
+      byId('shortcut-mode').textContent = mode ? `当前设置 · ${mode}` : '当前模式未确认';
+      for (const button of shortcuts.querySelectorAll('[data-command]')) {
+        const needsNativeContext = button.dataset.command === '/compact';
+        const reason = bridge.props?.nativeCommandsEnabled === false ? '当前会话尚未启用原生命令'
+          : bridge.props?.isRunning ? '请在本轮结束后插入命令'
+          : needsNativeContext && bridge.props?.hasNativeContext === false ? '此会话尚无可压缩的原生上下文' : '';
+        button.disabled = loadingDraft || !session || Boolean(reason);
+        button.title = reason;
+      }
+    }
+    bridge.onContext(updateShortcuts);
+    updateShortcuts();
+    for (const button of document.querySelectorAll('[data-command]')) {
+      button.addEventListener('click', async () => {
+        const session = activeSession();
+        if (!session || loadingDraft) return;
+        const draftNotice = '输入框有草稿。请先处理草稿，再插入命令。';
+        if (bridge.props?.hasDraft) { status.textContent = draftNotice; return; }
+        const scope = { sessionId: session.id, workspaceId: session.workspaceId };
+        const input = { sessionId: session.id };
+        loadingDraft = true;
+        updateShortcuts();
+        try {
+          const { state } = await call('chat.view.v1', 'readViewState', input, scope);
+          if (activeSession()?.id !== session.id || shortcuts.hidden) return;
+          if (bridge.props?.hasDraft || state.text?.trim() || state.attachments?.length || state.terminalContexts?.length) {
+            status.textContent = draftNotice;
+            return;
+          }
+          await call('chat.view.v1', 'editViewState', { ...input, operation: { type: 'setText', text: button.dataset.command } }, scope);
+          if (activeSession()?.id === session.id && !shortcuts.hidden) status.textContent = '已填入输入框，发送后执行。';
+        } catch (error) { status.textContent = error.message; }
+        finally { loadingDraft = false; updateShortcuts(); }
+      });
+    }
+  } else if (settings) {
+    byId('heading').hidden = true;
+    byId('diagnostics').hidden = false;
+    mountAccountSettings();
+    byId('probe').addEventListener('click', async () => {
+      const button = byId('probe');
+      const harness = bridge.props?.harness;
+      button.disabled = true;
+      status.textContent = '正在检查…';
+      try {
+        const { probes } = await call('harness.driver.codex.v1', 'probe', { harnessId: harness?.id },
+          harness?.providerInstanceId ? { instanceId: harness.providerInstanceId } : {});
+        byId('diagnostic-result').textContent = probes.map(item => [item.harnessId, item.version, item.health,
+          item.binaryPath, item.healthMessage].filter(Boolean).join('\n')).join('\n\n') || '当前实例不可用。';
+        status.textContent = '';
+      } catch (error) { status.textContent = error.message; }
+      finally { button.disabled = false; }
+    });
+  } else {
+    if (standalone) byId('heading').hidden = true;
+    const timer = setInterval(() => { if (!document.hidden) void refresh(); }, 5000);
+    window.addEventListener('pagehide', () => clearInterval(timer), { once: true });
+    let previousSessionId;
+    function refreshContext() {
+      const currentSessionId = activeSession()?.id;
+      if (currentSessionId !== previousSessionId) {
+        previousSessionId = currentSessionId;
+        resetHistory();
+        resetMcp();
+        reviewReceipt = undefined;
+        delete status.dataset.kind;
+      }
+      void refresh();
+    }
+    sessionPicker.addEventListener('change', refreshContext);
+    bridge.onContext(() => {
+      updateSessionPicker();
+      refreshContext();
+    });
+    updateSessionPicker();
+    refreshContext();
+  }
+</script>
+</html>

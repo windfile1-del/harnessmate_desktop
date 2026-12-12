@@ -74,6 +74,7 @@ export interface SessionCollaborationRuntimeBridge {
     turnId?: string | null,
   ) => CanonicalEvent | Promise<CanonicalEvent>;
   createSession?: SessionExplorerHooks['createSession'];
+  deleteSession?: SessionExplorerHooks['deleteSession'];
   addWorkspace?: SessionExplorerHooks['addWorkspace'];
   tryNativeFork?: SessionExplorerHooks['tryNativeFork'];
   onSessionImported?: SessionExplorerHooks['onSessionImported'];
@@ -131,6 +132,7 @@ export function createSessionCollaborationPlugin(params: {
           return params.bridge.addWorkspace(rootPath, name);
         },
         tryNativeFork: params.bridge?.tryNativeFork,
+        deleteSession: params.bridge?.deleteSession,
         getTaskLedger,
         onSessionImported: params.bridge?.onSessionImported,
       });

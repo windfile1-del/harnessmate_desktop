@@ -3,7 +3,8 @@ import {
   FailoverPolicySchema,
   ToggleMcpServerRequestSchema,
 } from '@harnessmate/protocol';
-import type { FastifyInstance, FastifyReply } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { getRequestPrincipal } from '../auth.js';
 import { PluginApiError } from '@harnessmate/plugin-api';
 import { findSessionWithProvider } from '../../core/session-peer-router.js';
 import type { HarnessRegistry } from '../../harnesses/registry.js';
@@ -21,6 +22,12 @@ import {
 import type { PluginManager } from '../../plugins/plugin-manager.js';
 
 type ServiceScope = { sessionId?: string; workspaceId?: string };
+
+async function requireLocalMcpControl(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+  if (getRequestPrincipal(request)?.kind !== 'local') {
+    return reply.code(403).send({ error: 'MCP configuration requires the local desktop control plane' });
+  }
+}
 
 function unavailable(reply: FastifyReply, name: string) {
   return reply.code(409).send({ error: `${name}服务已停用或不可用`, code: 'E_SERVICE_UNAVAILABLE' });
@@ -60,7 +67,7 @@ export function registerHarnessIntegrationCompat(
     };
   });
 
-  app.post('/api/v1/mcp/servers', async (request, reply) => {
+  app.post('/api/v1/mcp/servers', { preHandler: requireLocalMcpControl }, async (request, reply) => {
     const parsed = AddMcpServerRequestSchema.safeParse(request.body);
     if (!parsed.success || !parsed.data.targetHarnesses.every(isMcpTarget)) {
       return reply.code(400).send({ error: parsed.success ? 'Unsupported harness for MCP installation' : parsed.error.issues[0]?.message ?? 'Invalid MCP payload' });
@@ -71,7 +78,7 @@ export function registerHarnessIntegrationCompat(
     return { results, servers: await listAfterMutation(service) };
   });
 
-  app.patch('/api/v1/mcp/servers/toggle', async (request, reply) => {
+  app.patch('/api/v1/mcp/servers/toggle', { preHandler: requireLocalMcpControl }, async (request, reply) => {
     const parsed = ToggleMcpServerRequestSchema.safeParse(request.body);
     if (!parsed.success || !isMcpTarget(parsed.data.harnessId)) {
       return reply.code(400).send({ error: 'Invalid MCP toggle payload' });
@@ -82,7 +89,7 @@ export function registerHarnessIntegrationCompat(
     return { result, servers: await listAfterMutation(service) };
   });
 
-  app.delete('/api/v1/mcp/servers/:harnessId/:name', async (request, reply) => {
+  app.delete('/api/v1/mcp/servers/:harnessId/:name', { preHandler: requireLocalMcpControl }, async (request, reply) => {
     const { harnessId, name } = request.params as { harnessId: string; name: string };
     if (!isMcpTarget(harnessId)) return reply.code(400).send({ error: 'Unsupported harness for MCP removal' });
     const service = mcp(request.query as ServiceScope);

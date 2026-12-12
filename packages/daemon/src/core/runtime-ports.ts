@@ -35,11 +35,15 @@ import type { CompiledContextPacket } from './context-compiler.js';
 export interface DriverResolutionScope {
   sessionId?: string;
   workspaceId?: string;
+  currentHarnessId?: string;
   driverProviderInstanceId?: string | null;
 }
 
 export interface RuntimeDriverPort {
   getAdapter(harnessId: string, scope?: DriverResolutionScope): HarnessAdapter | undefined;
+  canUseNativeBinding?(sessionId: string, harnessId: string, providerInstanceId: string | undefined, currentHarnessId: string): boolean;
+  recordNativeBindingOwner?(sessionId: string, harnessId: string, providerInstanceId: string, workspaceId: string): void;
+  recordSessionDriverOwner?(sessionId: string, providerInstanceId: string | undefined, workspaceId: string): void;
   assertDispatchTarget(
     instanceId: string,
     fallbackKind: string,
@@ -126,6 +130,7 @@ export interface RuntimeRequestPort {
     onTimeoutDeny?: (approval: ApprovalRequest) => void;
   }): ApprovalRequest;
   expireSessionApprovals(sessionId?: string, onDenied?: (approval: ApprovalRequest) => void): void;
+  withdrawRequest?(sessionId: string, requestId: string): void;
   cancelSessionApprovals(sessionId: string, reason: string, onDenied?: (approval: ApprovalRequest) => void, generation?: string): void;
   countPendingApprovals(sessionId: string): number;
   recordMode(receipt: RequestModeReceiptDto): Promise<ServiceMethodResult<RequestModeReceiptDto>>;
@@ -146,6 +151,7 @@ export interface CollaborationBridgePort {
     isLeaseActive(lease: PluginToolLease): boolean;
   };
   isOrchestratorEnabled(): boolean;
+  isReadOnlyDelegation?(sessionId: string): boolean;
   prepareTurnText(params: {
     text: string;
     literalText?: boolean;

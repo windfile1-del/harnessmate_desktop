@@ -1,20 +1,31 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
-import { PROTOCOL_VERSION } from '@harnessmate/protocol';
+import { PROTOCOL_VERSION, WsAuthenticateFrameSchema } from '@harnessmate/protocol';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
-  isReservedServiceName,
   type AuthPrincipalV1,
   type Disposer,
 } from '@harnessmate/plugin-api';
 import { perfDiagnostics } from '../core/perf-diagnostics.js';
 import type { PluginManager } from '../plugins/plugin-manager.js';
+import { isHostPrivateService } from '../plugin-host/service-access.js';
 import {
+  isAllowedDesktopTransport,
+  isEncryptedSocket,
   isLocalBrowserRequest,
   isLoopbackAddress,
+  readBearerHeader,
   type KernelAuthRegistry,
 } from './auth.js';
+import {
+  RevocableConnectionHooks,
+  WsAuthBudget,
+  WS_AUTH_FRAME_BYTES,
+  WS_AUTH_TIMEOUT_MS,
+  WS_MESSAGE_BYTES,
+  WS_SERVICE_SUBSCRIPTION_LIMIT,
+} from './ws-limits.js';
 
 export interface WsConnectionContext {
   readonly id: string;
@@ -39,11 +50,18 @@ export interface WsGatewayDeps {
   desktopName: string;
   auth: KernelAuthRegistry;
   pluginManager?: PluginManager;
+  allowTransport?: (request: IncomingMessage) => boolean;
 }
 
 interface ActiveWsConnection {
   ctx: WsConnectionContext;
   closeListeners: Set<() => void>;
+  remoteTransport: boolean;
+}
+
+interface PendingAuthentication {
+  active(): boolean;
+  finish(): void;
 }
 
 /**
@@ -68,11 +86,13 @@ export class WsGateway {
     matcher: WsUpgradeMatcher;
     handler: WsUpgradeHandler;
   }> = [];
-  private readonly connectionHooks: Array<{ ownerInstanceId: string; hook: WsConnectionHook }> = [];
+  private readonly connectionHooks = new RevocableConnectionHooks<WsConnectionContext>();
+  private readonly authBudget = new WsAuthBudget();
+  private readonly pendingAuth = new Set<{ request: IncomingMessage; abort: Disposer }>();
   private readonly revokeUnsub: Disposer;
 
   constructor(private readonly deps: WsGatewayDeps) {
-    this.wss = new WebSocketServer({ noServer: true });
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: WS_MESSAGE_BYTES, perMessageDeflate: false });
     this.revokeUnsub = this.deps.auth.onRevoke((event) => {
       for (const [ws, entry] of [...this.connections.entries()]) {
         const matchPrincipal =
@@ -122,36 +142,8 @@ export class WsGateway {
     };
   }
 
-  registerConnectionHook(ownerInstanceId: string, hook: WsConnectionHook): Disposer {
-    const entry = { ownerInstanceId, hook };
-    this.connectionHooks.push(entry);
-    const activeCleanups = new Set<() => void>();
-    for (const conn of this.connections.values()) {
-      try {
-        const cleanup = hook(conn.ctx);
-        if (typeof cleanup === 'function') {
-          const wrapped = () => {
-            if (activeCleanups.delete(wrapped)) cleanup();
-          };
-          activeCleanups.add(wrapped);
-          conn.ctx.onClose(wrapped);
-        }
-      } catch {
-        // isolate hook error
-      }
-    }
-    return () => {
-      const idx = this.connectionHooks.indexOf(entry);
-      if (idx >= 0) this.connectionHooks.splice(idx, 1);
-      for (const cleanup of [...activeCleanups]) {
-        try {
-          cleanup();
-        } catch {
-          // ignore
-        }
-      }
-      activeCleanups.clear();
-    };
+  registerConnectionHook(_ownerInstanceId: string, hook: WsConnectionHook): Disposer {
+    return this.connectionHooks.add(hook, [...this.connections.values()].map(({ ctx }) => ctx));
   }
 
   broadcastLocal(frame: Record<string, unknown>): void {
@@ -164,17 +156,48 @@ export class WsGateway {
     this.broadcastLocal({ op: 'plugins_changed' });
   }
 
-  handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): void {
-    const url = new URL(request.url ?? '/', 'http://localhost');
+  private isTransportAllowed(request: IncomingMessage): boolean {
+    return this.deps.allowTransport?.(request)
+      ?? isAllowedDesktopTransport(request.socket.remoteAddress, isEncryptedSocket(request.socket));
+  }
 
-    for (const candidate of [...this.upgradeHandlers]) {
-      try {
-        if (candidate.matcher(url, request)) {
-          candidate.handler(request, socket, head);
-          return;
+  handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): void {
+    if (!this.isTransportAllowed(request)) {
+      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    let url: URL;
+    try {
+      url = new URL(request.url ?? '/', 'http://localhost');
+    } catch {
+      socket.destroy();
+      return;
+    }
+
+    if ([...url.searchParams.keys()].some((key) => key.toLowerCase() === 'token')) {
+      socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      return;
+    }
+
+    const address = request.socket.remoteAddress;
+    const remoteTransport = isEncryptedSocket(request.socket);
+    const localControl = !remoteTransport && isLoopbackAddress(address) && isLocalBrowserRequest(request.headers);
+    if (request.headers.origin !== undefined && !localControl) {
+      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      return;
+    }
+
+    // Plugin-specific upgrade paths are part of the local control plane, not the LAN listener.
+    if (localControl) {
+      for (const candidate of [...this.upgradeHandlers]) {
+        try {
+          if (candidate.matcher(url, request)) {
+            candidate.handler(request, socket, head);
+            return;
+          }
+        } catch {
+          // ignore failing matcher
         }
-      } catch {
-        // ignore failing matcher
       }
     }
 
@@ -183,44 +206,97 @@ export class WsGateway {
       return;
     }
 
-    const authHeader = request.headers.authorization;
-    const headerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
-    const queryToken = url.searchParams.get('token') ?? undefined;
+    const pending = this.beginAuthentication(request, socket);
+    if (!pending) {
+      socket.end('HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    const headerToken = readBearerHeader(request.headers.authorization);
+    if (headerToken === undefined) {
+      this.wss.handleUpgrade(request, socket, head, (ws) => this.waitForAuthentication(ws, request, localControl, pending));
+      return;
+    }
 
-    void this.deps.auth
-      .authenticate(request.socket.remoteAddress, headerToken ?? queryToken)
-      .then((principal) => {
-        if (!principal) {
-          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-          socket.destroy();
-          return;
-        }
-        if (principal.kind === 'local' && !isLocalBrowserRequest(request.headers)) {
-          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-          socket.destroy();
-          return;
-        }
-
-        const isLocal = principal.kind === 'local' && isLoopbackAddress(request.socket.remoteAddress);
-        this.wss.handleUpgrade(request, socket, head, (ws) => {
-          this.handleConnection(ws, principal, isLocal);
-        });
-      })
-      .catch(() => {
-        socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
-        socket.destroy();
+    void this.deps.auth.authenticate(address, headerToken).then((principal) => {
+      if (!pending.active()) return;
+      if (!principal || (principal.kind === 'local' && !localControl) || !this.isTransportAllowed(request)) {
+        socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        return;
+      }
+      pending.finish();
+      this.wss.handleUpgrade(request, socket, head, (ws) => {
+        this.handleConnection(ws, principal, remoteTransport);
       });
+    }).catch(() => socket.destroy());
+  }
+
+  private beginAuthentication(request: IncomingMessage, socket: Duplex): PendingAuthentication | undefined {
+    const release = this.authBudget.acquire(request.socket.remoteAddress);
+    if (!release) return undefined;
+    const pending = { request, abort: () => socket.destroy() };
+    const timeout = setTimeout(pending.abort, WS_AUTH_TIMEOUT_MS).unref();
+    const finish = () => {
+      if (!this.pendingAuth.delete(pending)) return;
+      clearTimeout(timeout);
+      socket.off('close', finish);
+      socket.off('error', pending.abort);
+      release();
+    };
+    this.pendingAuth.add(pending);
+    socket.once('close', finish);
+    socket.once('error', pending.abort);
+    return { active: () => this.pendingAuth.has(pending) && !socket.destroyed, finish };
+  }
+
+  private waitForAuthentication(
+    ws: WebSocket, request: IncomingMessage, localControl: boolean, pending: PendingAuthentication,
+  ): void {
+    const abort = () => ws.terminate();
+    ws.once('error', abort);
+    ws.once('message', (raw, isBinary) => {
+      let frame: unknown;
+      if (!isBinary && Buffer.isBuffer(raw) && raw.length <= WS_AUTH_FRAME_BYTES) {
+        try { frame = JSON.parse(raw.toString('utf8')); } catch { /* invalid authentication frame */ }
+      }
+      const parsed = WsAuthenticateFrameSchema.safeParse(frame);
+      if (!parsed.success || (parsed.data.token === undefined && !localControl)) {
+        ws.close(1008, 'Authentication required');
+        return;
+      }
+      // Install domain handlers only after the credential has been accepted.
+      void this.deps.auth.authenticate(request.socket.remoteAddress, parsed.data.token).then((principal) => {
+        if (!pending.active() || ws.readyState !== WebSocket.OPEN) return;
+        if (!principal || (principal.kind === 'local' && !localControl) || !this.isTransportAllowed(request)) {
+          ws.close(1008, 'Authentication failed');
+          return;
+        }
+        pending.finish();
+        ws.off('error', abort);
+        this.handleConnection(ws, principal, isEncryptedSocket(request.socket));
+      }).catch(abort);
+    });
+  }
+
+  closeRemote(): void {
+    for (const entry of this.pendingAuth) {
+      if (isEncryptedSocket(entry.request.socket)) entry.abort();
+    }
+    for (const [ws, entry] of this.connections) {
+      if (entry.remoteTransport) ws.terminate();
+    }
   }
 
   close(): void {
     this.revokeUnsub();
+    for (const entry of this.pendingAuth) entry.abort();
     for (const client of this.wss.clients) {
       client.close(1001, 'Daemon shutting down');
     }
     this.wss.close();
   }
 
-  private handleConnection(ws: WebSocket, principal: AuthPrincipalV1, isLocal: boolean): void {
+  private handleConnection(ws: WebSocket, principal: AuthPrincipalV1, remoteTransport: boolean): void {
+    const isLocal = principal.kind === 'local';
     const closeListeners = new Set<() => void>();
     const connId = crypto.randomUUID();
     const ctx: WsConnectionContext = {
@@ -236,20 +312,13 @@ export class WsGateway {
         };
       },
     };
-    const record: ActiveWsConnection = { ctx, closeListeners };
+    const record: ActiveWsConnection = { ctx, closeListeners, remoteTransport };
     this.connections.set(ws, record);
     if (isLocal) {
       this.localSockets.add(ws);
     }
 
-    for (const { hook } of [...this.connectionHooks]) {
-      try {
-        const cleanup = hook(ctx);
-        if (typeof cleanup === 'function') closeListeners.add(cleanup);
-      } catch {
-        // isolate plugin connection hooks
-      }
-    }
+    this.connectionHooks.onConnect(ctx);
 
     const serviceUnsubs = new Map<string, () => void>();
     closeListeners.add(() => {
@@ -264,9 +333,11 @@ export class WsGateway {
       desktopName: this.deps.desktopName,
     });
 
-    ws.on('message', async (raw) => {
+    ws.on('error', () => ws.terminate());
+    ws.on('message', async (raw, isBinary) => {
       let parsedJson: unknown;
       try {
+        if (isBinary) throw new Error('Binary JSON frames are not supported');
         parsedJson = JSON.parse(raw.toString('utf8'));
       } catch {
         this.send(ws, { op: 'error', code: 'INVALID_JSON', message: 'Expected valid JSON frame' });
@@ -314,6 +385,10 @@ export class WsGateway {
           return;
         }
 
+        if (!serviceUnsubs.has(subscriptionId) && serviceUnsubs.size >= WS_SERVICE_SUBSCRIPTION_LIMIT) {
+          this.send(ws, { op: 'error', code: 'E_LIMIT_EXCEEDED', message: 'Too many service subscriptions' });
+          return;
+        }
         serviceUnsubs.get(subscriptionId)?.();
         serviceUnsubs.delete(subscriptionId);
         const pm = this.deps.pluginManager;
@@ -338,7 +413,7 @@ export class WsGateway {
         if (
           !pm ||
           !provider ||
-          isReservedServiceName(contract) ||
+          isHostPrivateService(contract) ||
           (runId && provider.runId !== runId) ||
           !pm.isInstanceEnabled(instanceId)
         ) {

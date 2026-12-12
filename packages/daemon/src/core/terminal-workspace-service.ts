@@ -341,18 +341,23 @@ interface NodePtyModule {
   };
 }
 
-let cachedPtyProbe: { checked: boolean; mod: NodePtyModule | null } = {
+let cachedPtyProbe: { checked: boolean; mod: NodePtyModule | null; envPath: string } = {
   checked: false,
   mod: null,
+  envPath: '',
 };
 
 /**
  * Dynamically probes optional `node-pty` at runtime without any native build requirement
- * or static module dependency.
+ * or static module dependency. Supports an explicit absolute `HARNESSMATE_NODE_PTY_PATH`
+ * override for packaged Electron apps where native addons live outside the asar bundle.
  */
 export function tryLoadNodePty(): NodePtyModule | null {
-  if (cachedPtyProbe.checked) return cachedPtyProbe.mod;
-  cachedPtyProbe.checked = true;
+  const configuredPath = (process.env.HARNESSMATE_NODE_PTY_PATH ?? '').trim();
+  if (cachedPtyProbe.checked && cachedPtyProbe.envPath === configuredPath) {
+    return cachedPtyProbe.mod;
+  }
+  cachedPtyProbe = { checked: true, mod: null, envPath: configuredPath };
   try {
     const requireAnchor =
       typeof import.meta?.url === 'string' && import.meta.url
@@ -361,16 +366,23 @@ export function tryLoadNodePty(): NodePtyModule | null {
           ? __filename
           : null;
     if (!requireAnchor) {
-      cachedPtyProbe.mod = null;
       return null;
     }
     const req = createRequire(requireAnchor);
     const dynamicSpecifier = ['node', 'pty'].join('-');
-    const loaded = req(dynamicSpecifier) as Partial<NodePtyModule> | undefined;
-    if (loaded && typeof loaded.spawn === 'function') {
-      cachedPtyProbe.mod = loaded as NodePtyModule;
-    } else {
-      cachedPtyProbe.mod = null;
+    const candidates = configuredPath && path.isAbsolute(configuredPath)
+      ? [configuredPath, dynamicSpecifier]
+      : [dynamicSpecifier];
+    for (const candidate of candidates) {
+      try {
+        const loaded = req(candidate) as Partial<NodePtyModule> | undefined;
+        if (loaded && typeof loaded.spawn === 'function') {
+          cachedPtyProbe.mod = loaded as NodePtyModule;
+          return cachedPtyProbe.mod;
+        }
+      } catch {
+        // Try next candidate
+      }
     }
   } catch {
     cachedPtyProbe.mod = null;

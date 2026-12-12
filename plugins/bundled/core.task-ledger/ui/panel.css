@@ -1,13 +1,16 @@
-:root { color-scheme: light dark; font: 12px system-ui, sans-serif; }
+:root { font: 12px "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif; }
 body { color: var(--text-primary); margin: 0; }
-main { display: grid; gap: 6px; padding: 6px; }
+main { display: grid; gap: 10px; padding: 10px; }
+main > h2 { color: var(--accent-indigo); font-size: 15px; }
 p, h2, h3, ul { margin: 0; }
 pre { margin: 0; max-height: 280px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 button, input, textarea, select { font: inherit; color: inherit; background: var(--bg-elevated); border: 1px solid var(--border-strong); border-radius: 6px; padding: 4px 6px; }
-button { cursor: pointer; }
+button { cursor: pointer; min-height: 28px; }
+:focus-visible { outline: 2px solid var(--border-focus); outline-offset: 2px; }
 button:hover { background: var(--bg-hover); }
 button:disabled { opacity: .55; cursor: default; }
-label { display: grid; gap: 3px; }
+label { display: grid; gap: 4px; color: var(--text-secondary); }
+textarea { resize: vertical; width: 100%; }
 small { color: var(--text-muted); }
 [data-error] { color: var(--accent-rose); }
 nav { display: grid; justify-items: center; gap: 4px; max-height: 420px; overflow: auto; }

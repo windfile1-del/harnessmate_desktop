@@ -1,4 +1,4 @@
-import type { PluginSqlMigrationSpecV1, PluginSqlResourceV1, PluginSqlTxV1 } from '@harnessmate/plugin-api';
+import { PluginApiError, type PluginSqlMigrationSpecV1, type PluginSqlResourceV1, type PluginSqlTxV1 } from '@harnessmate/plugin-api';
 import type {
   PermissionMode,
   SubagentDiffStat,
@@ -8,7 +8,7 @@ import type {
 } from '@harnessmate/protocol';
 
 export const ORCHESTRATOR_SCHEMA_COMPONENT = 'multi-harness-orchestrator';
-export const ORCHESTRATOR_SCHEMA_VERSION = 1;
+export const ORCHESTRATOR_SCHEMA_VERSION = 2;
 
 interface SubagentRunRow {
   subagent_id: string;
@@ -28,6 +28,7 @@ interface SubagentRunRow {
   depth: number;
   timeout_ms: number;
   fail_fast: number;
+  parent_continuation: 'auto' | 'manual';
   status: string;
   diff_stat_json: string | null;
   summary: string | null;
@@ -67,6 +68,7 @@ export function mapSubagentRunRow(row: SubagentRunRow): SubagentRunRecord {
     depth: row.depth,
     timeoutMs: row.timeout_ms,
     failFast: row.fail_fast === 1,
+    ...(row.parent_continuation === 'manual' ? { parentContinuation: 'manual' as const } : {}),
     status: row.status as SubagentStatus,
     diffStat: row.diff_stat_json ? safeJsonParse<SubagentDiffStat | null>(row.diff_stat_json, null) : null,
     summary: row.summary,
@@ -184,6 +186,11 @@ export const orchestratorMigration: PluginSqlMigrationSpecV1 = {
   targetVersion: ORCHESTRATOR_SCHEMA_VERSION,
   up(tx) {
     initializeOrchestratorSchema(tx);
+    // Legacy rows retain automatic continuation, including across upgrades.
+    const columns = tx.query<{ name: string }>('PRAGMA table_info(subagent_runs)');
+    if (!columns.some(column => column.name === 'parent_continuation')) {
+      tx.exec("ALTER TABLE subagent_runs ADD COLUMN parent_continuation TEXT NOT NULL DEFAULT 'auto' CHECK (parent_continuation IN ('auto', 'manual'))");
+    }
   },
 };
 
@@ -199,17 +206,24 @@ export class OrchestratorRepository {
 
   createSubagentRun(record: SubagentRunRecord): SubagentRunRecord {
     return this.db.runImmediate((tx) => {
+      const mode = record.parentContinuation ?? 'auto';
+      const conflicting = tx.get<{ parent_continuation: string }>(
+        'SELECT parent_continuation FROM subagent_runs WHERE parent_session_id = ? AND cohort_id = ? AND parent_continuation <> ? LIMIT 1',
+        [record.parentSessionId, record.cohortId, mode],
+      );
+      if (conflicting) throw new PluginApiError('E_CONFLICT', '并行批次的主会话继续方式不一致。');
+
       tx.run(
         `INSERT INTO subagent_runs (
           subagent_id, cohort_id, parent_session_id, child_session_id,
           target_instance_id, target_driver_id, role_title, prompt,
           isolation, worktree_path, branch_name, base_branch,
           effective_approval_policy, requested_approval_policy,
-          depth, timeout_ms, fail_fast, status,
+          depth, timeout_ms, fail_fast, parent_continuation, status,
           diff_stat_json, summary, error,
           merged_at, merged_into_branch, worktree_cleaned,
           created_at, finished_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           record.subagentId,
           record.cohortId,
@@ -228,6 +242,7 @@ export class OrchestratorRepository {
           record.depth ?? 1,
           record.timeoutMs ?? 15 * 60 * 1000,
           record.failFast ? 1 : 0,
+          mode,
           record.status,
           record.diffStat ? JSON.stringify(record.diffStat) : null,
           record.summary ?? null,

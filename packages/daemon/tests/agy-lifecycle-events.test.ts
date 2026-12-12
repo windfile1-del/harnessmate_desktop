@@ -45,7 +45,7 @@ afterEach(async () => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir && fs.existsSync(dir)) {
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   }
 });
@@ -226,6 +226,17 @@ rl.on('line', (line) => {
         method: 'session/update',
         params: { sessionId: 'agy-lc-1', update: { sessionUpdate: 'usage_update', used: 12000, size: 1048576 } }
       }) + '\\n');
+      for (const [sessionId, update] of [
+        ['agy-lc-1', { used: 18000 }], // Missing window: do not fill from the previous report.
+        ['agy-lc-1', { used: 18000.5, size: 1048576 }],
+        [undefined, { used: 24000, size: 1048576 }], // Legacy update without wire identity.
+        ['agy-lc-1', { used: 0, size: 1048576 }],
+      ]) {
+        process.stdout.write(JSON.stringify({
+          jsonrpc: '2.0', method: 'session/update',
+          params: { sessionId, update: { sessionUpdate: 'usage_update', ...update } }
+        }) + '\\n');
+      }
       process.stdout.write(JSON.stringify({
         jsonrpc: '2.0',
         method: 'session/update',
@@ -273,7 +284,7 @@ rl.on('line', (line) => {
       id: firstPromptReqId,
       result: { stopReason: 'end_turn' }
     }) + '\\n');
-  } else if (msg.method === 'session/set_mode') {
+  } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_model') {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');
   }
 });
@@ -308,6 +319,7 @@ rl.on('line', (line) => {
     const sess = await daemon.sessionManager.createSession({
       workspaceId: ws.id,
       harnessId: 'agy',
+      model: 'fixture-model-a',
       permissionMode: 'manual',
     });
 
@@ -315,17 +327,29 @@ rl.on('line', (line) => {
     const t1 = await daemon.sessionManager.sendTurn(sess.id, 'FIRST_TURN', undefined, { dispatchProvenance });
     expect(agyAdapter.capabilitiesV2.supportsActiveSteering).toBe(true);
 
-    // Wait deterministically until mock ACP has processed FIRST_TURN and emitted usage.updated + ext:agy.plan
-    const deadlineFirst = Date.now() + 8_000;
-    while (Date.now() < deadlineFirst) {
-      const evs = daemon.store.getEventsAfter(sess.id, 0, 100);
-      if (evs.some((e) => e.type === 'usage.updated')) break;
-      await new Promise((r) => setTimeout(r, 25));
-    }
+    // Inspect the persisted canonical stream used for reconnect/history hydration.
+    const usageEvents = () => daemon.store.getEventsAfter(sess.id, 0, 100).filter((event) => event.type === 'usage.updated');
+    await expect.poll(() => usageEvents().length, { timeout: 8_000 }).toBe(5);
+    const identity = {
+      harnessId: 'agy', nativeSessionId: 'agy-lc-1',
+      requestedModel: 'fixture-model-a', actualModel: 'fixture-model-a',
+      modelContextWindow: 1048576,
+    };
+    expect(usageEvents().map((event) => event.turnId)).toEqual(Array(5).fill(t1.turnId));
+    expect(usageEvents().map((event) => event.payload.contextSnapshot)).toEqual([
+      { ...identity, contextTokens: 12000 },
+      null,
+      null,
+      null,
+      { ...identity, contextTokens: 0 },
+    ]);
+    expect(usageEvents()[1]?.payload.usage).toMatchObject({ contextTokens: 18000, modelContextWindow: 1048576 });
 
     // Steering turn succeeds while session is running (does not emit session/cancel)
     const steered = await daemon.sessionManager.sendTurn(sess.id, 'STEER_MSG', undefined, { dispatchProvenance });
     expect(steered.turnId).toBe(t1.turnId);
+    expect(steered.steerStatus).toBe('accepted');
+    expect(steered.requestId).toBeTruthy();
 
     // Wait for completion
     for (let i = 0; i < 160; i++) {
@@ -340,6 +364,17 @@ rl.on('line', (line) => {
       .split('\n')
       .map((l) => JSON.parse(l) as { method?: string });
     expect(rpcCalls.some((c) => c.method === 'session/cancel')).toBe(false);
+
+    const usageBeforeModelSwitch = daemon.store.getSession(sess.id)?.usage;
+    await daemon.sessionManager.updateSession(sess.id, { model: 'fixture-model-b' });
+    await daemon.sessionManager.updateSession(sess.id, { model: 'fixture-model-a' });
+    const resets = usageEvents().slice(5);
+    expect(resets).toHaveLength(2);
+    for (const reset of resets) {
+      expect(reset.turnId).toBeNull();
+      expect(reset.payload).toMatchObject({ harnessId: 'agy', contextSnapshot: null, usage: usageBeforeModelSwitch });
+    }
+    expect(daemon.store.getSession(sess.id)?.usage).toEqual(usageBeforeModelSwitch);
 
     // Next turn triggers interaction_* question approval
     await daemon.sessionManager.sendTurn(sess.id, 'ASK_USER', undefined, { dispatchProvenance });

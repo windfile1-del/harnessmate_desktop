@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import type { Socket } from 'node:net';
+import { TLSSocket } from 'node:tls';
 import type { AuthPrincipalV1, AuthProviderV1, Disposer } from '@harnessmate/plugin-api';
 
 export type AuthPrincipal = AuthPrincipalV1;
@@ -82,10 +84,11 @@ export class KernelAuthRegistry {
   ): Promise<AuthPrincipalV1 | null> {
     const isLoopback = isLoopbackAddress(remoteAddress);
 
-    if (bearerToken && bearerToken.trim().length > 0) {
+    if (bearerToken !== undefined) {
       const token = bearerToken.trim();
+      if (!token) return null;
       if (timingSafeEquals(token, this.localToken)) {
-        return { kind: 'local', principalId: 'local' };
+        return isLoopback ? { kind: 'local', principalId: 'local' } : null;
       }
       for (const entry of [...this.providers]) {
         try {
@@ -126,20 +129,58 @@ export function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
+export function getRequestPrincipal(request: object): AuthPrincipal | undefined {
+  return (request as { principal?: AuthPrincipal }).principal;
+}
+
+export function readBearerHeader(authorization: string | undefined): string | undefined {
+  if (authorization === undefined) return undefined;
+  return /^Bearer[ \t]+([^\s,]+)$/i.exec(authorization)?.[1] ?? '';
+}
+
+const loopbackHosts = ['127.0.0.1', 'localhost', '[::1]'];
+const defaultDevOrigins = new Set(['http://127.0.0.1:5173', 'http://localhost:5173']);
+
+function isDevOrigin(origin: string, env: NodeJS.ProcessEnv): boolean {
+  if (env.HARNESSMATE_DEV !== '1') return false;
+  const devUrl = env.HARNESSMATE_DEV_URL;
+  if (!devUrl) return defaultDevOrigins.has(origin);
+  try {
+    const dev = new URL(devUrl);
+    return loopbackHosts.includes(dev.hostname)
+      && (dev.protocol === 'https:' || dev.protocol === 'http:')
+      && !dev.username && !dev.password
+      && origin === dev.origin;
+  } catch {
+    return false;
+  }
+}
+
+export function isDesktopOrigin(origin: string, daemonPort: number, env = process.env): boolean {
+  return loopbackHosts.some((host) => origin === `http://${host}:${daemonPort}`)
+    || isDevOrigin(origin, env);
+}
+
+/** Trust the socket, not forwarding headers supplied by a peer. */
+export function isEncryptedSocket(socket: Socket): boolean {
+  return socket instanceof TLSSocket && socket.encrypted;
+}
+
+export function isAllowedDesktopTransport(address: string | undefined, encrypted: boolean): boolean {
+  return encrypted || isLoopbackAddress(address);
+}
+
 export function isLocalBrowserRequest(headers: {
   host?: string;
   origin?: string;
   'sec-fetch-site'?: string | string[];
-}): boolean {
-  if (!headers.host) return false;
+}, env = process.env): boolean {
+  if (!headers.host || !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i.test(headers.host)) return false;
   try {
     const host = new URL(`http://${headers.host}`);
-    if (!['127.0.0.1', 'localhost', '[::1]'].includes(host.hostname)) return false;
-    if (!headers.origin) return headers['sec-fetch-site'] !== 'cross-site';
-    if (headers.origin === host.origin) return true;
-    const devOrigin = process.env.HARNESSMATE_DEV_URL;
-    return headers.origin === (devOrigin ? new URL(devOrigin).origin : 'http://127.0.0.1:5173')
-      || (!devOrigin && headers.origin === 'http://localhost:5173');
+    if (headers.origin !== undefined) return headers.origin === host.origin || isDevOrigin(headers.origin, env);
+    const site = headers['sec-fetch-site'];
+    return site === undefined || site === 'none' || site === 'same-origin';
   } catch {
     return false;
   }

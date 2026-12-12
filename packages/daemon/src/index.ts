@@ -8,8 +8,47 @@ async function main(): Promise<void> {
       ? { enabled: true, nativeLifecycle: true, nativePermissions: true, nativeCommands: true }
       : undefined,
   });
-  const { host, port } = await daemon.start();
 
+  const startup = daemon.start();
+  let stopping = false;
+  const shutdown = (): void => {
+    if (stopping) return;
+    stopping = true;
+    void (async () => {
+      try {
+        await startup;
+      } catch {
+        // The main startup error path reports the original failure.
+        return;
+      }
+      try {
+        await daemon.stop();
+        process.exit(0);
+      } catch (error) {
+        console.error('Daemon shutdown failed:', error);
+        process.exit(1);
+      }
+    })();
+  };
+
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+  if (process.send) {
+    process.on('message', (message: unknown) => {
+      if (message !== null && typeof message === 'object' && 'type' in message && message.type === 'harnessmate:daemon-stop') {
+        shutdown();
+      }
+    });
+    // The Electron host may itself crash or be forcibly terminated.
+    process.once('disconnect', shutdown);
+    if (!process.connected) shutdown();
+  }
+
+  const { host, port } = await startup;
+  if (stopping) return;
+  process.send?.({ type: 'harnessmate:daemon-ready', port }, (error) => {
+    if (error) shutdown();
+  });
   console.log(
     JSON.stringify({
       event: 'daemon.ready',
@@ -21,14 +60,6 @@ async function main(): Promise<void> {
       dataDir: daemon.paths.dataDir,
     }),
   );
-
-  const shutdown = async () => {
-    await daemon.stop();
-    process.exit(0);
-  };
-
-  process.on('SIGINT', () => void shutdown());
-  process.on('SIGTERM', () => void shutdown());
 }
 
 void main().catch((err) => {

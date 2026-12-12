@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   HARNESS_DRIVER_CODEX_CONTRACT,
   HARNESS_DRIVER_CONTRACT,
@@ -11,13 +12,14 @@ import { CodexAppServerAdapter, type CodexModelGroupRule } from '../../harnesses
 import { sanitizeInstanceEnv, type HarnessRegistry } from '../../harnesses/registry.js';
 import type { AdapterSessionHandle, HarnessAdapter } from '../../harnesses/types.js';
 import type { HostPlugin } from '../../plugin-host/runtime/lifecycle.js';
+import { createCodexAccountRoute, type CodexAccountAdapter } from './account-routes.js';
 
 export const HARNESS_CODEX_PLUGIN_ID = 'core.harness.codex';
 export const HARNESS_CODEX_DEFAULT_INSTANCE_ID = 'harness-codex';
 
 export const CODEX_SUPPORTED_COMMANDS: DriverCommandCapability[] = [
   { command: 'model', description: '查看列表或切换当前会话的模型', argumentHint: '[模型 ID | default]', supported: true, source: 'builtin' },
-  { command: 'plan', description: '进入计划模式，或用 off 退出', argumentHint: '[任务 | off]', supported: true, source: 'builtin' },
+  { command: 'plan', description: '切换 Codex 计划模式，带任务时以计划模式发送', argumentHint: '[任务 | off]', supported: true, source: 'builtin' },
   { command: 'usage', description: '查看底层 CLI 提供的用量或额度', supported: true, source: 'builtin' },
   { command: 'compact', description: '压缩原生会话的模型上下文', supported: true, source: 'builtin' },
   { command: 'goal', description: '查看或设置原生目标', argumentHint: '[目标 | status | pause | resume | clear]', supported: true, source: 'builtin' },
@@ -35,6 +37,7 @@ function wrapAdapterLifecycle(
     supportedCommands: DriverCommandCapability[];
   },
   activeHandles: Set<AdapterSessionHandle>,
+  lifetime: AbortSignal,
 ): HarnessAdapter {
   return {
     id: base.id,
@@ -56,8 +59,18 @@ function wrapAdapterLifecycle(
     ...(base.probePassive ? { probePassive: () => base.probePassive!() } : {}),
     probe: () => base.probe(),
     ...(base.readUsageLimits ? { readUsageLimits: () => base.readUsageLimits!() } : {}),
+    ...(base.listStoredSessions ? { listStoredSessions: (request) => base.listStoredSessions!({ ...request, signal: lifetime }) } : {}),
+    ...(base.forkStoredSession ? { forkStoredSession: (request) => base.forkStoredSession!({ ...request, signal: lifetime }) } : {}),
+    ...(base.runPluginCli ? { runPluginCli: (cwd, args) => base.runPluginCli!(cwd, args, lifetime) } : {}),
+    ...(base.updateStoredThread ? { updateStoredThread: (request) => base.updateStoredThread!({ ...request, signal: lifetime }) } : {}),
+    ...(base.listCodexMcpStatus ? { listCodexMcpStatus: (request) => base.listCodexMcpStatus!({ ...request, signal: lifetime }) } : {}),
     createSession: async (sessionConfig) => {
+      lifetime.throwIfAborted();
       const handle = await base.createSession(sessionConfig);
+      if (lifetime.aborted) {
+        await handle.dispose();
+        throw new Error('Codex driver was disabled while opening a session');
+      }
       activeHandles.add(handle);
       const originalDispose = handle.dispose.bind(handle);
       handle.dispose = async () => {
@@ -72,10 +85,9 @@ function wrapAdapterLifecycle(
 export function createCodexDriverPlugin(params: {
   registry: HarnessRegistry;
   config: DaemonPersistedConfig;
+  dataDir: string;
   overrides?: readonly HarnessAdapter[];
 }): Omit<HostPlugin, 'id' | 'enabled' | 'revision'> {
-  let runSeq = 0;
-
   return {
     provides: [HARNESS_DRIVER_CONTRACT, HARNESS_DRIVER_CODEX_CONTRACT, 'harness.codex'],
     apply(ctx, settings) {
@@ -83,8 +95,9 @@ export function createCodexDriverPlugin(params: {
       const providerInstanceId = ctx.instanceId ?? HARNESS_CODEX_DEFAULT_INSTANCE_ID;
       const isPrimaryInstance =
         providerInstanceId === HARNESS_CODEX_DEFAULT_INSTANCE_ID || providerInstanceId === HARNESS_CODEX_PLUGIN_ID;
-      const runId = `codex-run-${++runSeq}`;
+      const runId = ctx.runId ?? `codex-run-${randomUUID()}`;
       const activeHandles = new Set<AdapterSessionHandle>();
+      const lifetime = new AbortController();
 
       const cfg = (settings ?? {}) as {
         instances?: import('@harnessmate/protocol').HarnessInstanceConfig[];
@@ -102,6 +115,7 @@ export function createCodexDriverPlugin(params: {
       };
 
       const registeredEntries: Array<{ harnessId: string; driverId: string; adapter: HarnessAdapter }> = [];
+      const accountAdapters = new Map<string, CodexAccountAdapter>();
 
       const defaultHarnessId = cfg.harnessId?.trim() || (isPrimaryInstance ? 'codex' : providerInstanceId);
       const overrideAdapter = isPrimaryInstance
@@ -133,7 +147,12 @@ export function createCodexDriverPlugin(params: {
           supportedCommands: CODEX_SUPPORTED_COMMANDS,
         },
         activeHandles,
+        lifetime.signal,
       );
+      if ('beginAccountMutation' in baseAdapter && typeof baseAdapter.beginAccountMutation === 'function' &&
+        'withAccountServer' in baseAdapter && typeof baseAdapter.withAccountServer === 'function') {
+        accountAdapters.set(primaryWrapped.id, baseAdapter as HarnessAdapter & CodexAccountAdapter);
+      }
 
       params.registry.registerProviderDriver({
         pluginId: HARNESS_CODEX_PLUGIN_ID,
@@ -162,20 +181,21 @@ export function createCodexDriverPlugin(params: {
         for (const inst of cfg.instances ?? params.config.harnessInstances ?? []) {
           if (inst.driverId !== 'codex' || !inst.enabled) continue;
           if (inst.instanceId === primaryWrapped.id) continue;
+          const base = new CodexAppServerAdapter(
+            inst.binaryPath ?? params.config.binaryOverrides.codex,
+            inst.extraArgs ?? ['app-server', '--stdio'],
+            {
+              instanceId: inst.instanceId,
+              displayName: inst.displayName,
+              description: inst.description,
+              codexHome: inst.homeDir,
+              continuationKey: inst.continuationKey,
+              envWhitelist: inst.envWhitelist,
+              defaultServiceTier: inst.defaultServiceTier,
+            },
+          );
           const adapter = wrapAdapterLifecycle(
-            new CodexAppServerAdapter(
-              inst.binaryPath ?? params.config.binaryOverrides.codex,
-              inst.extraArgs ?? ['app-server', '--stdio'],
-              {
-                instanceId: inst.instanceId,
-                displayName: inst.displayName,
-                description: inst.description,
-                codexHome: inst.homeDir,
-                continuationKey: inst.continuationKey,
-                envWhitelist: inst.envWhitelist,
-                defaultServiceTier: inst.defaultServiceTier,
-              },
-            ),
+            base,
             {
               pluginId: HARNESS_CODEX_PLUGIN_ID,
               instanceId: providerInstanceId,
@@ -183,6 +203,7 @@ export function createCodexDriverPlugin(params: {
               supportedCommands: CODEX_SUPPORTED_COMMANDS,
             },
             activeHandles,
+            lifetime.signal,
           );
           params.registry.registerProviderDriver({
             pluginId: HARNESS_CODEX_PLUGIN_ID,
@@ -199,6 +220,7 @@ export function createCodexDriverPlugin(params: {
             },
           });
           registeredEntries.push({ harnessId: adapter.id, driverId: 'codex', adapter });
+          accountAdapters.set(adapter.id, base);
         }
       }
 
@@ -299,8 +321,10 @@ export function createCodexDriverPlugin(params: {
         runId,
       });
       ctx.provide('harness.codex', primaryWrapped);
+      ctx.routes?.register('/account', createCodexAccountRoute(accountAdapters, params.dataDir, runId, lifetime.signal), { auth: 'local' });
 
       ctx.effect(() => () => {
+        lifetime.abort(new Error('Codex driver is disabled'));
         for (const item of registeredEntries) {
           params.registry.unregisterProviderDriver(providerInstanceId, item.driverId, item.harnessId);
         }

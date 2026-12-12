@@ -574,12 +574,14 @@ describe('NP-01 Protocol Observatory: Format Migration & U01 Boundary Guards (R1
   });
 
   it('R3: enforces G0 dedicated profile, official agy.exe path, and strict outcome exit codes', () => {
-    const officialAgy = path.win32.join(
-      process.env.LOCALAPPDATA ?? 'C:\\Users\\example\\AppData\\Local',
-      'agy',
-      'bin',
-      'agy.exe',
-    );
+    // A Windows-shaped fixture must not depend on the Linux runner's os.homedir().
+    const winEnv = {
+      platform: 'win32',
+      isTTY: true,
+      localAppData: 'C:\\Users\\np-fixture\\AppData\\Local',
+      programFiles: 'C:\\Program Files',
+    } as const;
+    const officialAgy = path.win32.join(winEnv.localAppData, 'agy', 'bin', 'agy.exe');
 
     // Reject arbitrary D-drive profile outside G0 dedicated profile!
     expect(() =>
@@ -592,7 +594,7 @@ describe('NP-01 Protocol Observatory: Format Migration & U01 Boundary Guards (R1
           'dry-run': true,
           protocol: '1',
         },
-        { platform: 'win32', isTTY: true },
+        winEnv,
       ),
     ).toThrow(/G0 dedicated test profile/i);
 
@@ -605,7 +607,7 @@ describe('NP-01 Protocol Observatory: Format Migration & U01 Boundary Guards (R1
           'dry-run': true,
           protocol: '1',
         },
-        { platform: 'win32', isTTY: true },
+        winEnv,
       ),
     ).toThrow(/official Google AGY installation locations/i);
 
@@ -621,9 +623,25 @@ describe('NP-01 Protocol Observatory: Format Migration & U01 Boundary Guards (R1
           'dry-run': true,
           protocol: '1',
         },
-        { platform: 'win32', isTTY: true },
+        winEnv,
       ),
     ).toThrow(/Gemini 3\.8 Flash/i);
+
+    const approvedDiscovery = {
+      agy: officialAgy,
+      scratch: 'D:\\HarnessMate\\agy-np-test-profile\\runs',
+      'test-profile': G0_DEDICATED_PROFILE_DIR,
+      'discover-confirmed': true,
+      protocol: '1',
+    };
+    expect(() => validateLiveRecordOptions(approvedDiscovery, { ...winEnv, platform: 'linux' }))
+      .toThrow(/requires Windows/);
+    expect(() => validateLiveRecordOptions({
+      ...approvedDiscovery,
+      'discover-confirmed': false,
+      'reactive-confirmed': true,
+      model: 'gemini-3.8-flash',
+    }, { ...winEnv, isTTY: false })).toThrow(/interactive terminal/);
 
     // Accept G0 dedicated profile under dry-run
     const stdout = execFileSync(
@@ -640,7 +658,16 @@ describe('NP-01 Protocol Observatory: Format Migration & U01 Boundary Guards (R1
         G0_DEDICATED_PROFILE_DIR,
         '--discover-confirmed',
       ],
-      { encoding: 'utf8', timeout: 10_000 },
+      {
+        encoding: 'utf8',
+        timeout: 10_000,
+        env: {
+          ...Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+            !['localappdata', 'programfiles'].includes(key.toLowerCase()))),
+          LOCALAPPDATA: winEnv.localAppData,
+          ProgramFiles: winEnv.programFiles,
+        },
+      },
     );
     const plan = JSON.parse(stdout);
     expect(plan.dryRun).toBe(true);

@@ -235,95 +235,138 @@ function linkGlobalSkillsIntoProfile(
   }
 }
 
+function rulePath(root: string, segments: readonly string[], platform: NodeJS.Platform): string {
+  let parent = root;
+  for (const segment of segments.slice(0, -1)) {
+    parent = path.join(parent, segment);
+    const info = fs.lstatSync(parent, { throwIfNoEntry: false });
+    if (info && (
+      info.isSymbolicLink() || !info.isDirectory() ||
+      !sameCanonicalPath(fs.realpathSync(parent), parent, platform)
+    )) {
+      throw new Error('规则目录不是受管目录');
+    }
+  }
+  return path.join(root, ...segments);
+}
+
+function readRuleFile(file: string, platform: NodeJS.Platform): string | undefined {
+  const info = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!info) return undefined;
+  if (info.isSymbolicLink() || !info.isFile() || !sameCanonicalPath(fs.realpathSync(file), file, platform)) {
+    throw new Error('规则路径不是受管普通文件');
+  }
+  return fs.readFileSync(file, 'utf8');
+}
+
+function ruleHash(content: string): string {
+  return crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+}
+
+function writeRuleAtomically(file: string, content: string): void {
+  const temporary = path.join(path.dirname(file), '.' + path.basename(file) + '.' + crypto.randomUUID() + '.tmp');
+  fs.writeFileSync(temporary, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+  try {
+    fs.renameSync(temporary, file);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
 function syncGlobalRulesIntoProfile(
   geminiDir: string,
   userHome: string,
   platform: NodeJS.Platform,
   warnings: string[],
+  sync: boolean,
 ): void {
-  const userGemini = path.join(userHome, '.gemini');
+  const userGemini = path.resolve(userHome, '.gemini');
+  const profileRoot = fs.realpathSync(geminiDir);
+  const globalRoot = fs.existsSync(userGemini) ? fs.realpathSync(userGemini) : userGemini;
+  // An explicit configuration pointing to the global directory is not a separate copy.
+  if (sameCanonicalPath(profileRoot, globalRoot, platform)) return;
 
-  if (platform !== 'win32') {
-    for (const segments of USER_CONFIG_FILES) {
-      const linkPath = path.join(geminiDir, ...segments);
-      const targetPath = path.join(userGemini, ...segments);
+  const manifestPath = path.join(profileRoot, RULE_COPIES_MANIFEST);
+  let prior: Record<string, unknown> = {};
+  let legacy = false;
+  try {
+    const raw = sync ? readRuleFile(manifestPath, platform) : undefined;
+    if (raw) {
       try {
-        if (!fs.existsSync(targetPath)) {
-          try {
-            if (fs.lstatSync(linkPath).isSymbolicLink()) fs.unlinkSync(linkPath);
-          } catch {
-            // ignore
-          }
-          continue;
-        }
-        try {
-          const st = fs.lstatSync(linkPath);
-          if (st.isSymbolicLink()) {
-            const currentTarget = path.resolve(path.dirname(linkPath), fs.readlinkSync(linkPath));
-            if (sameCanonicalPath(currentTarget, path.resolve(targetPath), platform)) continue;
-            fs.unlinkSync(linkPath);
+        const parsed: unknown = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const record = parsed as Record<string, unknown>;
+          if (record.version === 2) {
+            if (record.hashes && typeof record.hashes === 'object' && !Array.isArray(record.hashes)) {
+              prior = record.hashes as Record<string, unknown>;
+            }
           } else {
-            continue; // Profile owns its own non-symlink copy
+            // Older Windows builds saved the exact last copied text.
+            prior = record;
+            legacy = true;
           }
-        } catch {
-          // does not exist
         }
-        fs.mkdirSync(path.dirname(linkPath), { recursive: true });
-        fs.symlinkSync(targetPath, linkPath, 'file');
-      } catch (err) {
-        warnings.push(
-          `无法链接规则文件 ${linkPath}: ${err instanceof Error ? err.message : String(err)}`,
-        );
+      } catch {
+        // An unreadable manifest grants no ownership over existing local files.
       }
     }
+  } catch (err) {
+    warnings.push('无法读取规则同步清单：' + (err instanceof Error ? err.message : String(err)));
     return;
   }
-
-  // On Windows, copy files with a manifest so profile-edited rules are never overwritten.
-  const manifestPath = path.join(geminiDir, RULE_COPIES_MANIFEST);
-  let copies: Record<string, string> = {};
-  if (fs.existsSync(manifestPath)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        copies = { ...(parsed as Record<string, string>) };
-      }
-    } catch {
-      copies = {};
-    }
-  }
+  const hashes: Record<string, string> = {};
 
   for (const segments of USER_CONFIG_FILES) {
     const key = segments.join('/');
-    const destPath = path.join(geminiDir, ...segments);
-    const srcPath = path.join(userGemini, ...segments);
+    let destPath = path.join(profileRoot, ...segments);
+    const recorded = prior[key];
+    const previousHash = typeof recorded === 'string'
+      ? legacy ? ruleHash(recorded) : recorded
+      : undefined;
     try {
-      const current = fs.existsSync(destPath) ? fs.readFileSync(destPath, 'utf8') : undefined;
-      if (current !== undefined && current !== copies[key]) {
-        // Profile-owned or user-edited file: preserve untouched.
-        delete copies[key];
-        continue;
+      destPath = rulePath(profileRoot, segments, platform);
+      const stat = fs.lstatSync(destPath, { throwIfNoEntry: false });
+      if (!sync && !stat?.isSymbolicLink()) continue;
+      const srcPath = rulePath(globalRoot, segments, platform);
+      let legacyLink = false;
+      if (stat?.isSymbolicLink()) {
+        const target = path.resolve(path.dirname(destPath), fs.readlinkSync(destPath));
+        // Only migrate the link that earlier versions created for this exact rule.
+        if (!sameCanonicalPath(target, srcPath, platform) &&
+            !sameCanonicalPath(target, path.join(userGemini, ...segments), platform)) {
+          throw new Error('跳过指向非全局规则的链接');
+        }
+        legacyLink = true;
       }
-      const source = fs.existsSync(srcPath) ? fs.readFileSync(srcPath, 'utf8') : undefined;
+
+      const current = !legacyLink ? readRuleFile(destPath, platform) : undefined;
+      if (current !== undefined && ruleHash(current) !== previousHash) {
+        continue; // A profile-owned or edited rule stays independent of the global file.
+      }
+
+      const source = readRuleFile(srcPath, platform);
       if (source === undefined) {
-        if (current !== undefined) fs.rmSync(destPath, { force: true });
-        delete copies[key];
+        if (legacyLink || current !== undefined) fs.unlinkSync(destPath);
         continue;
       }
-      fs.mkdirSync(path.dirname(destPath), { recursive: true });
-      fs.writeFileSync(destPath, source, 'utf8');
-      copies[key] = source;
+
+      if (legacyLink || current !== source) {
+        fs.mkdirSync(path.dirname(destPath), { recursive: true, mode: 0o700 });
+        // Replace the link itself, never write through it into the user's global rule.
+        writeRuleAtomically(destPath, source);
+      }
+      hashes[key] = ruleHash(source);
     } catch (err) {
-      warnings.push(
-        `无法同步规则文件 ${destPath}: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      if (previousHash !== undefined) hashes[key] = previousHash;
+      warnings.push('无法同步规则文件 ' + destPath + '：' + (err instanceof Error ? err.message : String(err)));
     }
   }
 
+  if (!sync) return;
   try {
-    fs.writeFileSync(manifestPath, JSON.stringify(copies, null, 2), 'utf8');
+    writeRuleAtomically(manifestPath, JSON.stringify({ version: 2, hashes }, null, 2) + '\n');
   } catch (err) {
-    warnings.push(`无法写入规则同步清单: ${err instanceof Error ? err.message : String(err)}`);
+    warnings.push('无法写入规则同步清单：' + (err instanceof Error ? err.message : String(err)));
   }
 }
 
@@ -378,9 +421,8 @@ export function prepareAgyProfile(
   if (profile.defaults?.linkGlobalSkills !== false) {
     linkGlobalSkillsIntoProfile(geminiDir, userHome, platform, warnings);
   }
-  if (profile.defaults?.syncGlobalRules !== false) {
-    syncGlobalRulesIntoProfile(geminiDir, userHome, platform, warnings);
-  }
+  // Detach any old mutable aliases even when syncing future updates is disabled.
+  syncGlobalRulesIntoProfile(geminiDir, userHome, platform, warnings, profile.defaults?.syncGlobalRules !== false);
 
   return {
     geminiDir,

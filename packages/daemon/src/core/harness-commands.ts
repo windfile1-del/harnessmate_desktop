@@ -83,6 +83,7 @@ export class HarnessCommandTools {
     private readonly getUsageService: (session: Session) => Pick<UsageService, 'collectInstanceUsage'> | undefined,
     private readonly binaryOverrides: Record<string, string>,
     private readonly registry?: HarnessRegistry,
+    private readonly resolveScopedAdapter?: (session: Session) => HarnessAdapter,
   ) {}
 
   private async resolveAgyLaunchContext(harnessId?: string): Promise<AgyLaunchContext | undefined> {
@@ -137,6 +138,11 @@ export class HarnessCommandTools {
       args = ['plugin', kind === 'codex' ? 'add' : 'install', target];
     } else {
       throw new Error('用法 /plugin list 或 /plugin install <插件[@市场]>');
+    }
+    if (kind === 'codex') {
+      const adapter = this.resolveScopedAdapter ? this.resolveScopedAdapter(session) : this.registry?.get(session.harnessId);
+      if (!adapter?.runPluginCli) throw new Error('当前 Codex 实例未提供插件命令');
+      return adapter.runPluginCli(session.cwd, args);
     }
     if (kind === 'agy') {
       const launchContext = await this.resolveAgyLaunchContext(session.harnessId);

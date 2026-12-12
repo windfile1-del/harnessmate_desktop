@@ -162,7 +162,7 @@ export interface AdaptedGitWorkspaceProvider {
     repoRoot: string,
     baseBranch: string,
     headBranch: string,
-    opts?: { commitMessage?: string },
+    opts?: { commitMessage?: string; expected?: { baseSha: string; headSha: string; treeSha: string } },
   ): Promise<{ commitSha: string | null; dryRun: GitDryRunMergeResult }>;
   deleteLocalBranch(repoRoot: string, branchName: string): Promise<boolean>;
 }

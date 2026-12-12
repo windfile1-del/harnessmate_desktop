@@ -69,7 +69,10 @@ const MAX_NET_BYTES = 2 * 1024 * 1024;
 const MAX_STORAGE_BYTES = 256 * 1024;
 const MAX_LOGS_PER_PLUGIN = 200;
 
-import { isHostHarnessOperation } from '../service-access.js';
+import {
+  isCallablePeerMethod, isHostHarnessOperation, isHostPrivateService, isSessionDataPeer,
+  requiresResourcePeerAuthorization, sessionDataPeerOperation,
+} from '../service-access.js';
 
 export interface PluginLogEntry {
   timestamp: number;
@@ -286,6 +289,7 @@ export class IsolatedPluginRpcRouter {
   private readonly pendingSuggestions = new Map<string, Array<{ pluginId: string; suggestion: PublicComposerSuggestion; createdAt: number }>>();
   private readonly preparedTurns = new Map<string, Array<{ pluginId: string; text: string; parts?: Array<{ label: string; text: string }>; createdAt: number }>>();
   private readonly activeNetStreams = new Map<string, { pluginId: string; runId: string; controller: AbortController }>();
+  private readonly peerSnapshots = new Map<string, { instanceId: string; runId: string; workspaceId?: string }>();
   readonly notifications: Array<{ pluginId: string; title: string; body?: string; level: string; timestamp: number }> = [];
   readonly clipboardWrites: Array<{ pluginId: string; text: string; timestamp: number }> = [];
 
@@ -391,6 +395,109 @@ export class IsolatedPluginRpcRouter {
   private async getSessionOrThrow(sessionId: unknown): Promise<Session> {
     const resolved = await this.resolveSessionWithProvider(sessionId);
     return resolved.session;
+  }
+
+  private canReadSessionWorkspace(plugin: InstalledPluginInfo, workspaceId: string): boolean {
+    return this.deps.permissions.isGranted(plugin, 'session:read', workspaceId)
+      || this.deps.permissions.isGranted(plugin, 'session:read', GLOBAL_WORKSPACE_SCOPE);
+  }
+
+  private assertSessionRead(plugin: InstalledPluginInfo, workspaceId?: string): void {
+    if (workspaceId && this.deps.permissions.isGranted(plugin, 'session:read', GLOBAL_WORKSPACE_SCOPE)) return;
+    this.deps.permissions.assertGranted(plugin, 'session:read', workspaceId ?? GLOBAL_WORKSPACE_SCOPE);
+  }
+
+  /** A transport-selection hint is never a grant or a data-scope argument. */
+  private async authorizePeerCall(
+    plugin: InstalledPluginInfo, callerId: string, runId: string, contract: string, method: string, args: unknown[],
+    target: { sessionId?: string; workspaceId?: string; explicitInstanceId?: string } = {},
+  ): Promise<{ sessionId?: string; workspaceId?: string; explicitInstanceId?: string; snapshot?: boolean }> {
+    if (isHostPrivateService(contract) || isHostHarnessOperation(contract, method) || !isCallablePeerMethod(method)) {
+      throw new PluginApiError('E_PERMISSION_DENIED', '该服务或方法不对插件开放');
+    }
+    if (!requiresResourcePeerAuthorization(contract) || plugin.builtin) return target;
+    if (!isSessionDataPeer(contract)) {
+      throw new PluginApiError('E_PERMISSION_DENIED', '资源服务必须通过带权限校验的 SDK 方法访问');
+    }
+    const req = args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])
+      ? args[0] as Record<string, unknown> : {};
+    const action = sessionDataPeerOperation(method);
+    if (action === 'deny') {
+      throw new PluginApiError('E_PERMISSION_DENIED', '该会话数据操作不对通用插件 RPC 开放');
+    }
+    if (action === 'session-read' || action === 'runtime-write') {
+      const { session, instanceId, service } = await this.resolveSessionWithProvider(req.sessionId);
+      if ((target.sessionId && target.sessionId !== session.id) || (target.workspaceId && target.workspaceId !== session.workspaceId)
+        || (target.explicitInstanceId && target.explicitInstanceId !== instanceId)) {
+        throw new PluginApiError('E_PERMISSION_DENIED', '选择的供方或范围与会话所有者不符');
+      }
+      if (action === 'session-read') {
+        this.assertSessionRead(plugin, session.workspaceId);
+      } else {
+        this.deps.permissions.assertGranted(plugin, 'session:send', session.workspaceId);
+        const runtime = this.resolveServiceWithFallback(PEER_CONTRACTS.sessionRuntime, {
+          sessionId: session.id, workspaceId: session.workspaceId, allowSingleCandidate: false,
+        });
+        if (runtime.status !== 'ready' || runtime.instanceId !== callerId) {
+          throw new PluginApiError('E_PERMISSION_DENIED', '仅此会话绑定的运行时可以更新会话数据');
+        }
+        for (const member of ['runStart', 'bindingUpsert', 'turnReceipt']) {
+          const record = req[member];
+          if (record && (record as { sessionId?: unknown }).sessionId !== session.id) {
+            throw new PluginApiError('E_PERMISSION_DENIED', '批量更新不能涉及其他会话');
+          }
+        }
+        if (req.runFinish) {
+          const finished = this.readOptionalString((req.runFinish as { runId?: unknown }).runId);
+          if (!finished) throw new PluginApiError('E_INVALID_INPUT', '运行记录标识无效');
+          if (finished !== (req.runStart as { runId?: unknown } | undefined)?.runId) {
+            const existing = await service.listSessionRuns({ sessionId: session.id, limit: 100 });
+            if (!existing.ok || !existing.value.runs.some((run) => run.runId === finished && run.sessionId === session.id)) {
+              throw new PluginApiError('E_PERMISSION_DENIED', '运行记录不属于当前会话');
+            }
+          }
+        }
+      }
+      return { sessionId: session.id, workspaceId: session.workspaceId, explicitInstanceId: instanceId };
+    }
+
+    const workspaceId = action === 'workspace-read' ? this.readOptionalString(req.workspaceId) : undefined;
+    if (target.sessionId || (target.workspaceId && target.workspaceId !== workspaceId)
+      || (req.workspaceId !== undefined && req.workspaceId !== workspaceId)) {
+      throw new PluginApiError('E_PERMISSION_DENIED', '选择的工作区必须与实际读取范围一致');
+    }
+    this.assertSessionRead(plugin, workspaceId);
+    const owner = workspaceId
+      ? this.deps.kernelDb.getResourceOwner('workspace', workspaceId, PEER_CONTRACTS.sessionData)
+      : undefined;
+    if (owner && target.explicitInstanceId && owner.instanceId !== target.explicitInstanceId) {
+      throw new PluginApiError('E_PERMISSION_DENIED', '选择的供方不是此工作区的数据所有者');
+    }
+    const snapshot = method === 'readSearchSnapshot';
+    const snapshotId = this.readOptionalString(req.snapshotId);
+    if (snapshot && snapshotId) {
+      const entry = this.peerSnapshots.get(snapshotId);
+      if (!entry || entry.runId !== runId || entry.workspaceId !== workspaceId
+        || (target.explicitInstanceId && entry.instanceId !== target.explicitInstanceId)
+        || (owner && entry.instanceId !== owner.instanceId)) {
+        throw new PluginApiError('E_PERMISSION_DENIED', '搜索快照不属于当前插件运行与授权范围');
+      }
+      return { workspaceId, explicitInstanceId: entry.instanceId, snapshot };
+    }
+    return { workspaceId, explicitInstanceId: owner?.instanceId ?? target.explicitInstanceId, snapshot };
+  }
+
+  private rememberPeerSnapshot(result: unknown, instanceId: string, runId: string, workspaceId?: string): void {
+    if (!result || typeof result !== 'object') return;
+    const wrapped = result as { ok?: boolean; value?: { snapshotId?: unknown }; snapshotId?: unknown };
+    const snapshotId = this.readOptionalString(wrapped.ok ? wrapped.value?.snapshotId : wrapped.snapshotId);
+    if (!snapshotId) return;
+    this.peerSnapshots.delete(snapshotId);
+    this.peerSnapshots.set(snapshotId, { instanceId, runId, workspaceId });
+    if (this.peerSnapshots.size > 128) {
+      const oldest = this.peerSnapshots.keys().next().value;
+      if (oldest) this.peerSnapshots.delete(oldest);
+    }
   }
 
   private readOptionalString(value: unknown): string | undefined {
@@ -568,8 +675,8 @@ export class IsolatedPluginRpcRouter {
       case 'services.resolve': {
         const contract = typeof params.contract === 'string' ? params.contract.trim() : '';
         if (!contract) throw new PluginApiError('E_INVALID_INPUT', '缺少服务契约名');
-        if (isReservedServiceName(contract)) {
-          throw new PluginApiError('E_PERMISSION_DENIED', `隔离插件不能直接解析内部服务 ${contract}`);
+        if (isHostPrivateService(contract)) {
+          throw new PluginApiError('E_PERMISSION_DENIED', '插件不能直接解析内部服务');
         }
         return this.resolveServiceWithFallback(contract, {
           callerInstanceId: instanceId,
@@ -599,17 +706,17 @@ export class IsolatedPluginRpcRouter {
           || this.readOptionalString(params.explicitInstanceId) !== undefined;
 
         if (!contract || !fnName) throw new PluginApiError('E_INVALID_INPUT', '缺少服务契约名或方法名');
-        if (isReservedServiceName(contract) || isHostHarnessOperation(contract, fnName)) {
-          throw new PluginApiError('E_PERMISSION_DENIED', `隔离插件不能直接调用内部服务 ${contract}`);
-        }
-        if (useNewResolution) {
+        const authorized = await this.authorizePeerCall(plugin, instanceId, meta.runId, contract, fnName, args, {
+          explicitInstanceId, sessionId, workspaceId,
+        });
+        if (useNewResolution || requiresResourcePeerAuthorization(contract)) {
           const resolution = this.resolveServiceWithFallback(contract, {
             callerInstanceId: instanceId,
-            explicitInstanceId,
+            explicitInstanceId: authorized.explicitInstanceId,
             versionRange,
-            sessionId,
-            workspaceId,
-            allowSingleCandidate,
+            sessionId: authorized.sessionId,
+            workspaceId: authorized.workspaceId,
+            allowSingleCandidate: allowSingleCandidate ?? !useNewResolution,
           });
           if (resolution.status !== 'ready') {
             throw new PluginApiError(
@@ -625,7 +732,11 @@ export class IsolatedPluginRpcRouter {
           if (typeof fn !== 'function') {
             throw new PluginApiError('E_SERVICE_UNAVAILABLE', `服务 ${contract}.${fnName} 不存在`);
           }
-          return await fn(...args);
+          const result = await fn(...args);
+          if (authorized.snapshot) {
+            this.rememberPeerSnapshot(result, resolution.instanceId, meta.runId, authorized.workspaceId);
+          }
+          return result;
         }
         const service = this.deps.host.resolveServiceFor<Record<string, unknown>>(instanceId, contract, targetInstanceId);
         if (!service) {
@@ -659,6 +770,9 @@ export class IsolatedPluginRpcRouter {
       case 'services.unsubscribe': {
         const contract = typeof params.contract === 'string' ? params.contract.trim() : '';
         if (!contract) throw new PluginApiError('E_INVALID_INPUT', '缺少服务契约名');
+        if (isHostPrivateService(contract) || (requiresResourcePeerAuthorization(contract) && !isSessionDataPeer(contract) && !plugin.builtin)) {
+          throw new PluginApiError('E_PERMISSION_DENIED', '该事件流不对通用插件 RPC 开放');
+        }
         this.deps.onServiceChannelSubscriptionChange?.(
           instanceId,
           meta.runId,
@@ -673,9 +787,13 @@ export class IsolatedPluginRpcRouter {
         const fnName = String(params.method ?? '');
         const args = Array.isArray(params.args) ? params.args : [];
         if (!serviceName || !fnName) throw new PluginApiError('E_INVALID_INPUT', '缺少服务名或方法名');
-        if (serviceName === 'harness' || serviceName.startsWith('harness.') || serviceName === 'mcpHub' || serviceName === 'remote'
-          || isHostHarnessOperation(serviceName, fnName)) {
-          throw new PluginApiError('E_PERMISSION_DENIED', `隔离插件不能直接调用内部服务 ${serviceName}`);
+        if (requiresResourcePeerAuthorization(serviceName)) {
+          // Use the same authorization for the legacy call alias.
+          return this.handle('services.call', { contract: serviceName, method: fnName, args }, meta);
+        }
+        if (serviceName.startsWith('harness.') || isHostPrivateService(serviceName)
+          || isHostHarnessOperation(serviceName, fnName) || !isCallablePeerMethod(fnName)) {
+          throw new PluginApiError('E_PERMISSION_DENIED', '该服务或方法不对插件开放');
         }
         const service = this.deps.host.resolveServiceFor<Record<string, unknown>>(instanceId, serviceName);
         if (!service) throw new PluginApiError('E_SERVICE_UNAVAILABLE', `服务 ${serviceName} 不可用`);
@@ -746,10 +864,10 @@ export class IsolatedPluginRpcRouter {
           }
         }
         if (workspaceId) {
-          this.deps.permissions.assertGranted(plugin, 'session:read', workspaceId);
+          this.assertSessionRead(plugin, workspaceId);
           return list.map(toPublicSession);
         }
-        const allowed = list.filter((session) => this.deps.permissions.isGranted(plugin, 'session:read', session.workspaceId));
+        const allowed = list.filter((session) => this.canReadSessionWorkspace(plugin, session.workspaceId));
         if (allowed.length === 0 && list.length > 0) {
           throw new PluginApiError('E_PERMISSION_DENIED', `插件 ${plugin.id} 未获得权限 session:read`);
         }

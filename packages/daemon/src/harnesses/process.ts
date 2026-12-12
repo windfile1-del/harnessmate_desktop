@@ -20,14 +20,33 @@ export async function resolveBinary(
   nameOrPath: string,
   overridePath?: string,
 ): Promise<string | null> {
-  const candidate = overridePath?.trim() || nameOrPath.trim();
-  if (!candidate) return null;
+  const raw = overridePath?.trim() || nameOrPath.trim();
+  const candidate = raw.replace(/^"([^"]+)"$/, '$1').trim();
+  if (!candidate || candidate.includes('\0')) return null;
 
-  if (path.isAbsolute(candidate) || candidate.includes(path.sep) || candidate.includes('/')) {
-    if (fs.existsSync(candidate)) {
-      return preferWindowsRunnable(candidate);
+  function runnable(file: string): string | null {
+    try {
+      if (!fs.statSync(file).isFile()) return null;
+      if (process.platform !== 'win32') fs.accessSync(file, fs.constants.X_OK);
+      return file;
+    } catch {
+      return null;
+    }
+  }
+  function find(file: string): string | null {
+    if (process.platform !== 'win32') return runnable(file);
+    // npm supplies three siblings. Neither the Unix shim nor a ps1 can
+    // be launched through spawnCliProcess's native Windows transport.
+    if (/\.(exe|cmd|bat|com)$/i.test(file)) return runnable(file);
+    const stem = file.replace(/\.ps1$/i, '');
+    for (const suffix of ['.exe', '.cmd', '.bat', '.com']) {
+      const resolved = runnable(stem + suffix);
+      if (resolved) return resolved;
     }
     return null;
+  }
+  if (path.isAbsolute(candidate) || candidate.includes(path.sep) || candidate.includes('/')) {
+    return find(path.resolve(candidate));
   }
 
   const rawPath = process.env.PATH || process.env.Path || '';
@@ -43,6 +62,10 @@ export async function resolveBinary(
       process.env.APPDATA ? path.join(process.env.APPDATA, 'npm') : '',
       process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'agy', 'bin') : '',
       home ? path.join(home, '.local', 'bin') : '',
+      process.env.PNPM_HOME || '',
+      home ? path.join(home, '.bun', 'bin') : '',
+      home ? path.join(home, 'scoop', 'shims') : '',
+      process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links') : '',
     ].filter(Boolean);
     for (const d of extraDirs) {
       if (!pathDirs.some((p) => p.toLowerCase() === d.toLowerCase())) {
@@ -50,37 +73,18 @@ export async function resolveBinary(
       }
     }
 
-    const exts = ['.exe', '.cmd', '.bat', '.com', ''];
-    for (const dir of pathDirs) {
-      for (const ext of exts) {
-        const full = path.join(dir, candidate.toLowerCase().endsWith(ext) ? candidate : `${candidate}${ext}`);
-        try {
-          if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-            return preferWindowsRunnable(full);
-          }
-        } catch {
-          // ignore inaccessible dirs
-        }
-      }
-    }
-    return null;
   }
 
   for (const dir of pathDirs) {
-    const full = path.join(dir, candidate);
-    try {
-      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-        return full;
-      }
-    } catch {
-      // ignore
-    }
+    const full = find(path.join(dir, candidate));
+    if (full) return full;
   }
+  if (process.platform === 'win32') return null;
 
   try {
     const { stdout } = await execFileAsync('which', [candidate], { timeout: 4000 });
     const first = stdout.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
-    return first ?? null;
+    return first ? find(first) : null;
   } catch {
     return null;
   }
@@ -90,11 +94,11 @@ function preferWindowsRunnable(filePath: string): string {
   if (process.platform !== 'win32') return filePath;
   if (/\.ps1$/i.test(filePath)) {
     const cmdPath = filePath.replace(/\.ps1$/i, '.cmd');
-    if (fs.existsSync(cmdPath)) return cmdPath;
+    if (fs.statSync(cmdPath, { throwIfNoEntry: false })?.isFile()) return cmdPath;
   }
   if (!/\.(exe|cmd|bat|com)$/i.test(filePath)) {
     for (const ext of ['.exe', '.cmd', '.bat']) {
-      if (fs.existsSync(`${filePath}${ext}`)) return `${filePath}${ext}`;
+      if (fs.statSync(`${filePath}${ext}`, { throwIfNoEntry: false })?.isFile()) return `${filePath}${ext}`;
     }
   }
   return filePath;
@@ -172,7 +176,7 @@ export function spawnCliProcess(
     // Use cmd.exe /d /s /c with properly quoted arguments to avoid broken piping
     const quotedBin = quoteCmdArg(runnable);
     const quotedArgs = args.map(quoteCmdArg).join(' ');
-    return spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `${quotedBin} ${quotedArgs}`], {
+    return spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${quotedBin} ${quotedArgs}"`], {
       cwd: opts.cwd,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -319,6 +323,18 @@ export async function killProcessTree(child: ChildProcess): Promise<void> {
         // Already exited
       }
     }
+  }
+  // taskkill can finish before Windows releases the child process and its working directory.
+  if (process.platform === 'win32' && child.exitCode === null && child.signalCode === null) {
+    await new Promise<void>(resolve => {
+      const done = () => {
+        clearTimeout(timer);
+        child.off('exit', done);
+        resolve();
+      };
+      const timer = setTimeout(done, 2000);
+      child.once('exit', done);
+    });
   }
 }
 

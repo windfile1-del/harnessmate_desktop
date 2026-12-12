@@ -17,7 +17,7 @@ import {
   agyNativeMigration,
   getNativeRuntimeSchemaStatus,
 } from '../src/plugins/harness-agy-default/persistence.js';
-import { OrchestratorRepository } from '../src/plugins/orchestrator-default/persistence.js';
+import { initializeOrchestratorSchema, ORCHESTRATOR_SCHEMA_COMPONENT, OrchestratorRepository } from '../src/plugins/orchestrator-default/persistence.js';
 import { RequestBroker } from '../src/plugins/requests-default/index.js';
 import { ApprovalRepository } from '../src/plugins/requests-default/persistence.js';
 import { SessionDataRepository } from '../src/plugins/session-data-default/repository.js';
@@ -341,6 +341,46 @@ describe('B6-W2 domain repositories, startup recovery and cross-plugin consumers
     const agyStatus = getNativeRuntimeSchemaStatus(kernelDb);
     expect(agyStatus.compatible).toBe(true);
     expect(agyStatus.storedVersion).toBeGreaterThanOrEqual(1);
+  });
+
+  it('preserves schema-v1 automatic runs and stores manual parent continuation durably', () => {
+    const dir = makeTempDir('manual-parent-continuation-');
+    const file = path.join(dir, 'cohorts.db');
+    const kernelDb = new KernelDatabase(file);
+    try {
+      const sql = kernelDb.createScopedSqlResource(() => {});
+      sql.runMigration({ component: ORCHESTRATOR_SCHEMA_COMPONENT, targetVersion: 1, up: initializeOrchestratorSchema });
+      sql.runImmediate(tx => tx.run(
+        "INSERT INTO subagent_runs (subagent_id, cohort_id, parent_session_id, child_session_id, target_instance_id, role_title, isolation, effective_approval_policy, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ['legacy', 'existing', 'parent-1', 'child-1', 'codex', 'Legacy job', 'worktree_write', 'manual', 'running', 123],
+      ));
+      const repo = new OrchestratorRepository(sql);
+      repo.ensureMigrated();
+      const old = repo.getSubagentRun('legacy')!;
+      expect(old).toMatchObject({ status: 'running', parentSessionId: 'parent-1' });
+      expect(old.parentContinuation).toBeUndefined();
+      const manual = repo.createSubagentRun({
+        ...old, subagentId: 'manual', cohortId: 'opt-in', childSessionId: 'child-2', parentContinuation: 'manual',
+      });
+      expect(manual.parentContinuation).toBe('manual');
+      expect(() => repo.createSubagentRun({ ...old, subagentId: 'wrong-mode', cohortId: 'opt-in', childSessionId: 'child-3' })).toThrow('继续方式不一致');
+      expect(repo.getSubagentRun('wrong-mode')).toBeNull();
+      // An equal cohort label is independent under another parent.
+      repo.createSubagentRun({ ...old, subagentId: 'independent', parentSessionId: 'parent-2', cohortId: 'opt-in', childSessionId: 'child-4' });
+    } finally {
+      kernelDb.close();
+    }
+    const reopened = new KernelDatabase(file);
+    try {
+      const repo = new OrchestratorRepository(reopened.createScopedSqlResource(() => {}));
+      repo.ensureMigrated();
+      expect(repo.getSubagentRun('legacy')?.status).toBe('running');
+      expect(repo.getSubagentRun('legacy')?.parentContinuation).toBeUndefined();
+      expect(repo.getSubagentRun('manual')?.parentContinuation).toBe('manual');
+      expect(repo.getSubagentRun('independent')?.parentContinuation).toBeUndefined();
+    } finally {
+      reopened.close();
+    }
   });
 
   it('supports FTS projection catch-up after pause and streamIdentity reset on data-source switch', async () => {

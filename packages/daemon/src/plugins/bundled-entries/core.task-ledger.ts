@@ -171,29 +171,20 @@ export function apply(ctx: HostPluginContext): void {
     },
   });
 
-  ctx.effect(() => {
-    let stopProjection: (() => void) | undefined;
-    const attach = () => {
-      if (stopProjection) return;
-      const changes = ctx.host?.get<SessionChangeFeedService>('session.change-feed.internal');
-      stopProjection = startTaskLedgerProjection({
-        kernelDb: kernel.kernelDb,
-        dataClient,
-        ledgerRepo,
-        changes,
-        events: kernel.eventBus,
-        instanceId: dataId,
-        ledger,
-        publish: ledgerUpdated,
-        report: kernel.report,
-        owns: (session) => owns(LEDGER, instanceId, session),
-      });
-    };
-    attach();
-    const unsubSvc = ctx.host?.onServicesChanged(() => attach());
-    return () => {
-      unsubSvc?.();
-      stopProjection?.();
-    };
-  });
+  const host = ctx.host;
+  ctx.effect(() => startTaskLedgerProjection({
+    kernelDb: kernel.kernelDb,
+    dataClient,
+    ledgerRepo,
+    changeFeed: host && {
+      get: () => host.get<SessionChangeFeedService>('session.change-feed.internal'),
+      subscribe: (listener) => host.onServicesChanged(listener),
+    },
+    events: kernel.eventBus,
+    instanceId: dataId,
+    ledger,
+    publish: ledgerUpdated,
+    report: kernel.report,
+    owns: (session) => owns(LEDGER, instanceId, session),
+  }));
 }

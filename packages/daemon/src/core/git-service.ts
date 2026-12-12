@@ -1042,10 +1042,32 @@ export async function mergeBranchExplicit(
   repoRoot: string,
   baseBranch: string,
   headBranch: string,
-  opts?: { commitMessage?: string },
+  opts?: { commitMessage?: string; expected?: { baseSha: string; headSha: string; treeSha: string } },
 ): Promise<{ commitSha: string | null; dryRun: GitDryRunMergeResult }> {
   return sharedGitRepoCoordinator.runExclusive(repoRoot, async () => {
-    const dryRun = await dryRunMerge(repoRoot, baseBranch, headBranch);
+    const expected = opts?.expected;
+    if (expected) {
+      const trees = await listGitWorktrees(repoRoot);
+      const base = trees.find(t => t.isMain && t.branch === baseBranch);
+      const head = trees.find(t => !t.isMain && t.branch === headBranch);
+      if (!base || !head || base.headSha !== expected.baseSha || head.headSha !== expected.headSha ||
+          head.locked || head.prunable || base.dirtyCount || head.dirtyCount) {
+        throw new GitOperationError('E_MERGE_STALE', '工作树或提交已变化，请刷新并重新预检。');
+      }
+      for (const cwd of [repoRoot, head.path]) {
+        const status = await runGitFull(cwd, ['status', '--porcelain=v1'], { timeoutMs: 5000 });
+        if (!status.ok || status.stdout.trim()) {
+          throw new GitOperationError('E_MERGE_DIRTY', '请确认两个工作树都没有未提交的修改。');
+        }
+      }
+      const pending = await runGitFull(repoRoot, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], { timeoutMs: 3000 });
+      if (pending.ok) throw new GitOperationError('E_MERGE_PENDING', '请先处理工作区中未完成的合并。');
+    }
+    const dryRun = await dryRunMerge(repoRoot, expected?.baseSha ?? baseBranch, expected?.headSha ?? headBranch);
+    if (expected && (!dryRun.supported || dryRun.treeSha !== expected.treeSha ||
+        (await runGit(repoRoot, ['rev-parse', 'HEAD'], 3000))?.trim() !== expected.baseSha)) {
+      throw new GitOperationError('E_MERGE_STALE', '合并预检已失效，请重新检查。');
+    }
     if (dryRun.hasConflicts) {
       throw new GitOperationError(
         'E_MERGE_CONFLICT',
@@ -1073,7 +1095,7 @@ export async function mergeBranchExplicit(
         '--no-ff',
         '-m',
         msg,
-        headBranch,
+        expected?.headSha ?? headBranch,
       ],
       { timeoutMs: 15_000 },
     );
@@ -1088,7 +1110,7 @@ export async function mergeBranchExplicit(
     }
 
     const commitSha = (await runGit(repoRoot, ['rev-parse', 'HEAD'], 3000))?.trim();
-    return { commitSha: commitSha || null, dryRun };
+    return { commitSha: commitSha || null, dryRun: { ...dryRun, baseBranch, headBranch } };
   });
 }
 

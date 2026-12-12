@@ -1,0 +1,19 @@
+{
+  "id": "hm.plugin.codex-workbench",
+  "name": "Codex 工作台",
+  "version": "1.0.0",
+  "apiVersion": 4,
+  "engines": { "pluginApi": "^4.0" },
+  "category": "ui",
+  "main": "index.mjs",
+  "executionMode": "in-process",
+  "description": "查看 Codex 原生计划、目标与审阅，操作当前会话的 Codex 功能。",
+  "contributes": {
+    "slots": [
+      { "slot": "workspace.pages", "id": "codex-workbench", "title": "Codex 工作台", "ui": "ui/index.html", "order": 70 },
+      { "slot": "inspector.tabs", "id": "codex-activity", "title": "Codex", "key": "codex-activity", "ui": "ui/index.html", "when": { "harnessKinds": ["codex"] }, "order": 74 },
+      { "slot": "composer.actions", "id": "codex-actions", "title": "Codex 原生操作", "ui": "ui/index.html", "when": { "harnessKinds": ["codex"] }, "order": 70 },
+      { "slot": "harness.settings", "id": "codex-diagnostics", "title": "Codex CLI 诊断", "key": "codex", "ui": "ui/index.html", "order": 70 }
+    ]
+  }
+}

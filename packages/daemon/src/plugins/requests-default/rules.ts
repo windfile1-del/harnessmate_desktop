@@ -296,6 +296,24 @@ export function validateSafeRegex(pattern: string): RegExp {
   }
 }
 
+const ruleEditFields = CustomRiskRuleSchema.omit({ id: true, builtin: true }).strict();
+const completeRuleKeys = ['name', 'pattern', 'reason', 'target', 'severity', 'enabled'] as const;
+const ruleSeverityRank: Record<CustomRiskRule['severity'], number> = { info: 0, medium: 1, high: 2, critical: 3 };
+function editError(code: string, message: string): Error & { code: string } {
+  return Object.assign(new Error(message), { code });
+}
+
+function parseCompleteEdit(value: unknown) {
+  if (!value || typeof value !== 'object' || !completeRuleKeys.every(key => Object.hasOwn(value, key))) {
+    throw editError('E_RISK_RULE_VALIDATION', '需要提供完整规则字段');
+  }
+  const check = ruleEditFields.safeParse(value);
+  if (!check.success || !check.data.name.trim() || !check.data.reason.trim()) {
+    throw editError('E_RISK_RULE_VALIDATION', check.success ? '规则名称与原因不能为空' : check.error.issues[0]?.message ?? '规则格式无效');
+  }
+  return check.data;
+}
+
 export class ApprovalCenterService {
   private readonly externalAnnotators = new Map<string, ExternalApprovalAnnotator>();
 
@@ -334,6 +352,38 @@ export class ApprovalCenterService {
     const next = [...rules.filter((r) => r.id !== rule.id), rule];
     this.saveCustomRules(next);
     return rule;
+  }
+
+  updateCustomRule(ruleId: string, expected: unknown, replacement: unknown): CustomRiskRule {
+    if (BUILTIN_RISK_RULES.some(rule => rule.id === ruleId)) {
+      throw editError('E_RISK_RULE_FORBIDDEN', '不能修改内置安全规则');
+    }
+    const previous = parseCompleteEdit(expected);
+    const next = parseCompleteEdit(replacement);
+    try { validateSafeRegex(next.pattern); }
+    catch (e) { throw editError('E_RISK_RULE_VALIDATION', e instanceof Error ? e.message : String(e)); }
+    const raw = this.store.getPluginStorageValue('global', this.owner, CUSTOM_RULES_KV_KEY);
+    if (!Array.isArray(raw)) throw editError('E_RISK_RULE_NOT_FOUND', '找不到自定义规则');
+    const positions = raw.flatMap((item,index) => item && typeof item === 'object' && item.id === ruleId ? [index] : []);
+    const index = positions[0];
+    if (index === undefined) throw editError('E_RISK_RULE_NOT_FOUND', '找不到自定义规则');
+    if (positions.length !== 1) throw editError('E_RISK_RULE_CONFLICT', '规则存储中有重复 ID，未保存');
+    const current = CustomRiskRuleSchema.safeParse(raw[index]);
+    if (!current.success || current.data.builtin || completeRuleKeys.some(key => current.data[key] !== previous[key])) {
+      throw editError('E_RISK_RULE_CONFLICT', '这条规则已更新；请重新读取，未覆盖现有规则');
+    }
+    if (ruleSeverityRank[next.severity] < ruleSeverityRank[current.data.severity] ||
+        (current.data.enabled && (!next.enabled || current.data.pattern !== next.pattern || current.data.target !== next.target))) {
+      throw editError('E_RISK_RULE_FORBIDDEN', '不能降低风险等级，也不能缩小或停用已经生效的匹配规则');
+    }
+    const atomicWrite = this.store.compareAndSetPluginStorageValue;
+    if (!atomicWrite) throw editError('E_RISK_RULE_UNAVAILABLE', '当前规则存储不支持原子编辑，未保存');
+    const updated = { ...next, id: ruleId, builtin: false };
+    const all = [...raw]; all[index] = updated;
+    if (!atomicWrite.call(this.store, 'global', this.owner, CUSTOM_RULES_KV_KEY, raw, all)) {
+      throw editError('E_RISK_RULE_CONFLICT', '规则清单刚刚更新；请重新读取，未覆盖现有规则');
+    }
+    return updated;
   }
 
   deleteCustomRule(ruleId: string): boolean {

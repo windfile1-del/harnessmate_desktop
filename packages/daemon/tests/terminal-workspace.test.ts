@@ -380,7 +380,7 @@ describe('Phase 4.2 Backend: Integrated PTY Terminal & Context Chips (hm.plugin.
     const addr = daemon.app.server.address();
     const port = typeof addr === 'object' && addr ? addr.port : 0;
     const wsClient = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws`, {
-      headers: { Origin: `http://127.0.0.1:${port}` },
+      headers: { Origin: `http://127.0.0.1:${port}`, Authorization: `Bearer ${daemon.config.localToken}` },
     });
     const wsFrames: WsServerFrame[] = [];
     await new Promise<void>((resolve, reject) => {

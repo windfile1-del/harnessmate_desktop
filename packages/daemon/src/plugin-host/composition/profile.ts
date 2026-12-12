@@ -66,7 +66,10 @@ function resolveModuleDir(): string {
 }
 
 const MODULE_DIR = resolveModuleDir();
-const REPO_ROOT = path.resolve(MODULE_DIR, '../../../..');
+const sourceBundleDir = path.basename(MODULE_DIR) === 'composition' &&
+  path.basename(path.dirname(MODULE_DIR)) === 'plugin-host'
+  ? path.resolve(MODULE_DIR, '../../../src/plugin-host/composition')
+  : undefined;
 
 function readFile(file: string, maxBytes = 512 * 1024): string | undefined {
   if (!fs.existsSync(file)) return;
@@ -122,7 +125,7 @@ function loadDistributionBundle(bundleName: string, extraDir?: string): Distribu
     resourcesPath ? path.join(resourcesPath, 'bundles', `${bundleName}.json`) : undefined,
     resourcesPath ? path.join(resourcesPath, 'daemon', `${bundleName}.json`) : undefined,
     path.join(MODULE_DIR, `${bundleName}.json`),
-    path.join(REPO_ROOT, 'packages', 'daemon', 'src', 'plugin-host', 'composition', `${bundleName}.json`),
+    sourceBundleDir ? path.join(sourceBundleDir, `${bundleName}.json`) : undefined,
   ];
   for (const candidate of candidates) {
     if (!candidate) continue;

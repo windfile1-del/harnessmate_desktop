@@ -14,11 +14,14 @@ import {
   CreateCustomRiskRuleRequestSchema,
   CreateSessionRequestSchema,
   CreateWorkspaceRequestSchema,
+  UpdateWorkspaceSettingsRequestSchema,
   CustomAcpHarnessConfigSchema,
   DelegateSubagentRequestSchema,
+  DelegateManualReviewSubagentRequestSchema,
   DryRunSubagentMergeRequestSchema,
   FailoverRequestSchema,
   ForkSessionRequestSchema,
+  SummaryForkSessionRequestSchema,
   ManualCompressRequestSchema,
   MergeBackRequestSchema,
   MergeSubagentRequestSchema,
@@ -55,7 +58,7 @@ import type { TerminalWorkspaceService } from '../../core/terminal-workspace-ser
 import { httpStatusForPluginError, resolveTerminalProviderForTerminalIdAsync } from '../../core/w1-service-helpers.js';
 import { mintAgyDispatchProvenance, registerAgyNativeRoutes } from '../../harnesses/agy/native/wiring/index.js';
 import type { HostPluginContext } from '../../plugin-host/runtime/lifecycle.js';
-import { isLoopbackAddress } from '../../server/auth.js';
+import { getRequestPrincipal, isLoopbackAddress } from '../../server/auth.js';
 import { createDynamicFastifyAdapter } from '../../server/kernel-http-router.js';
 import { registerCheckpointsCompatRoutes } from '../../server/routes/checkpoints-compat.js';
 import { registerFilesAttachmentsRulesCompatRoutes } from '../../server/routes/files-attachments-rules-compat.js';
@@ -580,6 +583,34 @@ export function apply(ctx: HostPluginContext): void {
       }
     });
 
+    app.get('/api/v1/workspaces/:id/settings', async (request, reply) => {
+      const principal = (request as unknown as { principal?: { kind: string } }).principal;
+      if (principal?.kind !== 'local' || !isLoopbackAddress(request.socket.remoteAddress)) {
+        return reply.code(403).send({code:'E_PERMISSION_DENIED',error:'项目设置仅在本机可用。'});
+      }
+      const {id} = request.params as {id:string};
+      try {
+        const settings = await requireSessionManager().getWorkspaceSettings(id);
+        if (!settings) return reply.code(404).send({error:'项目不存在。'});
+        return settings;
+      } catch (error) { return sendPluginError(reply,error); }
+    });
+
+    app.patch('/api/v1/workspaces/:id/settings', async (request, reply) => {
+      const principal = (request as unknown as { principal?: { kind: string } }).principal;
+      if (principal?.kind !== 'local' || !isLoopbackAddress(request.socket.remoteAddress)) {
+        return reply.code(403).send({code:'E_PERMISSION_DENIED',error:'项目设置仅在本机可用。'});
+      }
+      const {id} = request.params as {id:string};
+      const parsed = UpdateWorkspaceSettingsRequestSchema.safeParse(request.body);
+      if (!parsed.success) return reply.code(400).send({error:parsed.error.issues[0]?.message??'项目设置无效。'});
+      try {
+        const workspace = await requireSessionManager().updateWorkspaceSettings(id,parsed.data);
+        if (!workspace) return reply.code(404).send({error:'项目不存在。'});
+        return {workspace};
+      } catch (error) { return sendPluginError(reply,error); }
+    });
+
     app.delete('/api/v1/workspaces/:id', async (request, reply) => {
       const { id } = request.params as { id: string };
       try {
@@ -757,6 +788,7 @@ export function apply(ctx: HostPluginContext): void {
         const principal = (request as unknown as { principal?: { kind: 'local' | 'device' } }).principal;
         const actor = principal?.kind === 'device' ? 'mobile' : 'desktop';
         const result = await requireSessionManager().sendTurn(id, parsed.data.text, parsed.data.attachments, {
+          expectedTurnId: parsed.data.expectedTurnId,
           requestId: parsed.data.requestId,
           harnessId: parsed.data.harnessId,
           model: parsed.data.model,
@@ -952,6 +984,18 @@ export function apply(ctx: HostPluginContext): void {
       }
     });
 
+    app.post('/api/v1/sessions/:id/fork/summary', async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const parsed = SummaryForkSessionRequestSchema.safeParse(request.body ?? {});
+      if (!parsed.success) return reply.code(400).send({ error: '请输入 1–12000 个字符的明确摘要，不支持附带历史或工作树参数。' });
+      try {
+        const result = await requireSessionManager().forkSessionFromSummary(id, parsed.data);
+        return reply.code(201).send(result);
+      } catch (err) {
+        return sendPluginError(reply, err, 400);
+      }
+    });
+
     app.post('/api/v1/sessions/:id/merge-back', async (request, reply) => {
       const { id } = request.params as { id: string };
       const parsed = MergeBackRequestSchema.safeParse(request.body ?? {});
@@ -985,6 +1029,27 @@ export function apply(ctx: HostPluginContext): void {
       }
       try {
         const subagent = await requireSessionManager().getOrchestratorService(id).delegateTask(id, parsed.data);
+        return reply.code(201).send({ subagent });
+      } catch (err) {
+        const code = getErrorCode(err) ?? 'E_DELEGATE_FAILED';
+        const status = code === 'E_PLUGIN_DISABLED' ? 409 : code === 'E_SESSION_NOT_FOUND' ? 404 : 400;
+        return reply.code(status).send({ error: err instanceof Error ? err.message : String(err), code });
+      }
+    });
+
+    app.post('/api/v1/sessions/:id/subagents/manual-review', async (request, reply) => {
+      if (getRequestPrincipal(request)?.kind !== 'local' || !isLoopbackAddress(request.socket.remoteAddress)) {
+        return reply.code(403).send({ error: '手动审查批次仅可从本机桌面发起。' });
+      }
+      const { id } = request.params as { id: string };
+      const parsed = DelegateManualReviewSubagentRequestSchema.safeParse(request.body);
+      if (!parsed.success) return reply.code(400).send({ error: '手动审查批次必须指定批次 ID 和独立 Git 工作树。' });
+      try {
+        const service = requireSessionManager().getOrchestratorService(id);
+        if (typeof service.delegateManualReviewTask !== 'function') {
+          return reply.code(409).send({ error: '当前并行服务不支持手动继续主会话，没有启动任务。' });
+        }
+        const subagent = await service.delegateManualReviewTask(id, parsed.data);
         return reply.code(201).send({ subagent });
       } catch (err) {
         const code = getErrorCode(err) ?? 'E_DELEGATE_FAILED';
@@ -1308,6 +1373,59 @@ export function apply(ctx: HostPluginContext): void {
         return reply.code(201).send({ rule, rules: ac.listRules() });
       } catch (err) {
         return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+
+    // Bind read and write to one local principal and one actual current provider.
+    // Do not add a general callable rule-write method to runtime.requests.v1.
+    app.get('/api/v1/approval-center/rules/:ruleId', async (request, reply) => {
+      const principal = (request as unknown as { principal?: { kind: string } }).principal;
+      if (principal?.kind !== 'local' || !isLoopbackAddress(request.socket.remoteAddress)) {
+        return reply.code(403).send({ error: '风险规则编辑仅可在本机桌面使用', code: 'E_PERMISSION_DENIED' });
+      }
+      const { ruleId } = request.params as { ruleId: string };
+      try {
+        const broker = requireSessionManager().getRequestBroker();
+        const rule = broker.rules.listRules().find(item => item.id === ruleId);
+        if (!rule) return reply.code(404).send({ error: '找不到该风险规则', code: 'E_RISK_RULE_NOT_FOUND' });
+        reply.header('cache-control', 'no-store');
+        return { providerId: broker.instanceId, rule };
+      } catch (err) {
+        return sendPluginError(reply, err, 409);
+      }
+    });
+
+    app.patch('/api/v1/approval-center/rules/:ruleId', async (request, reply) => {
+      const principal = (request as unknown as { principal?: { kind: string } }).principal;
+      if (principal?.kind !== 'local' || !isLoopbackAddress(request.socket.remoteAddress)) {
+        return reply.code(403).send({ error: '风险规则编辑仅可在本机桌面使用', code: 'E_PERMISSION_DENIED' });
+      }
+      const { ruleId } = request.params as { ruleId: string };
+      const body = request.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Object.keys(body).length !== 3 || typeof body.expectedProviderId !== 'string' ||
+          !Object.hasOwn(body, 'expected') || !Object.hasOwn(body, 'replacement')) {
+        return reply.code(400).send({ error: '编辑必须包含规则原值、完整新值和来源实例', code: 'E_RISK_RULE_VALIDATION' });
+      }
+      try {
+        const broker = requireSessionManager().getRequestBroker();
+        if (broker.instanceId !== body.expectedProviderId) {
+          return reply.code(409).send({ error: '审批规则提供方已切换，未保存', code: 'E_RISK_RULE_CONFLICT' });
+        }
+        if (typeof broker.rules.updateCustomRule !== 'function') {
+          return reply.code(503).send({ error: '当前审批服务尚不支持原子编辑', code: 'E_RISK_RULE_UNAVAILABLE' });
+        }
+        const rule = broker.rules.updateCustomRule(ruleId, body.expected, body.replacement);
+        request.log.info({ ruleId, providerId: broker.instanceId, actor: 'local-desktop' }, 'Custom approval risk rule updated');
+        reply.header('cache-control', 'no-store');
+        return { providerId: broker.instanceId, rule };
+      } catch (err) {
+        const code = err && typeof err === 'object' && 'code' in err ? err.code : undefined;
+        const status = code === 'E_RISK_RULE_FORBIDDEN' ? 403 : code === 'E_RISK_RULE_NOT_FOUND' ? 404
+          : code === 'E_RISK_RULE_UNAVAILABLE' ? 503 : code === 'E_RISK_RULE_CONFLICT' ? 409 : 400;
+        if (typeof code === 'string' && code.startsWith('E_RISK_RULE_')) {
+          return reply.code(status).send({ error: err instanceof Error ? err.message : '风险规则未保存', code });
+        }
+        return sendPluginError(reply, err, status);
       }
     });
 
