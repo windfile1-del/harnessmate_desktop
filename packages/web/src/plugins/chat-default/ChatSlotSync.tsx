@@ -16,7 +16,7 @@ import { resolveHarnessMeta, resolveHarnessOptionDescriptors } from '../../lib/h
 import { listPluginPanels } from '../../lib/plugin-panels';
 import { isActivePlugin } from '../../lib/triage';
 import { shouldUseTrustedModuleMount } from '../../slots/BoundSessionSurface';
-import { SandboxedPluginFrame } from '../../slots/SandboxedPluginFrame';
+import { SandboxedPluginFrame, type SandboxedPluginFrameProps } from '../../slots/SandboxedPluginFrame';
 import { TrustedPluginModuleHost } from '../../slots/TrustedPluginModuleHost';
 import { useSlotRegistry } from '../../slots/hooks';
 import { useAppStore } from './store';
@@ -50,7 +50,7 @@ function collectChatSlots(
  * OrchestratorBoard, HistoryImport, SessionSearch, SideChat, TriageInbox) so the
  * chat bundle never carries duplicate shell feature code.
  */
-export function ChatSlotSync() {
+export function ChatSlotSync({ navigate }: { navigate?: SandboxedPluginFrameProps['navigate'] }) {
   const plugins = useAppStore((state) => state.plugins);
   const registry = useSlotRegistry();
 
@@ -179,9 +179,9 @@ export function ChatSlotSync() {
                   pre ? checkpointId : undefined,
                 );
               }}
-              onRevert={async (mode, turnSeq) => {
-                await store.revertCheckpoint(session.id, { targetTurnSeq: turnSeq, mode });
-              }}
+              onRevert={(mode, turnSeq) =>
+                store.revertCheckpoint(session.id, { targetTurnSeq: turnSeq, mode })
+              }
             />
           );
         },
@@ -226,7 +226,7 @@ export function ChatSlotSync() {
     for (const plugin of plugins) {
       if (!isActivePlugin(plugin)) continue;
       const instanceId = plugin.instanceId ?? plugin.id;
-      const revision = `${plugin.packageDigest ?? plugin.version}:${plugin.runId ?? 'decl'}`;
+      const revision = plugin.runId ?? plugin.packageDigest ?? plugin.version;
       for (const slotDef of collectChatSlots(plugin)) {
         const isCompactSlot =
           slotDef.slot === 'composer.actions' ||
@@ -283,6 +283,7 @@ export function ChatSlotSync() {
                   ui={slotDef.ui}
                   session={session}
                   props={recordProps}
+                  navigate={navigate}
                   defaultHeight={slotDef.height}
                   compact={isCompactSlot}
                 />
@@ -296,7 +297,7 @@ export function ChatSlotSync() {
     return () => {
       for (const dispose of disposers.reverse()) dispose();
     };
-  }, [plugins, registry]);
+  }, [plugins, registry, navigate]);
 
   return null;
 }

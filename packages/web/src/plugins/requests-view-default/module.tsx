@@ -1,13 +1,14 @@
 import { createRoot } from 'react-dom/client';
-import { RequestQueue } from './main';
+import { RequestViewSurface } from './main';
 import { setRequestViewBridge } from './store';
 
 export function mount({ container, bridge }: { container: HTMLElement; bridge: any }): () => void {
-  setRequestViewBridge(bridge);
+  const ownsQueue = bridge.slotId !== 'requests-rules';
+  if (ownsQueue) setRequestViewBridge(bridge);
   const root = createRoot(container);
-  root.render(<RequestQueue />);
+  root.render(<RequestViewSurface bridge={bridge} />);
   return () => {
     root.unmount();
-    setRequestViewBridge(undefined);
+    if (ownsQueue) setRequestViewBridge(undefined);
   };
 }

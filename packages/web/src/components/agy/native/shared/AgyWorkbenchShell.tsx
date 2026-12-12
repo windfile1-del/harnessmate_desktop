@@ -1134,7 +1134,7 @@ export function AgyWorkbenchShell({
       role={viewProps.isNarrowViewport ? 'dialog' : 'region'}
       aria-modal={viewProps.isNarrowViewport ? true : undefined}
       aria-label="AGY 原生工作台"
-      className="flex h-full min-h-0 w-full flex-col overflow-hidden focus:outline-none"
+      className="hm-native-workbench flex h-full min-h-0 w-full flex-col overflow-hidden focus:outline-none"
       style={{
         backgroundColor: 'var(--bg-rail)',
         borderLeft: viewProps.isNarrowViewport ? 'none' : '1px solid var(--border-hairline)',
@@ -1142,7 +1142,7 @@ export function AgyWorkbenchShell({
     >
       {/* Top Workbench Header */}
       <header
-        className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5"
+        className="flex flex-wrap items-center justify-between gap-2 px-4 py-3.5"
         style={{ borderBottom: '1px solid var(--border-hairline)' }}
       >
         <div className="flex min-w-0 items-center gap-2">

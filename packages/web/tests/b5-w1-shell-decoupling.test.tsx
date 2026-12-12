@@ -16,6 +16,8 @@ import { NavigationBus, navigationBus } from '../src/kernel/navigation-bus';
 import { kernelRecoveryClient } from '../src/kernel/recovery-client';
 import { ApplicationEntryHost } from '../src/kernel/ApplicationEntryHost';
 import { KernelRecoveryView } from '../src/components/KernelRecoveryView';
+import { registerDeclarativePluginSlots } from '../src/slots/KernelSlotSync';
+import { SlotRegistry } from '../src/slots/slot-registry';
 import {
   LEGACY_SHELL_BRIDGE_ADAPTERS,
   invokeShell,
@@ -133,6 +135,29 @@ describe('B5-W1: Kernel Boundary & Static Ownership Guard (B5-A8)', () => {
 
   it('confirms all W2/W3 transitional shell-bridge adapters have been retired', () => {
     expect(LEGACY_SHELL_BRIDGE_ADAPTERS).toEqual([]);
+  });
+});
+
+describe('Declarative plugin view identity', () => {
+  it.each([
+    { runId: undefined, expectedRevision: 'package-digest' },
+    { runId: 'isolated-run', expectedRevision: 'isolated-run' },
+  ])('passes the daemon identity to the view when runId is $runId', ({ runId, expectedRevision }) => {
+    const registry = new SlotRegistry();
+    const plugin = makeLayoutPlugin({
+      id: 'example.page',
+      name: 'Example page',
+      packageDigest: 'package-digest',
+      runId,
+      contributes: {
+        slots: [{ slot: 'workspace.pages', id: 'page', title: 'Example page', ui: 'ui/index.html' }],
+      },
+    });
+
+    registerDeclarativePluginSlots(registry, [plugin]);
+
+    expect(registry.getItem('workspace.pages', plugin.id, 'page', false)?.render({}))
+      .toMatchObject({ props: { revision: expectedRevision } });
   });
 });
 

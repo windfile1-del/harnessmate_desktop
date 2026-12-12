@@ -1,0 +1,90 @@
+@import "../../lib/blue-fold-palette.css";
+
+.hm-shell[data-hm-appearance="blue-fold-v10"] { background: #f4f8fd; }
+[data-hm-appearance="blue-fold-v10"] .hm-top-deck {
+  min-height: 44px;
+  padding: 3px 9px;
+  background: #fcfdff;
+  border-bottom: 1px solid #dce7f4;
+}
+[data-hm-appearance="blue-fold-v10"] .hm-top-deck button.hm-liquid-pill,
+[data-hm-appearance="blue-fold-v10"] .hm-top-deck .hm-liquid-pill {
+  box-shadow: none;
+  border-radius: 8px;
+  background: #f7faff;
+}
+[data-hm-appearance="blue-fold-v10"] .hm-top-deck button.hm-liquid-pill:hover { background: #e9f2ff; }
+[data-hm-appearance="blue-fold-v10"] .hm-top-deck button.hm-blue-fold-switch[aria-pressed="true"] {
+  color: #245bb2;
+  background: #e5f0ff;
+  border-color: #94b5e0;
+}
+[data-hm-appearance="blue-fold-v10"] .hm-top-deck .hm-mode-island { border: 1px solid #d9e6f6; }
+[data-hm-appearance="blue-fold-v10"] .hm-top-deck :is(.hm-mode-pill-bg, .hm-session-tab) { border-radius: 6px; }
+[data-hm-appearance="blue-fold-v10"] .hm-mode-pill-bg { box-shadow: none; }
+
+[data-hm-appearance="blue-fold-v10"] .hm-blue-fold-connection {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+  gap: 5px;
+  padding-inline: 4px;
+  color: #526887;
+  font-size: 11px;
+}
+[data-hm-appearance="blue-fold-v10"] .hm-blue-fold-connection > span:first-child {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  background: #a85b16;
+}
+[data-hm-appearance="blue-fold-v10"] .hm-blue-fold-connection[data-connected="true"] > span:first-child {
+  background: #25866b;
+}
+[data-hm-appearance="blue-fold-v10"] .hm-workspace-row {
+  --hm-sidebar-effective-w: min(var(--hm-sidebar-max-w), var(--hm-v10-sidebar-w, 216px));
+  gap: 8px;
+  padding: 0 7px 6px;
+}
+[data-hm-appearance="blue-fold-v10"] .hm-workspace-row > .hm-spatial-card {
+  border-color: #dce6f3;
+  border-radius: 12px;
+}
+[data-hm-appearance="blue-fold-v10"] .hm-pinned-sidebar {
+  border-radius: 0 0 11px 11px;
+  background: linear-gradient(160deg, #fff, #f1f7ff);
+  box-shadow: none;
+}
+[data-hm-appearance="blue-fold-v10"] .hm-sidebar {
+  border: 0;
+  background: linear-gradient(160deg, #fff 10%, #f3f8ff 95%);
+  box-shadow: none;
+}
+[data-hm-appearance="blue-fold-v10"] .hm-sidebar-brand { padding-block: 11px 8px; }
+[data-hm-appearance="blue-fold-v10"] .hm-sidebar .hm-sidebar-new {
+  border-radius: 9px;
+  box-shadow: 0 3px 7px #2b5eb32c;
+}
+[data-hm-appearance="blue-fold-v10"] .hm-sidebar :is(.hm-session-row, .hm-sidebar-tool) { border-radius: 8px; }
+[data-hm-appearance="blue-fold-v10"] .hm-sidebar .hm-session-row[aria-current] {
+  border-color: #b2cbed;
+  background: #e9f3ff;
+}
+[data-hm-appearance="blue-fold-v10"] .hm-mini-dock { border-radius: 10px; }
+[data-hm-appearance="blue-fold-v10"] .hm-peek-drawer { border-radius: 12px; }
+
+@media (max-width: 560px) {
+  [data-hm-appearance="blue-fold-v10"] .hm-blue-fold-connection-text { display: none; }
+  [data-hm-appearance="blue-fold-v10"] .hm-top-deck { padding-inline: 5px; }
+  [data-hm-appearance="blue-fold-v10"] .hm-workspace-row { gap: 4px; padding-inline: 3px; }
+  [data-hm-appearance="blue-fold-v10"] .hm-mini-dock { width: 40px; padding-inline: 1px; }
+}
+
+[data-hm-appearance="blue-fold-v10"] .hm-sidebar .hm-session-row::before { content: none; }
+
+/* Keep input and send controls usable while narrow-screen inspection is open. */
+[data-hm-appearance="blue-fold-v10"] .hm-workspace-row:has([data-hm-chat-appearance="blue-fold-v10"] [data-session-composer])
+  :is([data-inspector-placement="overlay"], .hm-inspector-overlay-backdrop) {
+  bottom: min(144px, 37%);
+  bottom: clamp(96px, calc(anchor-size(--hm-v10-composer-dock height, 132px) + 10px), 45%);
+}

@@ -45,6 +45,23 @@ const sampleApproval: ApprovalRequest = {
 };
 
 describe('Typed UI Slots (P4)', () => {
+  it('finds keyed settings by registration identity and keeps session-only items scoped', () => {
+    const registry = new SlotRegistry();
+    const dispose = registry.register({ slot: 'harness.settings', id: 'accounts', key: 'codex',
+      pluginId: 'p.driver', pluginName: 'Driver settings', render: () => null });
+    registry.register({ slot: 'tool.result', id: 'terminal', key: 'bash',
+      pluginId: 'p.driver', pluginName: 'Driver results', render: () => null });
+
+    expect(registry.getItems('harness.settings', { hasSession: false, matchKey: 'codex' })[0]).toBe(
+      registry.getItem('harness.settings', 'p.driver', 'accounts', false),
+    );
+    expect(registry.getItem('harness.settings', 'p.driver', 'accounts', false)).toMatchObject({ key: 'codex' });
+    expect(registry.getItem('tool.result', 'p.driver', 'terminal', false)).toBeUndefined();
+    expect(registry.getItem('tool.result', 'p.driver', 'terminal', true)).toMatchObject({ key: 'bash' });
+    dispose();
+    expect(registry.getItem('harness.settings', 'p.driver', 'accounts', false)).toBeUndefined();
+  });
+
   it('supports single, list, keyed, chain, and hoc cardinalities with deterministic ordering and disposers', () => {
     const registry = new SlotRegistry();
 

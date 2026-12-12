@@ -10,7 +10,7 @@ export function mount({
   bridge: TrustedModulePageBridge;
 }): () => void {
   const root = createRoot(container);
-  root.render(<ShellDefaultApp bridge={bridge} />);
+  root.render(<ShellDefaultApp bridge={bridge} supportsBlueFold />);
   return () => {
     root.unmount();
   };

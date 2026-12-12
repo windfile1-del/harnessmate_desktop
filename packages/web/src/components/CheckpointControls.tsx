@@ -1,5 +1,6 @@
 import type {
   CheckpointRevertMode,
+  RevertCheckpointRequest,
   CheckpointRevertResult,
   Session,
 } from '@harnessmate/protocol';
@@ -38,8 +39,15 @@ export interface RevertCheckpointDialogProps {
  * supports native conversation rollback (never silently faking conversation rollback)
  * and informs the user that a `pre_revert` protective backup is automatically saved.
  */
-export function RevertCheckpointDialog({
-  open,
+export function RevertCheckpointDialog({ open, ...props }: RevertCheckpointDialogProps) {
+  // Closing unmounts the form so an old confirmation cannot authorize
+  // another rollback, even when the same checkpoint is reopened.
+  return open
+    ? <OpenRevertCheckpointDialog key={props.checkpointId ?? props.turnSeq} {...props} />
+    : null;
+}
+
+function OpenRevertCheckpointDialog({
   turnSeq,
   checkpointId,
   harnessLabel,
@@ -50,14 +58,12 @@ export function RevertCheckpointDialog({
   submitting = false,
   onCancel,
   onConfirm,
-}: RevertCheckpointDialogProps) {
+}: Omit<RevertCheckpointDialogProps, 'open'>) {
   const defaultMode: CheckpointRevertMode = supportsNativeRollback
     ? 'native_and_files'
     : 'files_only';
   const [selectedMode, setSelectedMode] = useState<CheckpointRevertMode>(defaultMode);
   const [confirmed, setConfirmed] = useState(false);
-
-  if (!open) return null;
 
   const effectiveMode =
     !supportsNativeRollback && selectedMode === 'native_and_files' ? 'files_only' : selectedMode;
@@ -69,7 +75,7 @@ export function RevertCheckpointDialog({
       aria-label="确认回滚到检查点"
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{ backgroundColor: 'rgba(4, 6, 12, 0.64)', backdropFilter: 'blur(6px)' }}
-      onClick={onCancel}
+      onClick={submitting ? undefined : onCancel}
     >
       <div
         className="w-full max-w-[520px] overflow-hidden rounded-2xl"
@@ -108,6 +114,7 @@ export function RevertCheckpointDialog({
           <button
             type="button"
             aria-label="关闭回滚弹窗"
+            disabled={submitting}
             onClick={onCancel}
             className="cursor-pointer rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
           >
@@ -171,7 +178,7 @@ export function RevertCheckpointDialog({
                 type="radio"
                 name="revert-mode"
                 value="native_and_files"
-                disabled={!supportsNativeRollback}
+                disabled={submitting || !supportsNativeRollback}
                 checked={effectiveMode === 'native_and_files'}
                 onChange={() => setSelectedMode('native_and_files')}
                 className="mt-0.5"
@@ -204,6 +211,7 @@ export function RevertCheckpointDialog({
                 type="radio"
                 name="revert-mode"
                 value="fork_new_branch"
+                disabled={submitting}
                 checked={effectiveMode === 'fork_new_branch'}
                 onChange={() => setSelectedMode('fork_new_branch')}
                 className="mt-0.5"
@@ -234,6 +242,7 @@ export function RevertCheckpointDialog({
                 type="radio"
                 name="revert-mode"
                 value="files_only"
+                disabled={submitting}
                 checked={effectiveMode === 'files_only'}
                 onChange={() => setSelectedMode('files_only')}
                 className="mt-0.5"
@@ -268,6 +277,7 @@ export function RevertCheckpointDialog({
           <label className="flex cursor-pointer items-center gap-2 text-[11.5px] text-[var(--text-primary)]">
             <input
               type="checkbox"
+              disabled={submitting}
               checked={confirmed}
               onChange={(e) => setConfirmed(e.target.checked)}
             />
@@ -301,6 +311,23 @@ export function RevertCheckpointDialog({
       </div>
     </div>
   );
+}
+
+export async function undoCheckpointRevert(
+  sessionId: string,
+  previous: CheckpointRevertResult,
+  revertCheckpoint: (
+    id: string,
+    request: RevertCheckpointRequest,
+  ) => Promise<CheckpointRevertResult | null>,
+  clearLastRevert: (id: string) => void,
+): Promise<void> {
+  const restored = await revertCheckpoint(sessionId, {
+    checkpointId: previous.preRevertCheckpointId,
+    mode: 'files_only',
+  });
+  // Null means the store already reported the failure. Preserve the retry.
+  if (restored) clearLastRevert(sessionId);
 }
 
 /**
@@ -373,7 +400,7 @@ export function CheckpointTurnBadge({
   harnessLabel: string;
   supportsNativeRollback: boolean;
   onViewDiff: (checkpointId: string, turnSeq: number) => void;
-  onRevert: (mode: CheckpointRevertMode, turnSeq: number) => Promise<void>;
+  onRevert: (mode: CheckpointRevertMode, turnSeq: number) => Promise<CheckpointRevertResult | null>;
 }) {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -448,8 +475,8 @@ export function CheckpointTurnBadge({
         onConfirm={async (mode) => {
           setSubmitting(true);
           try {
-            await onRevert(mode, block.turnSeq);
-            setDialogOpen(false);
+            const result = await onRevert(mode, block.turnSeq);
+            if (result) setDialogOpen(false);
           } finally {
             setSubmitting(false);
           }

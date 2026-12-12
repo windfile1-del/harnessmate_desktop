@@ -1,4 +1,14 @@
+import { FinalSendError, steeringTarget } from '@harnessmate/protocol';
 import { BoundSessionSurface, useBoundSessionPlugin } from '../../slots/BoundSessionSurface';
+import gliderImage from './assets/glider.webp?inline';
+import blueFoldChatCss from './blue-fold-chat.css?inline';
+import blueDeskChatCss from './blue-desk-room.css?inline';
+import { BlueDeskCue, BlueDeskMasthead, BlueDeskTime } from './BlueDeskRoom';
+import { BLUE_DESK_APPEARANCE, BLUE_FOLD_APPEARANCE, isBlueFoldAppearance, type ShellAppearance } from '../../lib/blue-fold-appearance';
+import { BlueFoldNow, BlueFoldContextSummary } from './BlueFoldPresentation';
+import { resolveBlueFoldContextMeter } from './blue-fold-context';
+import { BlueFoldPresets } from './BlueFoldPresets';
+import { prepareBlueFoldDraftInsertion, revertBlueFoldDraftInsertion, validateBlueFoldPreset, type BlueFoldDraftInsertion, type BlueFoldPreset } from './blue-fold-actions';
 import { useShallow } from 'zustand/react/shallow';
 import type {
   Attachment,
@@ -22,6 +32,7 @@ import {
   Activity as ActivityIcon,
   AlertTriangle,
   ArrowRightLeft,
+  ArrowUpRight,
   ArrowUp,
   AtSign,
   Brain,
@@ -29,10 +40,13 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Columns2,
   Download,
+  Ellipsis,
   Eye,
   FileCode2,
   FileText,
+  Focus,
   FolderGit2,
   GitBranch,
   GitFork,
@@ -46,11 +60,13 @@ import {
   Paperclip,
   RefreshCw,
   Search,
+  Smartphone,
   ShieldAlert,
   ShieldCheck,
   Slash,
   Sparkles,
   Square,
+  SquarePen,
   Terminal,
   Wrench,
   X,
@@ -60,7 +76,10 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { daemonApi, resolveAttachmentUrl } from '../../api/client';
 import { getActiveBridge } from './transport';
 import { AttachmentImage } from './AttachmentImage';
+import { ChatGlider } from './ChatGlider';
+import { dispatchHmUiEvent, playCrystalSfx } from '../../lib/atmosphere';
 import { copyText } from '../../lib/clipboard';
+import { canStartHarness, describeHarnessAvailability } from '../../lib/harness-availability';
 import {
   AGY_WORKBENCH_CONTRACT,
   SESSION_ATTACHMENTS_CONTRACT,
@@ -97,8 +116,8 @@ import { EntityStatusBadge } from '../../components/agy/native/shared/EntityStat
 import { NativeActivityLink } from '../../components/agy/native/shared/NativeActivityLink';
 import { resolveAgyModeOptions } from '../../components/agy/native/shared/AgyAgentModePicker';
 import type { WorkflowId } from '../../lib/native-client';
-import { HarnessBadge, StarLoomCrest } from '../../components/BrandMark';
-import { UndoRevertBanner } from '../../components/CheckpointControls';
+import { BrandIcon, HarnessBadge, inferBrandKind, StarLoomCrest } from '../../components/BrandMark';
+import { UndoRevertBanner, undoCheckpointRevert } from '../../components/CheckpointControls';
 import { HarnessSwitcher } from '../../components/HarnessSwitcher';
 import { HtmlRenderCard } from '../../components/HtmlRenderCard';
 
@@ -130,6 +149,155 @@ const NO_EVENT_CHUNKS: readonly (readonly CanonicalEvent[])[] = [];
 const NO_TURN_ITEMS: TurnBlockRecord[] = [];
 const TIMELINE_PAGE_SIZE = 80;
 
+const PERMISSION_MODE_DESC: Record<string, string> = {
+  plan: '只读分析与规划，不修改文件或执行命令',
+  manual: '每次修改文件或运行命令前都询问确认',
+  accept_edits: '自动允许编辑文件，执行命令时再询问',
+  auto: '全自动执行代码修改与终端命令',
+};
+
+const CODEX_MODE_LABELS: Record<PermissionMode, { label: string; description: string }> = {
+  plan: { label: '计划', description: '生成可审阅的计划 · 只读沙箱' },
+  manual: { label: '执行 · 手动确认', description: '允许写入工作区 · 依 Codex 信任规则审批' },
+  accept_edits: { label: '执行 · 按需审批', description: '允许写入工作区 · 由 Codex 按需请求审批' },
+  auto: { label: '执行 · 自动', description: '允许写入工作区 · Codex 不弹出审批请求' },
+};
+
+function PermissionModePopover({
+  value,
+  modes,
+  disabled,
+  codex = false,
+  saving = false,
+  deskLayout = false,
+  onChange,
+}: {
+  value: PermissionMode;
+  modes: readonly PermissionMode[];
+  disabled: boolean;
+  codex?: boolean;
+  saving?: boolean;
+  deskLayout?: boolean;
+  onChange: (mode: PermissionMode) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
+  const currentLabel = codex ? CODEX_MODE_LABELS[value].label : PERMISSION_MODE_LABELS[value]?.label ?? value;
+  const deskLabel: Record<PermissionMode, string> = { plan: '计划', manual: '手动', accept_edits: '编辑', auto: '自动' };
+
+  return (
+    <div ref={rootRef} className="hm-permission-picker relative inline-flex">
+      <button
+        type="button"
+        aria-label={codex ? `Codex 模式：${currentLabel}` : '权限模式'}
+        title={codex ? `${CODEX_MODE_LABELS[value].description}。在输入框按 Shift+Tab 切换计划。` : undefined}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        disabled={disabled}
+        onClick={() => setOpen((v) => !v)}
+        className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
+        style={{
+          backgroundColor: open || (codex && value === 'plan') ? 'var(--bg-active)' : 'var(--bg-elevated)',
+          border: `1px solid ${open ? 'var(--border-focus)' : 'var(--border-hairline)'}`,
+        }}
+      >
+        {saving ? <Loader2 size={12} className="animate-spin" /> : codex && value === 'plan'
+          ? <ListChecks size={12} /> : <ShieldCheck size={11.5} className="shrink-0 opacity-75" />}
+        <span aria-live={codex ? 'polite' : undefined}>{saving ? '切换中…' : deskLayout ? deskLabel[value] : codex ? currentLabel : `模式: ${currentLabel}`}</span>
+        <ChevronDown size={11} className="shrink-0 opacity-65" />
+      </button>
+
+      {open && (
+        <div
+          role="listbox"
+          aria-label={codex ? 'Codex 协作模式' : '权限模式'}
+          className="hm-permission-picker-popup animate-fade-up absolute bottom-full right-0 z-50 mb-1.5 w-[236px] overflow-hidden rounded-xl p-1"
+          style={{
+            backgroundColor: 'var(--bg-surface-solid)',
+            border: '1px solid var(--border-strong)',
+            boxShadow: 'var(--shadow-float)',
+          }}
+        >
+          <div
+            className="px-2.5 py-1 text-[10px] font-semibold tracking-wide text-[var(--text-muted)]"
+            style={{ borderBottom: '1px solid var(--border-hairline)' }}
+          >
+            {codex ? 'Codex 协作模式 · 下一条消息' : '执行权限模式'}
+          </div>
+          <div className="mt-1 space-y-0.5">
+            {modes.map((mode) => {
+              const selected = mode === value;
+              const label = codex ? CODEX_MODE_LABELS[mode].label : PERMISSION_MODE_LABELS[mode]?.label ?? mode;
+              const description = codex ? CODEX_MODE_LABELS[mode].description : PERMISSION_MODE_DESC[mode];
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  onClick={() => {
+                    onChange(mode);
+                    setOpen(false);
+                  }}
+                  className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] transition-colors hover:bg-[var(--bg-hover)]"
+                  style={{
+                    backgroundColor: selected ? 'var(--bg-active)' : 'transparent',
+                    color: selected ? 'var(--accent-indigo)' : 'var(--text-primary)',
+                  }}
+                >
+                  <span className="min-w-0">
+                    <span className="block font-medium">
+                      {label}
+                    </span>
+                    {description && (
+                      <span className="block text-[10px] text-[var(--text-muted)]">
+                        {description}
+                      </span>
+                    )}
+                  </span>
+                  {selected && <Check size={12} className="shrink-0" />}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ChatSyncNotice({ message, retry, permissionDenied }: { message: string; retry: () => void; permissionDenied: boolean }) {
+  return (
+    <div className="mx-4 mt-2 flex shrink-0 items-center justify-between gap-2 rounded-lg bg-[var(--accent-star-soft)] px-3 py-2 text-[12px]" role="status">
+      <span className="min-w-0 [overflow-wrap:anywhere]">{permissionDenied ? '聊天同步被拒绝' : '聊天同步中断，正在重试'}：{message}</span>
+      <button
+        type="button"
+        onClick={retry}
+        className="shrink-0 rounded-lg px-2 py-1 text-[var(--accent-indigo)] hover:bg-[var(--bg-hover)]"
+      >
+        立即重试
+      </button>
+    </div>
+  );
+}
+
 function SessionUndoRevertBar({ sessionId }: { sessionId: string }) {
   const lastRevert = useAppStore((s) => s.lastRevertBySession[sessionId]);
   const revertCheckpoint = useAppStore((s) => s.revertCheckpoint);
@@ -147,11 +315,7 @@ function SessionUndoRevertBar({ sessionId }: { sessionId: string }) {
           onUndo={async () => {
             setUndoing(true);
             try {
-              await revertCheckpoint(sessionId, {
-                checkpointId: lastRevert.preRevertCheckpointId,
-                mode: 'files_only',
-              });
-              clearLastRevert(sessionId);
+              await undoCheckpointRevert(sessionId, lastRevert, revertCheckpoint, clearLastRevert);
             } finally {
               setUndoing(false);
             }
@@ -163,7 +327,13 @@ function SessionUndoRevertBar({ sessionId }: { sessionId: string }) {
   );
 }
 
-export function ChatStage() {
+export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {}) {
+  const blueFold = isBlueFoldAppearance(appearance);
+  const blueDesk = appearance === BLUE_DESK_APPEARANCE;
+  const [readingSessionId, setReadingSessionId] = useState<string>();
+  const [deskRequestsSessionId, setDeskRequestsSessionId] = useState<string>();
+  const syncIssue = useAppStore((s) => s.chatSyncIssue);
+  const connected = useAppStore((s) => s.connected);
   const {
     sessions,
     harnesses,
@@ -293,15 +463,24 @@ export function ChatStage() {
     [sessions, selectedSessionId],
   );
 
+  const verifiedContext = useMemo(
+    () => blueFold && connected ? resolveBlueFoldContextMeter(session, eventChunks) : null,
+    [blueFold, connected, session, eventChunks],
+  );
   const harness = useMemo(
     () => (session ? harnesses.find((h) => h.id === session.harnessId) ?? null : null),
     [harnesses, session],
   );
+  useEffect(() => {
+    if (!session || harness) return;
+    void useAppStore.getState().refreshHarnesses?.();
+  }, [session?.harnessId, harness]);
 
   const visibleEventChunks = useMemo(
     () => eventChunks ?? (events ? [events] : NO_EVENT_CHUNKS),
     [eventChunks, events],
   );
+  const pendingSend = useRef(new Map<string, { fingerprint: string; requestId: string; expectedTurnId?: string }>());
   const visibleTurnItems = turnItems ?? NO_TURN_ITEMS;
   const taskState = selectedTaskState ?? null;
   const contextPreview = selectedContextPreview ?? null;
@@ -427,6 +606,11 @@ export function ChatStage() {
       ...fromInstance,
       ...fromSession,
     };
+    if (blueFold) {
+      // V10 settings reflect the confirmed session config, not another session's persisted default.
+      delete merged.reasoningEffort;
+      delete merged.effort;
+    }
     if (session.reasoningEffort) {
       if (activeOptionDescriptors.some((d) => d.key === 'reasoningEffort')) {
         merged.reasoningEffort = session.reasoningEffort;
@@ -435,7 +619,7 @@ export function ChatStage() {
       }
     }
     return sanitizeTraitValues(activeOptionDescriptors, merged);
-  }, [session, traitsByScope, instanceTraitScopeKey, traitScopeKey, activeOptionDescriptors]);
+  }, [session, traitsByScope, instanceTraitScopeKey, traitScopeKey, activeOptionDescriptors, blueFold]);
 
   const handleTraitChange = useCallback(
     (key: string, value: TurnOptionValue | null) => {
@@ -454,16 +638,35 @@ export function ChatStage() {
   );
 
   const inputText = selectedDraft ?? '';
+  const [draftInsertion, setDraftInsertion] = useState<{ sessionId: string; insertion: BlueFoldDraftInsertion }>();
+  const addWorkSummaryToDraft = useCallback((sessionId: string, summary: string) => {
+    const state = useAppStore.getState();
+    if (state.selectedSessionId !== sessionId) return;
+    const current = state.sessions.find((item) => item.id === sessionId);
+    if (!current || current.status === 'archived' || current.importMode === 'mirror') return;
+    const before = state.draftTextBySession[sessionId] ?? '';
+    const insertion = prepareBlueFoldDraftInsertion(before, summary);
+    if (insertion) {
+      state.setDraftText(sessionId, insertion.before + insertion.appended);
+      setDraftInsertion({ sessionId, insertion });
+    }
+    textareaRef.current?.focus();
+  }, []);
   const attachments = selectedAttachments ?? NO_ATTACHMENTS;
   const pendingTerminalChips = selectedPendingTerminalChips ?? NO_TERMINAL_CHIPS;
 
   const [sending, setSending] = useState(false);
+  const requestQueueSlot = requestViewPlugin?.contributes.slots?.find((slot) => slot.id === 'requests-queue' && slot.ui);
+  const requestQueueKey = requestQueueSlot && requestViewPlugin
+    ? `${requestViewPlugin.instanceId ?? requestViewPlugin.id}:${requestViewPlugin.runId ?? requestViewPlugin.packageDigest ?? requestViewPlugin.version}`
+    : undefined;
+  const [requestQueueLayout, setRequestQueueLayout] = useState<{ key: string; expanded: boolean }>();
+  const queueControlsLayout = requestQueueKey !== undefined && requestQueueLayout?.key === requestQueueKey;
+  const requestQueueExpanded = queueControlsLayout && requestQueueLayout.expanded;
   const [visibleHistory, setVisibleHistory] = useState<{ sessionId: string; count: number }>();
   const visibleCount = visibleHistory && visibleHistory.sessionId === selectedSessionId
     ? visibleHistory.count : TIMELINE_PAGE_SIZE;
   const firstVisible = Math.max(0, timeline.items.length - visibleCount);
-  const [pluginModeSessions, setPluginModeSessions] = useState<ReadonlySet<string>>(() => new Set());
-  const pluginMode = Boolean(session && pluginModeSessions.has(session.id));
   const openFile = useCallback(({ path, line }: FileLink) => {
     if (selectedSessionId) openInspectorFile(selectedSessionId, path, line);
   }, [selectedSessionId, openInspectorFile]);
@@ -471,7 +674,7 @@ export function ChatStage() {
     if (selectedSessionId) void failoverSession(selectedSessionId, { targetHarnessId, retryLastFailedTurn: true });
   }, [selectedSessionId, failoverSession]);
   const [suggestion, setSuggestion] = useState<{ key: string; text: string; pluginNames: string[] }>();
-  const suggestionKey = session ? JSON.stringify([session.id, session.harnessId, pluginMode, inputText, attachments.map(({ id }) => id)]) : '';
+  const suggestionKey = session ? JSON.stringify([session.id, session.harnessId, inputText, attachments.map(({ id }) => id)]) : '';
   const activeSuggestion = suggestion?.key === suggestionKey ? suggestion : undefined;
   const [omitHandoffFor, setOmitHandoffFor] = useState<string>();
   const handoffOmitted = Boolean(session && omitHandoffFor === `${session.id}:${session.harnessId}`);
@@ -490,10 +693,9 @@ export function ChatStage() {
   const [filePickerItems, setFilePickerItems] = useState<WorkspaceFileEntry[]>([]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  const timelineContentRef = useRef<HTMLDivElement>(null);
   const previousHistoryHeight = useRef<number | null>(null);
   const followBottom = useRef(true);
-  const programmaticScrollRef = useRef(false);
-  const scrollRafRef = useRef<number | null>(null);
   const previousSessionId = useRef<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -503,6 +705,15 @@ export function ChatStage() {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
     return window.matchMedia('(max-width: 768px)').matches;
   });
+  const showWorkbench = nativeWorkbenchActive && nativeRoute.surface !== 'chat';
+  const workbenchReplacesChat = showWorkbench && (isNarrowViewport || nativeRoute.layout === 'full');
+  const showTimeline = !workbenchReplacesChat && !requestQueueExpanded;
+  const workbenchProps = useMemo(() => ({
+    route: nativeRoute,
+    layout: nativeRoute.layout,
+    surface: nativeRoute.surface,
+    isNarrowViewport,
+  }), [nativeRoute, isNarrowViewport]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
@@ -523,56 +734,50 @@ export function ChatStage() {
     }
   }, [nativeRoute.surface, nativeRoute.layout, isNarrowViewport]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = scrollRef.current;
+    if (!el || !showTimeline || (!eventChunks && !events && !historyMeta)) return;
     if (previousSessionId.current !== selectedSessionId) {
       previousSessionId.current = selectedSessionId;
       const saved = selectedSessionId ? readTimelinePosition(selectedSessionId) : null;
-      if (saved && el) {
-        followBottom.current = saved.followBottom;
-        programmaticScrollRef.current = true;
-        if (saved.followBottom) {
-          el.scrollTop = el.scrollHeight;
-        } else {
-          el.scrollTop = saved.scrollTop;
-        }
+      followBottom.current = saved?.followBottom ?? true;
+      previousHistoryHeight.current = null;
+      if (saved && !saved.followBottom) {
+        el.scrollTop = saved.scrollTop;
         return;
       }
-      followBottom.current = true;
     }
-    if (el && followBottom.current && scrollRafRef.current === null) {
-      scrollRafRef.current = requestAnimationFrame(() => {
-        scrollRafRef.current = null;
-        const target = scrollRef.current;
-        if (target && followBottom.current) {
-          programmaticScrollRef.current = true;
-          target.scrollTop = target.scrollHeight;
-        }
-      });
-    }
-  }, [visibleEventChunks, selectedSessionId]);
+    if (followBottom.current) el.scrollTop = el.scrollHeight;
+  }, [timeline.items, selectedSessionId, eventChunks, events, historyMeta, showTimeline]);
 
-  useEffect(() => () => {
-    if (scrollRafRef.current !== null) {
-      cancelAnimationFrame(scrollRafRef.current);
-      scrollRafRef.current = null;
-    }
-  }, []);
+  useEffect(() => {
+    const viewport = scrollRef.current;
+    const content = timelineContentRef.current;
+    if (!showTimeline || !viewport || !content || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (followBottom.current && viewport.clientHeight) viewport.scrollTop = viewport.scrollHeight;
+    });
+    observer.observe(viewport);
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [selectedSessionId, showTimeline]);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
-    if (el && previousHistoryHeight.current !== null) {
+    if (showTimeline && el && !historyMeta?.loadingEarlier && previousHistoryHeight.current !== null) {
       el.scrollTop += el.scrollHeight - previousHistoryHeight.current;
       previousHistoryHeight.current = null;
     }
-  }, [firstVisible, historyMeta?.earliestSeq]);
+  }, [firstVisible, historyMeta?.earliestSeq, historyMeta?.loadingEarlier, showTimeline]);
 
   useEffect(() => {
-    if (!focusedTurn || focusedTurn.sessionId !== selectedSessionId) return;
+    if (!showTimeline || !focusedTurn || focusedTurn.sessionId !== selectedSessionId) return;
+    const viewport = scrollRef.current;
+    if (!viewport) return;
     const itemTarget = focusedTurn.itemId
-      ? document.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(focusedTurn.itemId)}"]`)
+      ? viewport.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(focusedTurn.itemId)}"]`)
       : null;
-    const target = itemTarget ?? document.getElementById(`chat-turn-${focusedTurn.turnId}`);
+    const target = itemTarget ?? viewport.querySelector<HTMLElement>(`#${CSS.escape(`chat-turn-${focusedTurn.turnId}`)}`);
     if (!target) {
       const index = timeline.items.findIndex((item) => item.kind === 'turn' && item.turnId === focusedTurn.turnId);
       if (index >= 0 && index < firstVisible) {
@@ -584,10 +789,10 @@ export function ChatStage() {
       return;
     }
     followBottom.current = false;
-    target.scrollIntoView({ block: 'start' });
+    viewport.scrollTop += target.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
     target.focus({ preventScroll: true });
     focusTurn(null);
-  }, [focusedTurn, selectedSessionId, timeline, focusTurn, firstVisible, historyMeta, loadEarlierHistory]);
+  }, [focusedTurn, selectedSessionId, timeline, focusTurn, firstVisible, historyMeta, loadEarlierHistory, showTimeline]);
 
   useEffect(() => {
     if (!selectedSessionId) return;
@@ -653,7 +858,7 @@ export function ChatStage() {
   // The active CLI catalog takes precedence over workflow shortcuts of the same name.
   const slashMatches = useMemo(() => {
     const trimmed = inputText.trimStart();
-    if (pluginMode || !trimmed.startsWith('/') || trimmed.includes('\n')) return [];
+    if (!trimmed.startsWith('/') || trimmed.includes('\n')) return [];
     const firstToken = trimmed.slice(1).split(/\s/)[0]?.toLowerCase() ?? '';
     if (trimmed.includes(' ')) return [];
     const native = nativeCommands.map((command) => ({
@@ -664,27 +869,79 @@ export function ChatStage() {
       argumentHint: entry.kind === 'program' ? '<文本>' : undefined }));
     return [...native, ...[...panelCommands, ...actions, ...slashCommands].filter(({ command }) => !nativeNames.has(command))]
       .filter((c) => c.command.toLowerCase().includes(firstToken));
-  }, [inputText, nativeCommands, slashCommands, panelCommands, pluginActions, harness?.displayName, pluginMode]);
+  }, [inputText, nativeCommands, slashCommands, panelCommands, pluginActions, harness?.displayName]);
+
+  const promptHistoryRef = useRef<string[]>([]);
+  const historyCursorRef = useRef<number>(-1);
+  const codexExecutionMode = useRef(new Map<string, PermissionMode>());
+  const pendingModeChanges = useRef(new Set<string>());
+  const [savingModes, setSavingModes] = useState<ReadonlySet<string>>(new Set());
+
+  useEffect(() => {
+    if (session?.harnessKind === 'codex' && session.permissionMode !== 'plan') {
+      codexExecutionMode.current.set(session.id, session.permissionMode);
+    }
+  }, [session?.id, session?.harnessKind, session?.permissionMode]);
+
+  useEffect(() => {
+    const onInsertDraft = (e: Event) => {
+      const detail = (e as CustomEvent<{ text?: string; replace?: boolean }>).detail;
+      if (!session || !detail?.text) return;
+      const cur = useAppStore.getState().draftTextBySession[session.id] ?? '';
+      const next = detail.replace || !cur.trim() ? detail.text : `${cur}\n${detail.text}`;
+      setDraftText(session.id, next);
+      textareaRef.current?.focus();
+    };
+    window.addEventListener('hm:insert-draft', onInsertDraft);
+    return () => window.removeEventListener('hm:insert-draft', onInsertDraft);
+  }, [session, setDraftText]);
 
   if (!session) {
-    return (
+    const welcome = syncIssue ? <ChatSyncNotice {...syncIssue} /> : (
       <AtelierWelcome
         sidebarCollapsed={sidebarCollapsed}
         onExpandSidebar={() => setSidebarCollapsed(false)}
         harnesses={harnesses}
         hasWorkspaces={workspaces.length > 0}
         onStartHarness={(harnessId) => openModal('new_session', harnessId)}
+        onOpenHarnessSettings={() => openModal('harnesses')}
         onAddWorkspace={() => openModal('add_workspace')}
         onOpenPlugins={() => openModal('plugins')}
+        onOpenPluginStudio={() => openModal('developer_tools' as unknown as Parameters<typeof openModal>[0])}
         onOpenUsage={() => openModal('usage')}
         onOpenPairing={() => openModal('remote_pairing')}
       />
     );
+    return blueFold ? (
+      <section data-hm-chat-appearance={BLUE_FOLD_APPEARANCE}
+        data-hm-chat-layout={blueDesk ? BLUE_DESK_APPEARANCE : undefined}
+        className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <style>{blueFoldChatCss}</style>
+        {welcome}
+      </section>
+    ) : welcome;
   }
 
   const isRunning = session.status === 'running' || session.status === 'awaiting_approval';
+  const isCodex = session.harnessKind === 'codex';
+  const savingMode = savingModes.has(session.id);
+  const modeLocked = isRunning || sending || session.status === 'archived';
   const permissionModes = new Set<PermissionMode>(harness?.capabilities.permissionModes ?? ['plan', 'accept_edits', 'auto']);
   permissionModes.add(session.permissionMode);
+
+  async function changePermissionMode(mode: PermissionMode) {
+    if (!session || modeLocked || pendingModeChanges.current.has(session.id) || mode === session.permissionMode) return;
+    pendingModeChanges.current.add(session.id);
+    setSavingModes(new Set(pendingModeChanges.current));
+    try {
+      await updateSession(session.id, { permissionMode: mode });
+    } catch (error) {
+      pushToast({ kind: 'error', title: '模式切换失败', body: error instanceof Error ? error.message : String(error) });
+    } finally {
+      pendingModeChanges.current.delete(session.id);
+      setSavingModes(new Set(pendingModeChanges.current));
+    }
+  }
   const attachmentsEnabled = isContractAvailableClientSide({
     contract: SESSION_ATTACHMENTS_CONTRACT,
     legacyPluginId: 'core.attachments',
@@ -694,7 +951,7 @@ export function ChatStage() {
     compositionBindings,
     compositionEntries,
   });
-  const commandMatch = pluginMode ? null : /^\/([\w-]+)(?:\s+([\s\S]*))?$/.exec(inputText.trim());
+  const commandMatch = /^\/([\w-]+)(?:\s+([\s\S]*))?$/.exec(inputText.trim());
   const typedCommand = commandMatch?.[1]?.toLowerCase();
   const commandArgs = commandMatch?.[2]?.trim() ?? '';
   const nativeCommandName = HarnessCommandNameSchema.safeParse(
@@ -708,12 +965,61 @@ export function ChatStage() {
     supportsGoalControl &&
     typedCommand === 'goal' &&
     ['', 'status', 'pause', 'clear'].includes(commandArgs);
-  const canSteerActive = Boolean(
-    isRunning &&
-      session.status === 'running' &&
-      harness?.capabilitiesV2?.supportsActiveSteering,
-  );
-  const contextMeter = resolveContextWindowMeter(session.usage);
+  const steerId = steeringTarget(session, visibleEventChunks);
+  const canSteerActive = Boolean(steerId && !pendingTerminalChips.length &&
+    (session.harnessKind !== 'codex' || !attachments.length));
+  const contextMeter = blueFold ? verifiedContext : resolveContextWindowMeter(session.usage);
+  const workspaceLabel = blueFold ? workspaces.find((item) => item.id === session.workspaceId)?.name : undefined;
+  const v10Offline = blueFold && !connected;
+  const blueFoldParametersLocked = modeLocked || !connected || session.importMode === 'mirror';
+  const canUndoDraftInsertion = blueFold && draftInsertion?.sessionId === session.id &&
+    revertBlueFoldDraftInsertion(inputText, draftInsertion.insertion) !== null;
+  const undoDraftInsertion = () => {
+    if (!draftInsertion || draftInsertion.sessionId !== session.id) return;
+    const state = useAppStore.getState();
+    if (state.selectedSessionId !== session.id) return;
+    const next = revertBlueFoldDraftInsertion(state.draftTextBySession[session.id] ?? '', draftInsertion.insertion);
+    if (next !== null) state.setDraftText(session.id, next);
+    setDraftInsertion(undefined);
+    textareaRef.current?.focus();
+  };
+
+  const applyBlueFoldPreset = async (preset: BlueFoldPreset, originHarnessId: string) => {
+    const state = useAppStore.getState();
+    const current = state.sessions.find((item) => item.id === session.id);
+    if (!state.connected || state.selectedSessionId !== session.id || !current ||
+      current.harnessId !== originHarnessId || current.importMode === 'mirror' ||
+      current.status !== 'idle' && current.status !== 'error') {
+      throw new Error('当前会话或引擎已变更，或暂不可修改。请重新选择。');
+    }
+    const invalid = validateBlueFoldPreset(state.harnesses.find((item) => item.id === preset.harnessId), preset);
+    if (invalid) throw new Error(invalid);
+    if (preset.harnessId === current.harnessId) {
+      await state.updateSession(current.id, { model: preset.model, reasoningEffort: preset.effort });
+    } else {
+      await state.switchHarness(current.id, { targetHarnessId: preset.harnessId, targetModel: preset.model, reasoningEffort: preset.effort });
+    }
+  };
+
+  const renderEngineControl = (placement: 'top' | 'bottom') => blueFold ? (
+    <button type="button" className="hm-blue-fold-engine"
+      disabled={blueFoldParametersLocked}
+      title="切换引擎与交接配置" aria-label={`切换引擎：${harness?.displayName ?? session.harnessId}`}
+      onClick={() => openModal('handoff')}>
+      <BrandIcon brand={inferBrandKind({ harnessKind: session.harnessKind, harnessId: session.harnessId })} size={13} />
+      <span>{harness?.displayName ?? session.harnessId}</span>
+      <ChevronDown size={12} aria-hidden="true" />
+    </button>
+  ) : <HarnessSwitcher session={session} harnesses={harnesses} disabled={isRunning}
+    placement={placement} onSwitch={(targetHarnessId) => void switchHarness(session.id, { targetHarnessId })} />;
+  const composerTraits = <Slot
+    name="composer.traits"
+    slotProps={{ session, harness, disabled: blueFold ? blueFoldParametersLocked : isRunning,
+      values: effectiveTraitValues, onChange: handleTraitChange }}
+    compactErrors
+    fallback={<TraitsPicker descriptors={activeOptionDescriptors} values={effectiveTraitValues}
+      disabled={blueFold ? blueFoldParametersLocked : isRunning} onChange={handleTraitChange} />}
+  />;
 
   const handleUploadFiles = async (fileList: FileList | File[]) => {
     const filesArr = Array.from(fileList);
@@ -768,6 +1074,8 @@ export function ChatStage() {
 
   const handleInputChange = (val: string) => {
     setDraftText(session.id, val);
+    historyCursorRef.current = -1;
+    if (val.trim().length > 0) dispatchHmUiEvent('hm:composer-typing');
     // Open @file picker when user types "@" followed by non-space token at end
     const atMatch = val.match(/(?:^|\s)@([^\s@]*)$/);
     if (atMatch) {
@@ -776,6 +1084,19 @@ export function ChatStage() {
     } else if (filePickerOpen) {
       setFilePickerOpen(false);
     }
+  };
+
+  const handlePolishDraft = () => {
+    const raw = inputText.trim();
+    if (!raw) return;
+    playCrystalSfx('purr');
+    const structured =
+      raw.includes('【目标】')
+        ? raw
+        : `【目标】${raw}\n【要求】先分析关键边界与风险，再给出清晰可落地的实现方案与验证步骤。`;
+    setDraftText(session.id, structured);
+    dispatchHmUiEvent('hm:loomi-say', { mood: 'happy', text: '提示词已结构化润色完成，回车即可发送 ✨' });
+    textareaRef.current?.focus();
   };
 
   const handleSelectMentionFile = (entry: WorkspaceFileEntry) => {
@@ -795,8 +1116,16 @@ export function ChatStage() {
 
   const handleSend = async (suggestionChoice?: 'apply' | 'original') => {
     const trimmed = inputText.trim();
-    if ((!trimmed && attachments.length === 0 && pendingTerminalChips.length === 0) || sending || (isRunning && !isGoalControl && !canSteerActive) ||
+    if (v10Offline || (!trimmed && attachments.length === 0 && pendingTerminalChips.length === 0) || sending || pendingModeChanges.current.has(session.id) || (isRunning && !isGoalControl && !canSteerActive) ||
       (activeSuggestion && !suggestionChoice)) return;
+    if (trimmed) {
+      const hist = promptHistoryRef.current;
+      if (hist[hist.length - 1] !== trimmed) {
+        hist.push(trimmed);
+        if (hist.length > 30) hist.shift();
+      }
+      historyCursorRef.current = -1;
+    }
     if (
       nativeWorkbenchActive &&
       activeNativeMode &&
@@ -901,6 +1230,7 @@ export function ChatStage() {
       return;
     }
     setSending(true);
+    const prevDraftText = inputText;
     const outgoingAtts = [...attachments];
     const outgoingTerminalChips = [...pendingTerminalChips];
     const outgoingText =
@@ -910,7 +1240,7 @@ export function ChatStage() {
         : '请结合附带的图片/文件进行分析。');
     try {
       const turnAttachments = outgoingAtts.length > 0 ? outgoingAtts : undefined;
-      const wantsPreview = !pluginMode && !suggestionChoice && plugins.some((plugin) => plugin.hasRuntimeHook && isPluginEnabled(plugin.id));
+      const wantsPreview = !suggestionChoice && plugins.some((plugin) => plugin.hasRuntimeHook && isPluginEnabled(plugin.id));
       if (wantsPreview) {
         const { suggestion: proposed } = await daemonApi.previewTurnSuggestion(session.id, outgoingText, turnAttachments)
           .catch(() => ({ suggestion: null }));
@@ -924,18 +1254,36 @@ export function ChatStage() {
         }
       }
       setSuggestion(undefined);
-      clearDraft(session.id);
       setFilePickerOpen(false);
       const approved = suggestionChoice === 'apply' && activeSuggestion;
-      await sendTurn(session.id, approved ? approved.text : outgoingText, turnAttachments, {
+      const text = approved ? approved.text : outgoingText;
+      const fingerprint = JSON.stringify([session.harnessId, text, outgoingAtts.map(a => a.id),
+        outgoingTerminalChips.map(c => c.id), handoffOmitted, Boolean(approved), effectiveTraitValues]);
+      const previous = pendingSend.current.get(session.id);
+      const attempt = previous?.fingerprint === fingerprint ? previous :
+        { fingerprint, requestId: crypto.randomUUID(), expectedTurnId: steerId };
+      pendingSend.current.set(session.id, attempt);
+      await sendTurn(session.id, text, turnAttachments, {
+        requestId: attempt.requestId,
+        expectedTurnId: attempt.expectedTurnId,
         omitHandoff: handoffOmitted,
         literalText: Boolean(approved),
-        mode: pluginMode ? 'plugin_development' : undefined,
         turnOptions:
           Object.keys(effectiveTraitValues).length > 0 ? effectiveTraitValues : undefined,
         terminalContexts: outgoingTerminalChips.length > 0 ? outgoingTerminalChips : undefined,
       });
+      pendingSend.current.delete(session.id);
+      if ((useAppStore.getState().draftTextBySession[session.id] ?? '') === prevDraftText) setDraftText(session.id, '');
+      for (const att of outgoingAtts) removeDraftAttachment(session.id, att.id);
+      for (const chip of outgoingTerminalChips) removePendingTerminalChip(session.id, chip.id);
       setOmitHandoffFor(undefined);
+    } catch (err) {
+      if (err instanceof FinalSendError) pendingSend.current.delete(session.id);
+      pushToast({
+        kind: 'error',
+        title: '发送消息失败',
+        body: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       setSending(false);
       textareaRef.current?.focus();
@@ -978,65 +1326,80 @@ export function ChatStage() {
           act.state === 'reconciling',
       )
     : [];
-  const showFullWorkbench =
-    nativeWorkbenchActive &&
-    nativeRoute.surface !== 'chat' &&
-    !isNarrowViewport &&
-    nativeRoute.layout === 'full';
-  const showSplitOrSheetWorkbench =
-    nativeWorkbenchActive &&
-    nativeRoute.surface !== 'chat' &&
-    (isNarrowViewport || nativeRoute.layout === 'split');
-  const isNarrowSheetOpen = showSplitOrSheetWorkbench && isNarrowViewport;
-
-
-  return (
-    <div className="flex h-full min-w-0 flex-1 overflow-hidden">
-      {showFullWorkbench && embeddedWorkbenchPlugin && embeddedWorkbenchSlot ? (
-        <div className="flex h-full min-w-0 flex-1 overflow-hidden">
-          <BoundSessionSurface
-            plugin={embeddedWorkbenchPlugin}
-            surface={embeddedWorkbenchSlot.id}
-            session={session}
-            props={{ layout: 'full', surface: nativeRoute.surface }}
-          />
-        </div>
-      ) : (
-      <div
-        aria-hidden={isNarrowSheetOpen || undefined}
-        inert={isNarrowSheetOpen ? true : undefined}
-        className="atelier-canvas flex h-full min-w-0 flex-1 flex-col"
-      >
-        {/* Minimalist Session Top Bar */}
-        <header
-          className="app-drag flex h-[54px] shrink-0 items-center justify-between gap-2 px-4"
-          style={{
-            borderBottom: '1px solid var(--border-hairline)',
-            backgroundColor: 'var(--bg-glass)',
-            backdropFilter: 'blur(14px)',
-          }}
-        >
-          <div className="app-no-drag flex min-w-0 items-center gap-2">
-            {sidebarCollapsed && (
+  const byReasoningOption = (item: { key: string }) => item.key === 'reasoningEffort' || item.key === 'effort';
+  const primaryThinkingOptions = blueFold ? activeOptionDescriptors.filter(byReasoningOption) : [];
+  const advancedComposerTraits = blueFold ? <Slot
+    name="composer.traits"
+    slotProps={{ session, harness, disabled: blueFoldParametersLocked,
+      values: effectiveTraitValues, onChange: handleTraitChange }}
+    compactErrors
+    fallback={<TraitsPicker descriptors={activeOptionDescriptors.filter((item) => !byReasoningOption(item))}
+      values={effectiveTraitValues} disabled={blueFoldParametersLocked} onChange={handleTraitChange} />}
+  /> : null;
+  const quickComposerTools = (
+      <div className="flex flex-wrap items-center gap-1.5">
+              {[
+                { label: '/review 评审', text: '/review 请检查当前工作区改动与潜在边界问题' },
+                { label: '/explain 架构', text: '/explain 概括当前核心模块架构与数据流' },
+                { label: '/test 回归', text: '/test 运行测试并定位失败原因' },
+              ].map((chip) => (
+                <button
+                  key={chip.label}
+                  type="button"
+                  disabled={isRunning}
+                  onClick={() => {
+                    playCrystalSfx('tap');
+                    setDraftText(session.id, chip.text);
+                    textareaRef.current?.focus();
+                  }}
+                  className="hm-liquid-pill cursor-pointer rounded-full px-2.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] transition-all hover:text-[var(--text-primary)] disabled:opacity-40"
+                >
+                  {chip.label}
+                </button>
+              ))}
               <button
                 type="button"
-                onClick={() => setSidebarCollapsed(false)}
-                title="展开侧边栏"
-                className="cursor-pointer rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                onClick={() => {
+                  playCrystalSfx('tap');
+                  dispatchHmUiEvent('hm:toggle-widget', { id: 'note' });
+                }}
+                className="hm-liquid-pill cursor-pointer rounded-full px-2.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] transition-all hover:text-[var(--text-primary)]"
               >
-                <PanelLeft size={16} />
+                📝 便签片段
               </button>
-            )}
-
-            <HarnessSwitcher
+              {inputText.trim().length > 0 && (
+                <span className="font-mono-code text-[10.5px] text-[var(--text-muted)]">
+                  ~{Math.ceil(inputText.trim().length * 0.7)} tok
+                </span>
+              )}
+            </div>
+  );
+  const composerStatus = (
+      <ChatGlider
+              key={session.id}
               session={session}
-              harnesses={harnesses}
-              disabled={isRunning}
-              placement="bottom"
-              onSwitch={(targetId) => void switchHarness(session.id, { targetHarnessId: targetId })}
+              engineName={harness?.displayName ?? session.harnessId}
+              contextMeter={contextMeter}
+              onOpenUsage={() => openModal('usage')}
             />
+  );
+  const composerActions = <>
+    <Slot
+                  name="composer.actions"
+                  slotProps={{ session, isRunning, hasNativeContext: Boolean(session.nativeSessionId),
+                    hasDraft: Boolean(inputText.trim() || attachments.length || pendingTerminalChips.length), nativeCommandsEnabled }}
+                  compactErrors
+                />
 
-            {editingTitle ? (
+                {modelTools && modelTools.count > 0 && <span role="status" className="ml-auto text-[10.5px] text-[var(--text-muted)]" title={
+                  modelTools.status === 'connected' ? '当前 CLI 已查询插件工具列表'
+                    : modelTools.status === 'next_turn' ? '下次发送消息时更新会话工具'
+                    : modelTools.status === 'unsupported' ? '当前 CLI 会话未接受插件工具连接'
+                    : '已配置会话连接，等待 CLI 查询工具列表'}>
+                  {modelTools.count} 工具{modelTools.status === 'unsupported' ? '(不可用)' : modelTools.status === 'next_turn' ? '(待接入)' : ''}
+                </span>}
+  </>;
+  const titleControl = editingTitle ? (
               <input
                 value={titleDraft}
                 onChange={(e) => setTitleDraft(e.target.value)}
@@ -1046,7 +1409,7 @@ export function ChatStage() {
                   if (e.key === 'Escape') setEditingTitle(false);
                 }}
                 autoFocus
-                className="w-[220px] rounded-md px-2 py-0.5 text-[13.5px] font-medium text-[var(--text-primary)] focus:outline-none"
+                className="w-[220px] max-w-full rounded-md px-2 py-0.5 text-[13.5px] font-medium text-[var(--text-primary)] focus:outline-none"
                 style={{
                   backgroundColor: 'var(--bg-elevated)',
                   border: '1px solid var(--border-focus)',
@@ -1071,58 +1434,14 @@ export function ChatStage() {
                       setEditingTitle(true);
                     }}
                     title="点击重命名会话"
-                    className="cursor-pointer truncate text-[13.5px] font-medium tracking-tight text-[var(--text-primary)] hover:underline"
+                    className="hm-session-heading-title cursor-pointer truncate text-[13.5px] font-medium tracking-tight text-[var(--text-primary)] hover:underline"
                   >
                     {session.title}
                   </button>
                 }
               />
-            )}
-
-            {/* Verified Active Model Badge (prevents silent model mismatch!) */}
-            {session.actualModel && (
-              <span
-                title={
-                  session.modelReroutedReason
-                    ? `模型发生重路由: ${session.modelReroutedReason}`
-                    : `CLI 后台已确认实际运行模型: ${session.actualModel}`
-                }
-                className="hidden items-center gap-1 rounded-full px-2 py-0.5 font-mono-code text-[10.5px] lg:inline-flex"
-                style={{
-                  backgroundColor: session.modelReroutedReason
-                    ? 'var(--accent-star-soft)'
-                    : 'var(--accent-emerald-soft)',
-                  color: session.modelReroutedReason
-                    ? 'var(--accent-star)'
-                    : 'var(--accent-emerald)',
-                  border: '1px solid color-mix(in srgb, currentColor 22%, transparent)',
-                }}
-              >
-                {session.modelReroutedReason ? (
-                  <AlertTriangle size={10.5} />
-                ) : (
-                  <CheckCircle2 size={10.5} />
-                )}
-                <span className="max-w-[160px] truncate">{session.actualModel}</span>
-              </span>
-            )}
-
-            {session.worktreeBranch && (
-              <span
-                className="hidden items-center gap-1 rounded-md px-2 py-0.5 font-mono-code text-[10.5px] xl:inline-flex"
-                style={{
-                  backgroundColor: 'var(--bg-elevated)',
-                  border: '1px solid var(--border-hairline)',
-                  color: 'var(--text-secondary)',
-                }}
-              >
-                <GitBranch size={11} />
-                {session.worktreeBranch}
-              </span>
-            )}
-          </div>
-
-          <div className="app-no-drag flex shrink-0 items-center gap-1.5">
+            );
+  const legacyHeaderActions = <div className="hm-chat-actions app-no-drag flex min-w-0 items-center gap-1.5">
             {nativeWorkbenchActive && (
               <button
                 ref={workbenchTriggerRef}
@@ -1166,7 +1485,7 @@ export function ChatStage() {
               </button>
             )}
 
-            {contextMeter && (
+            {!blueFold && contextMeter && (
               <button
                 type="button"
                 onClick={() => openModal('usage')}
@@ -1291,7 +1610,20 @@ export function ChatStage() {
 
             <button
               type="button"
-              onClick={() => setInspectorOpen(!inspectorOpen)}
+              data-testid="chat-inspector-toggle"
+              onClick={() => {
+                const targetOpen = !inspectorOpen;
+                void Promise.resolve(setInspectorOpen(targetOpen) as unknown)
+                  .then((res) => {
+                    if (res && typeof res === 'object' && 'ok' in res && !(res as { ok?: boolean }).ok) {
+                      dispatchHmUiEvent('hm:toggle-inspector', { open: targetOpen });
+                    }
+                  })
+                  .catch(() => {
+                    dispatchHmUiEvent('hm:toggle-inspector', { open: targetOpen });
+                  });
+              }}
+              aria-label="检视" aria-expanded={inspectorOpen}
               title="切换右侧检视抽屉（变更/文件/终端/日志）"
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium transition-colors"
               style={{
@@ -1303,11 +1635,164 @@ export function ChatStage() {
               <PanelRight size={14} />
               <span className="hidden sm:inline">检视</span>
             </button>
+          </div>;
+  const deskReading = blueDesk && readingSessionId === session.id;
+  const deskRequestsShown = blueDesk && (deskRequestsSessionId === session.id || requestQueueExpanded);
+  const openDeskInspector = (tab: 'files' | 'git' | 'task') => {
+    setInspectorTab(tab);
+    setInspectorOpen(true);
+  };
+  const deskMastActions = <>
+    <button type="button" title="在检视台审查实际 Git 变更" onClick={() => openDeskInspector('git')}>
+      <GitBranch size={13} aria-hidden="true" /><span className="hm-v10-review-text">审查</span>
+    </button>
+    <button type="button" data-testid="chat-inspector-toggle" aria-label="检视" aria-expanded={inspectorOpen}
+      title="打开或关闭会话检视台" onClick={() => {
+        const next = !inspectorOpen;
+        void Promise.resolve(setInspectorOpen(next) as unknown)
+          .then((result) => {
+            if (result && typeof result === 'object' && 'ok' in result && !result.ok) {
+              dispatchHmUiEvent('hm:toggle-inspector', { open: next });
+            }
+          }).catch(() => dispatchHmUiEvent('hm:toggle-inspector', { open: next }));
+      }}><PanelRight size={14} aria-hidden="true" /></button>
+    <button type="button" aria-label="分屏" title="用现有分屏对照会话"
+      onClick={() => dispatchHmUiEvent('hm:toggle-split')}><Columns2 size={14} aria-hidden="true" /></button>
+    <button type="button" aria-label="专注阅读" title="专注阅读，暂时收起输入框" aria-pressed={deskReading}
+      onClick={() => setReadingSessionId(deskReading ? undefined : session.id)}><Focus size={14} aria-hidden="true" /></button>
+    <details className="hm-v10-room-menu">
+      <summary title="会话操作" aria-label="会话操作"><Ellipsis size={16} aria-hidden="true" /></summary>
+      <div className="hm-v10-room-menu-panel">{legacyHeaderActions}</div>
+    </details>
+  </>;
+
+  return (
+    <div data-hm-chat-appearance={blueFold ? BLUE_FOLD_APPEARANCE : undefined}
+      data-hm-chat-layout={blueDesk ? BLUE_DESK_APPEARANCE : undefined}
+      data-testid={blueDesk ? 'blue-desk-room' : undefined}
+      data-reading={deskReading ? 'true' : undefined}
+      className="flex h-full min-h-0 min-w-0 flex-1 overflow-hidden">
+      {blueFold && <style>{blueFoldChatCss}</style>}
+      {blueDesk && <style>{blueDeskChatCss}</style>}
+      <div
+        className={`hm-conversation h-full min-h-0 min-w-0 flex-1 flex-col ${workbenchReplacesChat ? 'hidden' : 'flex'}`}
+      >
+        {blueDesk ? <BlueDeskMasthead session={session} workspace={workspaceLabel ?? '工作区'}
+          heading={titleControl} actions={deskMastActions} connected={connected} /> : <header
+          className="hm-conversation-bar app-drag flex h-[54px] shrink-0 items-center justify-between gap-2 px-4"
+          style={{
+            borderBottom: '1px solid var(--border-hairline)',
+            backgroundColor: 'var(--bg-glass)',
+            backdropFilter: 'blur(14px)',
+          }}
+        >
+          <div className="hm-chat-identity app-no-drag flex min-w-0 items-center gap-2">
+            {sidebarCollapsed && !blueFold && (
+              <button
+                type="button"
+                onClick={() => setSidebarCollapsed(false)}
+                title="展开侧边栏"
+                className="cursor-pointer rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+              >
+                <PanelLeft size={16} />
+              </button>
+            )}
+
+            {renderEngineControl('bottom')}
+
+            <div className={blueFold ? 'hm-blue-fold-heading min-w-0' : 'contents'}>
+              {blueFold && <div className="hm-blue-fold-breadcrumb">
+                <span>工作台</span><span aria-hidden="true">/</span><span>{workspaceLabel ?? '会话'}</span>
+              </div>}
+            {titleControl}
+
+            </div>
+
+            {/* Verified Active Model Badge (prevents silent model mismatch!) */}
+            {session.actualModel && (
+              <span
+                title={
+                  session.modelReroutedReason
+                    ? `模型发生重路由: ${session.modelReroutedReason}`
+                    : `CLI 后台已确认实际运行模型: ${session.actualModel}`
+                }
+                className="hidden items-center gap-1 rounded-full px-2 py-0.5 font-mono-code text-[10.5px] lg:inline-flex"
+                style={{
+                  backgroundColor: session.modelReroutedReason
+                    ? 'var(--accent-star-soft)'
+                    : 'var(--accent-emerald-soft)',
+                  color: session.modelReroutedReason
+                    ? 'var(--accent-star)'
+                    : 'var(--accent-emerald)',
+                  border: '1px solid color-mix(in srgb, currentColor 22%, transparent)',
+                }}
+              >
+                {session.modelReroutedReason ? (
+                  <AlertTriangle size={10.5} />
+                ) : (
+                  <BrandIcon
+                    brand={inferBrandKind({
+                      model: session.actualModel,
+                      harnessKind: session.harnessKind,
+                      harnessId: session.harnessId,
+                    })}
+                    size={11.5}
+                  />
+                )}
+                <span className="max-w-[160px] truncate">{session.actualModel}</span>
+              </span>
+            )}
+
+            {session.worktreeBranch && (
+              <span
+                className="hidden items-center gap-1 rounded-md px-2 py-0.5 font-mono-code text-[10.5px] xl:inline-flex"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  border: '1px solid var(--border-hairline)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <GitBranch size={11} />
+                {session.worktreeBranch}
+              </span>
+            )}
           </div>
-        </header>
 
-        <BoundSessionSurface plugin={requestViewPlugin} surface="requests-queue" session={session} defaultHeight={180} />
+          {legacyHeaderActions}
+        </header>}
 
+        {blueDesk ? <BlueDeskCue session={session} connected={connected} syncing={syncIssue?.sessionId === session.id}
+          showRequests={Boolean(requestQueueKey)} requestsOpen={deskRequestsShown}
+          onRequests={() => {
+            if (deskRequestsShown) {
+              setDeskRequestsSessionId(undefined);
+              if (requestQueueKey) setRequestQueueLayout({ key: requestQueueKey, expanded: false });
+            } else setDeskRequestsSessionId(session.id);
+          }}
+          onFiles={() => openDeskInspector('files')}
+          tasks={taskLedgerEnabled ? { done: taskState?.steps.filter((item) => item.status === 'done').length ?? 0, total: taskState?.steps.length ?? 0 } : undefined}
+          onLedger={() => openDeskInspector('task')} /> :
+          blueFold && <BlueFoldNow session={session} connected={connected} syncing={syncIssue?.sessionId === session.id} />}
+        {syncIssue?.sessionId === session.id && <ChatSyncNotice {...syncIssue} />}
+        {requestQueueKey && (!blueDesk || deskRequestsShown) && (
+          <div
+            className={`hm-v10-request-slot min-h-0 overflow-hidden ${requestQueueExpanded ? 'flex-1' : queueControlsLayout ? 'h-12 shrink-0' : 'shrink-0'}`}
+            style={queueControlsLayout ? undefined : { height: `min(${requestQueueSlot?.height ?? 180}px, 30%)` }}
+          >
+            <BoundSessionSurface
+              plugin={requestViewPlugin}
+              surface="requests-queue"
+              session={session}
+              onAction={(action, params) => {
+                if (action === 'requests.setExpanded' && typeof params.expanded === 'boolean') {
+                  setRequestQueueLayout({ key: requestQueueKey, expanded: params.expanded });
+                }
+              }}
+            />
+          </div>
+        )}
+
+        <div className={`min-h-0 flex-1 flex-col overflow-hidden ${showTimeline ? 'flex' : 'hidden'}`}>
         {/* Prominent Undo Revert Banner after a checkpoint revert */}
         <SessionUndoRevertBar sessionId={session.id} />
 
@@ -1316,20 +1801,20 @@ export function ChatStage() {
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <div
             ref={scrollRef}
+            data-testid="chat-timeline-scroll"
+            aria-label={blueDesk ? '会话时间线' : undefined}
             style={{ overflowAnchor: 'none' }}
             onScroll={(event) => {
-              if (programmaticScrollRef.current) {
-                programmaticScrollRef.current = false;
-                return;
-              }
               const el = event.currentTarget;
+              if (!el.clientHeight || previousSessionId.current !== session.id) return;
               const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 72;
               followBottom.current = atBottom;
               rememberTimelinePosition(session.id, el.scrollTop, atBottom);
             }}
-            className="flex-1 overflow-y-auto overflow-x-hidden px-5 py-6"
+            className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-5 py-6"
           >
-            <div className="mx-auto max-w-[760px] space-y-7">
+            <div ref={timelineContentRef} className={`hm-v10-thread-inner mx-auto space-y-7 ${blueDesk ? 'max-w-[790px]' : 'max-w-[760px]'}`}>
+              {blueFold && <h2 className="hm-blue-fold-log" lang="zh-CN">会话记录 <small lang="en">WORK LOG</small></h2>}
               {(firstVisible > 0 || historyMeta?.hasEarlier) && (
                 <button
                   type="button"
@@ -1406,6 +1891,7 @@ export function ChatStage() {
               {timeline.items.length === 0 ? (
                 <SessionReadyPlaceholder
                   session={session}
+                  blueDesk={blueDesk}
                   onQuickPrompt={(t) => setDraftText(session.id, t)}
                 />
               ) : (
@@ -1427,10 +1913,12 @@ export function ChatStage() {
                       failoverPolicy={failoverPolicy}
                       fallbackHarnessKind={session.harnessKind}
                       fallbackHarnessId={session.harnessId}
+                      blueDesk={blueDesk}
                       allowFailover={!isRunning && item.status === 'failed'}
                       onFailover={onFailover}
                       onPreviewImage={setLightboxImg}
                       onOpenFile={openFile}
+                      onDraftSummary={blueFold && session.status !== 'archived' && session.importMode !== 'mirror' ? addWorkSummaryToDraft : undefined}
                     />
                   ),
                 )
@@ -1439,7 +1927,7 @@ export function ChatStage() {
             </div>
           </div>
 
-          <StudioMinimap session={session} entries={minimapEntries} activeTurnId={focusedTurn?.turnId} />
+          {!blueDesk && <StudioMinimap session={session} entries={minimapEntries} activeTurnId={focusedTurn?.turnId} />}
         </div>
         </StudioScope>
 
@@ -1460,13 +1948,11 @@ export function ChatStage() {
         )}
 
         {/* Floating Glass Composer Dock (Drag-Drop + Paste Image + @file + /slash + ModelPicker) */}
-        <div className="shrink-0 px-4 pb-4 pt-1">
-          {pluginMode && (
-            <div className="mx-auto mb-2 flex max-w-[760px] items-center justify-between gap-2 px-1 text-[12px] text-[var(--text-secondary)]">
-              <span>描述你想定制的功能，当前模型会收到 SDK、安装和热重载说明。</span>
-              <button type="button" className="shrink-0 cursor-pointer text-[var(--accent-indigo)] underline" onClick={() => openModal('plugins')}>插件中心</button>
-            </div>
-          )}
+        <section className="hm-chat-composer-dock shrink-0 px-4 pb-4 pt-1" aria-label={blueDesk ? '编写消息' : undefined}>
+          {!blueFold && <div className="mx-auto mb-1.5 flex max-w-[800px] flex-wrap items-center justify-between gap-2 px-1">
+            {quickComposerTools}
+            {composerStatus}
+          </div>}
           <div
             onDragOver={(e) => {
               e.preventDefault();
@@ -1474,7 +1960,7 @@ export function ChatStage() {
             }}
             onDragLeave={() => setDraggingOver(false)}
             onDrop={handleDrop}
-            className="relative mx-auto max-w-[760px] rounded-2xl p-2.5 transition-all"
+            className="hm-composer relative mx-auto max-w-[820px] rounded-2xl px-3 py-2 transition-all"
             style={{
               backgroundColor: 'var(--bg-glass)',
               backdropFilter: 'blur(18px)',
@@ -1484,12 +1970,25 @@ export function ChatStage() {
                 : 'var(--shadow-float)',
             }}
           >
+            {draggingOver && (
+              <div className="hm-drop-portal">
+                <div>
+                  <div className="text-[20px]">✦ 🌌 ✦</div>
+                  <div className="mt-1 text-[13px] font-bold text-[var(--accent-cyan,var(--accent-indigo))]">
+                    松开鼠标，投入星光传送门
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                    支持截图、代码文件与日志上下文
+                  </div>
+                </div>
+              </div>
+            )}
             {/* Floating Slash Command Autocomplete */}
             {slashMatches.length > 0 && (
               <div
                 className="animate-fade-up absolute right-0 bottom-full left-0 z-40 mb-2 overflow-hidden rounded-2xl p-1.5"
                 style={{
-                  backgroundColor: 'var(--bg-surface)',
+                  backgroundColor: 'var(--bg-surface-solid)',
                   border: '1px solid var(--border-strong)',
                   boxShadow: 'var(--shadow-float)',
                 }}
@@ -1537,7 +2036,7 @@ export function ChatStage() {
               <div
                 className="animate-fade-up absolute right-0 bottom-full left-0 z-40 mb-2 overflow-hidden rounded-2xl p-1.5"
                 style={{
-                  backgroundColor: 'var(--bg-surface)',
+                  backgroundColor: 'var(--bg-surface-solid)',
                   border: '1px solid var(--border-strong)',
                   boxShadow: 'var(--shadow-float)',
                 }}
@@ -1585,8 +2084,8 @@ export function ChatStage() {
               <p className="text-[var(--text-primary)]">插件建议 · {activeSuggestion.pluginNames.join('、')}</p>
               <pre className="my-2 max-h-44 overflow-auto whitespace-pre-wrap break-words text-[var(--text-secondary)]">{activeSuggestion.text}</pre>
               <div className="flex justify-end gap-3 text-[var(--accent-indigo)]">
-                <button type="button" disabled={sending || isRunning} onClick={() => void handleSend('original')}>发送原文</button>
-                <button type="button" disabled={sending || isRunning} onClick={() => void handleSend('apply')}>采用建议并发送</button>
+                <button type="button" disabled={v10Offline || sending || isRunning} onClick={() => void handleSend('original')}>发送原文</button>
+                <button type="button" disabled={v10Offline || sending || isRunning} onClick={() => void handleSend('apply')}>采用建议并发送</button>
               </div>
             </section>}
 
@@ -1689,7 +2188,8 @@ export function ChatStage() {
               }}
             />
 
-            {nativeWorkbenchActive && (nativeCommandSubmission || (isRunning && !canSteerActive)) && (
+            {nativeWorkbenchActive && (!blueDesk || session.harnessKind === 'agy') &&
+              (nativeCommandSubmission || (isRunning && !canSteerActive)) && (
               <div
                 role="status"
                 data-testid="agy-native-composer-status"
@@ -1722,17 +2222,46 @@ export function ChatStage() {
 
             <textarea
               ref={textareaRef}
+              aria-label={blueDesk ? '消息输入' : undefined}
               data-session-composer
               rows={1}
               value={inputText}
               onChange={(e) => handleInputChange(e.target.value)}
               onPaste={handlePaste}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                if (isCodex && !modeLocked && permissionModes.has('plan') && e.key === 'Tab' && e.shiftKey &&
+                  !e.altKey && !e.ctrlKey && !e.metaKey && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
+                  const nextMode = session.permissionMode === 'plan' ? codexExecutionMode.current.get(session.id) ?? 'manual' : 'plan';
+                  if (permissionModes.has(nextMode)) {
+                    e.preventDefault();
+                    if (!e.repeat) void changePermissionMode(nextMode);
+                  }
+                } else if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   void handleSend();
                 } else if (e.key === 'Escape') {
                   setFilePickerOpen(false);
+                } else if (e.altKey && e.key === 'ArrowUp') {
+                  const hist = promptHistoryRef.current;
+                  if (hist.length === 0) return;
+                  e.preventDefault();
+                  const nextIdx =
+                    historyCursorRef.current === -1
+                      ? hist.length - 1
+                      : Math.max(0, historyCursorRef.current - 1);
+                  historyCursorRef.current = nextIdx;
+                  setDraftText(session.id, hist[nextIdx] ?? '');
+                } else if (e.altKey && e.key === 'ArrowDown') {
+                  const hist = promptHistoryRef.current;
+                  if (historyCursorRef.current === -1) return;
+                  e.preventDefault();
+                  if (historyCursorRef.current >= hist.length - 1) {
+                    historyCursorRef.current = -1;
+                    setDraftText(session.id, '');
+                  } else {
+                    historyCursorRef.current += 1;
+                    setDraftText(session.id, hist[historyCursorRef.current] ?? '');
+                  }
                 }
               }}
               placeholder={
@@ -1742,219 +2271,218 @@ export function ChatStage() {
                     ? nativeWorkbenchActive && !canSteerActive
                       ? '运行期间可继续编辑草稿，或在工作台查看正在进行的工作...'
                       : 'Agent 正在执行本轮任务，可随时点击右侧停止...'
-                    : pluginMode
-                      ? '描述你要开发的插件功能…'
-                      : nativeWorkbenchActive && activeNativeMode && activeNativeMode.id !== 'normal'
+                    : nativeWorkbenchActive && activeNativeMode && activeNativeMode.id !== 'normal'
                         ? activeNativeMode.placeholder
-                        : `向 ${harness?.displayName ?? session.harnessId} 发送指令 · / 对话命令 · @ 引用文件 · Ctrl+V 贴图`
+                        : isCodex && session.permissionMode === 'plan'
+                          ? '描述要规划的任务… · Shift+Tab 切换到执行'
+                          : blueDesk ? `让 ${harness?.displayName ?? session.harnessId} 继续，或用 / 找命令`
+                            : `向 ${harness?.displayName ?? session.harnessId} 发送指令 · / 对话命令 · @ 引用文件 · Ctrl+V 贴图`
               }
-              className="max-h-[180px] w-full resize-none bg-transparent px-2.5 py-1.5 text-[13.8px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+              className="max-h-[164px] min-h-[34px] w-full resize-none bg-transparent px-1.5 py-1 text-[13.5px] leading-snug text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
             />
 
-            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 px-1 pt-1">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {attachmentsEnabled && (
-                  <>
+            <div
+              className="mt-1.5 space-y-1.5 pt-1.5"
+              style={{ borderTop: '1px solid color-mix(in srgb, var(--lg-border) 65%, transparent)' }}
+            >
+              {/* Row 1: Core controls anchored cleanly on left; Polish & Send/Stop pinned on right */}
+              <div className="hm-composer-toolbar flex items-center justify-between gap-2">
+                <div className="hm-composer-parameters flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                  {attachmentsEnabled && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={uploading || isRunning}
+                        onClick={() => fileInputRef.current?.click()}
+                        title="上传图片或文件（也支持拖拽与 Ctrl+V 粘贴截图）"
+                        aria-label={blueDesk ? '添加上下文' : undefined}
+                        className="hm-v10-attach inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg px-2 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                        style={{
+                          backgroundColor: 'var(--bg-elevated)',
+                          border: '1px solid var(--border-hairline)',
+                        }}
+                      >
+                        {uploading ? (
+                          <Loader2 size={12} className="animate-spin" />
+                        ) : (
+                          <ImagePlus size={12.5} />
+                        )}
+                        <span className="hidden md:inline">{blueDesk ? '添加上下文' : '附件'}</span>
+                      </button>
+
+                      {!blueDesk && <button
+                        type="button"
+                        disabled={isRunning}
+                        onClick={() => {
+                          setFilePickerOpen(!filePickerOpen);
+                          setFilePickerQuery('');
+                        }}
+                        title="引用工作区文件 (@file)"
+                        className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                        style={{
+                          backgroundColor: filePickerOpen ? 'var(--bg-active)' : 'var(--bg-elevated)',
+                          border: '1px solid var(--border-hairline)',
+                        }}
+                      >
+                        <AtSign size={12.5} />
+                      </button>}
+                    </>
+                  )}
+
+                  {(nativeCommands.length > 0 || slashCommands.length > 0 || panelCommands.length > 0 || pluginActions.length > 0) && (
                     <button
                       type="button"
-                      disabled={uploading || isRunning}
-                      onClick={() => fileInputRef.current?.click()}
-                      title="上传图片或文件（也支持拖拽与 Ctrl+V 粘贴截图）"
-                      className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg px-2 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                      disabled={isRunning}
+                      onClick={() => {
+                        setDraftText(session.id, '/');
+                        textareaRef.current?.focus();
+                      }}
+                      title="插件斜杠指令 (/)"
+                      className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
                       style={{
                         backgroundColor: 'var(--bg-elevated)',
                         border: '1px solid var(--border-hairline)',
                       }}
                     >
-                      {uploading ? (
-                        <Loader2 size={12} className="animate-spin" />
-                      ) : (
-                        <ImagePlus size={12.5} />
-                      )}
-                      <span className="hidden sm:inline">附件</span>
+                      <Slash size={12} />
                     </button>
+                  )}
 
+                  {/* The V10 entry opens the existing confirmed handoff UI. */}
+                  {renderEngineControl('top')}
+
+                  {/* Searchable Grouped Real Model Picker */}
+                  {harness && harness.models.length > 0 && (
+                    <ModelPicker
+                      models={harness.models}
+                      sessionId={session.id}
+                      harnessInstanceId={session.harnessId}
+                      value={session.model}
+                      defaultModelId={harness.defaultModelId}
+                      disabled={blueFold ? blueFoldParametersLocked : isRunning}
+                      compact={blueFold}
+                      deskLayout={blueDesk}
+                      placement="top"
+                      onChange={(nextModel) => {
+                        const nextMeta = harness.models.find((m) => m.id === nextModel);
+                        const effortStillValid =
+                          !session.reasoningEffort ||
+                          !nextMeta?.supportedEfforts ||
+                          nextMeta.supportedEfforts.includes(session.reasoningEffort);
+                        void updateSession(session.id, {
+                          model: nextModel,
+                          ...(effortStillValid ? {} : { reasoningEffort: nextMeta?.defaultEffort ?? null }),
+                        });
+                      }}
+                    />
+                  )}
+
+                  {blueFold && primaryThinkingOptions.length > 0 && <div className="hm-blue-fold-effort">
+                    <TraitsPicker descriptors={primaryThinkingOptions} values={effectiveTraitValues}
+                      disabled={blueFoldParametersLocked} onChange={handleTraitChange} />
+                  </div>}
+                  {blueFold && <BlueFoldPresets
+                    key={session.id}
+                    session={session}
+                    harnesses={harnesses}
+                    disabled={blueFoldParametersLocked || !harness || !canStartHarness(harness)}
+                    apply={applyBlueFoldPreset}
+                  />}
+                  {/* Permission Mode Custom Popover */}
+                  <PermissionModePopover
+                    value={session.permissionMode}
+                    modes={[...permissionModes]}
+                    codex={isCodex}
+                    saving={savingMode}
+                    deskLayout={blueDesk}
+                    disabled={(blueFold ? blueFoldParametersLocked : modeLocked) || savingMode}
+                    onChange={(mode) => void changePermissionMode(mode)}
+                  />
+                  {blueFold && <details className="hm-blue-fold-composer-tools" key={session.id}>
+                    <summary aria-label="更多输入工具" title="更多输入工具"><Ellipsis size={14} aria-hidden="true" /></summary>
+                    <div className="hm-blue-fold-tools-panel" aria-label="更多输入工具">
+                      {quickComposerTools}
+                      <div>{composerStatus}</div>
+                      <div>{advancedComposerTraits}</div>
+                      <div className="hm-blue-fold-additional-actions">
+                        {blueDesk && attachmentsEnabled && <button type="button" disabled={isRunning}
+                          className="hm-blue-fold-draft-work" onClick={(event) => {
+                            event.currentTarget.closest('details')?.removeAttribute('open');
+                            setFilePickerOpen(true);
+                            setFilePickerQuery('');
+                          }}><AtSign size={11} aria-hidden="true" /> 引用工作区文件</button>}
+                        {composerActions}
+                      </div>
+                      {inputText.trim().length > 0 && !isRunning &&
+                        <button type="button" className="hm-blue-fold-draft-work" onClick={handlePolishDraft}>润色草稿</button>}
+                    </div>
+                  </details>}
+                  {canUndoDraftInsertion && <button type="button" className="hm-blue-fold-draft-work" onClick={undoDraftInsertion}>撤回带入</button>}
+                </div>
+
+                <div className="hm-composer-submit flex shrink-0 items-center gap-1.5">
+                  {blueFold && <BlueFoldContextSummary meter={contextMeter} compact={blueDesk} onOpenUsage={() => openModal('usage')} />}
+                  {!blueFold && inputText.trim().length > 0 && !isRunning && (
                     <button
                       type="button"
-                      disabled={isRunning}
-                      onClick={() => {
-                        setFilePickerOpen(!filePickerOpen);
-                        setFilePickerQuery('');
-                      }}
-                      title="引用工作区文件 (@file)"
-                      className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                      onClick={handlePolishDraft}
+                      title="一键结构化润色当前提示词（补充目标与验收要求）"
+                      className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg px-2 text-[11px] font-semibold text-[var(--accent-cyan,var(--accent-indigo))] transition-colors hover:bg-[var(--bg-active)]"
                       style={{
-                        backgroundColor: filePickerOpen ? 'var(--bg-active)' : 'var(--bg-elevated)',
-                        border: '1px solid var(--border-hairline)',
+                        backgroundColor: 'var(--accent-indigo-soft)',
+                        border: '1px solid var(--lg-border)',
                       }}
                     >
-                      <AtSign size={12.5} />
+                      <Sparkles size={11} />
+                      <span>润色</span>
                     </button>
-                  </>
-                )}
-
-                {!pluginMode && (nativeCommands.length > 0 || slashCommands.length > 0 || panelCommands.length > 0 || pluginActions.length > 0) && (
-                  <button
-                    type="button"
-                    disabled={isRunning}
-                    onClick={() => {
-                      setDraftText(session.id, '/');
-                      textareaRef.current?.focus();
-                    }}
-                    title="插件斜杠指令 (/)"
-                    className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      border: '1px solid var(--border-hairline)',
-                    }}
-                  >
-                    <Slash size={12} />
-                  </button>
-                )}
-
-                {modelTools && modelTools.count > 0 && <span role="status" className="text-[11px] text-[var(--text-secondary)]" title={
-                  modelTools.status === 'connected' ? '当前 CLI 已查询插件工具列表'
-                    : modelTools.status === 'next_turn' ? '下次发送消息时更新会话工具'
-                    : modelTools.status === 'unsupported' ? '当前 CLI 会话未接受插件工具连接'
-                    : '已配置会话连接，等待 CLI 查询工具列表'}>
-                  {modelTools.count} 个模型工具{modelTools.status === 'unsupported' ? '不可用' : modelTools.status === 'next_turn' ? '待接入' : ''}
-                </span>}
-
-                <Slot
-                  name="composer.actions"
-                  slotProps={{ session, isRunning }}
-                  compactErrors
-                />
-
-                <button type="button" aria-pressed={pluginMode} disabled={isRunning || sending}
-                  onClick={() => setPluginModeSessions((current) => {
-                    const next = new Set(current);
-                    if (next.has(session.id)) next.delete(session.id);
-                    else next.add(session.id);
-                    return next;
-                  })}
-                  className={`inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2 py-1 text-[11.5px] disabled:opacity-50 ${pluginMode
-                    ? 'border-[var(--accent-indigo)] bg-[var(--accent-indigo-soft)] text-[var(--accent-indigo)]'
-                    : 'border-[var(--border-hairline)] text-[var(--text-secondary)]'}`}>
-                  <Wrench size={12} /> 插件开发
-                </button>
-
-                {/* Inline Unified Harness Switcher */}
-                <HarnessSwitcher
-                  session={session}
-                  harnesses={harnesses}
-                  disabled={isRunning}
-                  placement="top"
-                  onSwitch={(targetId) => void switchHarness(session.id, { targetHarnessId: targetId })}
-                />
-
-                {/* Searchable Grouped Real Model Picker */}
-                {harness && harness.models.length > 0 && (
-                  <ModelPicker
-                    models={harness.models}
-                    sessionId={session.id}
-                    harnessInstanceId={session.harnessId}
-                    value={session.model}
-                    defaultModelId={harness.defaultModelId}
-                    disabled={isRunning}
-                    placement="top"
-                    onChange={(nextModel) => {
-                      const nextMeta = harness.models.find((m) => m.id === nextModel);
-                      const effortStillValid =
-                        !session.reasoningEffort ||
-                        !nextMeta?.supportedEfforts ||
-                        nextMeta.supportedEfforts.includes(session.reasoningEffort);
-                      void updateSession(session.id, {
-                        model: nextModel,
-                        ...(effortStillValid ? {} : { reasoningEffort: nextMeta?.defaultEffort ?? null }),
-                      });
-                    }}
-                  />
-                )}
-
-                {/* V5 Schema-Driven Dynamic TraitsPicker (composer.traits slot) */}
-                <Slot
-                  name="composer.traits"
-                  slotProps={{
-                    session,
-                    harness,
-                    disabled: isRunning,
-                    values: effectiveTraitValues,
-                    onChange: handleTraitChange,
-                  }}
-                  compactErrors
-                  fallback={
-                    <TraitsPicker
-                      descriptors={activeOptionDescriptors}
-                      values={effectiveTraitValues}
-                      disabled={isRunning}
-                      onChange={handleTraitChange}
-                    />
-                  }
-                />
-
-                {/* Permission Mode Selector */}
-                <select
-                  value={session.permissionMode}
-                  aria-label="权限模式"
-                  disabled={isRunning}
-                  onChange={(e) =>
-                    void updateSession(session.id, {
-                      permissionMode: e.target.value as PermissionMode,
-                    })
-                  }
-                  className="cursor-pointer rounded-lg px-2 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] focus:outline-none disabled:opacity-50"
-                  style={{
-                    backgroundColor: 'var(--bg-elevated)',
-                    border: '1px solid var(--border-hairline)',
-                  }}
-                >
-                  {[...permissionModes].map(
-                    (mode) => (
-                      <option key={mode} value={mode}>
-                        模式: {PERMISSION_MODE_LABELS[mode]?.label ?? mode}
-                      </option>
-                    ),
                   )}
-                </select>
+                  {isRunning && (
+                    <button
+                      type="button"
+                      onClick={() => void interruptSession(session.id)}
+                      className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg px-2.5 text-[11.5px] font-medium text-white transition-all hover:opacity-90"
+                      style={{ backgroundColor: 'var(--accent-rose)' }}
+                    >
+                      <Square size={10} fill="currentColor" />
+                      <span>停止</span>
+                    </button>
+                  )}
+                  {(!isRunning || isGoalControl || canSteerActive) && (
+                    <button
+                      type="button"
+                      title={v10Offline ? '本地服务未连接' : canSteerActive ? '发送运行中引导指令 (Mid-turn Steering)' : '发送'}
+                      aria-label={canSteerActive ? '发送运行中引导指令' : '发送'}
+                      disabled={v10Offline || (!inputText.trim() && attachments.length === 0 && pendingTerminalChips.length === 0) || sending || savingMode}
+                      onClick={() => void handleSend()}
+                      className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-white transition-all hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-35"
+                      style={{ backgroundColor: canSteerActive ? 'var(--accent-emerald)' : 'var(--accent-indigo)' }}
+                    >
+                      {sending ? <Loader2 size={13} className="animate-spin" /> : <ArrowUp size={15} />}
+                    </button>
+                  )}
+                </div>
               </div>
 
-              <div className="flex items-center gap-2">
-                {isRunning && (
-                  <button
-                    type="button"
-                    onClick={() => void interruptSession(session.id)}
-                    className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-xl px-3 text-[12px] font-medium text-white transition-all hover:opacity-90"
-                    style={{ backgroundColor: 'var(--accent-rose)' }}
-                  >
-                    <Square size={11} fill="currentColor" />
-                    <span>停止</span>
-                  </button>
-                )}
-                {(!isRunning || isGoalControl || canSteerActive) && (
-                  <button
-                    type="button"
-                    title={canSteerActive ? '发送运行中引导指令 (Mid-turn Steering)' : '发送'}
-                    disabled={(!inputText.trim() && attachments.length === 0 && pendingTerminalChips.length === 0) || sending}
-                    onClick={() => void handleSend()}
-                    className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-xl text-white transition-all disabled:cursor-not-allowed disabled:opacity-35"
-                    style={{ backgroundColor: canSteerActive ? 'var(--accent-emerald)' : 'var(--accent-indigo)' }}
-                  >
-                    {sending ? <Loader2 size={14} className="animate-spin" /> : <ArrowUp size={16} />}
-                  </button>
-                )}
-              </div>
+              {!blueFold && <div className="flex flex-wrap items-center gap-1.5">
+                {composerTraits}
+                {composerActions}
+              </div>}
             </div>
           </div>
+          {blueDesk && <div className="hm-v10-compose-foot">
+            <span>{isRunning ? '草稿可继续编辑' : '输入 / 调用命令'}</span>
+            <span>Enter 发送 · Shift+Enter 换行</span>
+          </div>}
+        </section>
         </div>
       </div>
-      )}
 
-      {showSplitOrSheetWorkbench && embeddedWorkbenchPlugin && embeddedWorkbenchSlot && (
+      {showWorkbench && embeddedWorkbenchPlugin && embeddedWorkbenchSlot && (
         <div
           className={
-            isNarrowViewport
-              ? 'h-full w-full'
+            workbenchReplacesChat
+              ? 'h-full min-w-0 flex-1 overflow-hidden'
               : 'h-full w-[440px] max-w-[48vw] shrink-0 overflow-hidden'
           }
         >
@@ -1962,7 +2490,13 @@ export function ChatStage() {
             plugin={embeddedWorkbenchPlugin}
             surface={embeddedWorkbenchSlot.id}
             session={session}
-            props={{ layout: 'split', surface: nativeRoute.surface }}
+            props={workbenchProps}
+            onAction={(action, params) => {
+              if (action !== 'workbench.navigate' || params.sessionId !== session.id || !params.patch || typeof params.patch !== 'object') return;
+              const patch = params.patch as Partial<typeof nativeRoute>;
+              if (patch.surface === 'chat') pendingWorkbenchFocusRestoreRef.current = true;
+              setNativeWorkbenchRoute(session.id, patch);
+            }}
           />
         </div>
       )}
@@ -2068,10 +2602,12 @@ const TurnBlock = memo(function TurnBlock({
   failoverPolicy,
   fallbackHarnessKind,
   fallbackHarnessId,
+  blueDesk = false,
   allowFailover,
   onFailover,
   onPreviewImage,
   onOpenFile,
+  onDraftSummary,
 }: {
   session: Session;
   turn: ProjectedTurn;
@@ -2080,10 +2616,12 @@ const TurnBlock = memo(function TurnBlock({
   failoverPolicy: FailoverPolicy | null;
   fallbackHarnessKind: Session['harnessKind'];
   fallbackHarnessId: string;
+  blueDesk?: boolean;
   allowFailover: boolean;
   onFailover: (targetHarnessId: string) => void;
   onPreviewImage: (src: string) => void;
   onOpenFile: (file: FileLink) => void;
+  onDraftSummary?: (sessionId: string, summary: string) => void;
 }) {
   const effectiveKind = turn.harnessKind ?? fallbackHarnessKind;
   const effectiveId = turn.harnessId ?? fallbackHarnessId;
@@ -2099,10 +2637,53 @@ const TurnBlock = memo(function TurnBlock({
 
   return (
     <SlotTurnProvider turn={turn}>
-    <div id={`chat-turn-${turn.turnId}`} tabIndex={-1} className="animate-fade-up space-y-4 rounded-xl focus-visible:outline">
+    <article id={`chat-turn-${turn.turnId}`} tabIndex={-1}
+      className="hm-v10-turn group/turn animate-fade-up relative space-y-4 rounded-2xl focus-visible:outline">
+      {/* Turn Hover Quick Action Ribbon */}
+      <div className="hm-liquid-strong pointer-events-none absolute -top-2.5 right-2 z-10 inline-flex items-center gap-0.5 rounded-full p-0.5 opacity-0 transition-all duration-150 group-hover/turn:pointer-events-auto group-hover/turn:opacity-100">
+        {turn.assistantText && (
+          <button
+            type="button"
+            onClick={() => {
+              playCrystalSfx('tap');
+              void copyText(turn.assistantText);
+            }}
+            className="cursor-pointer rounded-full px-2 py-0.5 text-[10.5px] font-semibold text-[var(--text-secondary)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+          >
+            📋 复制
+          </button>
+        )}
+        {(turn.assistantText || turn.userText) && (
+          <button
+            type="button"
+            onClick={() => {
+              playCrystalSfx('tap');
+              dispatchHmUiEvent('hm:append-note', {
+                text: (turn.assistantText || turn.userText).slice(0, 260),
+              });
+            }}
+            className="cursor-pointer rounded-full px-2 py-0.5 text-[10.5px] font-semibold text-[var(--text-secondary)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+          >
+            📌 存便签
+          </button>
+        )}
+        {turn.userText && (
+          <button
+            type="button"
+            onClick={() => {
+              playCrystalSfx('tap');
+              dispatchHmUiEvent('hm:insert-draft', { text: turn.userText, replace: true });
+            }}
+            className="cursor-pointer rounded-full px-2 py-0.5 text-[10.5px] font-semibold text-[var(--text-secondary)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+          >
+            ↻ 重填指令
+          </button>
+        )}
+      </div>
       {/* User Prompt + Attachments */}
       {(turn.userText || turn.userAttachments.length > 0) && (
-        <div className="flex flex-col items-end gap-2">
+        <div className="hm-v10-user-turn flex flex-col items-end gap-2">
+          {blueDesk && <div className="hm-v10-byline"><strong>你</strong><BlueDeskTime at={turn.userTimestamp} /></div>}
           {turn.userAttachments.length > 0 && (
             <div className="flex max-w-[82%] flex-wrap justify-end gap-2">
               {turn.userAttachments.map((att) =>
@@ -2134,10 +2715,11 @@ const TurnBlock = memo(function TurnBlock({
 
           {turn.userText && (
             <div
-              className="max-w-[82%] rounded-2xl rounded-tr-md px-4 py-2.5 text-[14px] leading-relaxed whitespace-pre-wrap text-[var(--text-primary)]"
+              className="hm-user-prompt max-w-[82%] rounded-[20px] rounded-tr-md px-4 py-2.5 text-[14px] leading-relaxed whitespace-pre-wrap text-[var(--text-primary)]"
               style={{
-                backgroundColor: 'var(--bg-elevated)',
-                border: '1px solid var(--border-strong)',
+                background: 'var(--lg-active-grad, var(--bg-elevated))',
+                border: '1px solid var(--lg-border-strong, var(--border-strong))',
+                boxShadow: 'var(--lg-card-shadow)',
               }}
             >
               {turn.expandedCommand && (
@@ -2168,8 +2750,8 @@ const TurnBlock = memo(function TurnBlock({
       ))}
 
       {/* Assistant Execution & Response Column (Per-Turn Harness & Confirmed Model Attribution) */}
-      <div className="space-y-3">
-        <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--text-muted)]">
+      <div className="hm-v10-assistant-turn space-y-3">
+        {!blueDesk && <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--text-muted)]">
           <span className="h-2 w-2 rounded-full" style={{ backgroundColor: meta.accentColor }} />
           <span className="font-medium text-[var(--text-secondary)]">
             {meta.shortLabel || effectiveId}
@@ -2194,18 +2776,24 @@ const TurnBlock = memo(function TurnBlock({
           {turn.status === 'cancelled' && (
             <span className="text-[var(--accent-star)]">已中止</span>
           )}
-        </div>
+        </div>}
 
         {groupedSegments.length > 0 ? (
           <div className="space-y-2.5">
             {groupedSegments.map((segment) => {
               if (segment.kind === 'work_group') {
-                return <StudioWorkGroup key={segment.groupId} session={session} group={segment} />;
+                return <StudioWorkGroup key={segment.groupId} session={session} group={segment} onDraftSummary={onDraftSummary}
+                  compactTitle={blueDesk ? (meta.shortLabel || effectiveId) : undefined} />;
               }
               const block = segment.block;
               if (block.type === 'assistant_text') {
                 return (
-                  <div key={block.blockId} data-item-id={block.blockId} className="pl-0.5">
+                  <div key={block.blockId} data-item-id={block.blockId} className="hm-v10-answer pl-0.5">
+                    {blueDesk && <div className="hm-v10-byline">
+                      <BrandIcon brand={inferBrandKind({ harnessId: effectiveId, harnessKind: effectiveKind })} size={14} />
+                      <strong>{meta.shortLabel || effectiveId}</strong><BlueDeskTime at={block.createdAt} />
+                      {turnModelLabel && <small title="此轮实际或请求模型">{turnModelLabel}</small>}
+                    </div>}
                     <Slot
                       name="chat.message.wrapper"
                       slotProps={{ session, turn, children: null }}
@@ -2338,7 +2926,8 @@ const TurnBlock = memo(function TurnBlock({
             )}
 
             {turn.assistantText && (
-              <div className="pl-0.5">
+              <div className="hm-v10-answer pl-0.5">
+                {blueDesk && <div className="hm-v10-byline"><strong>{meta.shortLabel || effectiveId}</strong></div>}
                 <Slot
                   name="chat.message.wrapper"
                   slotProps={{ session, turn, children: null }}
@@ -2376,7 +2965,7 @@ const TurnBlock = memo(function TurnBlock({
           />
         )}
       </div>
-    </div>
+    </article>
     </SlotTurnProvider>
   );
 });
@@ -2504,9 +3093,11 @@ function ToolCallCard({ session, tool }: { session: Session; tool: ProjectedTool
 
 function SessionReadyPlaceholder({
   session,
+  blueDesk = false,
   onQuickPrompt,
 }: {
   session: Session;
+  blueDesk?: boolean;
   onQuickPrompt: (prompt: string) => void;
 }) {
   const suggestions = [
@@ -2516,15 +3107,15 @@ function SessionReadyPlaceholder({
   ];
 
   return (
-    <div className="py-10 text-center">
-      <div className="mx-auto mb-3.5 inline-flex">
+    <div className="hm-v10-ready py-10 text-center">
+      {!blueDesk && <div className="mx-auto mb-3.5 inline-flex">
         <StarLoomCrest size={42} />
-      </div>
+      </div>}
       <h2 className="text-[18px] font-semibold tracking-tight text-[var(--text-primary)]">
-        {session.title}
+        {blueDesk ? '接下来要做什么？' : session.title}
       </h2>
-      <p className="mx-auto mt-1.5 max-w-[540px] break-all font-mono-code text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-        {session.cwd}
+      <p className="mx-auto mt-1.5 max-w-[540px] font-mono-code text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+        {blueDesk ? '描述一个具体目标，或从下方选一条，只带入草稿。' : session.cwd}
       </p>
 
       <div
@@ -2558,8 +3149,10 @@ function AtelierWelcome({
   harnesses,
   hasWorkspaces,
   onStartHarness,
+  onOpenHarnessSettings,
   onAddWorkspace,
   onOpenPlugins,
+  onOpenPluginStudio,
   onOpenUsage,
   onOpenPairing,
 }: {
@@ -2567,19 +3160,26 @@ function AtelierWelcome({
   onExpandSidebar: () => void;
   harnesses: import('@harnessmate/protocol').HarnessInfo[];
   hasWorkspaces: boolean;
-  onStartHarness: (harnessId: string) => void;
+  onStartHarness: (harnessId?: string) => void;
+  onOpenHarnessSettings: () => void;
   onAddWorkspace: () => void;
   onOpenPlugins: () => void;
+  onOpenPluginStudio: () => void;
   onOpenUsage: () => void;
   onOpenPairing: () => void;
 }) {
+  const readyCount = harnesses.filter(canStartHarness).length;
+  const startAction = !hasWorkspaces ? onAddWorkspace : readyCount ? () => onStartHarness() : onOpenHarnessSettings;
+  const startLabel = !hasWorkspaces ? '添加本地工作区' : readyCount ? '新建会话' : '配置 CLI 引擎';
+  const StartIcon = !hasWorkspaces ? FolderGit2 : readyCount ? SquarePen : Wrench;
   return (
-    <div className="atelier-canvas relative flex h-full flex-1 flex-col overflow-y-auto">
+    <div className="hm-welcome relative flex h-full min-w-0 flex-1 flex-col overflow-y-auto">
       {sidebarCollapsed && (
-        <div className="p-4">
+        <div className="hm-welcome-expand">
           <button
             type="button"
             onClick={onExpandSidebar}
+            aria-label="展开侧边栏"
             className="cursor-pointer rounded-lg p-2 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
           >
             <PanelLeft size={16} />
@@ -2587,36 +3187,44 @@ function AtelierWelcome({
         </div>
       )}
 
-      <div className="m-auto w-full max-w-[780px] px-6 py-12">
-        <div className="text-center">
-          <div className="mx-auto mb-5 inline-flex">
-            <StarLoomCrest size={52} />
+      <div className="hm-welcome-inner">
+        <header className="hm-welcome-top">
+          <span><StarLoomCrest size={24} /> 工作台</span>
+          <span><i aria-hidden="true" data-ready={readyCount > 0} /> {readyCount} 个引擎就绪</span>
+        </header>
+        <section className="hm-welcome-hero">
+          <div className="hm-hero-copy">
+            <h1>你的 Agent<br />工作台<span>。</span></h1>
+            <p>选择 CLI 引擎和本地工作区，开始新的会话。</p>
+            <button type="button" className="hm-hero-action" onClick={startAction}>
+              <StartIcon size={16} />
+              {startLabel}
+              <ArrowUpRight size={15} />
+            </button>
           </div>
-          <h1 className="text-[28px] font-semibold tracking-tight text-[var(--text-primary)]">
-            模块化微内核，编织全部 Agent Harness
-          </h1>
-          <p className="mx-auto mt-2.5 max-w-[540px] text-[13.8px] leading-relaxed text-[var(--text-secondary)]">
-            实时同步全部已注册 CLI 与插件 Harness 的真实模型、动态参数、多账号限额与 MCP；
-            所有能力均以插件方式按需装卸，并原生联动移动端 HarnessMate。
-          </p>
-        </div>
+          <div className="hm-mascot-stage" aria-hidden="true">
+            <i className="hm-orbit" /><i className="hm-orbit hm-orbit-outer" />
+            <i className="hm-starlight" /><i className="hm-starlight hm-starlight-small" />
+            <img className="hm-glider" src={gliderImage} alt="" decoding="async" width={496} height={540} />
+          </div>
+        </section>
 
-        {/* Live Probed Harness Launch Cards */}
-        <div className="mt-9 grid grid-cols-1 gap-3.5 sm:grid-cols-3">
-          {harnesses.slice(0, 6).map((h) => {
+        <section aria-labelledby="launch-heading" className="hm-welcome-section">
+          <h2 id="launch-heading">启动会话</h2>
+          {!harnesses.length && <p className="hm-launch-empty">暂无已注册的 CLI 引擎。<button type="button" className="underline" onClick={onOpenHarnessSettings}>打开 CLI 引擎设置</button></p>}
+          <div className="hm-launch-grid">
+          {harnesses.map((h) => {
             const meta = resolveHarnessMeta({ harness: h }, harnesses);
-            const ready = h.health === 'ready';
+            const ready = canStartHarness(h);
+            const status = describeHarnessAvailability(h);
             return (
               <button
                 key={h.id}
                 type="button"
-                onClick={() => onStartHarness(h.id)}
-                className="group flex cursor-pointer flex-col justify-between rounded-2xl p-4 text-left transition-all hover:-translate-y-0.5"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  border: '1px solid var(--border-hairline)',
-                  boxShadow: 'var(--shadow-card)',
-                }}
+                aria-label={ready ? `启动 ${h.displayName}` : `${h.displayName}：${status.label}，打开 CLI 引擎设置`}
+                title={ready ? status.hint : h.healthMessage || status.hint}
+                onClick={ready ? () => onStartHarness(h.id) : onOpenHarnessSettings}
+                className="hm-launch-card hm-glint group"
               >
                 <div>
                   <div className="flex items-center justify-between gap-2">
@@ -2627,11 +3235,11 @@ function AtelierWelcome({
                         color: ready ? 'var(--accent-emerald)' : 'var(--text-muted)',
                       }}
                     >
-                      {ready ? `v${h.version ?? 'ok'}` : '未检测到'}
+                      {ready && h.version ? `就绪 · v${h.version}` : status.label}
                     </span>
                   </div>
                   <p className="mt-3 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-                    {h.accountSummary || h.protocolLabel}
+                    {ready ? h.accountSummary || h.protocolLabel : status.hint}
                   </p>
                 </div>
 
@@ -2640,70 +3248,37 @@ function AtelierWelcome({
                   style={{ borderTop: '1px solid var(--border-hairline)' }}
                 >
                   <span className="text-[var(--text-muted)]">
-                    {h.models.length > 0 ? `${h.models.length} 个实时模型` : '默认配置'}
+                    {ready ? (h.models.length > 0 ? `${h.models.length} 个模型` : '使用 CLI 默认模型') : '应用管理 · CLI 引擎'}
                   </span>
                   <span
                     className="font-medium transition-transform group-hover:translate-x-0.5"
                     style={{ color: meta.accentColor }}
                   >
-                    启动会话 →
+                    {ready ? '开始' : '去设置'} <ArrowUpRight size={13} className="inline" />
                   </span>
                 </div>
               </button>
             );
           })}
-        </div>
-
-        {/* Quick Studio Actions */}
-        <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
-          {!hasWorkspaces && (
-            <button
-              type="button"
-              onClick={onAddWorkspace}
-              className="inline-flex cursor-pointer items-center gap-2 rounded-xl px-4 py-2 text-[12.5px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                border: '1px solid var(--border-strong)',
-              }}
-            >
-              <FolderGit2 size={14} className="text-[var(--accent-indigo)]" />
-              <span>添加本地工作区</span>
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={onOpenPlugins}
-            className="cursor-pointer rounded-xl px-3.5 py-2 text-[12.2px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              border: '1px solid var(--border-hairline)',
-            }}
-          >
-            打开插件中心（按需安装功能）
-          </button>
-          <button
-            type="button"
-            onClick={onOpenUsage}
-            className="cursor-pointer rounded-xl px-3.5 py-2 text-[12.2px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              border: '1px solid var(--border-hairline)',
-            }}
-          >
-            查看多账号限额与用量
-          </button>
-          <button
-            type="button"
-            onClick={onOpenPairing}
-            className="cursor-pointer rounded-xl px-3.5 py-2 text-[12.2px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              border: '1px solid var(--border-hairline)',
-            }}
-          >
-            手机扫码远程联动
-          </button>
-        </div>
+          </div>
+        </section>
+        <section aria-labelledby="tool-heading" className="hm-welcome-section">
+          <h2 id="tool-heading">常用工具</h2>
+          <div className="hm-quick-grid">
+            {[
+              { icon: Sparkles, label: 'AI 插件工坊', hint: '一句话造插件 · 自动打包热重载', action: onOpenPluginStudio },
+              { icon: Wrench, label: '插件中心', hint: '管理应用能力与组合', action: onOpenPlugins },
+              { icon: ActivityIcon, label: '配额与用量', hint: '本机用量与账号限额', action: onOpenUsage },
+              { icon: Smartphone, label: '手机联动', hint: '配对设备与远程访问', action: onOpenPairing },
+            ].map(({ icon: Icon, label, hint, action }) => (
+              <button key={label} type="button" className="hm-quick-card hm-glint" onClick={action}>
+                <span className="hm-quick-icon"><Icon size={16} /></span>
+                <span><strong>{label}</strong><small>{hint}</small></span>
+                <ArrowUpRight size={15} className="hm-quick-arrow" />
+              </button>
+            ))}
+          </div>
+        </section>
       </div>
     </div>
   );

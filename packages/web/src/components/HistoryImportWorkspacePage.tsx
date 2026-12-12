@@ -364,16 +364,15 @@ export function HistoryImportWorkspacePage({
     >
       {/* Top Bar */}
       <div
-        className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
-        style={{ borderBottom: '1px solid var(--border-hairline)' }}
+        className="hm-secondary-hero mx-5 mt-4"
       >
         <div className="min-w-0">
           <h2 className="flex items-center gap-2 text-[15px] font-semibold">
             <History size={16} className="text-[var(--accent-indigo)]" />
-            <span>历史发现与导入工作页</span>
+            <span>会话导入</span>
           </h2>
           <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
-            按独立来源并行发现、预览与去重导入（支持只读镜像、接管续跑与 Portable Bundle v2）
+            预览本地 CLI 历史和 Portable Bundle，选择需要导入的会话。
           </p>
         </div>
 

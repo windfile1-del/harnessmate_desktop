@@ -11,7 +11,7 @@ export function StudioHeader({
 }) {
   return (
     <div
-      className="flex items-start justify-between gap-4 px-5 py-4"
+      className="hm-dialog-heading flex items-start justify-between gap-4 px-5 py-4"
       style={{ borderBottom: '1px solid var(--border-hairline)' }}
     >
       <div>
@@ -23,6 +23,7 @@ export function StudioHeader({
       <button
         type="button"
         onClick={onClose}
+        aria-label="关闭"
         className="cursor-pointer rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
       >
         <X size={16} />

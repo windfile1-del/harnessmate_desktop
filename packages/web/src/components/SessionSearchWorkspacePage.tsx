@@ -282,16 +282,15 @@ export function SessionSearchWorkspacePage({
     >
       {/* Top Bar */}
       <div
-        className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
-        style={{ borderBottom: '1px solid var(--border-hairline)' }}
+        className="hm-secondary-hero mx-5 mt-4"
       >
         <div className="min-w-0">
           <h2 className="flex items-center gap-2 text-[15px] font-semibold">
             <Search size={16} className="text-[var(--accent-indigo)]" />
-            <span>会话全文检索工作页</span>
+            <span>会话全文检索</span>
           </h2>
           <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
-            支持多检索实例切换与工作区绑定、工作区/驱动/时间范围筛选、索引重建控制与轮次直达
+            搜索本机会话，按工作区、引擎或日期筛选，直接定位到对应轮次。
           </p>
         </div>
 

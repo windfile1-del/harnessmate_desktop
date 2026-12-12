@@ -4,6 +4,7 @@ export const THEME_CSS_VAR_NAMES = [
   '--bg-canvas',
   '--bg-rail',
   '--bg-surface',
+  '--bg-surface-solid',
   '--bg-elevated',
   '--bg-glass',
   '--bg-hover',
@@ -82,6 +83,8 @@ function buildCssVarsDeclaration(theme: 'dark' | 'light', cssVars: Record<string
     ...entries,
     `}`,
     `html, body { margin: 0; padding: 0; background: transparent; color: var(--text-primary, inherit); font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; font-size: 12.5px; line-height: 1.5; }`,
+    `select { color-scheme: inherit; }`,
+    `select option, select optgroup { background-color: var(--bg-surface-solid, var(--bg-surface, #14192e)); color: var(--text-primary, inherit); }`,
     `* { box-sizing: border-box; }`,
   ].join('\n');
 }
@@ -205,6 +208,13 @@ export function buildIframeSrcDoc(params: {
     } else if (data.type === 'hm:service:batch' && data.runId === init.runId) {
       var listener = serviceListeners.get(data.subscriptionId);
       if (listener) listener(data.batch);
+    } else if (data.type === 'hm:collapse') {
+      var expanded = document.querySelectorAll('[aria-expanded="true"]');
+      for (var j = 0; j < expanded.length; j++) {
+        try { expanded[j].click(); } catch (_) {}
+      }
+      setTimeout(reportHeight, 20);
+      setTimeout(reportHeight, 80);
     } else if (data.type === 'hm:rpc:response') {
       var entry = pending[data.requestId];
       if (!entry) return;
@@ -214,11 +224,41 @@ export function buildIframeSrcDoc(params: {
     }
   });
 
+  var isCompactSlot = init.slot === 'composer.actions' || init.slot === 'composer.traits' || init.slot === 'session.header.title';
+  function measureCompactContentHeight() {
+    if (!document.body) return 0;
+    var maxBottom = 0;
+    var children = document.body.children;
+    for (var i = 0; i < children.length; i++) {
+      var el = children[i];
+      if (el.hidden || el.tagName === 'SCRIPT' || el.tagName === 'STYLE') continue;
+      var style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden') continue;
+      var rect = el.getBoundingClientRect();
+      if (rect.height > 0 && rect.bottom > maxBottom) maxBottom = rect.bottom;
+    }
+    var popovers = document.querySelectorAll('[role="listbox"], [role="menu"], [role="dialog"]');
+    for (var p = 0; p < popovers.length; p++) {
+      var pop = popovers[p];
+      if (pop.hidden) continue;
+      var pStyle = window.getComputedStyle(pop);
+      if (pStyle.display === 'none' || pStyle.visibility === 'hidden') continue;
+      var pRect = pop.getBoundingClientRect();
+      if (pRect.height > 0) {
+        var needed = Math.max(pRect.bottom, pRect.height + 44);
+        if (needed > maxBottom) maxBottom = needed;
+      }
+    }
+    return maxBottom > 0 ? Math.ceil(maxBottom + 6) : 0;
+  }
+
   function reportHeight() {
-    var height = Math.max(
-      document.documentElement ? document.documentElement.scrollHeight : 0,
-      document.body ? document.body.scrollHeight : 0
-    );
+    var height = isCompactSlot
+      ? measureCompactContentHeight()
+      : Math.max(
+          document.documentElement ? document.documentElement.scrollHeight : 0,
+          document.body ? document.body.scrollHeight : 0
+        );
     if (height > 0) post({ type: 'hm:resize', slotId: init.slotId, height: height });
   }
 
@@ -282,7 +322,14 @@ export function buildIframeSrcDoc(params: {
     setDraft: function (text) { return call('composer.setDraft', { text: String(text || '') }); },
     runCommand: function (command, args) { return call('command.run', { command: command, args: args || '' }); },
     toast: function (title, body, kind) { return call('ui.toast', { title: title, body: body, kind: kind || 'info' }); },
-    resize: function (height) { post({ type: 'hm:resize', slotId: init.slotId, height: Number(height) || 120 }); },
+    resize: function (height) {
+      var target = Number(height) || (isCompactSlot ? 34 : 120);
+      if (isCompactSlot) {
+        var measured = measureCompactContentHeight();
+        if (measured > 0 && measured < target) target = measured;
+      }
+      post({ type: 'hm:resize', slotId: init.slotId, height: target });
+    },
     onTheme: function (cb) { themeListeners.push(cb); return function () { themeListeners = themeListeners.filter(function (fn) { return fn !== cb; }); }; },
     onContext: function (cb) { contextListeners.push(cb); return function () { contextListeners = contextListeners.filter(function (fn) { return fn !== cb; }); }; },
     desktopView: {
@@ -320,12 +367,27 @@ export function buildIframeSrcDoc(params: {
     if (typeof ResizeObserver === 'function' && document.body) {
       new ResizeObserver(reportHeight).observe(document.body);
     }
+    if (isCompactSlot && typeof MutationObserver === 'function' && document.body) {
+      new MutationObserver(function () { setTimeout(reportHeight, 16); }).observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['hidden', 'aria-expanded', 'class', 'style'],
+      });
+    }
   });
 })();
 </script>`;
 
   const injectedHead = `${cspMeta}\n${themeStyle}\n${bridgeScript}`;
+  const isCompactSlot =
+    params.slot === 'composer.actions' ||
+    params.slot === 'composer.traits' ||
+    params.slot === 'session.header.title';
+  const trailingCompactGuard = isCompactSlot
+    ? `\n<style id="hm-compact-slot-guard">html { color-scheme: ${params.theme} !important; background: transparent !important; } html, body { height: auto !important; min-height: 0 !important; margin: 0 !important; padding: 0 !important; background: transparent !important; } body > button:first-of-type { height: 28px !important; min-height: 28px !important; padding: 0 10px !important; line-height: 26px !important; font-size: 11px !important; font-weight: 500 !important; border-radius: 8px !important; background: var(--bg-elevated) !important; border: 1px solid var(--border-hairline) !important; color: var(--text-secondary) !important; white-space: nowrap !important; } body > button:first-of-type:hover { background: var(--bg-hover) !important; color: var(--text-primary) !important; } button { white-space: nowrap !important; } select { color-scheme: inherit; } select option { background-color: var(--bg-surface-solid, #14192e); color: var(--text-primary, inherit); } [role="listbox"], [role="menu"] { position: static !important; margin-top: 6px !important; margin-bottom: 0 !important; width: 100% !important; max-width: 100% !important; box-shadow: none !important; }</style>`
+    : `\n<style id="hm-theme-guard">html { color-scheme: ${params.theme}; }</style>`;
   // Keep the CSP and bridge ahead of plugin markup in the document.
   return `<!doctype html><html><head>${injectedHead}</head>
-${params.html}`;
+${params.html}${trailingCompactGuard}`;
 }

@@ -30,7 +30,7 @@ import { useManagementStore as useAppStore } from './store';
 import type { TrustedModulePageBridge } from '../../slots/TrustedPluginModuleHost';
 import { HarnessBadge } from '../../components/BrandMark';
 import { ModelPicker } from '../../components/ModelPicker';
-import { MetricMini, PillTab, StudioHeader } from '../../components/StudioModalControls';
+import { MetricMini, PillTab } from '../../components/StudioModalControls';
 import { LocalInstallForm } from './LocalInstallForm';
 
 import { PluginLogsPanel } from './PluginLogsPanel';
@@ -69,7 +69,7 @@ const MANIFEST_TEMPLATE = `{
   }
 }`;
 
-export function PluginStudioModal({ onClose, bridge }: { onClose: () => void; bridge: TrustedModulePageBridge }) {
+export function PluginStudioModal({ bridge }: { onClose: () => void; bridge: TrustedModulePageBridge }) {
   const {
     openDeveloperTools,
     plugins,
@@ -106,7 +106,15 @@ export function PluginStudioModal({ onClose, bridge }: { onClose: () => void; br
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState<{ manifest: PluginManifest; digest: string }>();
   const [permissionPluginId, setPermissionPluginId] = useState<string>();
-  const permissionPlugin = plugins.find(({ id }) => id === permissionPluginId);
+  const permissionPlugin = plugins.find(p => (p.instanceId ?? p.id) === permissionPluginId);
+  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState('all');
+  const visible = plugins.filter(p => {
+    if (filter === 'attention' && !p.loadError && p.runtimeState !== 'FAILED' && p.runtimeState !== 'PENDING') return false;
+    if (filter === 'disabled' && p.enabled) return false;
+    if (filter === 'active' && !p.enabled) return false;
+    return [p.name,p.id,p.instanceId,p.description,...(p.provides ?? [])].join(' ').toLowerCase().includes(query.trim().toLowerCase());
+  });
   const [renderFailures, setRenderFailures] = useState(() => bridge.surfaces.getRenderFailures());
   useEffect(() => bridge.surfaces.onSlotsChanged(() => setRenderFailures(bridge.surfaces.getRenderFailures())), [bridge]);
   const runPluginAction = async (action: () => Promise<void>) => {
@@ -242,12 +250,7 @@ export function PluginStudioModal({ onClose, bridge }: { onClose: () => void; br
 
   return (
     <div>
-      <StudioHeader
-        title="插件中心"
-        onClose={onClose}
-      />
-
-      <div className="flex items-center justify-between gap-2 px-5 pt-3">
+      <div className="plugin-menu flex items-center justify-between gap-2 pt-3">
         <div className="flex flex-wrap items-center gap-1.5">
           <PillTab active={tab === 'installed'} onClick={() => setTab('installed')}>
             已安装 ({plugins.length})
@@ -258,7 +261,7 @@ export function PluginStudioModal({ onClose, bridge }: { onClose: () => void; br
           <PillTab active={tab === 'install'} onClick={() => { setEditing(undefined); setTab('install'); }}>
             安装 / 创建插件
           </PillTab>
-          <button type="button" onClick={() => void openDeveloperTools()}>AI 插件开发</button>
+          <button type="button" className="hm-ui-button" onClick={() => void openDeveloperTools()}>AI 插件开发</button>
           <PillTab active={tab === 'logs'} onClick={() => setTab('logs')}>
             日志
           </PillTab>
@@ -279,7 +282,7 @@ export function PluginStudioModal({ onClose, bridge }: { onClose: () => void; br
         </button>
       </div>
 
-      <div className="max-h-[480px] overflow-y-auto p-5">
+      <div className="min-w-0 py-4">
         {composition?.safeMode && (
           <p role="status" className="mb-3 text-[12px] text-[var(--text-secondary)]">
             安全模式正在使用内置组合。恢复完成后，可从托盘重新正常启动。
@@ -287,7 +290,15 @@ export function PluginStudioModal({ onClose, bridge }: { onClose: () => void; br
         )}
         {tab === 'installed' && (
           <div className="space-y-2.5">
-            {permissionPlugin && <PluginPermissionsEditor key={permissionPlugin.id} plugin={permissionPlugin}
+            <div className="plugin-filter">
+              <input type="search" placeholder="搜索插件、实例或能力" aria-label="搜索已安装插件" value={query} onChange={e => setQuery(e.target.value)}/>
+              <select aria-label="按状态筛选插件" value={filter} onChange={e => setFilter(e.target.value)}>
+                <option value="all">所有状态</option><option value="active">已启用</option>
+                <option value="disabled">已停用</option><option value="attention">需要处理</option>
+              </select>
+              <small aria-live="polite">{visible.length} / {plugins.length}</small>
+            </div>
+            {permissionPlugin && <PluginPermissionsEditor key={permissionPluginId} plugin={permissionPlugin}
               onClose={() => setPermissionPluginId(undefined)} />}
             {pluginsDir && (
               <div className="rounded-xl px-3 py-2 font-mono-code text-[11px] text-[var(--text-muted)]" style={{ backgroundColor: 'var(--bg-elevated)' }}>
@@ -329,14 +340,13 @@ export function PluginStudioModal({ onClose, bridge }: { onClose: () => void; br
                 ))}
               </div>
             )}
-            {plugins.map((p) => (
+            {!visible.length && plugins.length > 0 && <p role="status">没有匹配的插件，请调整关键词或筛选条件。</p>}
+            {visible.map((p) => (
               <div
-                key={p.id}
-                className="flex items-start justify-between gap-3 rounded-xl p-3.5"
+                key={p.instanceId ?? p.id}
+                className="plugin-entry"
                 style={{
-                  backgroundColor: 'var(--bg-elevated)',
-                  border: '1px solid var(--border-hairline)',
-                  opacity: p.enabled ? 1 : 0.62,
+                  opacity: p.enabled ? 1 : 0.8,
                 }}
               >
                 <div className="min-w-0">
@@ -381,7 +391,7 @@ export function PluginStudioModal({ onClose, bridge }: { onClose: () => void; br
                   </div>
 
                   <p className="mt-1 text-[11.8px] leading-relaxed text-[var(--text-secondary)]">
-                    {p.description}
+                    {p.instanceId && p.instanceId !== p.id && <code>{p.instanceId} · </code>}{p.description}
                   </p>
                   {p.loadError && <p className="mt-1 break-words text-[11.8px] text-[var(--accent-rose)]">{p.loadError}</p>}
                   {renderFailures.filter((f) => f.pluginId === p.id).map((failure) => (
@@ -400,15 +410,24 @@ export function PluginStudioModal({ onClose, bridge }: { onClose: () => void; br
                         {title}{copySummary?.command && ` · /${copySummary.command}`}
                       </span>
                     ))}
-                    {[...(p.contributes.slots ?? []), ...(p.runtimeSlots ?? [])].map((s, idx) => (
-                      <span
-                        key={`${s.slot}:${s.id}:${idx}`}
-                        className="rounded px-1.5 py-0.5 font-mono-code text-[10px] text-[var(--accent-indigo)]"
-                        style={{ backgroundColor: 'var(--accent-indigo-soft)' }}
-                      >
-                        UI:{s.slot} ({s.title})
-                      </span>
-                    ))}
+                    {[...(p.runtimeSlots ?? []), ...(p.contributes.slots ?? [])]
+                      .filter((s, index, slots) => index === slots.findIndex(item => item.slot === s.slot && item.id === s.id))
+                      .map(s => {
+                        const key = s.slot + ':' + s.id;
+                        const label = ({ 'sidebar.tools': '侧栏', 'workspace.pages': '工作页', 'composer.actions': '输入扩展' } as Record<string,string>)[s.slot] ?? s.slot;
+                        if (s.slot === 'workspace.pages' && p.enabled && !p.loadError) {
+                          return <button key={key} type="button" title={key} className="open-plugin-page"
+                            onClick={() => void runPluginAction(async () => {
+                              const result = await bridge.navigation.navigate({
+                                target: { kind: 'page', instanceId: p.instanceId ?? p.id, pageId: s.id },
+                                context: { workspaceId: selectedWorkspaceId ?? undefined, sessionId: selectedSessionId ?? undefined },
+                                placement: 'primary',
+                              });
+                              if (result.status !== 'accepted') throw new Error(result.message ?? '工作页暂不可用');
+                            })}>打开工作页 · {s.title}</button>;
+                        }
+                        return <span key={key} title={key} className="plugin-slot">{label} · {s.title}</span>;
+                      })}
                     {(p.contributes.slashCommands ?? []).map((c) => (
                       <span
                         key={c.command}
@@ -464,7 +483,7 @@ export function PluginStudioModal({ onClose, bridge }: { onClose: () => void; br
                   )}
                   {(!!p.permissions?.length || !!p.provides?.length || !!p.contributes.actions?.length || p.contributes.programs?.some(({ exposeToModel }) => exposeToModel)) &&
                     <button type="button" className="text-[11px] text-[var(--accent-indigo)]"
-                      onClick={() => setPermissionPluginId(p.id)}>工作区授权</button>}
+                      onClick={() => setPermissionPluginId(p.instanceId ?? p.id)}>工作区授权</button>}
                   {p.canRollback && <button type="button" disabled={busy} className="text-[11px] text-[var(--accent-indigo)]"
                     onClick={() => void runPluginAction(() => rollbackPlugin(p.id))}>回退</button>}
                   {!p.builtin && !p.loadError && p.packageDigest && GeneratedPluginManifestSchema.safeParse(PluginManifestSchema.parse(p)).success && (
@@ -485,7 +504,7 @@ export function PluginStudioModal({ onClose, bridge }: { onClose: () => void; br
                   {composition?.safeMode && !p.builtin && (
                     <button type="button" disabled={busy || Boolean(composition.error)}
                       className="text-[11px] text-[var(--text-secondary)]"
-                      onClick={() => void runPluginAction(() => togglePlugin(p.id, false))}>下次启动停用</button>
+                      onClick={() => void runPluginAction(() => togglePlugin(p.instanceId ?? p.id, false))}>下次启动停用</button>
                   )}
                   {!composition?.safeMode && <button
                     type="button"
@@ -493,7 +512,7 @@ export function PluginStudioModal({ onClose, bridge }: { onClose: () => void; br
                     aria-checked={p.enabled}
                     aria-label={`启用 ${p.name}`}
                     disabled={busy}
-                    onClick={() => void runPluginAction(() => togglePlugin(p.id, !p.enabled))}
+                    onClick={() => void runPluginAction(() => togglePlugin(p.instanceId ?? p.id, !p.enabled))}
                     className="relative h-5 w-10 cursor-pointer rounded-full transition-colors"
                     style={{
                       backgroundColor: p.enabled ? 'var(--accent-emerald)' : 'var(--border-strong)',

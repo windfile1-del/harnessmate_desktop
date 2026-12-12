@@ -3,10 +3,23 @@ import { daemonApi } from '../api/client';
 import { getPluginInstanceId } from '../api/peer-contracts';
 import { useAppStore } from '../stores/app-store';
 import { BoundSessionSurface, useBoundSessionPlugin } from './BoundSessionSurface';
+import type { RegisteredSlotItem } from './slot-registry';
+
+type LedgerPlugin = ReturnType<typeof useBoundSessionPlugin>;
+
+// Only the selected session's actual ledger provider can use the ledger action adapter.
+// A different plugin may legitimately register a panel with the same local slot ID.
+export function isBoundTaskLedgerPanel(
+  item: Pick<RegisteredSlotItem, 'slot' | 'id' | 'sourceKind' | 'pluginId'>,
+  plugin: LedgerPlugin,
+): boolean {
+  return Boolean(plugin && item.sourceKind === 'iframe' && item.slot === 'inspector.tabs'
+    && item.id === 'task-ledger' && item.pluginId === getPluginInstanceId(plugin));
+}
 
 export function TaskLedgerSurface({ session, plugin }: {
   session: Session;
-  plugin: ReturnType<typeof useBoundSessionPlugin>;
+  plugin: LedgerPlugin;
 }) {
   const summary = useBoundSessionPlugin('session.summary.v1', session);
   const version = useAppStore((state) => state.taskStateBySession[session.id]?.version);

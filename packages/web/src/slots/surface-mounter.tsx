@@ -28,7 +28,7 @@ export interface PublicSurfacesApi {
   clearRenderFailure(id?: string): void;
   listSlots(
     slot: AnyPluginSlotKey,
-    options?: { hasSession?: boolean; matchKey?: string },
+    options?: { hasSession?: boolean; matchKey?: string; harnessKind?: string },
   ): PublicSlotItemSummary[];
   onSlotsChanged(listener: () => void): Disposer;
   mountBoundSurface(
@@ -139,8 +139,7 @@ function SlotItemWrapper({
   props?: Record<string, unknown>;
   registry: SlotRegistry;
 }) {
-  const items = registry.getItems(slot, { hasSession: Boolean(session) });
-  const item = items.find((candidate) => candidate.pluginId === instanceId && candidate.id === slotId);
+  const item = registry.getItem(slot, instanceId, slotId, Boolean(session));
   if (!item) {
     return (
       <div
@@ -178,6 +177,7 @@ export function createPublicSurfacesApi(
         .getItems(slot, {
           hasSession: options?.hasSession ?? true,
           matchKey: options?.matchKey,
+          harnessKind: options?.harnessKind,
         })
         .map((item) => ({
           registrationKey: item.registrationKey,

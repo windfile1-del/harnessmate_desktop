@@ -294,7 +294,12 @@ export function groupTurnBlocks(
 const SCROLL_MEMORY_PREFIX = 'hm_timeline_scroll_v1:';
 const inMemoryScrollPositions = new Map<string, { scrollTop: number; followBottom: boolean }>();
 let savePosition: ((sessionId: string, position: { scrollTop: number; followBottom: boolean }) => void) | undefined;
-export function setTimelinePersistence(save?: typeof savePosition) { savePosition = save; }
+export function setTimelinePersistence(save?: typeof savePosition): () => void {
+  savePosition = save;
+  return () => {
+    if (savePosition === save) savePosition = undefined;
+  };
+}
 export function restoreTimelinePosition(sessionId: string, position: { scrollTop: number; followBottom: boolean }) {
   inMemoryScrollPositions.set(sessionId, position);
 }

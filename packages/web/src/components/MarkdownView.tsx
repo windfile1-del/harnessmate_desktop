@@ -168,6 +168,10 @@ const CodeBlock = memo(function CodeBlock({ children, className }: { children?: 
     };
   }, [cacheKey, lang, rawText]);
 
+  const [collapsed, setCollapsed] = useState(false);
+  const lineCount = useMemo(() => (rawText ? rawText.split('\n').length : 0), [rawText]);
+  const isLong = lineCount > 18;
+
   const handleCopy = () => {
     void copyText(rawText);
     setCopied(true);
@@ -176,31 +180,52 @@ const CodeBlock = memo(function CodeBlock({ children, className }: { children?: 
 
   return (
     <div
-      className="my-3 overflow-hidden rounded-xl"
+      className="my-3 overflow-hidden rounded-2xl"
       style={{
-        border: '1px solid var(--border-hairline)',
+        border: '1px solid var(--lg-border, var(--border-hairline))',
         backgroundColor: 'var(--code-bg)',
+        boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.12)',
       }}
     >
       <div
         className="flex items-center justify-between px-3.5 py-1.5 text-[11px]"
         style={{
-          borderBottom: '1px solid var(--border-hairline)',
+          background: 'rgba(255,255,255,0.035)',
+          borderBottom: '1px solid var(--lg-border, var(--border-hairline))',
           color: 'var(--text-muted)',
         }}
       >
-        <span className="font-mono-code uppercase tracking-wider">{lang}</span>
-        <button
-          type="button"
-          onClick={handleCopy}
-          className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 transition-colors hover:bg-[var(--bg-hover)]"
-          style={{ color: copied ? 'var(--accent-emerald)' : 'var(--text-secondary)' }}
-        >
-          {copied ? <Check size={12} /> : <Copy size={12} />}
-          <span>{copied ? '已复制' : '复制'}</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <span className="font-mono-code font-semibold uppercase tracking-wider text-[var(--accent-cyan,var(--accent-indigo))]">{lang}</span>
+          {lineCount > 1 && <span className="font-mono-code text-[10px] opacity-75">{lineCount} 行</span>}
+        </div>
+        <div className="flex items-center gap-1.5">
+          {isLong && (
+            <button
+              type="button"
+              onClick={() => setCollapsed((v) => !v)}
+              className="cursor-pointer rounded-md px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              {collapsed ? '展开全部' : '折叠'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 transition-colors hover:bg-[var(--bg-hover)]"
+            style={{ color: copied ? 'var(--accent-emerald)' : 'var(--text-secondary)' }}
+          >
+            {copied ? <Check size={12} /> : <Copy size={12} />}
+            <span>{copied ? '已复制' : '复制'}</span>
+          </button>
+        </div>
       </div>
-      <pre className="!m-0 !border-0 !bg-transparent !p-3.5 font-mono-code text-[12.6px] leading-relaxed overflow-x-auto">
+      <pre
+        className={`!m-0 !border-0 !bg-transparent !p-3.5 font-mono-code text-[12.6px] leading-relaxed overflow-x-auto ${
+          collapsed ? 'max-h-[150px] overflow-hidden' : ''
+        }`}
+        style={collapsed ? { maskImage: 'linear-gradient(180deg, #000 55%, transparent)' } : undefined}
+      >
         {highlightedHtml ? (
           <code
             className={`${className ?? ''} hljs`}
@@ -354,6 +379,31 @@ export const MarkdownView = memo(function MarkdownView({
       code({ className, children, ...rest }) {
         const isBlock = Boolean(className) || String(children).includes('\n');
         if (!isBlock) {
+          const rawInline = extractText(children).trim();
+          const looksLikeFile =
+            Boolean(onOpenFile) &&
+            !isFilePreview &&
+            rawInline.length > 0 &&
+            rawInline.length <= 260 &&
+            !/\s/.test(rawInline) &&
+            /^(?:[a-zA-Z]:[\\/]|[./\\])?[\w./\\@+-]+\.(?:html?|css|scss|less|svg|tsx?|jsx?|mjs|cjs|json|md|mdx|py|go|rs|java|kt|c|cpp|h|hpp|sh|ps1|yaml|yml|toml|sql|txt|log|csv|xml|mp4|webm|mov|png|jpe?g|webp|gif)(?::\d+(?::\d+)?)?$/i.test(
+              rawInline,
+            );
+          if (looksLikeFile) {
+            const parsedFile = parseFileLink(rawInline);
+            if (parsedFile) {
+              return (
+                <button
+                  type="button"
+                  title={`点击在右侧预览 ${parsedFile.path}`}
+                  onClick={() => onOpenFile?.(parsedFile)}
+                  className="inline-flex cursor-pointer items-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono-code text-[0.87em] text-[var(--accent-cyan,var(--accent-indigo))] underline decoration-dotted underline-offset-2 transition-colors hover:border-[var(--border-focus)] hover:bg-[var(--bg-hover)]"
+                >
+                  {children}
+                </button>
+              );
+            }
+          }
           return (
             <code className="font-mono-code" {...rest}>
               {children}

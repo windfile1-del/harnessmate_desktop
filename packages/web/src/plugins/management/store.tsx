@@ -9,6 +9,7 @@ export interface ManagementState {
   previewPage(instanceId: string, pageId: string): Promise<unknown>;
   plugins: PluginBundleResponse['plugins']; pluginCatalog: PluginBundleResponse['catalog']; pluginsDir: string;
   workspaces: Workspace[]; harnesses: HarnessInfo[]; sessions: Session[];
+  harnessesLoading: boolean; harnessesError: string | null;
   selectedWorkspaceId: string | null; selectedSessionId: string | null; pluginPermissionRevision: number;
   sessionBindingsBySession: Record<string, Record<string, string | null>>;
   refreshPlugins(): Promise<void>; refreshHarnesses(): Promise<void>;
@@ -39,10 +40,21 @@ export function createManagementStore(bridge: TrustedModulePageBridge, developer
       developerInstanceId,
       previewPage: (instanceId, pageId) => bridge.navigate({ target: { kind: 'page', instanceId, pageId }, placement: 'primary' }),
       plugins: [], pluginCatalog: [], pluginsDir: '', workspaces: [], sessions: [], harnesses: [],
+      harnessesLoading: true, harnessesError: null,
       selectedWorkspaceId: bridge.workspaceId ?? bridge.session?.workspaceId ?? null, selectedSessionId: bridge.session?.id ?? null,
       pluginPermissionRevision: 0, sessionBindingsBySession: {},
       refreshPlugins: () => update(daemonApi.listPlugins),
-      refreshHarnesses: async () => { const result = await daemonApi.listHarnesses(true); if (alive) set({ harnesses: result.harnesses }); },
+      refreshHarnesses: async () => {
+        if (alive) set({ harnessesLoading: true, harnessesError: null });
+        try {
+          const result = await daemonApi.listHarnesses(true);
+          if (alive) set({ harnesses: result.harnesses, harnessesLoading: false, harnessesError: null });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (alive) set({ harnessesLoading: false, harnessesError: msg });
+          throw err;
+        }
+      },
       installPlugin: req => update(() => daemonApi.installPlugin(req)),
       togglePlugin: (id, enabled) => update(() => daemonApi.togglePlugin(id, enabled)),
       uninstallPlugin: id => update(() => daemonApi.uninstallPlugin(id)),
@@ -59,12 +71,11 @@ export function createManagementStore(bridge: TrustedModulePageBridge, developer
     };
   });
   const controller = new AbortController();
-  void Promise.allSettled([daemonApi.listWorkspaces(), daemonApi.listSessions(), daemonApi.listHarnesses()]).then(results => {
-    if (!alive) return;
-    if (results[0].status === 'fulfilled') store.setState({ workspaces: results[0].value.workspaces });
-    if (results[1].status === 'fulfilled') store.setState({ sessions: results[1].value.sessions });
-    if (results[2].status === 'fulfilled') store.setState({ harnesses: results[2].value.harnesses });
-  });
+  void daemonApi.listWorkspaces().then(res => { if (alive) store.setState({ workspaces: res.workspaces }); }).catch(() => {});
+  void daemonApi.listSessions().then(res => { if (alive) store.setState({ sessions: res.sessions }); }).catch(() => {});
+  void daemonApi.listHarnesses()
+    .then(res => { if (alive) store.setState({ harnesses: res.harnesses, harnessesLoading: false, harnessesError: null }); })
+    .catch(err => { if (alive) store.setState({ harnessesLoading: false, harnessesError: err instanceof Error ? err.message : String(err) }); });
   const off = bridge.onContext((session, props) => { if (alive) store.setState({ selectedSessionId: session?.id ?? null, selectedWorkspaceId: session?.workspaceId ?? (typeof props.workspaceId === 'string' ? props.workspaceId : null) }); });
   void store.getState().refreshPlugins();
   return { store, dispose() { alive = false; controller.abort(); off(); } };

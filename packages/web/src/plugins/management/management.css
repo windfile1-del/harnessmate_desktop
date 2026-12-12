@@ -1,0 +1,173 @@
+/* This module also mounts outside the default layout. Keep tokens local. */
+.hm-manage.studio-management {
+  --paper:#fff;--panel:#f5f8f6;--line:#dce5e0;--ink:#192f2d;--muted:#526b65;
+  --brand:#116e5d;--wash:#e3f2eb;--action-bg:#106d5b;--action-text:#fff;
+  --bg-canvas:var(--paper);--bg-surface:var(--paper);--bg-elevated:var(--panel);
+  --bg-surface-solid:var(--paper);--bg-hover:var(--wash);--bg-active:var(--wash);
+  --border-focus:var(--brand);--border-hairline:var(--line);--border-strong:color-mix(in srgb,var(--muted) 38%,var(--line));
+  --text-primary:var(--ink);--text-secondary:var(--muted);--text-muted:var(--muted);
+  --accent-emerald:var(--brand);--accent-indigo:var(--brand);--accent-indigo-soft:var(--wash);
+  --accent-emerald-soft:var(--wash);--lg-card-shadow:none;--lg-active-grad:var(--wash);
+  --lg-surface:var(--paper);--lg-pill:var(--panel);--lg-border:var(--line);
+  container:management / inline-size;height:100%;width:100%;overflow:auto;min-width:0;
+  background:var(--paper);color:var(--ink);color-scheme:light;font:14px/1.55 "Segoe UI","Microsoft YaHei UI",sans-serif;
+  scrollbar-width:thin;
+}
+.hm-manage.studio-management[data-palette=dark] {
+  --paper:#162220;--panel:#1e2e2b;--line:#334943;--ink:#eef6f2;--muted:#a8beb8;
+  --brand:#87dec3;--wash:#25443c;--action-bg:#87dec3;--action-text:#102c25;color-scheme:dark;
+}
+.studio-management .management-inner { max-width:1200px;margin:auto;padding:0 clamp(14px,3cqw,38px) 36px }
+.studio-management .hm-manage-tabs {
+  background:var(--paper);padding:0;gap:clamp(8px,2.5cqw,28px);min-height:58px;
+  border:0;border-bottom:1px solid var(--line);border-radius:0;box-shadow:none;align-items:stretch;
+}
+.studio-management .hm-manage-tabs button {
+  padding:4px 2px;font-size:14px;font-weight:550;border-radius:0;position:relative;white-space:nowrap;
+}
+.studio-management .hm-manage-tabs button:is([aria-current],:hover) {
+  color:var(--brand);background:none;box-shadow:none;
+}
+.studio-management .hm-manage-tabs button:after {
+  position:absolute;bottom:-1px;left:0;right:0;height:3px;border-radius:3px;
+  background:var(--brand);content:"";transform:scaleX(0);
+}
+.studio-management .hm-manage-tabs [aria-current]:after { transform:scaleX(1) }
+.studio-management .hm-manage-tabs .management-return { margin-left:auto;font-size:13px;font-weight:400 }
+.studio-management .hm-manage-stack { margin:0;padding:0;border:0;box-shadow:none;border-radius:0;background:transparent }
+.studio-management .hm-instance-editor { padding:18px 0;gap:20px 32px;display:grid;grid-template-columns:1fr 1fr }
+.studio-management .hm-instance-card {
+  border:0;border-radius:0;background:none;padding:0;gap:18px;font-size:13px;
+}
+.studio-management .hm-instance-card+.hm-instance-card { border-left:1px solid var(--line);padding-left:32px }
+.studio-management .hm-instance-card h2 { display:flex;align-items:center;gap:10px;font-size:19px;letter-spacing:.015em;color:var(--ink) }
+.studio-management .hm-instance-card h2 svg { color:var(--brand) }
+.studio-management .hm-instance-card p { margin:6px 0 0;font-size:13px }
+.studio-management .hm-instance-fields { gap:16px }
+.studio-management .hm-instance-card label { color:var(--ink);gap:7px;font-weight:500 }
+.studio-management :is(input:not([type=checkbox],[type=radio],[type=range]),select,textarea) {
+  background:var(--panel);color:var(--ink);border:1px solid var(--line);box-shadow:none;
+  padding:8px 10px;min-width:0;max-width:100%;border-radius:8px;font-size:13px;font-weight:400;
+}
+.studio-management .hm-instance-card :is(input,select,textarea) { min-height:39px;width:100% }
+.studio-management :is(input,textarea)::placeholder { color:var(--muted);opacity:.88 }
+.studio-management :is(input,textarea,select,button):focus-visible { outline:2px solid var(--brand);outline-offset:2px }
+.studio-management .hm-instance-card textarea { min-height:110px;font:13px/1.7 Consolas,monospace }
+.studio-management .hm-ui-button {
+  display:inline-flex;align-items:center;justify-content:center;cursor:pointer;
+  border-radius:8px;border:1px solid var(--line);background:var(--paper);color:var(--ink);
+  padding:7px 14px;min-height:34px;box-shadow:none;text-shadow:none;font-weight:550;font-size:13px;
+}
+.studio-management .hm-ui-button:is(.hm-instance-save,.hm-primary) { background:var(--action-bg);color:var(--action-text);border-color:transparent }
+.studio-management .hm-ui-button:hover:enabled { color:var(--brand);background:var(--wash);border-color:var(--brand);transform:none;box-shadow:none }
+.studio-management .hm-ui-button:disabled { cursor:default;opacity:.58 }
+.studio-management .assembly-status { grid-column:1/-1;color:var(--brand) }
+.studio-management .assembly-preview { display:flex;align-items:center;gap:10px;flex-wrap:wrap;color:var(--brand);overflow-wrap:anywhere }
+.studio-management .assembly-list { border-top:1px solid var(--line);padding-top:14px;color:var(--muted) }
+.studio-management .assembly-list summary { cursor:pointer;margin-bottom:6px }
+.studio-management .assembly-list button { cursor:pointer;width:100%;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;text-align:left;gap:10px;padding:8px;overflow-wrap:anywhere;font-size:12px }
+.studio-management .assembly-list button:hover { color:var(--brand);background:var(--wash) }
+.studio-management .hm-section-card { box-shadow:none;border-radius:10px;background:var(--panel);border:1px solid var(--line) }
+.studio-management :is(.hm-manage-stack,.hm-instance-editor) [role=alert] { color:var(--accent-rose) }
+.studio-management :is(.plugin-menu,.plugin-filter,.plugin-entry) { display:flex;align-items:center;gap:12px;flex-wrap:wrap;justify-content:space-between }
+.studio-management .plugin-filter { justify-content:start }
+.studio-management .plugin-filter input[type=search] { width:min(100%,360px);flex:1 1 175px;max-width:430px }
+.studio-management .plugin-filter small { color:var(--muted);font:12px Consolas,monospace }
+.studio-management :is(.plugin-entry,.engine-entry,.manage-config) { margin-block:0;padding:17px 6px;border-bottom:1px solid var(--line);overflow-wrap:anywhere }
+.studio-management .plugin-entry>div:first-child { flex:1 1 350px }
+.studio-management .plugin-entry>div:last-child { flex-wrap:wrap;max-width:100% }
+.studio-management :is(.plugin-slot,.open-plugin-page) { font-size:12px;color:var(--muted);padding:3px 0;margin-right:10px }
+.studio-management .open-plugin-page { color:var(--brand);font-weight:600;cursor:pointer }
+.studio-management .open-plugin-page:hover { text-decoration:underline;text-underline-offset:3px }
+.studio-management .plugin-entry:hover { background:var(--panel) }
+.studio-management .engine-entry { position:relative }
+.studio-management .engine-diagnostics>button { margin:9px 0;color:var(--brand);cursor:pointer;font-size:13px }
+.studio-management .engine-diagnostics>button:before { display:inline-block;content:"›";margin-right:7px;font-size:16px }
+.studio-management .engine-diagnostics>button[aria-expanded=true]:before { transform:rotate(90deg) }
+.studio-management .manage-config summary { cursor:pointer;color:var(--ink);font-weight:550 }
+.studio-management .manage-config small { color:var(--muted);font-weight:400;margin-left:12px }
+.studio-management .manage-config[open]>* { margin-bottom:12px }
+.studio-management .manage-config[open]>summary { color:var(--brand) }
+.studio-management .hm-section-card h3 { font-weight:650 }
+.studio-management .hm-section-card p { color:var(--muted);font-size:12px }
+@container management (max-width:810px) {
+  .studio-management .hm-instance-editor { grid-template-columns:minmax(0,1fr);padding:20px 0 }
+  .studio-management .hm-instance-card+.hm-instance-card { padding:22px 0 0;border:0;border-top:1px solid var(--line) }
+  .studio-management .hm-manage-tabs { flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin;min-height:48px }
+  .studio-management .hm-manage-tabs button { font-size:13px;flex-shrink:0 }
+  .studio-management .hm-manage-tabs button:after { bottom:0 }
+  .studio-management .hm-manage-stack>div { padding-inline:0;max-width:100% }
+}
+@container management (max-width:470px) {
+  .studio-management .hm-instance-fields,.studio-management .hm-form-grid { grid-template-columns:minmax(0,1fr) }
+  .studio-management .hm-manage-tabs button:not(.management-return) svg { display:none }
+  .studio-management .hm-manage-stack .justify-between { flex-wrap:wrap }
+}
+@media(prefers-reduced-motion:no-preference) {
+  .studio-management:not([data-reduce]) .hm-manage-tabs button:after { transition:transform .18s ease }
+  .studio-management:not([data-reduce]) .hm-manage-stack { animation:management-arrive .18s ease-out }
+}
+.studio-management .binding-map {
+  grid-column:1/-1;min-width:0;color:var(--ink);padding-bottom:12px;border-bottom:1px solid var(--line);
+  --amber:#a35519;--dot:color-mix(in srgb,var(--brand) 14%,transparent)
+}
+.studio-management[data-palette=dark] .binding-map { --amber:#f5bd75 }
+.studio-management .binding-map :is(header,header div,header strong,footer) { display:flex;align-items:center;gap:12px }
+.studio-management .binding-map header strong { gap:8px;font-size:16px }
+.studio-management .binding-map header div { margin-left:auto;gap:7px }
+.studio-management .binding-map :is(small,header span) { color:var(--muted);font-size:12px }
+.studio-management .binding-map header button { display:grid;place-items:center;width:30px;height:30px;border-radius:50%;color:var(--brand);cursor:pointer }
+.studio-management .binding-map header button:hover { background:var(--wash) }
+.studio-management .binding-map header small { font-variant-numeric:tabular-nums;min-width:48px;text-align:center }
+.studio-management .binding-branches {
+  display:grid;grid-template-rows:minmax(0,1fr);align-items:center;grid-template-columns:minmax(0,31%) 28% minmax(0,41%);height:162px;padding-inline:4%;
+  background:radial-gradient(circle,var(--dot) .85px,transparent 1px) 50% / 14px 14px;
+  mask-image:linear-gradient(90deg,transparent,#000 4% 96%,transparent)
+}
+.studio-management .binding-branches>svg { min-width:0;min-height:0;width:100%;height:100%;overflow:visible;stroke:var(--border-strong);stroke-width:1.4;fill:none }
+.studio-management .binding-branches>svg [data-route=bound] { stroke:var(--brand);stroke-width:2 }
+.studio-management .binding-branches>svg [data-route=preview] { stroke:var(--amber);stroke-width:2;stroke-dasharray:5 4 }
+.studio-management .binding-branches>svg [data-route=hover] { stroke:var(--brand);stroke-dasharray:2 5 }
+.studio-management .binding-map .wire-flow { display:none;stroke:var(--action-text);stroke-dasharray:4 60;stroke-width:2 }
+.studio-management .binding-map .binding-origin { background:var(--paper);position:relative;padding-block:4px }
+.studio-management .binding-origin:after,.studio-management .binding-nodes>button:before {
+  content:"";position:absolute;border-radius:100%;width:8px;height:8px;border:2px solid var(--paper);box-shadow:0 0 0 1px var(--brand);
+  background:var(--brand);top:calc(50% - 4px);right:-4px;box-sizing:border-box
+}
+.studio-management .binding-origin label { display:grid;gap:3px;font-size:12px;color:var(--muted) }
+.studio-management .binding-origin select { width:100%;overflow:hidden;text-overflow:ellipsis;font:600 13px/1.4 Consolas,monospace;color:var(--brand);background:var(--wash);border-color:transparent;cursor:pointer }
+.studio-management .binding-origin small { display:block;margin-top:3px }
+.studio-management .binding-nodes { display:grid;align-content:center;height:100%;min-width:0 }
+.studio-management .binding-nodes>button {
+  position:relative;display:flex;align-items:center;gap:10px;height:48px;width:100%;padding:0 12px 0 16px;
+  text-align:left;background:var(--paper);border-radius:6px;cursor:pointer;margin:3px 0;min-width:0
+}
+.studio-management .binding-nodes>button:before { left:-4px;right:auto;background:var(--paper) }
+.studio-management .binding-nodes>button[data-route=bound]:before { background:var(--brand) }
+.studio-management .binding-nodes>button[data-route=preview]:before { box-shadow:0 0 0 1px var(--amber);background:var(--amber) }
+.studio-management .binding-nodes>button:is(:hover,[data-route=bound]) { background:var(--wash);color:var(--brand) }
+.studio-management .binding-nodes>button[data-route=preview] { background:color-mix(in srgb,var(--amber) 10%,var(--paper));color:var(--amber) }
+.studio-management .binding-nodes>button:disabled { opacity:.68;cursor:default }
+.studio-management .binding-nodes button span { min-width:0;flex:1 }
+.studio-management .binding-nodes button span>* { display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis }
+.studio-management .binding-nodes button b { font-size:13px;font-weight:600 }
+.studio-management .binding-map footer { justify-content:space-between;flex-wrap:wrap }
+.studio-management .binding-map footer button { cursor:pointer;font-size:12px;color:var(--brand) }
+@container management (max-width:650px) {
+  .studio-management .binding-branches { grid-template-columns:minmax(0,42%) 8% minmax(0,50%);padding:0;mask-image:none }
+  .studio-management .binding-nodes button>svg { display:none }
+  .studio-management .binding-nodes>button { padding-inline:9px 3px;gap:3px }
+  .studio-management .binding-origin select,.studio-management .binding-nodes button b { font-size:12px }
+  .studio-management .binding-map header { gap:5px;flex-wrap:wrap }
+  .studio-management .binding-map header strong { font-size:14px }
+  .studio-management .binding-map header div { gap:0 }
+  .studio-management .binding-origin small { line-height:16px;font-size:11px }
+}
+@media(prefers-reduced-motion:no-preference) {
+  .studio-management:not([data-reduce]) .binding-branches [data-route]:is([data-route=hover],[data-route=preview]) .wire-flow {
+    display:block;animation:wire-current 1.3s linear infinite
+  }
+  .studio-management:not([data-reduce]) .binding-nodes button { transition:background .2s,color .2s }
+}
+@keyframes wire-current { to { stroke-dashoffset:-64 } }
+@keyframes management-arrive { from { transform:translateY(4px);opacity:.6 } }

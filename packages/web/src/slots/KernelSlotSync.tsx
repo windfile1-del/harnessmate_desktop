@@ -57,7 +57,7 @@ export function registerDeclarativePluginSlots(
   for (const plugin of plugins) {
     if (!isActivePlugin(plugin)) continue;
     const instanceId = plugin.instanceId ?? plugin.id;
-    const revision = `${plugin.packageDigest ?? plugin.version}:${plugin.runId ?? 'decl'}`;
+    const revision = plugin.runId ?? plugin.packageDigest ?? plugin.version;
     for (const slotDef of collectDeclarativePluginSlots(plugin)) {
       const slotContract = SINGLE_OWNER_SLOTS[slotDef.slot];
       const preferredOwner = preferredSingleSlotOwners?.[slotDef.slot];
@@ -102,9 +102,12 @@ export function registerDeclarativePluginSlots(
           title: pageTitle,
           order: resolvedOrder,
           key: slotDef.key,
+          harnessKinds: slotDef.when?.harnessKinds,
           sourceKind: 'iframe',
           render: (rawProps) => {
             const recordProps = rawProps as Record<string, unknown>;
+            // A layout that already owns a dialog needs an inline frame.
+            const compact = isCompactSlot && recordProps.slotPresentation !== 'inline';
             const session = (recordProps.session as Session | null | undefined) ?? null;
             if (
               slotDef.when?.harnessKinds?.length &&
@@ -127,7 +130,7 @@ export function registerDeclarativePluginSlots(
                   session={session}
                   props={recordProps}
                   defaultHeight={slotDef.height}
-                  compact={isCompactSlot}
+                  compact={compact}
                 />
               );
             }
@@ -145,7 +148,7 @@ export function registerDeclarativePluginSlots(
                 session={session}
                 props={recordProps}
                 defaultHeight={slotDef.height}
-                compact={isCompactSlot}
+                compact={compact}
               />
             );
           },

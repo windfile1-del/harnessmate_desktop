@@ -113,7 +113,10 @@ export function getInitialKernelTheme(): 'dark' | 'light' {
   return 'dark';
 }
 
-export const useKernelStore = create<KernelStoreState>((set, get) => {
+const KERNEL_STORE_GLOBAL_KEY = Symbol.for('harnessmate.kernelStore.v1');
+
+function createKernelStore() {
+  return create<KernelStoreState>((set, get) => {
   const initialTheme = getInitialKernelTheme();
   applyKernelThemeToDocument(initialTheme);
 
@@ -440,3 +443,8 @@ export const useKernelStore = create<KernelStoreState>((set, get) => {
     },
   };
 });
+}
+
+const globalKernelStore = globalThis as unknown as Record<symbol, ReturnType<typeof createKernelStore> | undefined>;
+export const useKernelStore: ReturnType<typeof createKernelStore> =
+  globalKernelStore[KERNEL_STORE_GLOBAL_KEY] ?? (globalKernelStore[KERNEL_STORE_GLOBAL_KEY] = createKernelStore());

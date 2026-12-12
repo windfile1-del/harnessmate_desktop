@@ -4,52 +4,80 @@ import { RefreshCw, Plus, Trash2, X } from 'lucide-react';
 import type { TrustedModulePageBridge } from '../../slots/TrustedPluginModuleHost';
 import { SettingsSurface } from './SettingsView';
 import { HarnessBadge } from '../../components/BrandMark';
+import { canStartHarness, describeHarnessAvailability } from '../../lib/harness-availability';
 import { useManagementStore as useAppStore } from './store';
-function ModalHeader({
-  title,
-  subtitle,
-  onClose,
+const DEFAULT_ACP_ARGS = ['acp', '--stdio'];
+
+export function CustomHarnessArguments({
+  args,
+  onChange,
 }: {
-  title: string;
-  subtitle?: string;
-  onClose: () => void;
+  args: string[];
+  onChange: (args: string[]) => void;
 }) {
   return (
-    <div
-      className="flex items-start justify-between gap-4 px-5 py-4"
-      style={{ borderBottom: '1px solid var(--border-hairline)' }}
-    >
-      <div>
-        <h3 className="text-[15.5px] font-semibold tracking-tight text-[var(--text-primary)]">
-          {title}
-        </h3>
-        {subtitle && <p className="mt-0.5 text-[12px] text-[var(--text-muted)]">{subtitle}</p>}
-      </div>
+    <fieldset className="space-y-1.5">
+      <legend className="text-[12px] text-[var(--text-primary)]">ACP 参数</legend>
+      <p className="text-[11px] text-[var(--text-muted)]">
+        每项对应一个参数。带空格的路径直接填在同一项，不用加引号；空项会传入空字符串。
+      </p>
+      {args.map((arg, index) => (
+        <div className="flex gap-1.5" key={index}>
+          <input
+            aria-label={`ACP 参数 ${index + 1}`}
+            value={arg}
+            onChange={(event) => {
+              const value = event.currentTarget.value;
+              onChange(args.map((item, i) => i === index ? value : item));
+            }}
+            className="min-w-0 flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono-code text-[12px] text-[var(--text-primary)]"
+          />
+          <button
+            type="button"
+            aria-label={`移除 ACP 参数 ${index + 1}`}
+            className="rounded-lg px-2 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+            onClick={() => onChange(args.filter((_, i) => i !== index))}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      ))}
       <button
         type="button"
-        onClick={onClose}
-        className="cursor-pointer rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        className="rounded-lg px-2 py-1 text-[12px] text-[var(--accent-indigo)] hover:bg-[var(--bg-hover)]"
+        onClick={() => onChange([...args, ''])}
       >
-        <X size={16} />
+        添加参数
       </button>
-    </div>
+    </fieldset>
   );
 }
 
-export function HarnessCenterModal({ onClose, bridge }: { onClose: () => void; bridge: TrustedModulePageBridge }) {
-  const { harnesses, refreshHarnesses, registerCustomHarness, deleteCustomHarness, pushToast } =
+export function HarnessCenterModal({ onOpenSettings, bridge }: {
+  onClose: () => void;
+  onOpenSettings: () => void;
+  bridge: TrustedModulePageBridge;
+}) {
+  const { harnesses, harnessesLoading, harnessesError, refreshHarnesses, registerCustomHarness, deleteCustomHarness, pushToast } =
     useAppStore();
+  const [expanded, expand] = useState<string>();
   const [refreshing, setRefreshing] = useState(false);
   const [showAdd, setShowAdd] = useState(false);
   const [customId, setCustomId] = useState('');
   const [customName, setCustomName] = useState('');
   const [customCmd, setCustomCmd] = useState('');
-  const [customArgs, setCustomArgs] = useState('acp --stdio');
+  const [customArgs, setCustomArgs] = useState<string[]>(DEFAULT_ACP_ARGS);
 
   const handleRefresh = async () => {
     setRefreshing(true);
     try {
       await refreshHarnesses();
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: '探测 CLI 引擎失败',
+        body: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       setRefreshing(false);
     }
@@ -63,12 +91,13 @@ export function HarnessCenterModal({ onClose, bridge }: { onClose: () => void; b
         displayName: customName.trim(),
         description: `Custom ACP CLI (${customCmd.trim()})`,
         command: customCmd.trim(),
-        args: customArgs.trim().split(/\s+/).filter(Boolean),
+        args: customArgs,
       });
       setShowAdd(false);
       setCustomId('');
       setCustomName('');
       setCustomCmd('');
+      setCustomArgs(DEFAULT_ACP_ARGS);
     } catch (err) {
       pushToast({
         kind: 'error',
@@ -80,13 +109,7 @@ export function HarnessCenterModal({ onClose, bridge }: { onClose: () => void; b
 
   return (
     <div>
-      <ModalHeader
-        title="本机 CLI Harness 引擎管理"
-        subtitle="实时探测本机 CLI 版本、订阅身份与动态模型目录，并支持注册任意 ACP CLI"
-        onClose={onClose}
-      />
-
-      <div className="max-h-[480px] space-y-3 overflow-y-auto p-5">
+      <div className="engine-catalog space-y-3 py-5">
         <div className="flex items-center justify-between">
           <button
             type="button"
@@ -150,17 +173,8 @@ export function HarnessCenterModal({ onClose, bridge }: { onClose: () => void; b
                   border: '1px solid var(--border-hairline)',
                 }}
               />
-              <input
-                value={customArgs}
-                onChange={(e) => setCustomArgs(e.target.value)}
-                placeholder="ACP 参数 (如 acp --stdio)"
-                className="font-mono-code rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] focus:outline-none"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  border: '1px solid var(--border-hairline)',
-                }}
-              />
             </div>
+            <CustomHarnessArguments args={customArgs} onChange={setCustomArgs} />
             <div className="flex justify-end">
               <button
                 type="button"
@@ -175,19 +189,42 @@ export function HarnessCenterModal({ onClose, bridge }: { onClose: () => void; b
         )}
 
         <div className="space-y-2.5">
+          {harnesses.length === 0 && (harnessesLoading || refreshing) && (
+            <div
+              className="flex items-center justify-center gap-2 rounded-xl px-4 py-8 text-[12.5px] text-[var(--text-secondary)]"
+              style={{ backgroundColor: 'var(--bg-elevated)', border: '1px solid var(--border-hairline)' }}
+            >
+              <RefreshCw size={14} className="animate-spin text-[var(--accent-indigo)]" />
+              正在探测本机 CLI 引擎与可用模型，请稍候…
+            </div>
+          )}
+          {harnesses.length === 0 && !harnessesLoading && !refreshing && (
+            <div
+              className="rounded-xl px-4 py-6 text-center text-[12.5px] text-[var(--text-muted)]"
+              style={{ backgroundColor: 'var(--bg-elevated)', border: '1px solid var(--border-hairline)' }}
+            >
+              <div>{harnessesError ? `探测引擎失败：${harnessesError}` : '暂未探测到可用的 CLI 引擎。'}</div>
+              <button
+                type="button"
+                onClick={() => void handleRefresh()}
+                className="mt-2.5 inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium text-[var(--accent-indigo)] hover:bg-[var(--bg-active)]"
+                style={{ border: '1px solid var(--border-focus)' }}
+              >
+                <RefreshCw size={12} />
+                重新探测
+              </button>
+            </div>
+          )}
           {harnesses.map((h) => {
-            const ready = h.health === 'ready';
+            const ready = canStartHarness(h);
+            const status = describeHarnessAvailability(h);
             return (
               <div
                 key={h.id}
-                className="rounded-xl p-3.5"
-                style={{
-                  backgroundColor: 'var(--bg-elevated)',
-                  border: '1px solid var(--border-hairline)',
-                }}
+                className="engine-entry"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2 [overflow-wrap:anywhere]">
                     <HarnessBadge kind={h.kind} label={h.displayName} presentation={h.presentation} />
                     <span
                       className="text-[11.5px] font-medium"
@@ -195,13 +232,14 @@ export function HarnessCenterModal({ onClose, bridge }: { onClose: () => void; b
                         color: ready ? 'var(--accent-emerald)' : 'var(--accent-rose)',
                       }}
                     >
-                      {ready ? `就绪 · v${h.version ?? 'ok'} · ${h.models.length} 模型` : '不可用'}
+                      {status.label}{h.version ? ` · v${h.version}` : ''}{ready ? ` · ${h.models.length} 模型` : ''}
                     </span>
                   </div>
                   {h.isCustom && (
                     <button
                       type="button"
-                      onClick={() => void deleteCustomHarness(h.id)}
+                      aria-label={'移除自定义引擎 ' + h.displayName}
+                      onClick={() => { if (window.confirm('移除自定义引擎 ' + h.displayName + '？')) void deleteCustomHarness(h.id); }}
                       className="cursor-pointer rounded p-1 text-[var(--text-muted)] hover:text-[var(--accent-rose)]"
                     >
                       <Trash2 size={13} />
@@ -210,7 +248,7 @@ export function HarnessCenterModal({ onClose, bridge }: { onClose: () => void; b
                 </div>
 
                 <div className="mt-2 space-y-1 text-[11.5px] text-[var(--text-secondary)]">
-                  <div>协议：{h.protocolLabel}</div>
+                  {h.protocolLabel && <div>协议：{h.protocolLabel}</div>}
                   {h.driverId && (
                     <div className="font-mono-code text-[10.5px] text-[var(--text-muted)]">
                       驱动：{h.driverId} · 实例：{h.instanceId ?? h.id}
@@ -218,13 +256,30 @@ export function HarnessCenterModal({ onClose, bridge }: { onClose: () => void; b
                     </div>
                   )}
                   {h.accountSummary && <div>账号 / 网关：{h.accountSummary}</div>}
-                  <div className="font-mono-code truncate text-[11px] text-[var(--text-muted)]">
-                    路径：{h.binaryPath ?? h.healthMessage ?? '未找到'}
+                  <div className="break-all font-mono-code text-[11px] text-[var(--text-muted)]">
+                    可执行路径：{h.binaryPath || (ready ? '引擎未提供路径' : '未检测到')}
                   </div>
+                  {!ready && (
+                    <div className="space-y-1">
+                      <p>{status.hint}</p>
+                      {h.healthMessage && <p className="break-words text-[var(--text-muted)]">{h.healthMessage}</p>}
+                      <button
+                        type="button"
+                        onClick={onOpenSettings}
+                        className="underline text-[var(--accent-indigo)]"
+                      >
+                        打开实例配置
+                      </button>
+                    </div>
+                  )}
                 </div>
-                <div className="mt-2.5">
-                  <SettingsSurface bridge={bridge} harness={h} onRefresh={() => void handleRefresh()} />
-                </div>
+                {bridge.surfaces.listSlots('harness.settings', { matchKey: h.driverId ?? h.kind }).length > 0 &&
+                  <div className="engine-diagnostics">
+                    <button type="button" aria-expanded={expanded === h.id} onClick={() => expand(expanded === h.id ? undefined : h.id)}>
+                      {expanded === h.id ? '收起诊断' : '诊断与配置'}
+                    </button>
+                    {expanded === h.id && <SettingsSurface bridge={bridge} harness={h} onRefresh={() => void handleRefresh()} />}
+                  </div>}
               </div>
             );
           })}

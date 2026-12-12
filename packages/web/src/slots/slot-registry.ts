@@ -32,9 +32,13 @@ export interface SlotPropsMap {
   'composer.actions': {
     session: Session;
     isRunning: boolean;
+    hasNativeContext?: boolean;
+    hasDraft?: boolean;
+    nativeCommandsEnabled?: boolean;
   };
   'inspector.tabs': {
     session: Session;
+    harness?: Pick<HarnessInfo, 'id' | 'providerInstanceId'>;
   };
   'statusbar.items': {
     session: Session | null;
@@ -108,6 +112,7 @@ export interface SlotItemRegistration<K extends AnyPluginSlotKey = AnyPluginSlot
   title?: string;
   order?: number;
   key?: string;
+  harnessKinds?: readonly string[];
   sourceKind?: SlotSourceKind;
   render: (props: SlotPropsMap[K]) => ReactNode;
 }
@@ -121,6 +126,7 @@ export interface RegisteredSlotItem<K extends AnyPluginSlotKey = AnyPluginSlotKe
 export interface SlotQueryOptions {
   hasSession: boolean;
   matchKey?: string;
+  harnessKind?: string;
 }
 
 const MAX_RENDER_FAILURES = 40;
@@ -164,6 +170,13 @@ export class SlotRegistry {
     };
   }
 
+  getItem<K extends AnyPluginSlotKey>(slot: K, instanceId: string, itemId: string, hasSession: boolean): RegisteredSlotItem<K> | undefined {
+    const canonical = normalizeAnyPluginSlotKey(slot);
+    const contract = ALL_PLUGIN_UI_SLOTS[canonical];
+    if (!contract || (contract.scope === 'session' && !hasSession)) return undefined;
+    return this.itemsBySlot.get(canonical)?.get(`${instanceId}:${itemId}`) as RegisteredSlotItem<K> | undefined;
+  }
+
   getItems<K extends AnyPluginSlotKey>(
     slot: K,
     options: SlotQueryOptions,
@@ -174,7 +187,7 @@ export class SlotRegistry {
     if (contract.scope === 'session' && !options.hasSession) {
       return EMPTY_SLOT_ITEMS;
     }
-    const cacheKey = `${canonical}|${options.hasSession ? '1' : '0'}|${options.matchKey ?? ''}`;
+    const cacheKey = `${canonical}|${options.hasSession ? '1' : '0'}|${options.matchKey ?? ''}|${options.harnessKind ?? ''}`;
     const cached = this.queryCache.get(cacheKey);
     if (cached && cached.version === this.version) {
       return cached.items as unknown as readonly RegisteredSlotItem<K>[];
@@ -184,6 +197,11 @@ export class SlotRegistry {
     let list = bucket ? [...bucket.values()] : [];
     if (contract.cardinality === 'keyed') {
       list = options.matchKey ? list.filter((item) => item.key === options.matchKey) : [];
+    }
+    if (options.harnessKind !== undefined) {
+      list = list.filter(
+        (item) => !item.harnessKinds?.length || item.harnessKinds.includes(options.harnessKind!),
+      );
     }
     list.sort((a, b) => (a.order ?? 500) - (b.order ?? 500) || a.seq - b.seq);
     this.queryCache.set(cacheKey, { version: this.version, items: list });

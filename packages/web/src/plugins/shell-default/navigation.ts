@@ -58,10 +58,12 @@ export function createDefaultShellNavigationHandler(): NavigationHandler {
       if (wsId && latest.selectedWorkspaceId !== wsId) {
         latest.setSelectedWorkspaceId(wsId);
       }
-      if (req.placement !== 'keep-page' && ctx.closeWorkspace !== false) {
+      if (req.placement === 'keep-page' || ctx.closeWorkspace === false) {
+        await latest.selectSession(sessionId, { keepWorkspacePage: true });
+      } else {
         latest.setActivePluginPage(null);
+        await latest.selectSession(sessionId);
       }
-      await latest.selectSession(sessionId);
       if (signal?.aborted) {
         return { requestId: req.requestId, status: 'failed', code: 'E_ABORTED', message: '导航已取消' };
       }
