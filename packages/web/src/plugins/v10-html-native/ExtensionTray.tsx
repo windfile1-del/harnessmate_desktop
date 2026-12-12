@@ -1,0 +1,115 @@
+import {useEffect,useMemo,useRef,useState} from 'react';
+import type { TrustedModulePageBridge as Bridge } from '../../slots/TrustedPluginModuleHost';
+import type { PublicSlotItemSummary as Item } from '../../slots/surface-mounter';
+import type {DeskApp} from './desk-types';
+import {legacyDraft} from './use-desk-app';
+import {MountedPage} from './WorkspacePages';
+import {Icon} from './blue-ui';
+
+const inline={slotPresentation:'inline'};
+export function addedDraftContent(before:unknown,after:unknown){
+  const old=legacyDraft(before),current=legacyDraft(after);
+  // A peer's draft may still contain an earlier conversation. Only import
+  // the new suffix and attachments. Never copy a remote clear or removal.
+  const text=current.text.startsWith(old.text)?current.text.slice(old.text.length).replace(/^\n{1,2}/,''):'';
+  return {text,attachments:current.attachments.filter(item=>!old.attachments.some(a=>a.id===item.id))};
+}
+
+function ExtensionBody({app,bridge,item,sidebar}:{app:DeskApp;bridge:Bridge;item:Item;sidebar:boolean}){
+  const sid=app.session?.id,wid=app.session?.workspaceId;
+  const current=useRef(app);current.current=app;
+  const [error,fail]=useState('');
+  const [ready,setReady]=useState(sidebar);
+  useEffect(()=>{
+    if(sidebar||!sid||!wid)return;
+    let disposed=false,busy=false,previous:unknown,initialized=false;
+    let release:(()=>void)|undefined;
+    let revision=-1;
+    const ctl=new AbortController();
+    function observe(state:unknown,sourceId?:unknown){
+      if(!state||typeof state!=='object')return;
+      const next=(state as {revision?:number}).revision;
+      if(typeof next==='number'&&next<=revision)return;
+      const delta=initialized&&(!sourceId||sourceId===item.instanceId)?addedDraftContent(previous,state):null;
+      previous=state;
+      if(typeof next==='number')revision=next;
+      if(delta&&(delta.text||delta.attachments.length)){
+        current.current.importContribution?.(sid!,delta);
+        current.current.notify('已加入当前草稿','ok');
+      }
+    }
+    const readState=(signal?:AbortSignal)=>app.api.invoke<{state?:unknown}>('chat.view.v1','readViewState',
+      [{sessionId:sid}],{workspaceId:wid,sessionId:sid,signal});
+    async function read(){
+      if(disposed||busy)return;
+      busy=true;
+      try{
+        const {state}=await readState(ctl.signal);
+        if(disposed)return;
+        observe(state);
+        initialized=true;fail('');setReady(true);
+      }catch(e){if(!disposed)fail('草稿同步不可用 · '+String(e));}
+      finally{busy=false;}
+    }
+    // Resolve the same session-scoped provider as the read. A layout's
+    // own bridge may not have a session, so do not use its implicit scope.
+    async function listen(){
+      const params=new URLSearchParams({contract:'chat.view.v1',sessionId:sid!,workspaceId:wid!,allowSingleCandidate:'0'});
+      const peer=await app.api.get<{status:string;instanceId?:string}>('/api/v1/plugins/services/resolve?'+params,ctl.signal);
+      if(disposed||peer.status!=='ready'||!peer.instanceId)return;
+      const stop=await bridge.services.subscribe({
+        contract:'chat.view.v1',instanceId:peer.instanceId,filter:{sessionId:sid},signal:ctl.signal
+      },batch=>{
+        if(disposed||!initialized)return;
+        for(const {payload} of batch.events){
+          if(payload.sessionId!==sid)continue;
+          try{observe(payload.state,payload.sourceId);}catch(e){fail(String(e));}
+        }
+      });
+      if(disposed)stop();else release=stop;
+    }
+    void listen().catch(()=>{/* On older transports the scoped read below still works. */});
+    void read();
+    const timer=window.setInterval(()=>void read(),1500);
+    return ()=>{
+      disposed=true;clearInterval(timer);ctl.abort();release?.();
+      if(initialized)void readState().then(({state})=>observe(state)).catch(()=>{});
+    };
+  },[app.api,bridge,item.instanceId,sid,wid,sidebar]);
+  const slotContext=useMemo(()=>sidebar?inline:{
+    slotPresentation:'inline',
+    isRunning:app.session?.status==='running'||app.session?.status==='awaiting_approval',
+    hasDraft:Boolean(app.draft.trim()||app.draftAttachments.length||app.terminalContexts?.length),
+    hasNativeContext:Boolean(app.session?.nativeSessionId),
+    nativeCommandsEnabled:app.plugins.some(p=>p.id==='core.harness-commands'&&p.enabled&&(!p.runtimeState||p.runtimeState==='ACTIVE')),
+  },[sidebar,app.session?.status,app.session?.nativeSessionId,app.draft,app.draftAttachments.length,app.terminalContexts?.length,app.plugins]);
+  return <>{error&&<p role="alert">{error}</p>}{ready?<MountedPage app={app} bridge={bridge} page={item} context={slotContext}/>:<small>正在连接会话…</small>}</>;
+}
+
+export function ExtensionTray({app,bridge,items,sidebar=false}:{app:DeskApp;bridge:Bridge;items:Item[];sidebar?:boolean}){
+  const [selected,select]=useState('');
+  const active=items.find(i=>i.registrationKey===selected);
+  const dialog=useRef<HTMLDialogElement>(null);
+  const button=useRef<HTMLButtonElement>(null);
+  useEffect(()=>{
+    const d=dialog.current;
+    if(!active||!d)return;
+    d.showModal();
+    return ()=>d.close();
+  },[!!active]);
+  useEffect(()=>{select('');},[app.route.page,app.session?.id]);
+  if(!items.length)return null;
+  const label=items.length===1?items[0]!.title:sidebar?'侧栏扩展':'输入扩展';
+  function close(){select('');button.current?.focus();}
+  return <>
+    <button ref={button} type="button" className={sidebar?'navitem extension-launch':'btn subtle extension-launch'} title={label}
+      aria-label={label} onClick={()=>select(items[0]!.registrationKey)}><Icon name="plugin" size={15}/>{sidebar&&label}</button>
+    {active&&<dialog ref={dialog} className="extension-tray" aria-label={label} onCancel={e=>{e.preventDefault();close();}}>
+      <header><strong>{active.title}</strong><span>{active.pluginName}</span>
+        <button type="button" className="iconbtn" aria-label="关闭扩展" onClick={close}><Icon name="close"/></button></header>
+      {items.length>1&&<div className="trace-tabs">{items.map(item=><button type="button" key={item.registrationKey}
+        aria-pressed={item===active} onClick={()=>select(item.registrationKey)}>{item.title}</button>)}</div>}
+      <ExtensionBody key={active.registrationKey} app={app} bridge={bridge} item={active} sidebar={sidebar}/>
+    </dialog>}
+  </>;
+}

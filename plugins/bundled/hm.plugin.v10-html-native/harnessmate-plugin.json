@@ -1,0 +1,15 @@
+{
+  "id": "hm.plugin.v10-html-native",
+  "name": "HarnessMate Blue V10 · 原样工作台",
+  "version": "1.0.0",
+  "description": "默认桌面工作台布局（Blue V10 原样工作台），独立实现，可按组合与经典布局平级切换。",
+  "apiVersion": 4,
+  "engines": { "pluginApi": "^4.0" },
+  "permissions": ["storage:plugin", "browser:preview"],
+  "main": "index.mjs",
+  "category": "ui",
+  "provides": ["application.view.v1"],
+  "contributes": { "slots": [{
+    "slot": "application.shell", "id": "shell", "title": "Blue V10", "ui": "ui/index.html", "module": "ui/module.mjs"
+  }] }
+}

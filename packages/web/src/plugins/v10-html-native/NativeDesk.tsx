@@ -1,0 +1,321 @@
+import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import type { Session, Workspace, WorkspaceFileEntry } from '@harnessmate/protocol';
+import { Icon } from './blue-ui';
+import { useDeskApp } from './use-desk-app';
+import type { DeskApi, DeskApp, PageId } from './desk-types';
+import type { TrustedModulePageBridge } from '../../slots/TrustedPluginModuleHost';
+import { ExtensionTray } from './ExtensionTray';
+import { useWorkspacePages, WorkspacePages } from './WorkspacePages';
+import { Dashboard } from './Dashboard';
+import { QuickFind } from './QuickFind';
+import { SailMark,sceneFor } from './WorkSignal';
+import tideCss from './tide.css?inline';
+import readingCss from './reading.css?inline';
+import studioCss from './studio.css?inline';
+import deskCss from './desk.css?inline';
+import approvedCss from './approved-v10.css?inline';
+import { readV10Preferences, V10_PREFERENCES_CHANGE } from './tools-preferences';
+
+const ComposerDialogs=lazy(()=>import('./Controls').then((m)=>({default:m.ComposerDialogs})));
+const ParallelPages=lazy(()=>import('./ParallelPages').then((m)=>({default:m.ParallelPages})));
+const Room=lazy(()=>import('./Room').then((m)=>({default:m.Room})));
+const ToolsPages=lazy(()=>import('./ToolsPages').then((m)=>({default:m.ToolsPages})));
+const WorkPage=lazy(()=>import('./WorkPages').then((m)=>({default:m.WorkPage})));
+const COMPOSER_DIALOGS=new Set(['model','effort','engine','context','recipes','new','new_session','new-session']);
+
+const WORK=new Set<PageId>(['history','search','archive-detail','import','approval','approval-detail','rule','ledger','inbox']);
+const TOOLS=new Set<PageId>(['tools','tool-detail','connect','engine-detail','plugin-detail','mcp-detail','device-detail','settings','project-detail']);
+const PARALLEL=new Set<PageId>(['parallel','batch-new','batch-view','batch-detail','work-fork','work-export']);
+const NAV=[
+  ['home','项目总览','stack'],['search','全局会话搜索','search'],['history','会话档案','history'],['approval','审批中心','shield'],
+  ['ledger','任务账本','paper'],['inbox','通知与分诊','clock'],['parallel','并行工作台','git'],['tools','工作工具','plugin'],
+  ['connect','连接与扩展','nodes'],['settings','偏好与运行时','settings'],['plugin-pages','插件工作页','plugin'],
+] as const;
+const activeSessions=(sessions:readonly Session[])=>sessions.filter((s)=>s.status!=='archived');
+const countPending=(sessions:readonly Session[])=>sessions.reduce((n,s)=>n+(s.pendingApprovalCount||Number(s.status==='awaiting_approval')),0);
+
+export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBridge}) {
+  const shell=useDeskApp(api);
+  const [pref,setPref]=useState(readV10Preferences);
+  const app:DeskApp={...shell.app,reducedMotion:shell.app.reducedMotion||!pref.motion,openManagement:bridge?.navigation?async tab=>{
+    try{
+      const result=await bridge.navigation.navigate({target:{kind:'page',contract:'management.view.v1'},placement:'primary',
+        context:{managementTab:tab==='engines'?'harnesses':tab,workspaceId:shell.app.workspace?.id}});
+      if(result.status!=='accepted')throw Error(result.message||'未找到已绑定的管理工作页，请检查插件状态。');
+    }catch(e){shell.app.notify(String(e),'error');}
+  }:undefined};
+  // Sandboxed frames and trusted peers consume the kernel palette.
+  useEffect(()=>{
+    if(bridge?.kernel&&bridge.kernel.getSnapshot().theme!==app.tone)bridge.kernel.setTheme(app.tone);
+  },[bridge,app.tone]);
+  const pages=useWorkspacePages(bridge,app);
+  const appRef=useRef(app);appRef.current=app;
+  const [rail,setRail]=useState(false);
+  const [railHidden,setRailHidden]=useState(false);
+  const [folded,setFolded]=useState(new Set<string>());
+  const [compact,setCompact]=useState(()=>window.innerWidth<=790);
+  const [previous,setPrevious]=useState<string>();
+  const lastSession=useRef<string|undefined>(undefined);
+  const host=useRef<HTMLDivElement>(null);
+  const scene=sceneFor(app);
+  const change=()=>setPref(readV10Preferences());
+  useEffect(()=>{
+    const resize=()=>{setCompact(window.innerWidth<=790);if(window.innerWidth>790)setRail(false);};
+    window.addEventListener('resize',resize);
+    window.addEventListener(V10_PREFERENCES_CHANGE,change);
+    return()=>{window.removeEventListener('resize',resize);window.removeEventListener(V10_PREFERENCES_CHANGE,change);};
+  },[]);
+  useEffect(()=>{
+    const id=app.session?.id;
+    if(id&&lastSession.current!==id){setPrevious(lastSession.current);lastSession.current=id;}
+  },[app.session?.id]);
+  useEffect(()=>{
+    if(!shell.focusTurn)return;
+    const id=shell.focusTurn;
+    const tick=window.requestAnimationFrame(()=>{
+      const target=host.current?.querySelector<HTMLElement>(`[data-turn-id="${CSS.escape(id)}"],#${CSS.escape('turn-'+id)}`);
+      if(target){target.scrollIntoView({block:'start'});target.focus({preventScroll:true});shell.clearFocusedTurn();}
+    });
+    return()=>window.cancelAnimationFrame(tick);
+  },[shell.focusTurn,app.events]);
+  useEffect(()=>{
+    const listener=(event:KeyboardEvent)=>{
+      if(event.defaultPrevented||event.isComposing||event.keyCode===229)return;
+      if((event.ctrlKey||event.metaKey)&&!event.altKey&&!event.shiftKey&&event.key.toLowerCase()==='k'){
+        if(appRef.current.dialog||host.current?.querySelector('dialog[open]'))return;
+        event.preventDefault();appRef.current.openDialog('palette');
+      }else if(event.key==='Escape'&&rail&&!appRef.current.dialog){
+        setRail(false);
+        host.current?.querySelector<HTMLElement>('[data-act="shell-sidebar"]')?.focus();
+      }
+    };
+    window.addEventListener('keydown',listener);
+    return()=>window.removeEventListener('keydown',listener);
+  },[rail]);
+  const toggleRail=()=>compact?setRail((x)=>!x):setRailHidden((x)=>!x);
+  const visibleRail=compact?rail:!railHidden;
+  const go=(page:PageId,id?:string,tab?:string)=>{app.go(page,id,tab);setRail(false);};
+  const open=(s:Session)=>{app.chooseWorkspace(s.workspaceId);app.openSession(s.id);setRail(false);};
+  const openNew=(id?:string)=>{
+    if(!app.workspaces.length){app.openDialog('workspace-add');return;}
+    if(id)app.chooseWorkspace(id);app.openDialog('new',{workspaceId:id??app.workspace?.id});setRail(false);
+  };
+  useEffect(()=>{if(app.dialog)setRail(false);},[app.dialog]);
+  const pending=countPending(app.sessions);
+  const connectionLabel=app.connected?'本地在线':shell.loadError?'本地离线':'连接中';
+  const nav=(entry:(typeof NAV)[number])=>{
+    const [page,label,icon]=entry;
+    const current=app.route.page===page;
+    return <button key={page} type="button" className={'navitem'+(current?' current':'')} aria-current={current?'page':undefined}
+      data-act="nav" data-id={page} onClick={()=>go(page)}><Icon name={icon} size={15}/>{label}
+      {page==='approval'&&pending>0&&<span className="navnum" aria-label={`${pending} 条待审批`}>{pending}</span>}</button>;
+  };
+  const onBack=()=>{
+    if(app.route.page!=='work'&&app.session){app.openSession(app.session.id);return;}
+    if(previous)app.openSession(previous);
+  };
+  return <div ref={host} className="v10-root" data-hm-renderer="blue-v10-html-native" data-v10-ui-sha="75dc956c3a65fc329114888fc162af68085b46c1a5f12e0f96e638b3b12c1750"
+    data-theme={app.tone} data-motion={app.reducedMotion||!pref.motion?'off':'on'} data-density={pref.compact?'compact':'normal'}>
+    <style>{approvedCss}</style><style>{deskCss}</style><style>{studioCss}</style><style>{readingCss}</style><style>{tideCss}</style>
+    <a className="skip" href="#main" onClick={(e)=>{e.preventDefault();host.current?.querySelector<HTMLElement>('#main')?.focus();}}>跳到主内容</a>
+    <div id="app">
+      <header className="appbar" data-v10-surface="header">
+        <div className="app-left">
+          <button type="button" className="iconbtn shell-sidebar" data-act="shell-sidebar" title={visibleRail?'收起项目栏':'打开项目栏'}
+            aria-label={visibleRail?'收起项目栏':'打开项目栏'} aria-controls="workspace-rail" aria-expanded={visibleRail} onClick={toggleRail}><Icon name="rail" size={15}/></button>
+          <button type="button" className="iconbtn" data-act="previous" aria-label="返回上一会话"
+            disabled={!previous&&(!app.session||app.route.page==='work')} onClick={onBack}><Icon name="back"/></button>
+          <button type="button" className="brand" data-act="nav" data-id="home" aria-label="HarnessMate 项目总览" title={'项目总览 · '+scene.label} onClick={()=>go('home')}>
+            <span className="brandmark" title={scene.label}><SailMark state={scene.state}/></span><strong>HarnessMate</strong></button>
+        </div>
+        <button type="button" className="desk-find" aria-label="打开快速查找" onClick={()=>app.openDialog('palette')}>
+          <Icon name="search" size={15}/>搜索项目、会话或命令 <kbd>Ctrl K</kbd>
+        </button>
+        <div className="apptools">
+          <div id="work-activity">{pending>0&&<button className="text-btn" type="button" onClick={()=>go('approval')} title="审批中心">
+            <Icon name="shield" size={12}/>{pending} 项待处理</button>}</div>
+          
+          <button type="button" className={'btn linkstate'+(shell.loadError&&!app.connected?' offline':'')} data-act="connection"
+            aria-label={`连接状态：${connectionLabel}`} onClick={()=>app.openDialog('connection')}>
+            <i className="dot"/>{connectionLabel}</button>
+          <button type="button" className="iconbtn" data-act="theme" aria-label={app.tone==='dark'?'切换浅色':'切换深色'}
+            onClick={()=>app.setTone(app.tone==='dark'?'light':'dark')}><Icon name={app.tone==='dark'?'sun':'moon'}/></button>
+        </div>
+      </header>
+      <div className={`layout${railHidden?' rail-hidden':''}${rail?' drawer-open':''}`}>
+        <aside id="workspace-rail" className={`rail${rail?' open':''}${railHidden?' is-hidden':''}`} aria-label="项目与会话">
+          <div className="rail-inner">
+            
+            <nav className="rail-actions" aria-label="主导航">
+              <button type="button" className="navitem add-button" data-act="new" onClick={()=>openNew()}><Icon name="plus"/>新建会话</button>
+              <button type="button" className="navitem" data-act="palette" onClick={()=>app.openDialog('palette')}><Icon name="search" size={14}/>快速查找 <kbd className="command-key">Ctrl K</kbd></button>
+              {NAV.slice(0,4).map(nav)}
+            </nav>
+            <div className="rail-section"><h2>项目</h2><div className="flex">
+              <button type="button" className="iconbtn" data-act="workspace-add" aria-label="添加项目" onClick={()=>app.openDialog('workspace-add')}><Icon name="plus"/></button>
+              <button type="button" className="iconbtn close-rail" aria-label="关闭项目抽屉" onClick={()=>setRail(false)}><Icon name="close"/></button>
+            </div></div>
+            <div className="rail-list">
+              {app.workspaces.map((w:Workspace)=>{
+                const show=!folded.has(w.id);
+                const sessions=activeSessions(app.sessions).filter((s)=>s.workspaceId===w.id).sort((a,b)=>Number(app.pinned.has(b.id))-Number(app.pinned.has(a.id))||b.updatedAt-a.updatedAt);
+                return <section key={w.id} className="project-group"><div className="group-head">
+                  <button type="button" className={`group-toggle${show?' open':''}`} data-act="project-fold" data-id={w.id}
+                    aria-label={`${show?'收起':'展开'} ${w.name}`} aria-controls={`project-${w.id}`} aria-expanded={show}
+                    onClick={()=>setFolded((previous)=>{const next=new Set(previous);if(!next.delete(w.id))next.add(w.id);return next;})}>
+                    <span className="caret"><Icon name="chevron" size={10}/></span><Icon name="folder" size={14}/><span>{w.name}</span>
+                  </button>
+                  <button type="button" className="iconbtn" data-act="new-from" data-id={w.id} aria-label={`在 ${w.name} 新建会话`}
+                    onClick={()=>openNew(w.id)}><Icon name="plus" size={14}/></button>
+                </div>{show&&<div id={`project-${w.id}`} className="project-list">
+                  {sessions.length?sessions.map((s)=>{
+                    const on=app.route.page==='work'&&app.session?.id===s.id;
+                    const hasDraft=shell.draftIds.has(s.id);
+                    const state=s.pendingApprovalCount||s.status==='awaiting_approval'?'待审批':s.status==='running'?'运行中':hasDraft?'草稿':s.importMode==='mirror'?'镜像':'';
+                    const glyph=s.harnessKind==='agy'?'spark':s.harnessKind==='claude'?'sun':s.harnessKind==='codex'?'terminal':'wave';
+                    return <button key={s.id} type="button" data-act="session" data-id={s.id} className={`session-item${on?' current':''}`}
+                      aria-current={on?'true':undefined} aria-label={[s.title,state,hasDraft&&state!=='草稿'?'有草稿':''].filter(Boolean).join('，')} onClick={()=>open(s)}
+                      title={`${s.title} · ${app.harnesses.find((h)=>h.id===s.harnessId)?.displayName??s.harnessId}`}>
+                      <span className="eng-icon" data-engine={s.harnessKind}><Icon name={glyph} size={13}/></span>
+                      <span className="sess-title">{s.title}</span><span className={`sess-state${hasDraft?' draft':''}`}>
+                      {app.pinned.has(s.id)&&<Icon name="pin" size={11}/>} <span data-status={s.status}>{state}</span></span></button>;
+                  }):<p className="no-data">暂无会话</p>}
+                </div>}</section>;
+              })}
+              {!app.workspaces.length&&<p className="no-data">暂无项目</p>}
+            </div>
+            {bridge&&<ExtensionTray app={app} bridge={bridge} items={pages.tools} sidebar/>}
+            <nav className="rail-utility" aria-label="辅助视图">{NAV.slice(4,8).map(nav)}{nav(NAV[10])}</nav>
+            <footer className="rail-foot">
+              {nav(NAV[8])}
+              <button type="button" className="iconbtn" data-act="nav" data-id="settings" aria-label="偏好与运行时" onClick={()=>go('settings')}><Icon name="settings" size={15}/></button>
+              <button type="button" className="iconbtn" data-act="about" aria-label="工作台说明" onClick={()=>app.openDialog('about')}><Icon name="alert" size={15}/></button>
+            </footer>
+          </div>
+        </aside>
+        {rail&&<button type="button" className="scrim" data-act="close-side" aria-label="关闭侧栏浮层" tabIndex={-1} onClick={()=>setRail(false)}/>}
+        <Suspense fallback={<main id="main" className="main-scroll" aria-busy="true"><p className="notice">正在加载视图…</p></main>}>
+          {app.route.page==='work'?<Room app={{...app,composerActions:bridge&&<ExtensionTray key={app.session?.id} app={app} bridge={bridge} items={pages.actions}/>}} focusTurn={shell.focusTurn} onFocused={shell.clearFocusedTurn}/>:
+            app.route.page==='plugin-pages'?<WorkspacePages app={app} bridge={bridge} {...pages}/>:WORK.has(app.route.page)?<WorkPage app={app}/>:
+            TOOLS.has(app.route.page)?<ToolsPages app={app}/>:
+            PARALLEL.has(app.route.page)?<ParallelPages app={app}/>:
+            <Dashboard app={app} draftIds={shell.draftIds} open={open} onNew={openNew}/>}
+        </Suspense>
+        {shell.syncError&&<aside className="v10-sync-alert" role="status"><Icon name="alert" size={14}/>
+          <span>{shell.syncError}</span><button type="button" className="text-btn" onClick={()=>void shell.retryConnection()}>重试同步</button></aside>}
+      </div>
+    </div>
+    <ShellDialogs app={app} onRetry={()=>void shell.retryConnection()} issue={shell.loadError}/>
+    {app.dialog&&COMPOSER_DIALOGS.has(app.dialog.kind)&&<Suspense fallback={null}><ComposerDialogs app={app}/></Suspense>}
+    {shell.confirmation&&<ManagedDialog kind="confirm" title={shell.confirmation.title} description={shell.confirmation.description}
+      onClose={()=>shell.resolveConfirm(false)}>
+      <div className="modal-actions"><button type="button" className="btn subtle" data-initial onClick={()=>shell.resolveConfirm(false)}>取消</button>
+      <button type="button" className="btn primary" onClick={()=>shell.resolveConfirm(true)}>确认</button></div>
+    </ManagedDialog>}
+    <div id="toast" role="status" aria-live="polite" className={shell.feedback?'show':''}>{shell.feedback?.message}</div>
+  </div>;
+}
+
+function ManagedDialog({kind,title,description,children,onClose}:{kind:string;title:string;description?:string;children:ReactNode;onClose:()=>void}) {
+  const ref=useRef<HTMLDialogElement>(null);
+  const closeRef=useRef(onClose);closeRef.current=onClose;
+  useEffect(()=>{
+    const dialog=ref.current;if(!dialog)return;
+    const root=dialog.getRootNode();
+    const trigger=root instanceof ShadowRoot?root.activeElement:document.activeElement;
+    dialog.showModal();
+    dialog.querySelector<HTMLElement>('[data-initial]')?.focus();
+    return()=>{
+      if(dialog.open)dialog.close();
+      if(trigger instanceof HTMLElement&&trigger.isConnected)trigger.focus({preventScroll:true});
+    };
+  },[]);
+  return <dialog ref={ref} aria-label={title} data-v10-dialog={kind} className="m-menu"
+    onCancel={(event)=>{event.preventDefault();closeRef.current();}}
+    onKeyDown={(event)=>{if(event.key==='Escape'&&!event.nativeEvent.isComposing){event.stopPropagation();event.preventDefault();closeRef.current();}}}
+    onClick={(event)=>{
+      if(event.target!==event.currentTarget)return;const bounds=event.currentTarget.getBoundingClientRect();
+      if(event.clientX<bounds.left||event.clientX>bounds.right||event.clientY<bounds.top||event.clientY>bounds.bottom)closeRef.current();
+    }}><div className="modal-head"><div><h2>{title}</h2>{description&&<p>{description}</p>}</div>
+      <button type="button" className="iconbtn" aria-label="关闭弹窗" onClick={()=>closeRef.current()}><Icon name="close"/></button>
+    </div><div className="modal-body">{children}</div></dialog>;
+}
+
+function ShellDialogs({app,onRetry,issue}:{app:DeskApp;onRetry:()=>void;issue:string}) {
+  const kind=app.dialog?.kind;
+  const [value,setValue]=useState('');
+  const [name,setName]=useState('');
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState('');
+  const [files,setFiles]=useState<WorkspaceFileEntry[]>([]);
+  const [filesLoading,setFilesLoading]=useState(false);
+  useEffect(()=>{setValue('');setName('');setError('');},[kind]);
+  useEffect(()=>{
+    if(kind!=='attach'||!app.session)return;
+    const abort=new AbortController();
+    setFilesLoading(true);
+    void app.api.get<{files:WorkspaceFileEntry[]}>(`/api/v1/sessions/${encodeURIComponent(app.session.id)}/files?q=${encodeURIComponent(value)}`,abort.signal)
+      .then((r)=>{if(!abort.signal.aborted){setFiles(r.files);setError('');}})
+      .catch((e:unknown)=>{if(!abort.signal.aborted){setFiles([]);setError(e instanceof Error?e.message:String(e));}})
+      .finally(()=>{if(!abort.signal.aborted)setFilesLoading(false);});
+    return()=>abort.abort();
+  },[app.api,kind,app.session?.id,value]);
+  if(!kind)return null;
+  if(kind==='workspace-add'){
+    const pick=async()=>{
+      const picker=(window as unknown as {harnessMateBridge?:{pickDirectory?:()=>Promise<string|null>}}).harnessMateBridge?.pickDirectory;
+      if(!picker)return;const path=await picker();if(path)setValue(path);
+    };
+    const submit=async(e:FormEvent)=>{
+      e.preventDefault();
+      if(!value.trim()||busy)return;
+      setBusy(true);setError('');
+      try{
+        const {workspace}=await app.api.request<{workspace:Workspace}>('/api/v1/workspaces',{method:'POST',
+          body:{rootPath:value.trim(),...(name.trim()&&{name:name.trim()})}});
+        app.chooseWorkspace(workspace.id);await app.refresh();app.go('home');
+      }catch(e){setError(e instanceof Error?e.message:String(e));}
+      finally{setBusy(false);}
+    };
+    return <ManagedDialog kind={kind} title="添加项目" onClose={app.closeDialog} description="选择一个本地工作区文件夹。">
+      <form className="modal-form" data-form="workspace" onSubmit={(e)=>void submit(e)}>
+        <label className="field">项目名称<input aria-label="项目名称" value={name} onChange={(e)=>setName(e.target.value)}/></label>
+        <label className="field">项目目录<input data-initial aria-label="项目目录" value={value} onChange={(e)=>setValue(e.target.value)} required/></label>
+      {(window as unknown as {harnessMateBridge?:{pickDirectory?:unknown}}).harnessMateBridge?.pickDirectory
+        ?<button type="button" className="btn" onClick={()=>void pick()}>选择文件夹</button>:null}
+      {error&&<p className="notice" role="alert">{error}</p>}<div className="modal-actions">
+        <button type="button" className="btn subtle" onClick={app.closeDialog}>取消</button><button type="submit" className="btn primary" disabled={busy||!value.trim()}>添加项目</button>
+      </div></form>
+    </ManagedDialog>;
+  }
+  if(kind==='palette')return <ManagedDialog kind={kind} title="快速查找" onClose={app.closeDialog}>
+    <QuickFind app={app} navigation={NAV}/>
+  </ManagedDialog>;
+  const buildId=typeof window==='undefined'?undefined:(window as unknown as {harnessMateBridge?:{buildId?:string}}).harnessMateBridge?.buildId;
+  if(kind==='about'||kind==='connection')return <ManagedDialog kind={kind} title={kind==='about'?'工作台说明':'本地连接'}
+    onClose={app.closeDialog} description={kind==='about'?'BLUE 10 · 使用现有本地后端':'浏览器与本地守护进程的实际状态。'}>
+      {buildId&&<p className="notice">桌面构建 <code>{buildId}</code></p>}
+      <p className="notice">{kind==='about'?'这个工作台仅使用 V10 视图。会话、审批和文件操作仍由现有后端处理。'
+        : app.connected?'本地守护进程已连接。':issue||'正在连接本地守护进程。草稿仍可编辑。'}</p>
+      <div className="modal-actions">{kind==='connection'&&<button className="btn" type="button" onClick={onRetry}>重试连接</button>}
+        <button type="button" className="btn primary" data-initial onClick={app.closeDialog}>关闭</button></div>
+    </ManagedDialog>;
+  if(kind==='attach'){
+    const choose=(path:string)=>{void app.attachReference(path).then(()=>app.closeDialog()).catch(()=>{});};
+    return <ManagedDialog kind={kind} title="添加上下文" description="选择本会话工作区内的文件，或附上本地图片。" onClose={app.closeDialog}>
+      <div className="filters"><label className="search"><Icon name="search" size={14}/><input type="search" data-initial
+        aria-label="搜索工作区文件" value={value} onChange={(e)=>setValue(e.target.value)}/></label>
+      <label className="btn">上传图片<input className="v10-visually-hidden" type="file" accept="image/*" multiple onChange={(e)=>{
+        void app.attachFiles(Array.from(e.target.files??[])).then(()=>app.closeDialog());
+      }}/></label></div>
+      {error&&<p role="alert">{error}</p>}
+      {filesLoading&&<p role="status">正在读取工作区…</p>}
+      <div className="stack">{files.slice(0,40).map((f)=>{
+        const file=f as unknown as {relativePath?:string;path?:string;kind?:string;isDirectory?:boolean};
+        const path=file.relativePath??file.path;if(!path||file.isDirectory||file.kind==='dir'||file.kind==='directory')return null;
+        return <button type="button" className="code-link" key={path} onClick={()=>choose(path)}><Icon name="paper" size={13}/>{path}</button>;
+      })}</div>
+    </ManagedDialog>;
+  }
+  return null;
+}

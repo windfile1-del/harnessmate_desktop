@@ -1,0 +1,248 @@
+import { useEffect,useLayoutEffect,useMemo,useRef,useState,type ReactNode } from 'react';
+import type { HarnessCommandInfo, SessionTaskState, WorkspaceFileEntry } from '@harnessmate/protocol';
+import { steeringTarget } from '@harnessmate/protocol';
+import { Icon, Artwork } from './blue-ui';
+import { commandOptions, type CommandCatalog } from './commands';
+import { FinishStamp,canSettle,groupSummary } from './WorkSignal';
+import { RecordIndex, StepReader, stepLabel } from './Activity';
+import { Answer, CopyButton } from './Answer';
+import { ComposerControls, ContextControl, PermissionPicker } from './Controls';
+import type { DeskApp } from './desk-types';
+import { buildTimeline,type Run,type Message,type Step } from './RoomProjection';
+import { RoomInspector,attachPath,humanError,sessionUrl,useInspection,usePeerLedger,type InspectView,type FileContent } from './RoomInspector';
+import { readV10Preferences,V10_PREFERENCES_CHANGE } from './tools-preferences';
+import roomCss from './room.css?inline';
+
+const clk=(t:number)=>new Date(t).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
+const runStatus={ready:'工作已完成',running:'正在执行',waiting:'等待审批',failed:'执行失败',cancelled:'已停止'};
+const stepStatus={ok:'已完成',running:'执行中',wait:'需要你决定',blocking:'未完成'};
+const draftsFor=(app:DeskApp,text:string)=>app.appendDraft(text);
+function Action({label,icon,act,run,klass='',pressed,expanded,disabled,children}:{label:string;icon?:string;act:string;run:()=>void;klass?:string;pressed?:boolean;expanded?:boolean;disabled?:boolean;children?:ReactNode}) {
+ return <button type="button" className={klass||'iconbtn'} title={label} aria-label={label} aria-pressed={pressed} aria-expanded={expanded} disabled={disabled} data-act={act} onClick={run}>{icon&&<Icon name={icon} size={14}/>} {children}</button>;
+}
+function Turn({turn,engine,onReview,onTasks}:{turn:Message;engine:string;onReview:()=>void;onTasks:()=>void}) {
+ const [collapsed,fold]=useState(false);
+ if(turn.kind==='event')return <div className="eventline"><Icon name="switch" size={14}/><span>{turn.text}</span></div>;
+ const user=turn.kind==='user';
+ return <article className={'turn-row'+(user?' turn-user':'')} data-interim={!!turn.interim} data-streaming={!!turn.streaming} data-reply={turn.key} data-turn-id={turn.id} tabIndex={-1}>
+  {user?<span className="turn-avatar user">你</span>:<span className="eng-icon"><Icon name="terminal" size={15}/></span>}
+  <div className="turn-block">
+   <header className="turn-byline">{!turn.interim&&<strong>{user?'你':engine}</strong>}{turn.interim&&<button type="button" title={engine} className="interim-label" aria-expanded={!collapsed} onClick={()=>fold(!collapsed)}>进度更新 <Icon name={collapsed?'chevron':'down'} size={12}/></button>}{turn.streaming&&<span className="typing-light">输出中</span>}<time className="meta" dateTime={new Date(turn.at).toISOString()}>{clk(turn.at)}</time></header>
+   {user?<p className="turn-text prompt-card">{turn.text}</p> :collapsed?<p className="interim-excerpt">{turn.text.slice(0,100)}</p>:<Answer text={turn.text}/>}
+   {Boolean(turn.files?.length)&&<div className="turn-files">{turn.files?.map((name,i)=><span className="code-link" key={i}><Icon name="paper" size={12}/>{name}</span>)}</div>}
+   {!user&&!turn.interim&&!turn.streaming&&<div className="answer-actions">
+    <CopyButton text={turn.text} label="复制回复"/>
+    <button type="button" className="answer-link" data-act="jump-inspect" data-id="git" onClick={onReview}><Icon name="git" size={13}/>审查改动</button>
+    <button type="button" className="answer-link" data-act="jump-inspect" data-id="tasks" onClick={onTasks}><Icon name="paper" size={13}/>看任务账本</button>
+   </div>}
+  </div>
+ </article>;
+}
+const openerKey=(s:string)=>'v10-room-marks:'+s;
+export function Room(props:{app:DeskApp;focusTurn?:string;onFocused?:()=>void}) {return <ActiveRoom key={props.app.session?.id??'none'} {...props}/>;}
+function ActiveRoom({app,focusTurn,onFocused}:{app:DeskApp;focusTurn?:string;onFocused?:()=>void}) {
+ const {session:s,workspace:w}=app, id=s?.id??'';
+ const [prefs,setPrefs]=useState(readV10Preferences);
+ useEffect(()=>{const load=()=>setPrefs(readV10Preferences());window.addEventListener(V10_PREFERENCES_CHANGE,load);return()=>window.removeEventListener(V10_PREFERENCES_CHANGE,load);},[]);
+ const [view,setView]=useState<InspectView>(),[ledgerRevision,setLedgerRevision]=useState(0),[focused,setFocused]=useState(false),[follow,setFollow]=useState(true),[nudge,setNudge]=useState(false);
+ const [folded,setFolded]=useState<Record<string,boolean>>({}),[expanded,setExpanded]=useState<Record<string,boolean>>({});
+ const [marked,setMarked]=useState<readonly string[]>(()=>{try{const v:unknown=JSON.parse(localStorage.getItem(openerKey(id))??'[]');return Array.isArray(v)?v.filter((x):x is string=>typeof x==='string'):[];}catch{return[];}});
+ const [selected,setSelected]=useState<string>(),[busy,setBusy]=useState(false),[cancelBusy,setCancelBusy]=useState(false);
+ const [menu,setMenu]=useState<'actions'|'rename'>(),[title,setTitle]=useState('');
+ const [attach,setAttach]=useState(false),[attachQ,setAttachQ]=useState(''),[slash,setSlash]=useState(false),[slashIndex,setSlashIndex]=useState(0),[savedTask,setSavedTask]=useState<string[]>([]);
+ const [attachPreview,setAttachPreview]=useState<string>(),[attachChosen,setAttachChosen]=useState<string[]>([]);
+ const [undo,setUndo]=useState<{original:string;result:string}>();
+ const [pendingFocus,setPendingFocus]=useState<string>();
+ const room=useRef<HTMLElement>(null),thread=useRef<HTMLElement>(null),compose=useRef<HTMLTextAreaElement>(null);
+ const files=useRef<HTMLInputElement>(null), dialog=useRef<HTMLDialogElement>(null), attachButton=useRef<HTMLButtonElement>(null);
+ const menuNode=useRef<HTMLDialogElement>(null), menuOpener=useRef<HTMLElement>(null);
+ const lastInspectorTab=useRef<InspectView>({tab:'overview'});
+ const opener=useRef<HTMLElement>(null), scrollWas=useRef<{h:number;top:number}|undefined>(undefined), initial=useRef(true);
+ const forkSummary=app.events.find(e=>e.sessionId===id&&e.type==='session.forked'&&e.payload.seedKind==='user_summary'&&typeof e.payload.summary==='string')?.payload.summary;
+ const rows=useMemo(()=>buildTimeline(app.events,id,s?.cwd),[app.events,id,s?.cwd]);
+ const runs=useMemo(()=>rows.filter((x):x is Run&{kind:'run'}=>x.kind==='run'),[rows]);
+ const initialReceipt=useRef(app.finish);
+ const finish=app.finish!==initialReceipt.current&&app.connected&&s?.status==='idle'&&app.finish?.sessionId===id?app.finish:undefined;
+ const [settled,setSettled]=useState<Set<string>>(()=>new Set());
+ // Never fold history on load or move the reader while they inspect a step.
+ useEffect(()=>{
+   if(!finish||!follow)return;
+   const eligible=runs.filter(r=>r.turnId===finish.turnId&&canSettle(r,expanded,marked));
+   if(!eligible.length)return;
+   const timer=window.setTimeout(()=>{
+     const active=room.current?.getRootNode();
+     const focus=active instanceof ShadowRoot?active.activeElement:document.activeElement;
+     const ids=eligible.filter(r=>{
+       const el=room.current?.querySelector<HTMLElement>('[data-run="'+CSS.escape(r.id)+'"]');
+       return el&&!el.contains(focus)&&!el.matches(':hover');
+     }).map(r=>r.id);
+     if(ids.length)setSettled(old=>new Set([...old,...ids]));
+   },2200);
+   return ()=>window.clearTimeout(timer);
+ },[finish,runs,follow,expanded,marked]);
+ const last=runs.at(-1), latestSteps=last?.steps??[];
+ const noted=runs.flatMap(x=>x.steps).filter(x=>marked.includes(x.id));
+ const end=()=>{if(thread.current)thread.current.scrollTop=thread.current.scrollHeight;setNudge(false);};
+ useLayoutEffect(()=>{
+   const el=thread.current;
+   if(!follow||!el||typeof ResizeObserver==='undefined')return;
+   const observer=new ResizeObserver(()=>{el.scrollTop=el.scrollHeight;});
+   observer.observe(el);
+   if(el.firstElementChild)observer.observe(el.firstElementChild);
+   return()=>observer.disconnect();
+ },[follow,id]);
+ useLayoutEffect(()=>{if(scrollWas.current&&thread.current){thread.current.scrollTop=scrollWas.current.top+thread.current.scrollHeight-scrollWas.current.h;scrollWas.current=undefined;}
+    else if(follow&&thread.current)end();else if(!initial.current)setNudge(true);
+    initial.current=false;},[app.events,follow]);
+ useEffect(()=>{if(attach&&!dialog.current?.open)dialog.current?.showModal();else if(!attach&&dialog.current?.open)dialog.current.close();},[attach]);
+ useEffect(()=>{if(!pendingFocus)return;const frame=requestAnimationFrame(()=>{room.current?.querySelector<HTMLElement>('[data-step-id="'+CSS.escape(pendingFocus)+'"]')?.scrollIntoView({block:'nearest',behavior:app.reducedMotion?'auto':'smooth'});setPendingFocus(undefined);});return()=>cancelAnimationFrame(frame);},[pendingFocus,app.reducedMotion]);
+ useEffect(()=>{if(menu&&!menuNode.current?.open)menuNode.current?.showModal();else if(!menu&&menuNode.current?.open)menuNode.current.close();if(menu==='rename')menuNode.current?.querySelector<HTMLInputElement>('input')?.focus();},[menu]);
+ const requestedTurn=focusTurn;
+ useEffect(()=>{if(!requestedTurn)return;const frame=requestAnimationFrame(()=>{const node=room.current?.querySelector<HTMLElement>('[data-turn-id="'+CSS.escape(requestedTurn)+'"]');if(node){setFollow(false);node.scrollIntoView({block:'nearest'});node.focus({preventScroll:true});onFocused?.();}});return()=>cancelAnimationFrame(frame);},[requestedTurn,app.events,onFocused]);
+ const attachFiles=useInspection<{files:WorkspaceFileEntry[]}>(app,attach&&id?sessionUrl(id)+'/files?q='+encodeURIComponent(attachQ):undefined);
+ const listed=attachFiles.data?.files??[];
+ const previewPath=attachPreview??listed[0]?.relativePath;
+ const preview=useInspection<FileContent>(app,attach&&id&&previewPath?sessionUrl(id)+'/file-content?path='+encodeURIComponent(previewPath):undefined);
+ const attached=(path:string)=>app.draftAttachments.some(x=>x.relativePath===path);
+ const [output,setOutput]=useState('');
+ const catalog=useInspection<CommandCatalog>(app,slash&&id?sessionUrl(id)+'/commands':undefined);
+ const ledger=usePeerLedger(app,id,s?.workspaceId,Boolean(id&&app.connected),savedTask.length+ledgerRevision);
+ const cmdPrefix=app.draft.startsWith('/')?app.draft.slice(1).trim().toLowerCase():'';
+ const suggestedCommands=commandOptions(catalog.data).filter(c=>c.command.replace(/^\//,'').toLowerCase().startsWith(cmdPrefix)).slice(0,12);
+ const activateCommand=(c:HarnessCommandInfo)=>{if(c.supported===false){app.notify(c.reason||'此命令当前不可用','error');return;}if(app.draft&&!app.draft.startsWith('/')){app.notify('请先保留或清空当前草稿，再选择命令。','info');return;}app.setDraft('/'+c.command.replace(/^\//,'')+' ');setSlash(false);compose.current?.focus();};
+ if(!s)return <main id="main" className="main" tabIndex={-1}><section className="screen"><div className="empty start"><h2>{w?.name??'从项目开始'}</h2><p>从一条开发会话开始。以后切换引擎，历史仍在这里。</p><button className="btn primary" type="button" onClick={()=>app.openDialog('new')}><Icon name="plus" size={14}/>新建会话</button></div></section></main>;
+ const current=s, mirror=s.importMode==='mirror', archived=s.status==='archived', readOnly=mirror||archived;
+ const name=(key?:string)=>app.harnesses.find(h=>h.id===(key??s.harnessId))?.displayName??key??s.harnessId;
+ const running=s.status==='running'||s.status==='awaiting_approval', waiting=s.status==='awaiting_approval'||s.pendingApprovalCount>0;
+ const target=steeringTarget(s,[app.events]);
+ const canSteer=!!target&&!app.draft.trimStart().startsWith('/')&&!app.draftAttachments.length&&!app.terminalContexts?.length;
+ const closed=()=>{setView(undefined);requestAnimationFrame(()=>opener.current?.focus({preventScroll:true}));};
+ const choose=(next:InspectView)=>{if(next.tab!=='file-detail'&&next.tab!=='checkpoint'&&next.tab!=='review')lastInspectorTab.current=next;if(!view){const root=room.current?.getRootNode();opener.current=root instanceof ShadowRoot&&root.activeElement instanceof HTMLElement?root.activeElement:null;}setView(next);};
+ const file=(path:string,diff?:boolean,staged?:boolean)=>choose({tab:'file-detail',path,diff,staged});
+ const focusDraft=()=>{if(focused)setFocused(false);requestAnimationFrame(()=>compose.current?.focus());};
+ const review=()=> choose({tab:'git'}), tasks=()=>choose({tab:'tasks'});
+ const mark=(step:Step)=>setMarked(old=>{
+   const next=old.includes(step.id)?old.filter(i=>i!==step.id):[...old,step.id];
+   try{localStorage.setItem(openerKey(id),JSON.stringify(next));}catch{/* optional */} return next;
+ });
+ const jump=(key:string)=>{
+  setFollow(false);setSelected(key);setExpanded(o=>({...o,[key]:true}));const r=runs.find(x=>x.steps.some(k=>k.id===key));
+  if(r)setFolded(o=>({...o,[r.id]:false}));
+  setPendingFocus(key);
+ };
+ const endLatest=()=>{setFollow(true);end();};
+ const send=async()=>{
+  if(busy||(running&&!canSteer)||!app.connected||readOnly||(!app.draft.trim()&&!app.draftAttachments.length&&!app.terminalContexts?.length))return;
+  setBusy(true);setSlash(false);try{const result=await app.sendDraft();setOutput(result||'');endLatest();}catch(err){app.notify(humanError(err),'error');}finally{setBusy(false);}
+ };
+ const stop=async()=>{
+  if(cancelBusy||!running||!app.connected)return; setCancelBusy(true);try{await app.interrupt();}catch(err){app.notify(humanError(err),'error');}finally{setCancelBusy(false);}
+ };
+ const reviewRequest=(a?:string)=>{
+   const req=a??runs.flatMap(r=>r.steps).reverse().find(x=>x.state==="wait"&&x.requestId)?.requestId;
+   if(req)choose({tab:'review',requestId:req});else app.go('approval');
+ };
+ const copyDraft=(step:Step)=>{
+   const text='工具记录 · '+step.title;
+   const original=app.draft;
+   draftsFor(app,text);setUndo({original,result:original?(original+'\n'+text).slice(0,256_000):text});focusDraft();
+ };
+ const saveStep=async(step:Step)=>{
+  if(busy||readOnly||running||!app.connected||savedTask.includes(step.id))return;setBusy(true);
+  try{
+   const scope={sessionId:id,workspaceId:s.workspaceId};
+   const taskState=await app.api.invoke<SessionTaskState>('session.ledger.v1','get',[id],scope);
+   const unique='v10-step-'+step.id;
+   if(!taskState.steps.some(x=>x.id===unique))await app.api.invoke<SessionTaskState>('session.ledger.v1','update',[id,{
+    steps:[...taskState.steps,{id:unique,title:step.title.slice(0,120),status:'pending',updatedAt:Date.now()}],
+   }],scope);
+   setSavedTask(o=>[...o,step.id]);app.notify('已记入任务账本','ok');
+  }catch(error){app.notify(humanError(error),'error');}finally{setBusy(false);}
+ };
+ const actualTask=ledger.data, num=actualTask?.steps.length??0, done=actualTask?.steps.filter(x=>x.status==='done').length??0;
+ const phase=!app.connected?'offline':waiting?'waiting':running?'running':s.status==='error'?'interrupted':'ready';
+ const closeMenu=()=>{setMenu(undefined);requestAnimationFrame(()=>menuOpener.current?.focus());};
+ const showMenu=()=>{const root=room.current?.getRootNode();menuOpener.current=root instanceof ShadowRoot&&root.activeElement instanceof HTMLElement?root.activeElement:null;setMenu('actions');};
+ const archive=async()=>{
+   if(running||!app.connected||busy)return;
+   setBusy(true);try{
+     if(!archived&&!await app.confirm('归档会话','保留这条会话和工作记录，只从项目栏移除。'))return;
+     await app.api.request(sessionUrl(id),{method:'PATCH',body:{archived:!archived}});await app.refresh();
+     closeMenu();app.notify(archived?'已恢复到项目栏':'已归档会话','ok');
+   }catch(error){app.notify(humanError(error),'error');}finally{setBusy(false);}
+ };
+ const rename=async()=>{
+   const name=title.trim();if(!name||busy||!app.connected)return;
+   setBusy(true);try{await app.api.request(sessionUrl(id),{method:'PATCH',body:{title:name}});await app.refresh();closeMenu();}
+   catch(error){app.notify(humanError(error),'error');}finally{setBusy(false);}
+ };
+ const closeAttach=()=>{setAttach(false);requestAnimationFrame(()=>attachButton.current?.focus());};
+ const withAttachments=async(paths:string[],thenClose=false)=>{
+  if(busy||!paths.length)return;
+  setBusy(true);
+  try{
+    for(const path of paths){
+      if(!attached(path))await attachPath(app,s.id,path);
+      setAttachChosen(prev=>prev.filter(x=>x!==path));
+    }
+    if(thenClose){closeAttach();focusDraft();}
+  }catch(err){app.notify(humanError(err),'error');}finally{setBusy(false);}
+ };
+ const textSuggestions=[['先梳理目标','请先梳理当前任务的目标、约束与验收标准。'],['建立执行计划','请根据当前项目制定执行计划，并说明每一步的验证方式。'],['核对已有改动','请审查已有改动，优先列出阻塞问题和回归风险。']] as const;
+ const previewRun=(run:Run) => {
+  const collapsed=folded[run.id]??(settled.has(run.id)&&canSettle(run,expanded,marked));
+  const live=app.connected&&running&&run.state==='running'&&!waiting&&(run===last||run.steps.some(step=>step.state==='running'));
+  return <section data-run={run.id} data-live={live} data-folded={collapsed} data-phase={run.state} className="work-run" key={'run'+run.id} aria-label="工具调用记录"><div className="run-head"><button type="button" className="seq" aria-expanded={!collapsed}
+    onClick={()=>setFolded(o=>({...o,[run.id]:!collapsed}))}>
+    <Icon name={collapsed&&run.state==='ready'?'check':'nodes'} size={13}/>{collapsed?groupSummary(run):run.steps.length+' 项操作'} <span className="meta">{clk(run.at)}</span></button><span className="inline-tools"><span hidden={run.state==='ready'&&run.steps.every(s=>s.state==='ok')} className={'run-state'+(run.state==='waiting'?' blocked':run.state==='failed'?' interrupted':'')}>{run.state==='ready'&&run.steps.some(s=>s.state==='blocking')?'有未完成项':runStatus[run.state]}</span><button type="button" className="log-link" data-act="relay-marks" onClick={()=>choose({tab:'relay-marks'})}><Icon name="pin" size={12}/>标记</button><button type="button" className="log-link" data-act="tool-fold" aria-expanded={!collapsed} aria-label={collapsed?'展开本轮工具记录':'收起本轮工具记录'}
+    onClick={()=>setFolded(o=>({...o,[run.id]:!collapsed}))}><Icon name={collapsed?'chevron':'down'} size={12}/>{collapsed?'展开':'收起'}</button></span></div>
+  <div className="step-curtain" inert={collapsed} aria-hidden={collapsed}><div><ol className="run-steps" style={{listStyle:'none',marginBlock:0}}>{run.steps.map(x=>{
+  const label=stepLabel(x);
+  const quick=x.requestId?'审阅':x.path?(x.icon==='git'?'差异':'文件'):x.gitReview?'Git 审查':x.icon==='terminal'?'终端':null;
+  const direct=()=>{if(x.requestId)reviewRequest(x.requestId);else if(x.path)file(x.path,x.icon==='git');else if(x.gitReview)choose({tab:'git'});else choose({tab:'terminal'});};
+  return <li key={x.id} className={`tool-record${marked.includes(x.id)?' is-flagged':''}${selected===x.id?' m-eye':''}`} data-step-id={x.id} data-status={x.state}><button type="button" className="tool-row" data-act="tool-expand" aria-expanded={Boolean(expanded[x.id])} onClick={()=>{setFollow(false);setExpanded(o=>({...o,[x.id]:!o[x.id]}));}}><Icon name={x.icon} size={13}/><span className="tool-name" title={x.title}><b>{label.title}</b>{label.hint&&<code>{label.hint}</code>}{marked.includes(x.id)&&<Icon name="pin" size={11}/>}</span><span aria-label={x.state==='ok'?'已完成':undefined} className={`tool-stat ${x.state==='wait'?'warn':x.state==='blocking'?'bad':''}`}>{x.duration!=null&&<small>{x.duration<1000?x.duration+' ms':(x.duration/1000).toFixed(1)+' s'}</small>}{x.state==='ok'&&x.duration!=null?<Icon name="check" size={13}/>:x.outcome==='cancelled'?'已取消':x.outcome==='unfinished'?'无结束回执':x.state==='blocking'&&x.outcome?'失败':stepStatus[x.state]}</span><Icon name="chevron" size={10}/></button>{!quick&&x.state==='ok'&&<button type="button" className="p6-step-short" data-act="relay-task" aria-label={savedTask.includes(x.id)?'此步骤已在任务账本':'直接将此步骤加入任务'} title="直接记为待办" disabled={busy||readOnly||running||savedTask.includes(x.id)} onClick={()=>void saveStep(x)}><Icon name={savedTask.includes(x.id)?'check':'plus'} size={14}/>{savedTask.includes(x.id)?'已记':'记待办'}</button>}{quick&&<button type="button" className={'p6-step-short'+(x.state==='wait'?' p6-step-wait':'')} data-act="p6-step" aria-label={quick==='文件'?'直达源文件':`直达${quick}`} title={quick==='文件'?'直达源文件':undefined} onClick={direct}><Icon name={x.icon} size={14}/><span>{quick}</span></button>}{expanded[x.id]&&<div className="tool-detail"><StepReader step={x}/><div className="side-footer">{quick&&<button type="button" className="btn subtle" onClick={direct}>打开{quick}</button>}<button type="button" className="btn subtle" aria-pressed={marked.includes(x.id)} onClick={()=>mark(x)}><Icon name="pin" size={13}/>{marked.includes(x.id)?'取消标记':'标记步骤'}</button><button type="button" className="btn subtle" disabled={readOnly} onClick={()=>copyDraft(x)}>带到草稿</button></div></div>}</li>;
+ })}</ol></div></div>{(run.state==='waiting'||(running&&!waiting&&run===last&&run.state==='running'))&&<div className="tool-footer">{run.state==='waiting'&&<button type="button" className="log-link warn" onClick={()=>reviewRequest()}><Icon name="shield" size={12}/>审阅待批操作</button>}<button type="button" className="log-link" disabled={cancelBusy} onClick={()=>void stop()}>停止本轮</button></div>}</section>;
+ };
+ return <><style>{roomCss}</style><main ref={room} id="main" tabIndex={-1} className={'main'+(focused?' v10-room-focus':'')} data-v10-inspect={String(Boolean(view))} data-arrived={!!finish} data-busy={phase==='running'} data-testid="v10-native-room">
+  <header className="room-head relay-mast prism-mast" data-work-state={phase}><Artwork kind="desk"/><div className="room-pre"><div className="trail"><Icon name="folder" size={13}/><span>{w?.name??'工作区'}</span>{prefs.showBranch&&s.worktreeBranch&&<><Icon name="chevron" size={10}/><code>{s.worktreeBranch}</code></>}</div><span className="meta" title={s.id}>{s.id.slice(0,12).toUpperCase()}</span></div><div className="room-titleline"><h1 title={s.title}>{s.title}</h1><div className="room-actions"><Action label="审查变更" act="toggle-review" icon="git" klass="btn" expanded={view?.tab==='git'} run={()=>view?.tab==='git'?closed():review()}><span className="inspect-text">审查</span></Action><Action label={view?'关闭工具面板':'打开工具面板'} act="toggle-inspector" icon="columns" expanded={Boolean(view)} run={()=>view?closed():choose(lastInspectorTab.current)}/><Action label={app.pinned.has(id)?'取消置顶':'置顶会话'} act="pin-session" klass="iconbtn less-mobile" icon="pin" pressed={app.pinned.has(id)} run={()=>void app.togglePin(id)}/><Action label="打开分屏对照" act="split-open" klass="iconbtn less-mobile" icon="stack" run={()=>choose({tab:'split'})}/><Action label={focused?'退出专注阅读':'专注阅读'} act="relay-focus" klass="iconbtn less-mobile" icon="focus" pressed={focused} run={()=>setFocused(o=>!o)}/><Action label="会话操作" act="session-menu" icon="more" run={showMenu}/></div></div>
+   <div className="stage-signal relay-signal" data-state={phase} id="stage-signal"><div className="signal-copy">{finish&&!waiting?<FinishStamp key={finish.seq} finish={finish} steps={runs.reduce((n,r)=>n+(r.turnId===finish.turnId?r.steps.length:0),0)}/>:<><span className="dot"/><span>{!app.connected?'已断开 · 草稿保留':waiting?`${name()} · 等待审批`:running?`${name()} · 执行中`:`已就绪${s.actualModel?' · '+s.actualModel:''}`}</span></>}</div><div className="relay-ops">{Boolean(latestSteps.length)&&<nav className="relay-ruler" aria-label="本轮工具刻度">{latestSteps.slice(-6).map((step,i)=><button type="button" key={step.id} className={'relay-tick'+(marked.includes(step.id)?' is-marked':'')} data-act="relay-jump" aria-label={`定位第 ${Math.max(0,latestSteps.length-6)+i+1} 步：${step.title}`} title={step.title} aria-current={(selected??latestSteps.at(-1)?.id)===step.id?'step':undefined} onClick={()=>jump(step.id)}><span>{String(Math.max(0,latestSteps.length-6)+i+1).padStart(2,'0')}</span></button>)}</nav>}<button type="button" className="followctl" data-act="relay-follow" aria-label="跟随新步骤" aria-pressed={follow} onClick={()=>follow?setFollow(false):endLatest()}><Icon name="focus" size={13}/><span>跟随</span></button></div></div>
+   {!app.connected&&<div className="connection-alert" role="status"><Icon name="alert" size={14}/><span>本地连接已断开。可继续记草稿。</span><button type="button" className="btn subtle" onClick={()=>void app.refresh()}>重试连接</button></div>}
+  </header><div id="p6-dock" className="p6-dock" role="group" aria-label="会话快捷动作"><PermissionPicker app={app} busy={busy} onBusy={setBusy}/><div className="p6-fast-primary" data-wait={waiting}>{readOnly?<button type="button" className="btn p6-fast-main" onClick={endLatest}><Icon name="down" size={13}/>查看最新记录</button>:<button type="button" className="btn p6-fast-main" onClick={waiting?()=>reviewRequest():running?endLatest:focusDraft}><Icon name={waiting?'shield':running?'down':'paper'} size={13}/>{waiting?'审阅待批操作':running?'看本轮进度':'继续这轮工作'}</button>}</div><div className="p6-fast-rest"><button type="button" className="btn p6-fast desk-side-chat" onClick={()=>choose({tab:'side-chat'})}><Icon name="wave" size={13}/>侧聊</button><button type="button" className="btn p6-fast desk-terminal" onClick={()=>choose({tab:'terminal'})}><Icon name="terminal" size={13}/>终端</button><button type="button" className="btn p6-fast" aria-label="直达本会话文件" onClick={()=>choose({tab:'files'})}><Icon name="folder" size={13}/>文件</button><button type="button" className="btn p6-fast" aria-label="直达本会话任务" onClick={tasks}><Icon name="paper" size={13}/>任务{num?` ${done}/${num}`:''}</button></div></div>
+  <div className="thread-stack"><RecordIndex key={id} rows={rows} jump={jump} locate={key=>{
+    setFollow(false);
+    const item=thread.current?.querySelector<HTMLElement>('[data-reply="'+CSS.escape(key)+'"]');
+    item?.querySelector<HTMLButtonElement>('.interim-label[aria-expanded=false]')?.click();
+    item?.focus({preventScroll:true});item?.scrollIntoView({behavior:app.reducedMotion?'auto':'smooth',block:'center'});
+  }}/><section ref={thread} className="thread" tabIndex={0} aria-label="会话时间线" onScroll={e=>{const el=e.currentTarget;if(el.scrollHeight-el.scrollTop-el.clientHeight<51){setNudge(false);}else if(follow)setFollow(false);}}><div className="thread-inner">{typeof forkSummary==='string'&&<article className="turn-block" data-testid="v10-fork-summary"><header className="turn-byline"><strong>分叉摘要</strong><span className="meta">由你填写 · 未发送</span></header><p className="turn-text">{forkSummary}</p>{!readOnly&&<button type="button" className="answer-link" disabled={app.draft.includes(forkSummary)} onClick={()=>{const original=app.draft;app.appendDraft(forkSummary);setUndo({original,result:original?(original+'\n'+forkSummary).slice(0,256_000):forkSummary});focusDraft();}}>带到草稿</button>}</article>}{app.eventsMore&&<button type="button" className="btn subtle" disabled={app.eventsLoading} onClick={()=>{if(thread.current){scrollWas.current={h:thread.current.scrollHeight,top:thread.current.scrollTop};setFollow(false);}void app.loadMoreEvents();}}>加载更早的记录</button>}{rows.length?<><div className="transcript-cap">会话记录 <span>WORK LOG</span></div>{rows.map((row,i)=>row.kind==='run'?previewRun(row):<Turn key={row.key??row.kind+row.id+i} turn={row} engine={name(row.engine)} onReview={review} onTasks={tasks}/>)}</>:<div className="empty start"><h2>{app.eventsLoading?'正在读取会话…':'接下来要做什么？'}</h2><p>告诉 {name()} 一个具体目标，或从下面开始。</p><div className="prompt-starts">{textSuggestions.map(([label,value])=><button key={label} type="button" className="btn suggestion" disabled={readOnly} onClick={()=>{app.appendDraft(value);focusDraft();}}>{label}</button>)}</div></div>}</div></section>{nudge&&<button type="button" className="relay-nudge" id="relay-latest" onClick={endLatest}><Icon name="down" size={13}/>回到最新</button>}</div>
+  {output&&<aside className="command-result" aria-label="命令结果">
+    <header><strong>命令结果</strong><CopyButton text={output} label="复制"/><Action act="close-output" icon="close" label="关闭命令结果" run={()=>setOutput('')}/></header>
+    <pre>{output}</pre>
+  </aside>}
+  {!focused&&<section className="composer-zone" aria-label="编写消息"><div className="composer-inner">{readOnly?<div className="readonly"><Icon name={archived?'history':'shield'} size={14}/><span className="fit">{archived?'已归档会话。恢复后可继续发送。':'镜像会话仅供查看。'}</span><button type="button" className="btn primary" onClick={()=>archived?void archive():app.go('work-fork',id)}>{archived?'恢复到项目栏':'分叉为新会话'}</button></div>:<><form className="composer" data-form="send" onSubmit={e=>{e.preventDefault();void send();}} onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();if(!running&&e.dataTransfer.files.length)void app.attachFiles([...e.dataTransfer.files]).catch(err=>app.notify(humanError(err),'error'));}}>
+   <textarea ref={compose} id="compose" name="message" aria-label="消息输入" aria-autocomplete="list" aria-controls={slash?'slash-list':undefined} placeholder={`让 ${name()} 继续，或用 / 找命令`} value={app.draft} onChange={e=>{const v=e.target.value;app.setDraft(v);setSlash(/^\/[\w.-]*$/.test(v));setSlashIndex(0);if(undo&&v!==undo.result)setUndo(undefined);}} onPaste={e=>{const f=[...e.clipboardData.files];if(f.length&&!running){e.preventDefault();void app.attachFiles(f).catch(err=>app.notify(humanError(err),'error'));}}} onKeyDown={e=>{
+    if(e.nativeEvent.isComposing||e.keyCode===229)return;
+    if(slash&&e.key==='Escape'){e.preventDefault();e.stopPropagation();setSlash(false);return;}
+    if(slash&&suggestedCommands.length&&(e.key==='ArrowDown'||e.key==='ArrowUp')){e.preventDefault();setSlashIndex(i=>(i+(e.key==='ArrowDown'?1:suggestedCommands.length-1))%suggestedCommands.length);return;}
+    if(e.key==='Enter'&&!e.shiftKey){
+     const suggested=slash?suggestedCommands[slashIndex]:undefined;
+     if(suggested){e.preventDefault();activateCommand(suggested);return;}
+     if(prefs.enterSend||e.ctrlKey||e.metaKey){e.preventDefault();void send();}
+    }
+   }}/>
+   {slash&&<div className="slash-menu" id="slash-list" aria-label="斜杠命令">{catalog.error?<p className="aside-note">{catalog.error}</p>:suggestedCommands.length?suggestedCommands.map((c,index)=><button key={c.command} type="button" className="btn subtle" title={c.reason??c.description} disabled={c.supported===false} aria-current={index===slashIndex?'true':undefined} onClick={()=>activateCommand(c)}>/{c.command}<small>{c.reason||c.description}</small></button>):<p className="aside-note">{catalog.data?'当前引擎未提供命令。':'正在读取命令…'}</p>}</div>}
+   <div className="compose-files">{app.terminalContexts?.map(c=><button type="button" className="btn subtle" key={c.id} title={c.cleanText} aria-label={'移除终端输出 '+c.terminalTitle} onClick={()=>app.detachTerminal?.(c.id)}><Icon name="terminal" size={12}/>{c.terminalTitle} · {c.lineStart}–{c.lineEnd}<Icon name="close" size={10}/></button>)}{app.draftAttachments.map(a=><button type="button" className="btn subtle" key={a.id} aria-label={`移除 ${a.name}`} onClick={()=>app.detachFile(a.id)}><Icon name="paper" size={11}/>{a.name}<Icon name="close" size={10}/></button>)}</div>
+   <div className="compose-bar">{!readOnly&&app.composerActions}<button ref={attachButton} type="button" className="btn subtle attach-btn" data-act="attach" aria-label="添加上下文" disabled={running||!app.connected} onClick={()=>{setAttachQ('');setAttachPreview(undefined);setAttachChosen([]);setAttach(true);}}><Icon name="plus" size={14}/><span>添加上下文</span></button><button type="button" className="btn subtle" data-act="slash-open" aria-label="斜杠命令" onClick={()=>{setSlash(x=>!x);focusDraft();}}>/</button><ComposerControls app={app}/><span className="compose-spacer"/><span id="draft-label" className="draft-indicator" role="status">{app.draft||app.draftAttachments.length?'草稿已保留':''}</span><ContextControl app={app}/>{canSteer&&<button type="submit" className="btn primary" aria-label="追加到本轮" disabled={busy||!app.connected||!app.draft.trim()}>追加</button>}{running?<button type="button" className="btn caution send-circle" aria-label="停止本轮" disabled={cancelBusy} onClick={()=>void stop()}><Icon name="stop" size={17}/></button>:<button id="send-button" type="submit" className="btn primary send-circle" aria-label="发送" title={prefs.enterSend?'发送 (Enter)':'发送 (Ctrl + Enter)'} disabled={busy||!app.connected||(!app.draft.trim()&&!app.draftAttachments.length&&!app.terminalContexts?.length)}><Icon name="send" size={17}/></button>}</div>
+   <input ref={files} type="file" accept="image/*" multiple hidden onChange={e=>{const chosen=[...(e.target.files??[])];e.target.value='';if(chosen.length){void app.attachFiles(chosen).then(()=>{closeAttach();focusDraft();},err=>app.notify(humanError(err),'error'));}}}/>
+  </form><div className="cMeta"><span id="composer-feedback" className="cmd">{waiting?'待审批 · 草稿可编辑':canSteer?'运行中 · 可追加文字':running?'运行中 · 草稿可编辑':'输入 / 调用命令'}</span>{undo&&app.draft===undo.result&&<button type="button" className="text-btn" onClick={()=>{app.setDraft(undo.original);setUndo(undefined);focusDraft();}}>撤回带入</button>}<span className="shortcut-hint">{prefs.enterSend?'Enter 发送 · Shift + Enter 换行':'Ctrl + Enter 发送'}</span></div></>}</div></section>}
+  <dialog ref={menuNode} id="v10-session-actions" aria-labelledby="v10-session-actions-title" onCancel={e=>{e.preventDefault();closeMenu();}}><header className="modal-head"><div><h2 id="v10-session-actions-title">{menu==='rename'?'重命名会话':'会话操作'}</h2><p>{menu==='rename'?'不改变这份会话的引擎或历史。':s.title}</p></div><button type="button" className="iconbtn" aria-label="关闭" onClick={closeMenu}><Icon name="close" size={14}/></button></header><div className="modal-body">{menu==='rename'?<form className="modal-form" data-form="rename" onSubmit={e=>{e.preventDefault();void rename();}}><label className="field">会话名称<input name="title" value={title} maxLength={160} required onChange={e=>setTitle(e.target.value)}/></label><div className="modal-actions"><button type="button" className="btn subtle" onClick={closeMenu}>取消</button><button type="submit" className="btn primary" disabled={!title.trim()||busy}>保存名称</button></div></form>:<div className="p6-session-menu"><section className="p6-menu-cluster"><h3>继续工作</h3><div><Action label="侧聊" act="side-chat" icon="wave" klass="btn" run={()=>{closeMenu();choose({tab:'side-chat'});}}>侧聊</Action><Action label="分叉会话" act="work-fork" icon="git" klass="btn" run={()=>{closeMenu();app.go('work-fork',id);}}>分叉会话</Action><Action label="脱敏导出" act="work-export" icon="download" klass="btn" run={()=>{closeMenu();app.go('work-export',id);}}>脱敏导出</Action><Action label={focused?'退出专注阅读':'专注阅读'} act="relay-focus" icon="focus" klass="btn" run={()=>{closeMenu();setFocused(o=>!o);}}>{focused?'退出专注阅读':'专注阅读'}</Action></div></section><section className="p6-menu-cluster"><h3>整理记录</h3><div><Action label={app.pinned.has(id)?'取消置顶':'置顶会话'} act="pin-session" icon="pin" klass="btn" run={()=>{closeMenu();void app.togglePin(id);}}>{app.pinned.has(id)?'取消置顶':'置顶会话'}</Action><Action label="重命名会话" act="rename" icon="paper" klass="btn" run={()=>{setTitle(s.title);setMenu('rename');}}>重命名会话</Action><Action label={archived?'恢复到项目栏':'归档会话'} act="archive-toggle" icon="history" klass="btn" disabled={running||!app.connected||busy} run={()=>{menuNode.current?.close();void archive().finally(closeMenu);}}>{archived?'恢复到项目栏':'归档会话'}</Action><Action label="查看会话档案" act="archive-detail" icon="paper" klass="btn" run={()=>{closeMenu();app.go('archive-detail',id);}}>查看会话档案</Action></div></section></div>}</div></dialog>
+  <dialog ref={dialog} id="v10-room-attach" aria-labelledby="v10-attach-title" onCancel={e=>{e.preventDefault();closeAttach();}}>
+   <header className="modal-head"><div><h2 id="v10-attach-title">添加上下文</h2><p>当前会话 · 选文件名预览，勾选可批量加入。</p></div><button type="button" className="iconbtn" aria-label="关闭" onClick={closeAttach}><Icon name="close" size={14}/></button></header>
+   <div className="modal-body"><div className="p6-attachment">
+    <div className="p6-attach-top"><span className="p6-annotation"><Icon name="folder" size={14}/> {w?.name??'当前工作区'}</span><button type="button" className="btn subtle" onClick={()=>files.current?.click()} disabled={busy}>选取本机图片</button></div>
+    <label className="search p6-attach-search"><Icon name="search" size={15}/><input autoFocus type="search" id="p6-attach-filter" aria-label="搜索可加入的文件" placeholder="按文件名或路径查找" value={attachQ} onChange={e=>{setAttachQ(e.target.value);setAttachPreview(undefined);}}/></label>
+    <div className="p6-attach-grid"><div id="p6-attach-list">{listed.map(({relativePath:p})=>{const basename=p.split(/[\\/]/).at(-1)??p,added=attached(p),active=previewPath===p;return <div className={'p6-attach-row'+(active?' selected':'')} key={p}><label className="p6-check-file" title={added?'已在上下文':'选中这个文件'}><input type="checkbox" aria-label={'选中 '+p} checked={added||attachChosen.includes(p)} disabled={busy||added} onChange={e=>{const checked=e.currentTarget.checked;setAttachChosen(prev=>checked?[...prev,p].slice(0,10):prev.filter(x=>x!==p));}}/></label><button type="button" className="p6-file-peek" onClick={()=>setAttachPreview(p)} aria-pressed={active} aria-label={'预览 '+p}><span><Icon name={basename.endsWith('.md')?'paper':'terminal'} size={14}/></span><span><strong>{basename}</strong><small>{p.slice(0,p.length-basename.length)||'项目根目录'}</small></span></button><button type="button" className="iconbtn p6-one-attach" disabled={added||busy} aria-label={'加入 '+p} onClick={()=>void withAttachments([p])}><Icon name={added?'check':'plus'} size={16}/></button></div>;})}{!listed.length&&<p className="aside-note" role="status">{attachFiles.error||(!attachFiles.data?'正在列出文件…':'没有找到文件')}</p>}</div>
+     <div id="p6-attach-preview"><div className="p6-attach-preview-file">{previewPath?<><div className="p6-code-head"><Icon name="paper" size={14}/><strong>{previewPath.split(/[\\/]/).at(-1)}</strong><span className={'badge'+(attached(previewPath)?' good':'')}>{attached(previewPath)?'已加入':preview.data?.truncated?'截断预览':'工作区预览'}</span></div>{preview.data?<div className="p6-code-pad diff-view" aria-label="附件预览内容" tabIndex={0}>{preview.data.content.split('\n').slice(0,160).map((line,i)=><div className="p6-code-line" key={i}><i>{i+1}</i><code>{line}</code></div>)}</div>:<p className="aside-note" role="status">{preview.error??'正在获取预览…'}</p>}</>:<p className="aside-note">点文件名预览，或勾选一次加入多项。</p>}</div></div>
+    </div><div id="p6-attach-foot" className="p6-attach-foot"><span className="p6-attach-count">{attachChosen.length?'已选 '+attachChosen.length+' 项':'未选择文件'}</span><div className="flex"><button className="btn subtle" type="button" onClick={closeAttach}>取消</button><button className="btn primary" type="button" disabled={!attachChosen.length||busy} onClick={()=>void withAttachments(attachChosen,true)}><Icon name="plus" size={14}/> {attachChosen.length?'加入所选 '+attachChosen.length+' 项':'加入所选'}</button></div></div>
+   </div></div></dialog>
+ </main>{view&&<><button type="button" className="scrim" tabIndex={-1} aria-label="关闭侧栏浮层" onClick={closed}/><RoomInspector app={{...app,session:current}} view={view} choose={choose} close={closed} marks={noted} jump={jump} openFile={file} onTasksChanged={()=>setLedgerRevision(revision=>revision+1)}/></>}</>;
+}

@@ -1,0 +1,63 @@
+import { useEffect, useRef, useState } from 'react';
+import type { DeskApp, PageId } from './desk-types';
+import { Icon } from './blue-ui';
+
+type Entry = { id:string; icon:string; title:string; group:string; run:()=>void };
+type Navigation = readonly (readonly [PageId,string,string])[];
+
+export function findEntries(app:DeskApp, navigation:Navigation, query:string):Entry[] {
+  const terms=query.trim().toLowerCase().split(/\s+/);
+  const match=(...parts:string[])=>terms.every(t=>parts.join(' ').toLowerCase().includes(t));
+  const projects=new Map(app.workspaces.map(w=>[w.id,w.name]));
+  const commands:Entry[]=[
+    {id:'new',title:'新建会话',group:'操作',icon:'plus',run:()=>app.openDialog(app.workspace?'new':'workspace-add',{workspaceId:app.workspace?.id})},
+    {id:'workspace-add',title:'添加项目',group:'操作',icon:'folder',run:()=>app.openDialog('workspace-add')},
+    {id:'import',title:'导入会话',group:'操作',icon:'download',run:()=>app.go('import')},
+    {id:'worktrees',title:'Git 工作树',group:'工具',icon:'git',run:()=>app.go('tool-detail','worktrees')},
+    {id:'usage',title:'本地用量',group:'工具',icon:'wave',run:()=>app.go('tool-detail','usage')},
+    ...navigation.map(([id,title,icon])=>({id,title,icon,group:'导航',run:()=>app.go(id)})),
+    ...([['mcp','MCP 服务'],['plugins','插件管理'],['mobile','移动配对'],['builder','插件工坊']] as const)
+      .map(([tab,title])=>({id:tab,title,icon:'nodes',group:'连接与扩展',run:()=>app.go('connect',undefined,tab)})),
+    ...app.harnesses.map(h=>({id:'engine-'+h.id,title:h.displayName,group:'引擎',icon:'terminal',run:()=>app.go('engine-detail',h.id)})),
+  ];
+  const sessions=app.sessions.filter(s=>s.status!=='archived'&&match(s.title,projects.get(s.workspaceId)??'',s.harnessId))
+    .sort((a,b)=>b.updatedAt-a.updatedAt).slice(0,30)
+    .map(s=>({id:'session-'+s.id,title:s.title,icon:'terminal',group:projects.get(s.workspaceId)??'会话',run:()=>app.openSession(s.id)}));
+  const workspaces=app.workspaces.filter(w=>match(w.name,w.rootPath))
+    .map(w=>({id:'workspace-'+w.id,title:w.name,icon:'folder',group:'项目',run:()=>{app.chooseWorkspace(w.id);app.go('home');}}));
+  const filtered=commands.filter(c=>match(c.title,c.group));
+  return query.trim()?[...workspaces,...sessions,...filtered]:
+    [...commands.slice(0,3),...sessions.slice(0,5),...workspaces,...commands.slice(3)];
+}
+
+export function QuickFind({app,navigation}:{app:DeskApp;navigation:Navigation}) {
+  const [query,setQuery]=useState('');
+  const [index,setIndex]=useState(0);
+  const list=useRef<HTMLDivElement>(null);
+  const rows=findEntries(app,navigation,query);
+  const active=Math.min(index,rows.length-1);
+  useEffect(()=>{list.current?.children[active]?.scrollIntoView({block:'nearest'});},[active,query]);
+  return <>
+    <label className="search"><Icon name="search" size={16}/>
+      <input type="search" data-initial autoComplete="off" value={query} aria-label="快速查找"
+        placeholder="搜索项目、会话、引擎或命令" role="combobox" aria-expanded="true"
+        aria-controls="desk-results" aria-activedescendant={active>=0?'result-'+active:undefined}
+        onChange={e=>{setQuery(e.target.value);setIndex(0);}}
+        onKeyDown={e=>{
+          if(e.nativeEvent.isComposing||e.keyCode===229||!rows.length)return;
+          if(e.key==='Enter'){e.preventDefault();rows[active]?.run();}
+          if(e.key==='ArrowUp'||e.key==='ArrowDown'){
+            e.preventDefault();setIndex((active+(e.key==='ArrowDown'?1:-1)+rows.length)%rows.length);
+          }
+        }}/>
+    </label>
+    <div id="desk-results" className="palette-list" ref={list} role="listbox" aria-label="快速查找结果">
+      {rows.map((row,i)=><button type="button" key={row.id} id={'result-'+i} role="option"
+        aria-selected={active===i} tabIndex={-1} className="palette-row" onClick={row.run}>
+        <Icon name={row.icon}/><span>{row.title}</span><small>{row.group}</small>
+      </button>)}
+    </div>
+    {!rows.length&&<p className="desk-empty" role="status">未找到匹配项，试试更短的名称</p>}
+    <footer className="desk-hints">↑ ↓ 选择　 Enter 打开　 Esc 关闭</footer>
+  </>;
+}

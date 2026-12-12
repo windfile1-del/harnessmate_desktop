@@ -1,0 +1,148 @@
+/* Shared surfaces for the application plugin. */
+.v10-root[data-theme=light] {
+  --ink:#1e302e;--muted:#596c69;--muted2:#697c77;--bg:#f7f8f6;--chrome:#fff;--rail:#f0f3f0;
+  --soft:#f2f5f3;--hover:#e8efec;--line:#dde5e0;--hair:#eaf0ec;--prompt:#e5f3ed;
+  --accent:#106c59;--accent-hover:#0b5646;--accent-soft:#dff1e9;--accent-ink:#126350;
+  --good:#127456;--rail-active:#d8ebe3;--shadow:0 16px 54px #1b393122;--shade:#11292352;
+}
+.v10-root[data-theme=dark] {
+  --bg:#101918;--chrome:#182321;--card:#1a2725;--ink:#edf5f2;--muted:#afc2bd;--muted2:#93aaa4;
+  --rail:#141f1d;--soft:#21322e;--hover:#2b3e39;--line:#354641;--hair:#2b3b36;--prompt:#223e36;
+  --accent:#88d9ba;--accent-hover:#a7eccf;--accent-ink:#9ee4ca;--accent-soft:#27473c;--rail-active:#294b40;
+}
+.v10-root[data-theme] {
+  --rail-ink:var(--ink);--rail-muted:var(--muted);--rail-line:var(--line);--rail-hover:var(--hover);--rail-marker:var(--accent);
+  --mast-ink:var(--ink);--mast-line:var(--line);--mast-muted:var(--muted);--mast-0:var(--card);--mast-1:var(--soft);
+  --lead:var(--accent);--mark-line:var(--accent);--signal:var(--accent);--p9-mast-bg:var(--card);
+  --night:var(--soft);--night-2:var(--hover);--night-ink:var(--ink);--night-muted:var(--muted);--p6-head-shadow:transparent;
+  --track-muted:var(--muted);--track-hot:var(--accent);--ink-pad:var(--accent-soft);--p6-night:var(--soft);--p6-night-2:var(--hover);
+  --p6-night-line:var(--line);--p6-hot:var(--accent);--p6-copper:var(--accent-ink);--p6-field:var(--soft);
+  --p6-vellum:var(--card);--p6-inset:var(--hover);--p7-seal:var(--accent);--p7-seal-soft:var(--accent-soft);
+  --p7-metal:var(--accent-ink);--p7-light:var(--soft);--p7-dim:var(--muted);--p8-sheet-light:var(--card);--p9-msg:var(--accent);
+  --console:#132623;--console-ink:#daefe4;
+}
+.v10-root .appbar { padding-inline:16px; min-height:50px }
+.v10-root .appbar .brandmark { box-shadow:none; border-radius:8px; width:26px; height:26px }
+.v10-root .appbar .brand strong { font-size:16px }
+.v10-root .desk-find { padding:6px 12px; border-color:transparent; border-radius:10px }
+.v10-root .rail .navitem,.v10-root .rail .group-toggle,.v10-root .rail .session-item .sess-title { font-size:13px }
+.v10-root .rail .navitem { gap:10px; border-radius:9px }
+.v10-root .rail .navitem svg { width:17px; height:17px }
+.v10-root .rail .navitem.add-button { justify-content:center; min-height:38px; box-shadow:none }
+.v10-root .rail .navitem.current,.v10-root .rail .session-item.current { color:var(--accent-ink);background:var(--rail-active) }
+.v10-root .rail .session-item .sess-icon,.v10-root .rail .session-item svg { background:transparent;box-shadow:none }
+.v10-root .btn { border-radius:9px;box-shadow:none }
+.v10-root .btn.primary { box-shadow:none }
+.v10-root .btn:not(:disabled):hover { border-color:var(--accent) }
+.v10-root .desk-home { gap:20px; padding:clamp(16px,2.2vw,36px) }
+.v10-root .desk-hero {
+  background:#173f3c; color:#fffdf4; border:0; border-radius:20px; padding:23px 32px 27px;
+  --mast-muted:#d0e4da;
+}
+.v10-root .desk-hero .landscape {
+  position:absolute; inset:0 0 0 auto; z-index:-2; height:100%; width:72%; stroke:none; pointer-events:none;
+  mask-image:linear-gradient(90deg,transparent,#000 60%);
+}
+.v10-root[data-theme=dark] .landscape { filter:brightness(.78) saturate(.88) }
+.v10-root .desk-hero h1 { letter-spacing:-.035em; font-size:clamp(26px,2.6vw,40px);line-height:1.3;margin:10px 0 6px }
+.v10-root .desk-hero p { max-width:52%; margin-bottom:22px; direction:rtl; text-align:left; unicode-bidi:plaintext }
+.v10-root .desk-hero .iconbtn { color:inherit }
+.v10-root .desk-hero :is(select,.iconbtn:hover) { color:var(--ink);background:var(--card) }
+.v10-root .desk-hero .btn { min-height:38px; background:#12373480;color:white;border-color:#ffffff52 }
+.v10-root .desk-hero .btn.primary { color:#12433b;background:#f7fcf6;border-color:transparent }
+.v10-root .desk-hero .btn:hover { color:#153b34;background:#d5f4de }
+.v10-root .desk-actions { gap:0; background:var(--card); border-radius:14px; padding:7px; border:1px solid var(--line) }
+.v10-root .desk-actions button { position:relative; background:transparent; padding:9px 4px; border:0; border-radius:8px }
+.v10-root .desk-actions button:hover { background:var(--soft) }
+.v10-root .desk-actions button+button:before { content:""; position:absolute;left:0; height:16px;width:1px;background:var(--line) }
+.v10-root .desk-panel { padding:18px 22px; border-radius:16px }
+.v10-root .desk-panel h2 { font-size:17px }
+.v10-root .desk-panel .desk-row { font-size:14px }
+.v10-root .desk-engine { width:37px;height:37px; border:none; border-radius:12px; background:var(--accent-soft) }
+.v10-root .desk-row .desk-label strong { font-weight:550 }
+.v10-root .desk-filters { gap:6px }
+.v10-root .desk-filters button { border-radius:16px;padding:5px 12px }
+.v10-root .desk-side .desk-row { padding-block:10px }
+.v10-root .desk-side .desk-good:before { content:""; display:inline-block; width:6px;height:6px;border-radius:50%;background:currentColor;margin:0 6px 2px 0 }
+.v10-root .desk-panel .desk-clear { color:var(--good);background:var(--good-bg) }
+.v10-root :is(.room-head,.p6-page-head) .p6-art { display:none }
+.v10-root .p6-page-head { border:none; background:transparent; box-shadow:none; padding:10px 0 16px }
+.v10-root .p6-page-head .p6-annotation { display:none }
+.v10-root .p6-page-head .p6-page-copy h1 { font-size:25px;line-height:1.3 }
+.v10-root .room-head.relay-mast.prism-mast,.v10-root .p6-dock,.v10-root .thread-stack,.v10-root .thread,.v10-root .composer-zone {
+  background:var(--card);box-shadow:none;border-color:var(--hair)
+}
+.v10-root .room-head.prism-mast .room-titleline h1[title] { font-weight:650;font-size:clamp(16px,1.45vw,21px) }
+.v10-root .room-head.relay-mast .room-pre .meta { display:none }
+.v10-root .room-head .room-actions :is(.iconbtn,.btn),.v10-root .p6-dock .btn:not(.primary,.caution),
+.v10-root .composer .compose-bar .btn:not(.primary,.caution),.v10-root .desk-permission {
+  color:var(--muted);background:transparent;border-color:transparent;box-shadow:none
+}
+.v10-root :is(.room-actions,.p6-dock,.compose-bar) :is(.iconbtn,.btn):not(.primary,.caution):hover { background:var(--hover); color:var(--accent-ink) }
+.v10-root .composer-zone { border-top:none; padding-bottom:12px }
+.v10-root .composer-zone .composer { border-radius:18px; box-shadow:0 4px 20px #162a2210; padding:10px }
+.v10-root .composer-zone .composer:focus-within { border-color:var(--accent) }
+.v10-root .composer-zone .send-circle { border-radius:50% }
+.v10-root .answer-body { line-height:1.8;font-size:14px }
+.v10-root .answer-code { border-radius:12px }
+.v10-root .inspect-tabs { gap:4px;flex-wrap:wrap;overflow:visible }
+.v10-root .inspect-tab { font-size:12px }
+.v10-root .tree-actions,.v10-root .restore-panel,.v10-root .terminal-panel,.v10-root .policy {
+  display:grid;gap:12px;grid-template-columns:minmax(0,1fr);min-width:0;overflow-wrap:anywhere;
+}
+.v10-root .tree-actions { margin-top:12px }
+.v10-root :is(.tree-actions,.restore-panel,.terminal-panel,.policy) .flex { flex-wrap:wrap;gap:6px }
+.v10-root .policy { border:0;grid-template-columns:repeat(auto-fit,minmax(min(310px,100%),1fr));padding:2px }
+.v10-root .policy label { display:flex;gap:8px;align-items:center;font-size:13px }
+.v10-root .policy input { accent-color:var(--accent) }
+.v10-root :is(.policy,.restore-panel) select { border-radius:8px;border:1px solid var(--line);background:var(--card);padding:6px;max-width:100% }
+.v10-root .policy .flex span { flex:1 }
+.v10-root .restore-panel { margin-top:10px;padding:14px;font-size:13px }
+.v10-root .restore-panel pre,.v10-root .terminal-panel pre {
+  white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:38dvh;
+  font:12px/20px var(--mono);border-radius:10px;background:var(--console);color:var(--console-ink);padding:12px;user-select:text
+}
+.v10-root .terminal-panel pre { height:clamp(140px,32dvh,400px) }
+.v10-root .terminal-panel nav { display:flex;gap:5px;overflow-x:auto }
+.v10-root .terminal-panel nav button { white-space:nowrap;padding:6px 10px;background:var(--soft);border-radius:8px;font-size:12px }
+.v10-root .terminal-panel nav button[aria-pressed=true] { background:var(--accent-soft); color:var(--accent-ink) }
+.v10-root .p6-terminal details { margin-top:16px;font-size:13px }
+.v10-root .p6-terminal summary { cursor:pointer }
+.v10-root :is(.restore-panel,.terminal-panel,.p6-surface) [role=alert] {color:var(--bad)}
+.v10-root .plugin-pages { display:flex; flex-direction:column; padding:18px; gap:14px; min-height:0 }
+.v10-root .plugin-pages header { flex-wrap:wrap;gap:12px }
+.v10-root .plugin-pages header h2 { flex:1;font-size:18px }
+.v10-root .plugin-pages .page-index,.v10-root .workpage { overflow:auto;padding:14px;background:var(--card);border-radius:14px;min-height:0 }
+.v10-root .workpage { flex:1;padding:0 }
+.v10-root .plugin-pages { background:var(--bg);padding:clamp(14px,2.3vw,32px) }
+.v10-root .plugin-pages header input { border:1px solid var(--line);background:var(--card);border-radius:10px;padding:8px 12px;font-size:13px;max-width:50% }
+.v10-root .plugin-pages .page-index { display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,270px),1fr));gap:12px;background:transparent;padding:4px }
+.v10-root .page-index .desk-row { padding:16px;min-height:80px;border-radius:14px;border:1px solid var(--line);background:var(--card);font-size:14px }
+.v10-root .page-index .desk-row:hover { border-color:var(--accent);background:var(--soft) }
+.v10-root .page-index small { color:var(--muted);font-size:12px }
+.v10-root .page-index p { grid-column:1/-1 }
+.v10-root dialog[data-v10-dialog=confirm] .modal-head>div { min-width:0;flex:1 }
+.v10-root dialog[data-v10-dialog=confirm] .modal-head p {
+  max-height:42dvh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;
+  font-size:13px;line-height:1.65;margin-top:10px;user-select:text
+}
+.v10-root .tree-actions small { display:block }
+.v10-root .terminal-panel pre { margin:0 }
+.v10-root .terminal-panel form button { flex-shrink:0 }
+.v10-root .restore-panel pre { margin:0 }
+.v10-root .restore-panel label { display:flex;align-items:center;gap:8px;flex-wrap:wrap }
+.v10-root .policy .flex { grid-column:1/-1;max-width:520px }
+.v10-root .policy>.btn { grid-column:1/-1;justify-self:start }
+.v10-root .desk-hero h1 { max-width:62% }
+@media(max-width:790px){.v10-root .desk-hero h1{max-width:100%}}
+@media(min-width:791px){.v10-root .rail .navitem[data-act=palette]{display:none}}
+@media(max-width:790px){
+  .v10-root .desk-hero { padding:18px }
+  .v10-root .desk-hero .landscape { width:100%; mask-image:linear-gradient(95deg,transparent 8%,#0009 70%,black) }
+  .v10-root .desk-hero h1 { max-width:100%;font-size:23px;text-shadow:0 1px 6px #10312e }
+  .v10-root .desk-hero p { max-width:94%;color:white;text-shadow:0 1px 5px #123 }
+  .v10-root .desk-panel { padding:14px }
+  .v10-root .desk-actions button { font-size:12px;gap:4px }
+  .v10-root .desk-actions button:before { display:none }
+  .v10-root .composer-zone .composer { padding:6px }
+}
