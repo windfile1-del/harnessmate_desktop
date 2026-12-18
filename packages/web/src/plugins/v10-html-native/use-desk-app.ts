@@ -1,19 +1,21 @@
 import { checkSendReceipt, FinalSendError, steeringTarget } from '@harnessmate/protocol';
 import { newFinish,type Finish } from './WorkSignal';
-import { resolveCommand, type CommandCatalog } from './commands';
-import type { HarnessCommandResult } from '@harnessmate/protocol';
+import { currentCommand, type PluginCommandSource, type Workflow } from './commands';
+import { copyPanelSummary } from './data-panels';
+import { subscribeSessionStream } from './live-stream';
+import type { HarnessCommandResult, PluginPanelSnapshot } from '@harnessmate/protocol';
 import { AttachmentSchema } from '@harnessmate/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Attachment, CanonicalEvent, HarnessInfo, InstalledPluginInfo, Session, SessionTriageState, Workspace, WorkspaceFileEntry } from '@harnessmate/protocol';
-import type { DeskApi, DeskApp, DeskDialog, DeskRoute, PageId, VerifiedContext } from './desk-types';
+import type { DeskApi, DeskApp, DeskDialog, DeskRoute, PageId, PendingSend, VerifiedContext } from './desk-types';
 
 interface Model {
-  workspaces:Workspace[];sessions:Session[];harnesses:HarnessInfo[];plugins:InstalledPluginInfo[];
+  workspaces:Workspace[];sessions:Session[];harnesses:HarnessInfo[];plugins:readonly InstalledPluginInfo[];slashCommands:readonly Workflow[];
 }
 import type { TerminalContextChip } from '@harnessmate/protocol';
 interface Draft {chips?:TerminalContextChip[];text:string;attachments:Attachment[];}
 type Feedback={message:string; tone:'info'|'ok'|'error';at:number};
-const empty:Model={workspaces:[],sessions:[],harnesses:[],plugins:[]};
+const empty:Model={workspaces:[],sessions:[],harnesses:[],plugins:[],slashCommands:[]};
 const emptyDraft:Draft={text:'',attachments:[]};
 export function legacyDraft(state:unknown):Draft {
   if(!state||typeof state!=='object')return emptyDraft;
@@ -120,6 +122,7 @@ export function useDeskApp(api:DeskApi) {
   const [events,setEvents]=useState<CanonicalEvent[]>([]);
   const [eventsLoading,setEventsLoading]=useState(false);
   const [hasMore,setHasMore]=useState(false);
+  const [pendingSend,setPendingSend]=useState<PendingSend|undefined>();
   const [draftIds,setDraftIds]=useState(storedDraftIds);
   const [drafts,assignDrafts]=useState<Record<string,Draft>>({});
   const draftsRef=useRef<Record<string,Draft>>({});
@@ -129,7 +132,12 @@ export function useDeskApp(api:DeskApi) {
   const selectedRef=useRef<string|null>(null);
   const [focusTurn,setFocusTurn]=useState<string>();
   const [dialog,setDialog]=useState<DeskDialog|null>(null);
-  const [tone,assignTone]=useState<'dark'|'light'>(readPref('tone')==='dark'?'dark':'light');
+  const [tone,assignTone]=useState<'dark'|'light'>(()=>{
+    const saved=readPref('tone');
+    if(saved==='dark'||saved==='light')return saved;
+    try{const host=localStorage.getItem('hm_desktop_theme');if(host==='dark'||host==='light')return host;}catch{/* ignore */}
+    return 'light';
+  });
   const [motion,assignMotion]=useState(readPref('motion')!=='off');
   const [pinned,assignPinned]=useState(new Set<string>());
   const [feedback,setFeedback]=useState<Feedback>();
@@ -173,8 +181,8 @@ export function useDeskApp(api:DeskApi) {
       api.get<{harnesses:HarnessInfo[]}>('/api/v1/harnesses',ctrl.signal).then(value=>{
         if(live()&&Array.isArray(value.harnesses))setHeader(old=>({...old,harnesses:value.harnesses}));
       }),
-      api.get<{plugins:InstalledPluginInfo[]}>('/api/v1/plugins',ctrl.signal).then(value=>{
-        if(live()&&Array.isArray(value.plugins))setHeader(old=>({...old,plugins:value.plugins}));
+      api.get<PluginCommandSource>('/api/v1/plugins',ctrl.signal).then(value=>{
+        if(live()&&Array.isArray(value.plugins))setHeader(old=>({...old,plugins:value.plugins,slashCommands:value.slashCommands??[]}));
       }),
     ]).finally(()=>{
       window.clearTimeout(timer);
@@ -293,9 +301,34 @@ export function useDeskApp(api:DeskApi) {
     const record={id,all:[] as CanonicalEvent[],shown:eventCap,cursor:0};
     eventHistory.current=record;
     setEventsLoading(true);
-    let inflight=false; let paused=false; let hydrated=false;
+    let inflight=false; let paused=false; let hydrated=false; let wsLive=false;
     let pendingReceipt:Finish|undefined;
+    let headSyncTimer:number|null=null;
     const own=()=>!ctrl.signal.aborted&&selectedRef.current===id;
+
+    const applyIncomingEvents=(incoming:readonly CanonicalEvent[], sessionSnapshot?:Session)=>{
+      if(!own()||incoming.length===0)return;
+      const boundary=record.cursor;
+      record.all=reduceEvents(record.all,incoming,id);
+      record.cursor=record.all.at(-1)?.seq??boundary;
+      if(incoming.some(e=>e.type==='message.user')){
+        setPendingSend((cur)=>cur&&cur.sessionId===id?undefined:cur);
+      }
+      if(hydrated){
+        if(sessionSnapshot){
+          const receipt=newFinish(record.all,boundary,sessionSnapshot);
+          if(receipt)pendingReceipt=receipt;
+        }
+        if(incoming.some(e=>e.seq>boundary&&e.sessionId===id&&(e.type==='message.user'||e.type.startsWith('turn.')))){
+          if(!incoming.some(e=>e.type==='turn.completed')){
+            pendingReceipt=undefined;showFinish(undefined);
+          }
+        }
+      }
+      setEvents(record.all.slice(-record.shown));
+      setHasMore(record.all.length>record.shown);
+    };
+
     const poll=async()=>{
       if(!own()||inflight||paused||document.hidden)return;
       inflight=true;
@@ -321,19 +354,7 @@ export function useDeskApp(api:DeskApi) {
         if(reset){record.all=[];record.cursor=0;setEvents([]);showFinish(undefined);pendingReceipt=undefined;hydrated=false;return;}
         if(head.session.status!=='idle')showFinish(undefined);
         if(delta.events.length>0){
-          record.all=reduceEvents(record.all,delta.events,id);
-          record.cursor=record.all.at(-1)?.seq??boundary;
-          if(hydrated){
-            // Status and events arrive on separate requests. Keep a fresh
-            // receipt until the matching header becomes idle.
-            const receipt=newFinish(record.all,boundary,head.session);
-            if(receipt)pendingReceipt=receipt;
-            else if(delta.events.some(e=>e.seq>boundary&&e.sessionId===id&&(e.type==='message.user'||e.type.startsWith('turn.')))){
-              pendingReceipt=undefined;showFinish(undefined);
-            }
-          }
-          setEvents(record.all.slice(-record.shown));
-          setHasMore(record.all.length>record.shown);
+          applyIncomingEvents(delta.events,head.session);
         }
         if(pendingReceipt&&head.session.status==='idle'&&!head.session.pendingApprovalCount){
           showFinish(pendingReceipt);pendingReceipt=undefined;
@@ -349,10 +370,72 @@ export function useDeskApp(api:DeskApi) {
         if(own())setEventsLoading(false);
       }
     };
+
+    const scheduleHeadSync=()=>{
+      if(!own()||headSyncTimer!==null)return;
+      headSyncTimer=window.setTimeout(()=>{
+        headSyncTimer=null;
+        void poll();
+      },60);
+    };
+
+    const stream=subscribeSessionStream(id,{
+      getAfterSeq:()=>record.cursor,
+      onConnectionChange:(live)=>{wsLive=live;},
+      onEvents:(batch)=>{
+        if(!own()||batch.length===0)return;
+        setSyncError('');
+        setConnected(true);
+        applyIncomingEvents(batch);
+        let derivedStatus:Session['status']|undefined;
+        let needsHeadSync=false;
+        for(const ev of batch){
+          if(ev.type==='session.status'&&typeof ev.payload.status==='string'){
+            derivedStatus=ev.payload.status as Session['status'];
+            needsHeadSync=true;
+          }else if(ev.type==='approval.requested'){
+            derivedStatus='awaiting_approval';
+            needsHeadSync=true;
+          }else if(ev.type==='approval.resolved'){
+            derivedStatus='running';
+            needsHeadSync=true;
+          }else if(ev.type==='turn.completed'||ev.type==='turn.cancelled'){
+            derivedStatus='idle';
+            needsHeadSync=true;
+          }else if(ev.type==='turn.failed'){
+            derivedStatus='error';
+            needsHeadSync=true;
+          }else if(ev.type==='message.user'||ev.type==='session.model_confirmed'||ev.type==='session.harness_switched'){
+            needsHeadSync=true;
+          }
+        }
+        if(derivedStatus){
+          const nextStatus=derivedStatus;
+          setHeader((h)=>({
+            ...h,
+            sessions:h.sessions.map((s)=>s.id===id&&s.status!==nextStatus?{...s,status:nextStatus}:s),
+          }));
+        }
+        if(needsHeadSync)scheduleHeadSync();
+      },
+    });
+
     lastPoll.current=async()=>{paused=false;await poll();};
     void poll();
-    const tick=window.setInterval(()=>{void poll();},800);
-    return()=>{ctrl.abort(aborted());window.clearInterval(tick); if(eventHistory.current===record)lastPoll.current=undefined;};
+    let ticks=0;
+    const tick=window.setInterval(()=>{
+      ticks+=1;
+      // When live WebSocket streaming is connected, use HTTP poll only as a 4s reconciliation heartbeat.
+      if(wsLive && ticks%5!==0)return;
+      void poll();
+    },800);
+    return()=>{
+      stream.close();
+      if(headSyncTimer!==null)window.clearTimeout(headSyncTimer);
+      ctrl.abort(aborted());
+      window.clearInterval(tick);
+      if(eventHistory.current===record)lastPoll.current=undefined;
+    };
   },[api,selected]);
 
   const loadMoreEvents=async()=>{
@@ -377,33 +460,72 @@ export function useDeskApp(api:DeskApi) {
     const requestId=prior?.fingerprint===fingerprint ? prior.key : crypto.randomUUID();
     const target=prior?.fingerprint===fingerprint ? prior.target : expectedTurnId;
     sendQueue.current.set(id,{key:requestId,fingerprint,busy:true,target});
+    let optimisticCleared=false;
+    const restoreDraftOnFailure=()=>{
+      if(!optimisticCleared)return;
+      optimisticCleared=false;
+      setPendingSend((cur)=>cur?.requestId===requestId?undefined:cur);
+      updateDraft(id,(current)=>({
+        text:current.text.trim()?current.text:draft.text,
+        chips:current.chips?.length?current.chips:chips.length?chips:undefined,
+        attachments:current.attachments.length?current.attachments:draft.attachments,
+      }));
+    };
     try {
       if(/^\/[\w.-]+(?:\s|$)/.test(text)){
         if(draft.attachments.length||chips.length)throw Error('执行命令前请移除附件。');
-        const catalog=await api.get<CommandCatalog>('/api/v1/sessions/'+encodeURIComponent(id)+'/commands');
-        const target=resolveCommand(text,catalog,id,session.harnessId);
-        if(!target||selectedRef.current!==id)throw Error('会话已切换，未执行命令。');
-        if(draftsRef.current[id]&&draftsRef.current[id]!==draft)throw Error('草稿已更新，未执行命令。');
-        const reply=await api.request<HarnessCommandResult>(target.path,{method:'POST',body:target.body});
-        if(reply.receipt?.status==='rejected'||reply.receipt?.status==='unsupported')
-          throw Error(reply.receipt.reason||reply.output||'引擎未接受命令。');
-        sendQueue.current.delete(id);
-        updateDraft(id,current=>current.text===draft.text?{...current,text:''}:current);
-        await lastPoll.current?.();
-        return reply.output|| (reply.turnId?'命令已进入会话队列。':'命令已执行。');
+        const command=await currentCommand(api,text,id,session.harnessId);
+        const checkDraft=()=>{
+          if(!active.current||selectedRef.current!==id)throw Error('会话已切换，未执行命令。');
+          if(draftsRef.current[id]&&draftsRef.current[id]!==draft)throw Error('草稿已更新，未执行命令。');
+        };
+        checkDraft();
+        if(!command)throw Error('未识别此命令。');
+        if(command.kind!=='workflow'){
+          let output:string;
+          if(command.kind==='summary'){
+            const data=await api.get<PluginPanelSnapshot>(command.path);
+            checkDraft();
+            await copyPanelSummary(command.panel,data);
+            output='已复制轮次摘要。';
+          }else{
+            const reply=await api.request<HarnessCommandResult>(command.path,{method:'POST',body:command.body});
+            if(reply.receipt?.status==='rejected'||reply.receipt?.status==='unsupported')
+              throw Error(reply.receipt.reason||reply.output||'引擎未接受命令。');
+            output=reply.output|| (reply.turnId?'命令已进入会话队列。':'命令已执行。');
+          }
+          sendQueue.current.delete(id);
+          updateDraft(id,current=>current.text===draft.text?{...current,text:''}:current);
+          await lastPoll.current?.();
+          return output;
+        }
       }
-      const receipt=await api.request<import('@harnessmate/plugin-api').SendTurnRuntimeReceipt>(`/api/v1/sessions/${encodeURIComponent(id)}/turns`,{method:'POST',body:{
-        text:text||'请结合附带的图片或文件进行分析。',expectedTurnId:target,attachments:draft.attachments, ...(chips.length?{terminalContexts:chips}:{}),requestId,
-      }});
-      checkSendReceipt(receipt);
-      sendQueue.current.delete(id);
+      // Clear composer immediately and show an optimistic pending turn while the
+      // daemon prepares checkpoints / starts the CLI engine. Roll back on failure.
+      const sentText=text||'请结合附带的图片或文件进行分析。';
+      optimisticCleared=true;
+      setPendingSend({
+        sessionId:id,
+        requestId,
+        text:sentText,
+        attachments:draft.attachments,
+        createdAt:Date.now(),
+        steered:session.status==='running',
+      });
       updateDraft(id,(current)=>({
         text:current.text===draft.text?'':current.text,
         chips:current.chips?.filter(c=>!chips.some(sent=>sent.id===c.id)),
         attachments:current.attachments.filter((a)=>!draft.attachments.some((old)=>old.id===a.id)),
       }));
+      const receipt=await api.request<import('@harnessmate/plugin-api').SendTurnRuntimeReceipt>(`/api/v1/sessions/${encodeURIComponent(id)}/turns`,{method:'POST',body:{
+        text:sentText,expectedTurnId:target,attachments:draft.attachments, ...(chips.length?{terminalContexts:chips}:{}),requestId,
+      }});
+      checkSendReceipt(receipt);
+      sendQueue.current.delete(id);
       await lastPoll.current?.();
+      setPendingSend((cur)=>cur?.requestId===requestId?undefined:cur);
     }catch(error){
+      restoreDraftOnFailure();
       if(error instanceof FinalSendError){
         sendQueue.current.delete(id);
         notify(error.message,'error');
@@ -428,10 +550,32 @@ export function useDeskApp(api:DeskApi) {
       }catch(error){notify(`添加附件失败：${describe(error)}`,'error');}
     }
   };
+  const onTriageChanged=useCallback((row:SessionTriageState)=>{
+    assignPinned(p=>{
+      const next=new Set(p);
+      if(row.meta.pinned)next.add(row.sessionId);else next.delete(row.sessionId);
+      return next;
+    });
+  },[]);
   const togglePin=async(id:string)=>{
-    if(!triageReady){notify('当前组合未提供置顶服务');return;}
-    const next=!pinned.has(id);
     const target=header.sessions.find((s)=>s.id===id);
+    if(!triageReady){
+      const disabledInbox=header.plugins.find((p)=>p.provides?.includes('session.inbox.v1')&&p.enabled===false);
+      if(disabledInbox&&connected){
+        const ok=await confirm('启用会话通知与置顶插件',`置顶会话依赖「${disabledInbox.name}」插件。是否立即启用并置顶当前会话？`);
+        if(!ok)return;
+        try{
+          await api.request('/api/v1/plugins/'+encodeURIComponent(disabledInbox.instanceId??disabledInbox.id),{method:'PATCH',body:{enabled:true}});
+          await refresh();
+          await api.invoke<SessionTriageState>('session.inbox.v1','update',[id,{pinned:true}],{sessionId:id,workspaceId:target?.workspaceId});
+          assignPinned((p)=>{const clone=new Set(p);clone.add(id);return clone;});
+          notify('已启用插件并置顶当前会话','ok');
+          return;
+        }catch(error){notify(`置顶未更新：${describe(error)}`,'error');return;}
+      }
+      notify('当前组合未提供置顶服务');return;
+    }
+    const next=!pinned.has(id);
     try{
       await api.invoke<SessionTriageState>('session.inbox.v1','update',[id,{pinned:next}],{sessionId:id,workspaceId:target?.workspaceId});
       assignPinned((p)=>{const clone=new Set(p);if(next)clone.add(id);else clone.delete(id);return clone;});
@@ -451,8 +595,8 @@ export function useDeskApp(api:DeskApi) {
   const verifiedContext=useMemo(()=>exactContext(events,session),[events,session]);
   const apiRefresh=async()=>{await refresh();await lastPoll.current?.();};
   const app:DeskApp={
-    api,route,dialog,session,workspace,workspaces:header.workspaces,sessions:header.sessions,
-    harnesses:header.harnesses,plugins:header.plugins,finish:finish?.sessionId===selected?finish:undefined,events,eventsLoading,eventsMore:hasMore,connected,tone,
+    api,route,dialog,session,workspace,workspaces:header.workspaces,sessions:header.sessions,onTriageChanged,
+    harnesses:header.harnesses,plugins:header.plugins,slashCommands:header.slashCommands,finish:finish?.sessionId===selected?finish:undefined,events,eventsLoading,eventsMore:hasMore,pendingSend:pendingSend?.sessionId===selected?pendingSend:undefined,connected,tone,
     reducedMotion:!motion,pinned,terminalContexts:settledDraft.chips,
     attachTerminal:chip=>{if(selected)updateDraft(selected,d=>{
       if((d.chips?.length??0)>=12)throw Error('每次最多引用 12 段终端输出。');
@@ -490,8 +634,15 @@ export function useDeskApp(api:DeskApi) {
     },detachFile:(id)=>{if(selected)updateDraft(selected,(d)=>({...d,attachments:d.attachments.filter((a)=>a.id!==id)}));},
     sendDraft,interrupt:async()=>{
       if(!session||session.id!==selectedRef.current)return;
-      try {await api.request(`/api/v1/sessions/${encodeURIComponent(session.id)}/interrupt`,{method:'POST',body:{}});await apiRefresh();}
-      catch(error){notify(`停止失败：${describe(error)}`,'error');}
+      const targetId=session.id;
+      setPendingSend((cur)=>cur?.sessionId===targetId?undefined:cur);
+      sendQueue.current.delete(targetId);
+      notify('正在停止本轮…','info');
+      try {
+        await api.request(`/api/v1/sessions/${encodeURIComponent(targetId)}/interrupt`,{method:'POST',body:{}});
+        await apiRefresh();
+        notify('已停止本轮','ok');
+      }catch(error){notify(`停止失败：${describe(error)}`,'error');}
     },togglePin,
   };
   return {app,draftIds,feedback,confirmation,resolveConfirm,focusTurn,clearFocusedTurn:()=>setFocusTurn(undefined),syncError,loadError,

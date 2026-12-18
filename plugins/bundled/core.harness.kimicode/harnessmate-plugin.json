@@ -1,0 +1,31 @@
+{
+  "id": "core.harness.kimicode",
+  "name": "Kimi Code CLI 引擎插件",
+  "version": "1.0.0",
+  "description": "接入本机 Kimi Code CLI (kimi acp)，支持 ACP v1 会话、模型与思考强度切换、会话恢复与工具审批。",
+  "author": "HarnessMate Core",
+  "category": "harness",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "harness.driver.v1",
+    "harness.driver.kimicode.v1",
+    "harness.kimicode"
+  ],
+  "contributes": {
+    "settingsVersion": 1,
+    "settings": {
+      "binaryPath": {
+        "type": "string",
+        "description": "kimi / kimi-cli 可执行文件路径"
+      },
+      "homeDir": {
+        "type": "string",
+        "description": "KIMI_HOME 目录"
+      },
+      "instances": {
+        "type": "array"
+      }
+    }
+  }
+}

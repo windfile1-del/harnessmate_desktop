@@ -233,7 +233,7 @@ function extractCommandString(ctx: ApprovalAnnotateContext): string {
   if (ctx.summary) parts.push(ctx.summary);
   if (ctx.input && typeof ctx.input === 'object') {
     const inp = ctx.input as Record<string, unknown>;
-    for (const key of ['command', 'cmd', 'script', 'shellCommand', 'args']) {
+    for (const key of ['command', 'CommandLine', 'commandLine', 'command_line', 'cmd', 'script', 'shellCommand', 'args']) {
       const val = inp[key];
       if (typeof val === 'string') parts.push(val);
       else if (Array.isArray(val)) parts.push(val.map(String).join(' '));
@@ -254,12 +254,30 @@ function extractFilePaths(ctx: ApprovalAnnotateContext): string[] {
   };
   if (ctx.input && typeof ctx.input === 'object') {
     const inp = ctx.input as Record<string, unknown>;
-    for (const key of ['path', 'filePath', 'file_path', 'targetPath', 'target_file', 'files', 'destination']) {
+    for (const key of [
+      'path',
+      'Path',
+      'filePath',
+      'FilePath',
+      'file_path',
+      'targetPath',
+      'TargetPath',
+      'target_file',
+      'TargetFile',
+      'AbsolutePath',
+      'absolutePath',
+      'files',
+      'destination',
+      'Destination',
+    ]) {
       collect(inp[key]);
     }
   }
   if (ctx.kind === 'file_change_approval' || ctx.toolKind === 'file_edit' || ctx.toolKind === 'file_read') {
-    if (ctx.summary) paths.push(ctx.summary);
+    if (ctx.summary) {
+      const cleaned = ctx.summary.trim().replace(/^File\s+/i, '');
+      if (cleaned) paths.push(cleaned);
+    }
   }
   return paths;
 }
@@ -405,16 +423,18 @@ export class ApprovalCenterService {
 
     const commandText = extractCommandString(ctx);
     const filePaths = extractFilePaths(ctx);
+    const metaText = [commandText, ...filePaths].filter(Boolean).join('\n');
     const allText = [commandText, ...filePaths, ctx.diffPreview ?? ''].filter(Boolean).join('\n');
 
     // Out-of-workspace path traversal check
     const escapedPath = this.config.annotateOutsideWorkspace === false ? null : detectOutOfWorkspacePath(filePaths, ctx.cwd);
     if (escapedPath) {
+      const readOnlyOutside = ctx.toolKind === 'file_read' || ctx.toolKind === 'search';
       annotations.push({
         pluginId: APPROVAL_CENTER_PLUGIN_ID,
         sourcePluginId: APPROVAL_CENTER_PLUGIN_ID,
-        risk: 'high',
-        severity: 'high',
+        risk: readOnlyOutside ? 'medium' : 'high',
+        severity: readOnlyOutside ? 'medium' : 'high',
         label: '越界路径访问 (工作区外部)',
         title: '越界路径访问 (工作区外部)',
         detail: `目标路径「${escapedPath}」超出当前工作区边界，可能修改或读取敏感系统文件。`,
@@ -434,6 +454,10 @@ export class ApprovalCenterService {
       } else if (rule.target === 'mcp') {
         if (ctx.toolKind !== 'mcp' && ctx.kind !== 'mcp_tool_approval') continue;
         targetText = `${ctx.toolName}\n${commandText}`;
+      } else if (rule.id === 'builtin.env_secret_file' || rule.id === 'builtin.ssh_aws_credentials') {
+        // Check command arguments and target file paths only — never scan source-code diff bodies
+        // where ordinary expressions like `event.key` or `item.key` would false-positive as `.key` files.
+        targetText = metaText;
       } else {
         targetText = allText;
       }

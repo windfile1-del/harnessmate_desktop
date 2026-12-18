@@ -1,11 +1,14 @@
-import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties, type FormEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import type { Session, Workspace, WorkspaceFileEntry } from '@harnessmate/protocol';
 import { Icon } from './blue-ui';
 import { useDeskApp } from './use-desk-app';
 import type { DeskApi, DeskApp, PageId } from './desk-types';
 import type { TrustedModulePageBridge } from '../../slots/TrustedPluginModuleHost';
+import { getCliEngineVisual } from './engine-profiles';
 import { ExtensionTray } from './ExtensionTray';
-import { useWorkspacePages, WorkspacePages } from './WorkspacePages';
+import { MountedPage, useWorkspacePages, WorkspacePages } from './WorkspacePages';
+import type { InspectTab } from './RoomInspector';
+import { layoutSnapshot, useExternalChat } from './chat-peer';
 import { Dashboard } from './Dashboard';
 import { QuickFind } from './QuickFind';
 import { SailMark,sceneFor } from './WorkSignal';
@@ -16,6 +19,7 @@ import deskCss from './desk.css?inline';
 import approvedCss from './approved-v10.css?inline';
 import { readV10Preferences, V10_PREFERENCES_CHANGE } from './tools-preferences';
 
+const chatContext={slotPresentation:'inline'};
 const ComposerDialogs=lazy(()=>import('./Controls').then((m)=>({default:m.ComposerDialogs})));
 const ParallelPages=lazy(()=>import('./ParallelPages').then((m)=>({default:m.ParallelPages})));
 const Room=lazy(()=>import('./Room').then((m)=>({default:m.Room})));
@@ -37,21 +41,70 @@ const countPending=(sessions:readonly Session[])=>sessions.reduce((n,s)=>n+(s.pe
 export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBridge}) {
   const shell=useDeskApp(api);
   const [pref,setPref]=useState(readV10Preferences);
-  const app:DeskApp={...shell.app,reducedMotion:shell.app.reducedMotion||!pref.motion,openManagement:bridge?.navigation?async tab=>{
+  const app:DeskApp={...shell.app,reducedMotion:shell.app.reducedMotion||!pref.motion,openManagement:bridge?.navigation?async (tab,details)=>{
     try{
       const result=await bridge.navigation.navigate({target:{kind:'page',contract:'management.view.v1'},placement:'primary',
-        context:{managementTab:tab==='engines'?'harnesses':tab,workspaceId:shell.app.workspace?.id}});
+        context:{...details,managementTab:tab==='engines'?'harnesses':tab,workspaceId:shell.app.workspace?.id}});
       if(result.status!=='accepted')throw Error(result.message||'未找到已绑定的管理工作页，请检查插件状态。');
     }catch(e){shell.app.notify(String(e),'error');}
   }:undefined};
-  // Sandboxed frames and trusted peers consume the kernel palette.
+  const [requestedInspect,setRequestedInspect]=useState<{tab:InspectTab;seq:number}>();
+  const syncedToneRef=useRef(app.tone);
+  // Bidirectional theme sync with the kernel so child pages, management settings, and iframes never drift.
   useEffect(()=>{
-    if(bridge?.kernel&&bridge.kernel.getSnapshot().theme!==app.tone)bridge.kernel.setTheme(app.tone);
+    if(!bridge?.kernel)return;
+    syncedToneRef.current=app.tone;
+    if(bridge.kernel.getSnapshot().theme!==app.tone)bridge.kernel.setTheme(app.tone);
   },[bridge,app.tone]);
-  const pages=useWorkspacePages(bridge,app);
+  useEffect(()=>{
+    if(!bridge?.kernel)return;
+    return bridge.kernel.subscribe(()=>{
+      const next=bridge.kernel.getSnapshot().theme;
+      if(next!==syncedToneRef.current){
+        syncedToneRef.current=next;
+        appRef.current.setTone(next);
+      }
+    });
+  },[bridge]);
+  const pages=useWorkspacePages(bridge,app,(tab)=>setRequestedInspect((prev)=>({tab,seq:(prev?.seq??0)+1})));
+  const chatPage=useExternalChat(bridge,app,pages.pages);
+  useEffect(()=>bridge?.application?.registerToastHandler(({kind,title,body})=>{
+    app.notify([title,body].filter(Boolean).join('：'),kind==='error'?'error':kind==='success'?'ok':'info');
+  }),[bridge,app.notify]);
+  useEffect(()=>{
+    bridge?.application?.publishState(layoutSnapshot(app,shell.focusTurn));
+  },[bridge,app.session,app.workspace?.id,app.workspaces,app.harnesses,app.slashCommands,shell.focusTurn]);
   const appRef=useRef(app);appRef.current=app;
   const [rail,setRail]=useState(false);
   const [railHidden,setRailHidden]=useState(false);
+  const [railWidth,setRailWidth]=useState<number>(()=>{
+    try{const v=Number(localStorage.getItem('hm.v10.railW'));return Number.isFinite(v)&&v>=190&&v<=420?v:236;}catch{return 236;}
+  });
+  const [draggingRail,setDraggingRail]=useState(false);
+  const startRailResize=(e:ReactPointerEvent<HTMLDivElement>)=>{
+    if(compact||railHidden)return;
+    e.preventDefault();
+    const startX=e.clientX, startW=railWidth;
+    setDraggingRail(true);
+    const el=e.currentTarget;
+    el.setPointerCapture?.(e.pointerId);
+    const onMove=(ev:globalThis.PointerEvent)=>{
+      const next=Math.max(190,Math.min(420,Math.round(startW+(ev.clientX-startX))));
+      setRailWidth(next);
+    };
+    const onUp=(ev:globalThis.PointerEvent)=>{
+      setDraggingRail(false);
+      el.releasePointerCapture?.(ev.pointerId);
+      window.removeEventListener('pointermove',onMove);
+      window.removeEventListener('pointerup',onUp);
+      window.removeEventListener('pointercancel',onUp);
+      const finalW=Math.max(190,Math.min(420,Math.round(startW+(ev.clientX-startX))));
+      try{localStorage.setItem('hm.v10.railW',String(finalW));}catch{/* optional */}
+    };
+    window.addEventListener('pointermove',onMove);
+    window.addEventListener('pointerup',onUp);
+    window.addEventListener('pointercancel',onUp);
+  };
   const [folded,setFolded]=useState(new Set<string>());
   const [compact,setCompact]=useState(()=>window.innerWidth<=790);
   const [previous,setPrevious]=useState<string>();
@@ -142,7 +195,7 @@ export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBr
             onClick={()=>app.setTone(app.tone==='dark'?'light':'dark')}><Icon name={app.tone==='dark'?'sun':'moon'}/></button>
         </div>
       </header>
-      <div className={`layout${railHidden?' rail-hidden':''}${rail?' drawer-open':''}`}>
+      <div className={`layout${railHidden?' rail-hidden':''}${rail?' drawer-open':''}`} style={{'--rail-w':`${railWidth}px`} as CSSProperties}>
         <aside id="workspace-rail" className={`rail${rail?' open':''}${railHidden?' is-hidden':''}`} aria-label="项目与会话">
           <div className="rail-inner">
             
@@ -172,11 +225,11 @@ export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBr
                     const on=app.route.page==='work'&&app.session?.id===s.id;
                     const hasDraft=shell.draftIds.has(s.id);
                     const state=s.pendingApprovalCount||s.status==='awaiting_approval'?'待审批':s.status==='running'?'运行中':hasDraft?'草稿':s.importMode==='mirror'?'镜像':'';
-                    const glyph=s.harnessKind==='agy'?'spark':s.harnessKind==='claude'?'sun':s.harnessKind==='codex'?'terminal':'wave';
+                    const visual=getCliEngineVisual(s.harnessKind,s.harnessId);
                     return <button key={s.id} type="button" data-act="session" data-id={s.id} className={`session-item${on?' current':''}`}
                       aria-current={on?'true':undefined} aria-label={[s.title,state,hasDraft&&state!=='草稿'?'有草稿':''].filter(Boolean).join('，')} onClick={()=>open(s)}
                       title={`${s.title} · ${app.harnesses.find((h)=>h.id===s.harnessId)?.displayName??s.harnessId}`}>
-                      <span className="eng-icon" data-engine={s.harnessKind}><Icon name={glyph} size={13}/></span>
+                      <span className={`eng-icon ${visual.toneClass}`} data-engine={s.harnessKind}><Icon name={visual.icon} size={13}/></span>
                       <span className="sess-title">{s.title}</span><span className={`sess-state${hasDraft?' draft':''}`}>
                       {app.pinned.has(s.id)&&<Icon name="pin" size={11}/>} <span data-status={s.status}>{state}</span></span></button>;
                   }):<p className="no-data">暂无会话</p>}
@@ -192,12 +245,26 @@ export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBr
               <button type="button" className="iconbtn" data-act="about" aria-label="工作台说明" onClick={()=>app.openDialog('about')}><Icon name="alert" size={15}/></button>
             </footer>
           </div>
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整左侧项目栏宽度"
+            title="拖拽调整宽度（双击还原）"
+            className={`rail-resizer${draggingRail?' is-dragging':''}`}
+            onPointerDown={startRailResize}
+            onDoubleClick={()=>{setRailWidth(236);try{localStorage.removeItem('hm.v10.railW');}catch{/* optional */}}}
+          />
         </aside>
         {rail&&<button type="button" className="scrim" data-act="close-side" aria-label="关闭侧栏浮层" tabIndex={-1} onClick={()=>setRail(false)}/>}
         <Suspense fallback={<main id="main" className="main-scroll" aria-busy="true"><p className="notice">正在加载视图…</p></main>}>
-          {app.route.page==='work'?<Room app={{...app,composerActions:bridge&&<ExtensionTray key={app.session?.id} app={app} bridge={bridge} items={pages.actions}/>}} focusTurn={shell.focusTurn} onFocused={shell.clearFocusedTurn}/>:
+          {app.route.page==='work'&&bridge&&chatPage?
+            <main id="main" className="main plugin-pages" tabIndex={-1}>
+              <header className="flex"><h2>{chatPage.title}</h2><button type="button" className="text-btn" onClick={()=>void app.openManagement?.('instances')}>实例与绑定</button></header>
+              <MountedPage key={chatPage.registrationKey} app={app} bridge={bridge} page={chatPage} context={chatContext}/>
+            </main>:
+            app.route.page==='work'?<Room app={{...app,composerActions:bridge&&<ExtensionTray key={app.session?.id} app={app} bridge={bridge} items={pages.actions}/>}} bridge={bridge} inspectorSlots={pages.inspectorTabs} focusTurn={shell.focusTurn} onFocused={shell.clearFocusedTurn} requestedInspect={requestedInspect} onInspectHandled={()=>setRequestedInspect(undefined)}/>:
             app.route.page==='plugin-pages'?<WorkspacePages app={app} bridge={bridge} {...pages}/>:WORK.has(app.route.page)?<WorkPage app={app}/>:
-            TOOLS.has(app.route.page)?<ToolsPages app={app}/>:
+            TOOLS.has(app.route.page)?<ToolsPages app={app} bridge={bridge}/>:
             PARALLEL.has(app.route.page)?<ParallelPages app={app}/>:
             <Dashboard app={app} draftIds={shell.draftIds} open={open} onNew={openNew}/>}
         </Suspense>
@@ -293,9 +360,9 @@ function ShellDialogs({app,onRetry,issue}:{app:DeskApp;onRetry:()=>void;issue:st
   </ManagedDialog>;
   const buildId=typeof window==='undefined'?undefined:(window as unknown as {harnessMateBridge?:{buildId?:string}}).harnessMateBridge?.buildId;
   if(kind==='about'||kind==='connection')return <ManagedDialog kind={kind} title={kind==='about'?'工作台说明':'本地连接'}
-    onClose={app.closeDialog} description={kind==='about'?'BLUE 10 · 使用现有本地后端':'浏览器与本地守护进程的实际状态。'}>
+    onClose={app.closeDialog} description={kind==='about'?'HarnessMate Desktop · 多引擎协同工作台':'浏览器与本地守护进程的实际状态。'}>
       {buildId&&<p className="notice">桌面构建 <code>{buildId}</code></p>}
-      <p className="notice">{kind==='about'?'这个工作台仅使用 V10 视图。会话、审批和文件操作仍由现有后端处理。'
+      <p className="notice">{kind==='about'?'基于微内核与对等插件架构运行，统一管理多 CLI 引擎、会话审批、代码检查点与扩展工作页。'
         : app.connected?'本地守护进程已连接。':issue||'正在连接本地守护进程。草稿仍可编辑。'}</p>
       <div className="modal-actions">{kind==='connection'&&<button className="btn" type="button" onClick={onRetry}>重试连接</button>}
         <button type="button" className="btn primary" data-initial onClick={app.closeDialog}>关闭</button></div>

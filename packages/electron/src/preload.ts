@@ -16,6 +16,25 @@ function usablePort(raw: string | undefined): string | undefined {
 }
 const daemonPort = usablePort(daemonPortArg) ?? usablePort(process.env.HARNESSMATE_PORT) ?? '4789';
 
+// The application may mount editors inside an open shadow root or a nested
+// plug-in slot. The document-level event.target is often the shell host.
+// Send no content, selection, or key data and leave native click/IME handling alone.
+if (process.platform === 'win32' && process.isMainFrame) {
+  const editableTarget = (event: Event) => {
+    if (!event.isTrusted) return;
+    const editable = event.composedPath().some((node) =>
+      node instanceof HTMLElement && (node.isContentEditable ||
+        node.matches('input:enabled, textarea:enabled')));
+    if (editable) ipcRenderer.send('desktop:focusEditable');
+  };
+  window.addEventListener('pointerdown', (event) => {
+    if (event.isPrimary && event.button === 0) editableTarget(event);
+  }, { capture: true, passive: true });
+  // Keyboard navigation and native labels can focus a text field without
+  // the initial pointer event having targeted the input itself.
+  window.addEventListener('focusin', editableTarget, { capture: true, passive: true });
+}
+
 contextBridge.exposeInMainWorld('harnessMateBridge', {
   buildId: process.env.HARNESSMATE_SOURCE_RUN === '1' ? process.env.HARNESSMATE_BUILD_ID : undefined,
   daemonUrl: `http://127.0.0.1:${daemonPort}`,

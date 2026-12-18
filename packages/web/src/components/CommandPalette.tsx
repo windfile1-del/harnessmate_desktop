@@ -17,11 +17,6 @@ import {
 } from '../api/peer-contracts';
 import { contributionRegistry } from '../kernel/contribution-registry';
 import {
-  ATMOSPHERES,
-  applyAtmosphereToDocument,
-  dispatchHmUiEvent,
-} from '../lib/atmosphere';
-import {
   commandKey,
   commandPaletteRegistry,
   delegatedSearchQuery,
@@ -326,32 +321,6 @@ export function CommandPaletteModal({ initialQuery, onClose }: { initialQuery: s
     modal('usage', '打开配额与用量', 'core.account-usage', ['usage', 'quota', '额度', '用量看板']);
     modal('remote_pairing', '移动端扫码联动', 'core.remote-mobile');
     modal('session_explorer', '打开会话检索与导入', explorerId, ['Session Explorer', '全文搜索', 'FTS']);
-    add('spatial:split', 'core', 'navigation', '◫ 开启 / 关闭左右双开分屏', () => {
-      dispatchHmUiEvent('hm:toggle-split');
-    }, ['split', 'dual', '分屏', '双开']);
-    add('spatial:mission', 'core', 'navigation', '⊞ 打开并行多 Agent 总控大屏', () => {
-      dispatchHmUiEvent('hm:set-spatial-mode', { mode: 'mission' });
-    }, ['mission', 'bento', '总控', '看板']);
-    add('spatial:workbench', 'core', 'navigation', '◫ 打开融合代码工作台', () => {
-      dispatchHmUiEvent('hm:set-spatial-mode', { mode: 'workbench' });
-    }, ['workbench', 'diff', '工作台']);
-    add('widget:note', 'core', 'navigation', '📝 打开 / 收起悬浮灵感便签与片段箱', () => {
-      dispatchHmUiEvent('hm:toggle-widget', { id: 'note' });
-    }, ['note', 'scratchpad', '便签', '片段']);
-    add('widget:pomo', 'core', 'navigation', '🍅 打开 / 收起悬浮专注番茄钟', () => {
-      dispatchHmUiEvent('hm:toggle-widget', { id: 'pomo' });
-    }, ['pomodoro', 'timer', '番茄钟']);
-    add('widget:telemetry', 'core', 'navigation', '◯ 打开 / 收起上下文能量仪表盘', () => {
-      dispatchHmUiEvent('hm:toggle-widget', { id: 'telemetry' });
-    }, ['context', 'telemetry', '上下文']);
-    add('loomi:feed', 'core', 'theme', '🌟 给星鼯 Loomi 投喂一颗星糖', () => {
-      dispatchHmUiEvent('hm:loomi-feed');
-    }, ['loomi', 'mascot', '飞鼠', '星糖']);
-    for (const atm of ATMOSPHERES) {
-      add(`atmosphere:${atm.id}`, 'core', 'theme', `${atm.icon} 切换液态玻璃主题：${atm.label}`, () => {
-        applyAtmosphereToDocument(atm.id);
-      }, ['theme', 'atmosphere', '液态玻璃', atm.id, atm.label]);
-    }
     for (const plugin of plugins) {
       const instId = getPluginInstanceId(plugin);
       if (!activePlugins.has(plugin.id) && !activePlugins.has(instId)) continue;

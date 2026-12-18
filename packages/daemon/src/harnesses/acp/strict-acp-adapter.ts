@@ -79,13 +79,67 @@ export interface AcpPermissionOption {
   _meta?: Record<string, unknown>;
 }
 
+export interface AcpConfigOptionChoice {
+  value: string;
+  name?: string;
+  description?: string;
+}
+
+export interface AcpConfigOptionGroup {
+  group: string;
+  name?: string;
+  options: AcpConfigOptionChoice[];
+}
+
+export type AcpConfigOptionEntry = AcpConfigOptionChoice | AcpConfigOptionGroup;
+
 export interface AcpConfigOption {
   id: string;
   name?: string;
   category?: string;
   type?: string;
   currentValue?: string;
-  options?: Array<{ value: string; name?: string; description?: string }>;
+  options?: AcpConfigOptionEntry[];
+}
+
+export interface FlattenedAcpConfigChoice {
+  value: string;
+  name?: string;
+  description?: string;
+  group?: string;
+}
+
+export function flattenAcpConfigOptionChoices(
+  options: readonly AcpConfigOptionEntry[] | undefined,
+): FlattenedAcpConfigChoice[] {
+  if (!Array.isArray(options)) return [];
+  const out: FlattenedAcpConfigChoice[] = [];
+  for (const entry of options) {
+    if (!entry || typeof entry !== 'object') continue;
+    if ('options' in entry && Array.isArray(entry.options)) {
+      const groupName =
+        (typeof entry.name === 'string' && entry.name.trim()) ||
+        (typeof entry.group === 'string' && entry.group.trim()) ||
+        undefined;
+      for (const child of entry.options) {
+        if (child && typeof child.value === 'string') {
+          out.push({
+            value: child.value,
+            ...(typeof child.name === 'string' ? { name: child.name } : {}),
+            ...(typeof child.description === 'string' ? { description: child.description } : {}),
+            ...(groupName ? { group: groupName } : {}),
+          });
+        }
+      }
+    } else if ('value' in entry && typeof entry.value === 'string') {
+      out.push({
+        value: entry.value,
+        ...(typeof entry.name === 'string' ? { name: entry.name } : {}),
+        ...(typeof entry.description === 'string' ? { description: entry.description } : {}),
+      });
+    }
+  }
+  return out;
 }
 
 export interface AcpSessionNewResult {
@@ -110,7 +164,54 @@ export interface AcpLiveProbeSnapshot {
   configOptions?: AcpConfigOption[];
 }
 
-const VALID_ACP_EFFORTS = new Set<ReasoningEffort>(['low', 'medium', 'high', 'xhigh', 'max']);
+const VALID_ACP_EFFORTS = new Set<ReasoningEffort>([
+  'none',
+  'disabled',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+]);
+
+export function normalizeAcpEffortValue(raw: string | undefined | null): ReasoningEffort | null {
+  if (typeof raw !== 'string') return null;
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) return null;
+  if (normalized === 'off' || normalized === 'none') return 'none';
+  if (normalized === 'disabled') return 'disabled';
+  if (VALID_ACP_EFFORTS.has(normalized as ReasoningEffort)) {
+    return normalized as ReasoningEffort;
+  }
+  return null;
+}
+
+export function extractAcpReasoningEfforts(
+  configOptions: readonly AcpConfigOption[] | undefined,
+): { efforts: ReasoningEffort[]; defaultEffort?: ReasoningEffort } {
+  if (!Array.isArray(configOptions) || configOptions.length === 0) {
+    return { efforts: [] };
+  }
+  const effortOpt = configOptions.find(
+    (c) => c.id === 'thought_level' || c.id === 'reasoning_effort' || c.category === 'thought_level',
+  );
+  if (!effortOpt) return { efforts: [] };
+  const efforts: ReasoningEffort[] = [];
+  for (const choice of flattenAcpConfigOptionChoices(effortOpt.options)) {
+    const mapped = normalizeAcpEffortValue(choice.value);
+    if (mapped && !efforts.includes(mapped)) {
+      efforts.push(mapped);
+    }
+  }
+  const defaultEffort = normalizeAcpEffortValue(effortOpt.currentValue) ?? undefined;
+  return {
+    efforts,
+    ...(defaultEffort && (efforts.length === 0 || efforts.includes(defaultEffort))
+      ? { defaultEffort }
+      : {}),
+  };
+}
 const DEFAULT_SESSION_LOAD_REPLAY_IDLE_MS = 2000;
 const RESERVED_ENV_SET = new Set<string>(DEFAULT_STRIP_ENV_KEYS);
 const VERSION_CACHE_TTL_MS = 5 * 60_000;
@@ -181,15 +282,11 @@ export function mapAcpConfigOptionsToDescriptors(
       });
       continue;
     }
-    const choices = Array.isArray(opt.options)
-      ? opt.options
-          .filter((o) => o && typeof o.value === 'string')
-          .map((o) => ({
-            value: o.value,
-            label: o.name?.trim() || o.value,
-            ...(o.description ? { description: o.description } : {}),
-          }))
-      : [];
+    const choices = flattenAcpConfigOptionChoices(opt.options).map((o) => ({
+      value: o.value,
+      label: o.name?.trim() || o.value,
+      ...(o.description ? { description: o.description } : {}),
+    }));
     if (choices.length > 0 || opt.type === 'select' || !opt.type) {
       descriptors.push({
         key,
@@ -209,7 +306,13 @@ export interface AcpFlavorPolicy {
   readonly permissionModes: PermissionMode[];
   readonly presentation: HarnessPresentationMeta;
   readonly defaultNativeCommands: string[];
+  /** Set to false when the ACP server explicitly omits `session/set_mode` (e.g., automation-only ACP). */
+  readonly supportsModes?: boolean;
   resolveContinuationKey?(opts: AcpAdapterOptions): string | undefined;
+  resolveModelSelection?(
+    requestedModel: string,
+    advertisedChoices: readonly FlattenedAcpConfigChoice[],
+  ): string | undefined;
   shouldEmitAvailableCommandsAsBlock?(): boolean;
   extractPermissionSecurityWarning?(options: AcpPermissionOption[]): string | undefined;
   resolveModeWithEnforcement?(
@@ -352,7 +455,6 @@ export class AcpAdapter implements HarnessAdapter {
   readonly isCustom?: boolean;
   readonly flavor: AcpFlavor;
   readonly presentation: HarnessPresentationMeta;
-  readonly capabilities: HarnessCapabilities;
 
   protected readonly command: string;
   protected readonly args: string[];
@@ -369,6 +471,7 @@ export class AcpAdapter implements HarnessAdapter {
   protected liveConfigOptions: AcpConfigOption[] = [];
   protected liveNativeCommands: string[] | null = null;
   protected lastSupportsEmbeddedContext: boolean | null = null;
+  protected lastSupportsImageInput: boolean | null = null;
   protected authRequired = false;
   protected readonly onConfigOptionsObserved?: (opts: AcpConfigOption[]) => void;
   protected readonly onDetailedCommandsObserved?: (
@@ -407,14 +510,19 @@ export class AcpAdapter implements HarnessAdapter {
       ...this.flavorPolicy.presentation,
       ...(opts.presentation ?? {}),
     };
-    this.capabilities = {
+  }
+
+  get capabilities(): HarnessCapabilities {
+    const observed = extractAcpReasoningEfforts(this.liveConfigOptions);
+    return {
       streaming: true,
       interactiveApproval: true,
-      reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+      reasoningEfforts:
+        observed.efforts.length > 0 ? observed.efforts : ['low', 'medium', 'high', 'xhigh'],
       permissionModes: [...this.flavorPolicy.permissionModes],
       sessionResume: true,
       sessionFork: false,
-      imageInput: true,
+      imageInput: this.lastSupportsImageInput ?? true,
       subagents: true,
     };
   }
@@ -544,7 +652,7 @@ export class AcpAdapter implements HarnessAdapter {
       health,
       healthMessage,
       capabilities: this.capabilities,
-      // AGY learns version-gated capabilities from this very probe.
+      // The ACP backend learns version-gated capabilities from this very probe.
       capabilitiesV2: this.capabilitiesV2,
       presentation: this.presentation,
       optionDescriptors: descriptors,
@@ -625,16 +733,21 @@ export class AcpAdapter implements HarnessAdapter {
           clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
           clientInfo: { name: 'harnessmate-probe', version: '0.1.0' },
         },
-        12_000,
+        25_000,
       )) as {
         agentInfo?: { version?: string };
-        agentCapabilities?: { promptCapabilities?: { embeddedContext?: boolean } };
+        agentCapabilities?: { promptCapabilities?: { embeddedContext?: boolean; image?: boolean } };
         authMethods?: Array<{ id?: string }>;
       };
 
       if (initRes?.agentCapabilities?.promptCapabilities?.embeddedContext !== undefined) {
         this.lastSupportsEmbeddedContext = Boolean(
           initRes.agentCapabilities.promptCapabilities.embeddedContext,
+        );
+      }
+      if (initRes?.agentCapabilities?.promptCapabilities?.image !== undefined) {
+        this.lastSupportsImageInput = Boolean(
+          initRes.agentCapabilities.promptCapabilities.image,
         );
       }
 
@@ -648,7 +761,7 @@ export class AcpAdapter implements HarnessAdapter {
       const sessRes = (await rpc.request(
         'session/new',
         { cwd: process.cwd(), mcpServers: [] },
-        20_000,
+        25_000,
       )) as AcpSessionNewResult;
 
       this.authRequired = false;
@@ -839,11 +952,13 @@ export function parseAcpModelCatalog(
   const availableVariants = sessRes?.models?.availableModels ?? [];
   const configOptions = sessRes?.configOptions ?? [];
   const modelOpt = configOptions.find((c) => c.id === 'model' || c.category === 'model');
+  const observedEfforts = extractAcpReasoningEfforts(configOptions);
 
   // Prefer clean base models from configOptions (paired with supported efforts derived from availableModels)
-  if (modelOpt?.options && modelOpt.options.length > 0) {
-    const defaultModelId = modelOpt.currentValue ?? modelOpt.options[0]!.value;
-    const models: HarnessModelInfo[] = modelOpt.options.map((opt) => {
+  const flattenedModelChoices = flattenAcpConfigOptionChoices(modelOpt?.options);
+  if (flattenedModelChoices.length > 0) {
+    const defaultModelId = modelOpt?.currentValue ?? flattenedModelChoices[0]!.value;
+    const models: HarnessModelInfo[] = flattenedModelChoices.map((opt) => {
       const efforts: ReasoningEffort[] = [];
       for (const v of availableVariants) {
         if (v.modelId.startsWith(`${opt.value}-`)) {
@@ -853,12 +968,26 @@ export function parseAcpModelCatalog(
           }
         }
       }
+      const effectiveEfforts =
+        efforts.length > 0
+          ? efforts
+          : observedEfforts.efforts.length > 0
+            ? observedEfforts.efforts
+            : undefined;
+      const effectiveDefaultEffort =
+        effectiveEfforts &&
+        observedEfforts.defaultEffort &&
+        effectiveEfforts.includes(observedEfforts.defaultEffort)
+          ? observedEfforts.defaultEffort
+          : undefined;
       return {
         id: opt.value,
         displayName: opt.name ?? opt.value,
-        group: classifyGroup(opt.value),
+        ...(opt.description ? { description: opt.description } : {}),
+        group: opt.group ?? classifyGroup(opt.value),
         isDefault: opt.value === defaultModelId,
-        supportedEfforts: efforts.length > 0 ? efforts : undefined,
+        supportedEfforts: effectiveEfforts,
+        ...(effectiveDefaultEffort ? { defaultEffort: effectiveDefaultEffort } : {}),
         inputModalities: ['text', 'image'],
       };
     });
@@ -872,6 +1001,8 @@ export function parseAcpModelCatalog(
     displayName: m.name ?? m.modelId,
     group: classifyGroup(m.modelId),
     isDefault: m.modelId === defaultModelId,
+    ...(observedEfforts.efforts.length > 0 ? { supportedEfforts: observedEfforts.efforts } : {}),
+    ...(observedEfforts.defaultEffort ? { defaultEffort: observedEfforts.defaultEffort } : {}),
     inputModalities: ['text', 'image'],
   }));
   return { models, defaultModelId };
@@ -973,6 +1104,8 @@ export class AcpSessionHandle implements AdapterSessionHandle {
   private appliedModeId?: string;
   private _nativeSessionId: string | null = null;
   private currentTurnId: string | null = null;
+  private readonly inFlightPromptIds = new Set<string | number>();
+  private unacknowledgedCancelTimer: ReturnType<typeof setTimeout> | null = null;
   private assistantAccum = '';
   private thinkingAccum = '';
   private nativeCommandAbort?: AbortController;
@@ -991,6 +1124,7 @@ export class AcpSessionHandle implements AdapterSessionHandle {
   private observedTierName: string | null = null;
   private backgroundWorkUntilMs = 0;
   private supportsEmbeddedContext = false;
+  private supportsSessionClose = false;
   private isHistoryReplayActive = false;
   private capabilitySnapshotRevision = 0;
   private readonly nativeHooks?: NativeRuntimeHooks;
@@ -1066,7 +1200,14 @@ export class AcpSessionHandle implements AdapterSessionHandle {
   getNativeSessionSignals() {
     return {
       advertisedCommands: this.observedCommands,
-      configOptions: this.configOptions,
+      configOptions: this.configOptions.map((opt) => ({
+        id: opt.id,
+        ...(opt.name !== undefined ? { name: opt.name } : {}),
+        ...(opt.category !== undefined ? { category: opt.category } : {}),
+        ...(opt.type !== undefined ? { type: opt.type } : {}),
+        ...(opt.currentValue !== undefined ? { currentValue: opt.currentValue } : {}),
+        ...(opt.options !== undefined ? { options: flattenAcpConfigOptionChoices(opt.options) } : {}),
+      })),
       advertisedModes: this.availableModes?.availableModes,
       effectiveModel: this.activeConfirmedModel,
       effectiveEffort: this.activeConfirmedEffort,
@@ -1082,7 +1223,7 @@ export class AcpSessionHandle implements AdapterSessionHandle {
       agentCapabilities?: {
         mcpCapabilities?: { http?: boolean };
         promptCapabilities?: { embeddedContext?: boolean };
-        sessionCapabilities?: { resume?: unknown };
+        sessionCapabilities?: { resume?: unknown; close?: unknown; list?: unknown };
       };
       authMethods?: Array<{ id?: string; name?: string }>;
     };
@@ -1109,6 +1250,9 @@ export class AcpSessionHandle implements AdapterSessionHandle {
 
     this.supportsEmbeddedContext = Boolean(
       initRes?.agentCapabilities?.promptCapabilities?.embeddedContext,
+    );
+    this.supportsSessionClose = Boolean(
+      initRes?.agentCapabilities?.sessionCapabilities?.close,
     );
     this.runtimeOpts.onEmbeddedContextSupportChanged?.(this.supportsEmbeddedContext);
 
@@ -1244,7 +1388,7 @@ export class AcpSessionHandle implements AdapterSessionHandle {
       });
       return false;
     }
-    const allowed = new Set((opt.options ?? []).map((o) => o.value));
+    const allowed = new Set(flattenAcpConfigOptionChoices(opt.options).map((o) => o.value));
     if (allowed.size > 0 && !allowed.has(value)) {
       this.emit({
         type: 'diagnostic.log',
@@ -1290,7 +1434,7 @@ export class AcpSessionHandle implements AdapterSessionHandle {
     this.runtimeOpts.onSessionCatalogObserved?.(res);
     const modelOpt = this.configOptions.find((c) => c.id === 'model' || c.category === 'model');
     const effortOpt = this.configOptions.find(
-      (c) => c.id === 'thought_level' || c.category === 'thought_level',
+      (c) => c.id === 'thought_level' || c.id === 'reasoning_effort' || c.category === 'thought_level',
     );
     this.activeConfirmedModel = modelOpt?.currentValue ?? res.models?.currentModelId ?? this.activeConfirmedModel;
     this.activeConfirmedEffort = effortOpt?.currentValue ?? this.activeConfirmedEffort;
@@ -1316,11 +1460,14 @@ export class AcpSessionHandle implements AdapterSessionHandle {
 
     if (requestedModel) {
       const modelOpt = this.configOptions.find((c) => c.id === 'model' || c.category === 'model');
-      const optionValues = new Set((modelOpt?.options ?? []).map((o) => o.value));
+      const flattenedChoices = flattenAcpConfigOptionChoices(modelOpt?.options);
+      const optionValues = new Set(flattenedChoices.map((o) => o.value));
 
-      let targetBaseModel = requestedModel;
+      let targetBaseModel =
+        this.runtimeOpts.flavorPolicy.resolveModelSelection?.(requestedModel, flattenedChoices) ??
+        requestedModel;
       let inferredEffort: string | undefined;
-      if (!optionValues.has(requestedModel) && optionValues.size > 0) {
+      if (!optionValues.has(targetBaseModel) && optionValues.size > 0) {
         for (const baseVal of optionValues) {
           if (requestedModel.startsWith(`${baseVal}-`)) {
             targetBaseModel = baseVal;
@@ -1355,10 +1502,19 @@ export class AcpSessionHandle implements AdapterSessionHandle {
       }
 
       if (!switched) {
-        const variantTarget =
+        let variantTarget =
           requestedEffort && this.availableVariantIds.has(`${targetBaseModel}-${requestedEffort}`)
             ? `${targetBaseModel}-${requestedEffort}`
             : requestedModel;
+        if (!this.availableVariantIds.has(variantTarget) && this.availableVariantIds.size > 0) {
+          const fallbackPreferred =
+            [`${targetBaseModel}-high`, `${targetBaseModel}-medium`, `${targetBaseModel}-low`].find((candidate) =>
+              this.availableVariantIds.has(candidate),
+            ) ?? [...this.availableVariantIds].find((candidate) => candidate.startsWith(`${targetBaseModel}-`));
+          if (fallbackPreferred) {
+            variantTarget = fallbackPreferred;
+          }
+        }
         try {
           await this.rpc.request(
             'session/set_model',
@@ -1414,53 +1570,59 @@ export class AcpSessionHandle implements AdapterSessionHandle {
     }
 
     if (patch.permissionMode && (!this.permissionModeConfigured || patch.permissionMode !== this.permissionMode)) {
-      const requested = mapPermissionModeToAcpMode(patch.permissionMode);
-      const advertised = this.availableModes?.availableModes;
-      const modeResolution = this.runtimeOpts.flavorPolicy.resolveModeWithEnforcement
-        ? this.runtimeOpts.flavorPolicy.resolveModeWithEnforcement(
-            requested,
-            advertised,
-            patch.permissionMode,
-          )
-        : {
-            modeId: this.runtimeOpts.flavorPolicy.resolveModeId(
+      if (this.runtimeOpts.flavorPolicy.supportsModes === false) {
+        this.permissionEnforcement = 'client_guard';
+        this.permissionMode = patch.permissionMode;
+        this.permissionModeConfigured = true;
+      } else {
+        const requested = mapPermissionModeToAcpMode(patch.permissionMode);
+        const advertised = this.availableModes?.availableModes;
+        const modeResolution = this.runtimeOpts.flavorPolicy.resolveModeWithEnforcement
+          ? this.runtimeOpts.flavorPolicy.resolveModeWithEnforcement(
               requested,
               advertised,
               patch.permissionMode,
-            ),
-            enforcement: 'native' as const,
-          };
-      const acpMode = modeResolution.modeId;
-      this.permissionEnforcement = modeResolution.enforcement;
-      if (acpMode !== this.appliedModeId) {
-        try {
-          await this.rpc.request(
-            'session/set_mode',
-            { sessionId: this._nativeSessionId, modeId: acpMode },
-            4000,
-          );
-          this.appliedModeId = acpMode;
-        } catch (err) {
-          if (this.runtimeOpts.flavorPolicy.shouldThrowOnModeError(patch.permissionMode, this.appliedModeId)) {
-            throw err;
+            )
+          : {
+              modeId: this.runtimeOpts.flavorPolicy.resolveModeId(
+                requested,
+                advertised,
+                patch.permissionMode,
+              ),
+              enforcement: 'native' as const,
+            };
+        const acpMode = modeResolution.modeId;
+        this.permissionEnforcement = modeResolution.enforcement;
+        if (acpMode !== this.appliedModeId) {
+          try {
+            await this.rpc.request(
+              'session/set_mode',
+              { sessionId: this._nativeSessionId, modeId: acpMode },
+              4000,
+            );
+            this.appliedModeId = acpMode;
+          } catch (err) {
+            if (this.runtimeOpts.flavorPolicy.shouldThrowOnModeError(patch.permissionMode, this.appliedModeId)) {
+              throw err;
+            }
+            this.permissionEnforcement = 'client_guard';
+            this.emit({
+              type: 'diagnostic.log',
+              level: 'warn',
+              stream: 'protocol',
+              message: `ACP session/set_mode "${acpMode}" unsupported; enforcing client_guard for ${patch.permissionMode}`,
+            });
           }
-          this.permissionEnforcement = 'client_guard';
-          this.emit({
-            type: 'diagnostic.log',
-            level: 'warn',
-            stream: 'protocol',
-            message: `ACP session/set_mode "${acpMode}" unsupported; enforcing client_guard for ${patch.permissionMode}`,
-          });
         }
+        this.permissionMode = patch.permissionMode;
+        this.permissionModeConfigured = true;
       }
-      this.permissionMode = patch.permissionMode;
-      this.permissionModeConfigured = true;
     }
 
     const effortOptAfter = this.configOptions.find(
-      (c) => c.id === 'thought_level' || c.category === 'thought_level',
+      (c) => c.id === 'thought_level' || c.id === 'reasoning_effort' || c.category === 'thought_level',
     );
-    const availableThoughtLevels = (effortOptAfter?.options ?? [])
+    const availableThoughtLevels = flattenAcpConfigOptionChoices(effortOptAfter?.options)
       .map((o) => o.value)
       .filter((v): v is string => typeof v === 'string' && v.length > 0);
     this.emit({
@@ -1475,10 +1637,15 @@ export class AcpSessionHandle implements AdapterSessionHandle {
     this.nativeHooks?.onSessionSignalsChanged?.(this);
   }
 
+  syncPermissionMode(mode: PermissionMode): void {
+    this.permissionMode = mode;
+    this.permissionModeConfigured = true;
+  }
+
   private async applyEffortOption(effort: string): Promise<void> {
     if (!this._nativeSessionId) return;
     const effortOpt = this.configOptions.find(
-      (c) => c.id === 'thought_level' || c.category === 'thought_level',
+      (c) => c.id === 'thought_level' || c.id === 'reasoning_effort' || c.category === 'thought_level',
     );
     if (!effortOpt) {
       this.emit({
@@ -1489,20 +1656,29 @@ export class AcpSessionHandle implements AdapterSessionHandle {
       });
       return;
     }
-    const allowed = new Set((effortOpt.options ?? []).map((o) => o.value));
-    if (allowed.size > 0 && !allowed.has(effort)) {
-      this.emit({
-        type: 'diagnostic.log',
-        level: 'warn',
-        stream: 'protocol',
-        message: `ACP thought_level "${effort}" skipped: not in advertised choices`,
-      });
-      return;
+    const allowed = new Set(flattenAcpConfigOptionChoices(effortOpt.options).map((o) => o.value));
+    let resolvedEffort = effort;
+    if (allowed.size > 0 && !allowed.has(resolvedEffort)) {
+      if ((effort === 'none' || effort === 'disabled') && allowed.has('off')) {
+        resolvedEffort = 'off';
+      } else if (effort === 'off' && allowed.has('none')) {
+        resolvedEffort = 'none';
+      } else if (effort === 'off' && allowed.has('disabled')) {
+        resolvedEffort = 'disabled';
+      } else {
+        this.emit({
+          type: 'diagnostic.log',
+          level: 'warn',
+          stream: 'protocol',
+          message: `ACP thought_level "${effort}" skipped: not in advertised choices`,
+        });
+        return;
+      }
     }
     try {
       const res = (await this.rpc.request(
         'session/set_config_option',
-        { sessionId: this._nativeSessionId, configId: effortOpt.id, value: effort },
+        { sessionId: this._nativeSessionId, configId: effortOpt.id, value: resolvedEffort },
         4000,
       )) as { configOptions?: AcpConfigOption[] };
       if (Array.isArray(res?.configOptions)) {
@@ -1510,9 +1686,9 @@ export class AcpSessionHandle implements AdapterSessionHandle {
         this.runtimeOpts.onConfigOptionsUpdated?.(this.configOptions);
       }
       const updated = this.configOptions.find(
-        (c) => c.id === 'thought_level' || c.category === 'thought_level',
+        (c) => c.id === 'thought_level' || c.id === 'reasoning_effort' || c.category === 'thought_level',
       );
-      this.activeConfirmedEffort = updated?.currentValue ?? effort;
+      this.activeConfirmedEffort = updated?.currentValue ?? resolvedEffort;
     } catch (err) {
       this.emit({
         type: 'diagnostic.log',
@@ -1660,6 +1836,11 @@ export class AcpSessionHandle implements AdapterSessionHandle {
     }
 
     this.currentTurnId = input.turnId;
+    this.inFlightPromptIds.clear();
+    if (this.unacknowledgedCancelTimer) {
+      clearTimeout(this.unacknowledgedCancelTimer);
+      this.unacknowledgedCancelTimer = null;
+    }
     this.assistantAccum = '';
     this.thinkingAccum = '';
     this.emit({ type: 'turn.started', turnId: input.turnId });
@@ -1682,6 +1863,7 @@ export class AcpSessionHandle implements AdapterSessionHandle {
         ? this.runtimeOpts.flavorPolicy.beforeTurnPrompt(sessionId)
         : undefined;
     let promptContext: PromptContext | null = null;
+    let activeRpcId: string | number | undefined;
     const runPrompt = async () => {
       try {
         const reqMeta = this.rpc.requestWithMeta<{ stopReason?: string }>(
@@ -1692,6 +1874,8 @@ export class AcpSessionHandle implements AdapterSessionHandle {
           },
           15 * 60_000,
         );
+        activeRpcId = reqMeta.rpcId;
+        this.inFlightPromptIds.add(reqMeta.rpcId);
         if (this.nativeHooks) {
           promptContext = {
             turnId: capturedTurnId,
@@ -1708,6 +1892,7 @@ export class AcpSessionHandle implements AdapterSessionHandle {
         return await reqMeta.promise;
       } catch (err) {
         if (driverUsed === 'acp_embedded_context' && isEmbeddedContextRejectionError(err)) {
+          if (activeRpcId !== undefined) this.inFlightPromptIds.delete(activeRpcId);
           this.supportsEmbeddedContext = false;
           this.runtimeOpts.onEmbeddedContextSupportChanged?.(false);
           this.emit({
@@ -1728,6 +1913,8 @@ export class AcpSessionHandle implements AdapterSessionHandle {
             },
             15 * 60_000,
           );
+          activeRpcId = retryMeta.rpcId;
+          this.inFlightPromptIds.add(retryMeta.rpcId);
           if (this.nativeHooks) {
             promptContext = {
               turnId: capturedTurnId,
@@ -1747,113 +1934,131 @@ export class AcpSessionHandle implements AdapterSessionHandle {
       }
     };
 
-    void runPrompt().then(
-      (res) => {
-        this.hasAcpTurn = true;
-        this.runtimeOpts.onAuthenticated?.();
-        const stopReason = res?.stopReason ?? 'end_turn';
-        const isCurrentTurn = this.currentTurnId === capturedTurnId;
+    const settlePromptSuccess = (res: { stopReason?: string } | undefined, settledRpcId: string | number | undefined, ctx: PromptContext | null) => {
+      if (settledRpcId !== undefined) this.inFlightPromptIds.delete(settledRpcId);
+      if (this.inFlightPromptIds.size === 0 && this.unacknowledgedCancelTimer) {
+        clearTimeout(this.unacknowledgedCancelTimer);
+        this.unacknowledgedCancelTimer = null;
+      }
+      this.hasAcpTurn = true;
+      this.runtimeOpts.onAuthenticated?.();
+      const stopReason = res?.stopReason ?? 'end_turn';
+      const isCurrentTurn = this.currentTurnId === capturedTurnId;
 
-        let nativeSettlement = null;
-        if (promptContext && this.nativeHooks?.onPromptSettled) {
-          try {
-            nativeSettlement = this.nativeHooks.onPromptSettled(promptContext, {
-              ok: true,
-              stopReason,
-              isCurrentTurn,
-            });
-          } catch (hookErr) {
-            this.emit({
-              type: 'diagnostic.log',
-              level: 'error',
-              stream: 'protocol',
-              message: `Native onPromptSettled hook threw: ${hookErr instanceof Error ? hookErr.message : String(hookErr)}`,
-            });
-            nativeSettlement = null;
-          }
-        }
-
-        // Captured PromptContext guard: never allow a stale response from an earlier cancelled turn
-        // to overwrite or settle a newer turn currently occupying `currentTurnId`.
-        if (!isCurrentTurn) return;
-        if (nativeSettlement?.kind === 'held') {
-          return;
-        }
-        this.currentTurnId = null;
-
-        if (this.thinkingAccum) {
-          const text = this.thinkingAccum;
-          this.thinkingAccum = '';
-          this.emit({ type: 'thinking.completed', turnId: capturedTurnId, text });
-        }
-        if (this.assistantAccum) {
-          const text = this.assistantAccum;
-          this.assistantAccum = '';
+      let nativeSettlement = null;
+      if (ctx && this.nativeHooks?.onPromptSettled) {
+        try {
+          nativeSettlement = this.nativeHooks.onPromptSettled(ctx, {
+            ok: true,
+            stopReason,
+            isCurrentTurn,
+          });
+        } catch (hookErr) {
           this.emit({
-            type: 'message.assistant.completed',
+            type: 'diagnostic.log',
+            level: 'error',
+            stream: 'protocol',
+            message: `Native onPromptSettled hook threw: ${hookErr instanceof Error ? hookErr.message : String(hookErr)}`,
+          });
+          nativeSettlement = null;
+        }
+      }
+
+      // Captured PromptContext guard: never allow a stale response from an earlier cancelled turn
+      // to overwrite or settle a newer turn currently occupying `currentTurnId`.
+      if (!isCurrentTurn) return;
+      // Seamless mid-turn steering guard: if a steered prompt is still active on this turn,
+      // do not terminate the turn when the superseded initial prompt returns `cancelled` / `end_turn`.
+      if (this.inFlightPromptIds.size > 0) return;
+      if (nativeSettlement?.kind === 'held') {
+        return;
+      }
+      this.currentTurnId = null;
+
+      if (this.thinkingAccum) {
+        const text = this.thinkingAccum;
+        this.thinkingAccum = '';
+        this.emit({ type: 'thinking.completed', turnId: capturedTurnId, text });
+      }
+      if (this.assistantAccum) {
+        const text = this.assistantAccum;
+        this.assistantAccum = '';
+        this.emit({
+          type: 'message.assistant.completed',
+          turnId: capturedTurnId,
+          text,
+        });
+      }
+
+      if (stopReason === 'cancelled') {
+        this.emit({ type: 'turn.cancelled', turnId: capturedTurnId });
+      } else {
+        const outcome =
+          sessionId && this.runtimeOpts.flavorPolicy.afterTurnPrompt
+            ? this.runtimeOpts.flavorPolicy.afterTurnPrompt(
+                sessionId,
+                beforeToken,
+                capturedTurnId,
+                (ev) => this.emit(ev),
+              )
+            : null;
+        if (outcome?.failed) {
+          this.emit({
+            type: 'turn.failed',
             turnId: capturedTurnId,
-            text,
+            message: outcome.message || 'Agent turn failed silently',
+            ...(outcome.code ? { code: outcome.code } : {}),
+            ...(outcome.failureClass ? { failureClass: outcome.failureClass } : {}),
+            ...(outcome.resetAt !== undefined ? { resetAt: outcome.resetAt } : {}),
+          });
+        } else {
+          this.emit({ type: 'turn.completed', turnId: capturedTurnId, stopReason });
+        }
+      }
+    };
+
+    const settlePromptFailure = (err: Error, settledRpcId: string | number | undefined, ctx: PromptContext | null) => {
+      if (settledRpcId !== undefined) this.inFlightPromptIds.delete(settledRpcId);
+      if (this.inFlightPromptIds.size === 0 && this.unacknowledgedCancelTimer) {
+        clearTimeout(this.unacknowledgedCancelTimer);
+        this.unacknowledgedCancelTimer = null;
+      }
+      const authErr = isAcpAuthRequiredError(err);
+      const isCurrentTurn = this.currentTurnId === capturedTurnId;
+      if (ctx && this.nativeHooks?.onPromptSettled) {
+        try {
+          this.nativeHooks.onPromptSettled(ctx, {
+            ok: false,
+            message: err.message,
+            ...(authErr ? { code: 'unauthenticated' } : {}),
+            isCurrentTurn,
+          });
+        } catch (hookErr) {
+          this.emit({
+            type: 'diagnostic.log',
+            level: 'error',
+            stream: 'protocol',
+            message: `Native onPromptSettled error hook threw: ${hookErr instanceof Error ? hookErr.message : String(hookErr)}`,
           });
         }
+      }
+      if (!isCurrentTurn) return;
+      if (this.inFlightPromptIds.size > 0) return;
+      this.currentTurnId = null;
+      if (authErr) {
+        this.runtimeOpts.onAuthRequired?.();
+      }
+      this.emit({
+        type: 'turn.failed',
+        turnId: capturedTurnId,
+        message: err.message,
+        ...(authErr ? { code: 'unauthenticated' } : {}),
+      });
+    };
 
-        if (stopReason === 'cancelled') {
-          this.emit({ type: 'turn.cancelled', turnId: capturedTurnId });
-        } else {
-          const outcome =
-            sessionId && this.runtimeOpts.flavorPolicy.afterTurnPrompt
-              ? this.runtimeOpts.flavorPolicy.afterTurnPrompt(
-                  sessionId,
-                  beforeToken,
-                  capturedTurnId,
-                  (ev) => this.emit(ev),
-                )
-              : null;
-          if (outcome?.failed) {
-            this.emit({
-              type: 'turn.failed',
-              turnId: capturedTurnId,
-              message: outcome.message || 'Agent turn failed silently',
-              ...(outcome.code ? { code: outcome.code } : {}),
-              ...(outcome.failureClass ? { failureClass: outcome.failureClass } : {}),
-              ...(outcome.resetAt !== undefined ? { resetAt: outcome.resetAt } : {}),
-            });
-          } else {
-            this.emit({ type: 'turn.completed', turnId: capturedTurnId, stopReason });
-          }
-        }
-      },
-      (err: Error) => {
-        const authErr = isAcpAuthRequiredError(err);
-        const isCurrentTurn = this.currentTurnId === capturedTurnId;
-        if (promptContext && this.nativeHooks?.onPromptSettled) {
-          try {
-            this.nativeHooks.onPromptSettled(promptContext, {
-              ok: false,
-              message: err.message,
-              ...(authErr ? { code: 'unauthenticated' } : {}),
-              isCurrentTurn,
-            });
-          } catch (hookErr) {
-            this.emit({
-              type: 'diagnostic.log',
-              level: 'error',
-              stream: 'protocol',
-              message: `Native onPromptSettled error hook threw: ${hookErr instanceof Error ? hookErr.message : String(hookErr)}`,
-            });
-          }
-        }
-        if (!isCurrentTurn) return;
-        this.currentTurnId = null;
-        if (authErr) {
-          this.runtimeOpts.onAuthRequired?.();
-        }
-        this.emit({
-          type: 'turn.failed',
-          turnId: capturedTurnId,
-          message: err.message,
-          ...(authErr ? { code: 'unauthenticated' } : {}),
-        });
-      },
+    void runPrompt().then(
+      (res) => settlePromptSuccess(res, activeRpcId, promptContext),
+      (err: Error) => settlePromptFailure(err, activeRpcId, promptContext),
     );
 
     return { driverUsed };
@@ -1866,11 +2071,26 @@ export class AcpSessionHandle implements AdapterSessionHandle {
       return;
     }
     if (!this._nativeSessionId) return;
+    const hadInFlight = this.inFlightPromptIds.size > 0 || Boolean(this.currentTurnId);
     this.rpc.notify('session/cancel', { sessionId: this._nativeSessionId });
     if (this.currentTurnId) {
       const turnId = this.currentTurnId;
       this.currentTurnId = null;
       this.emit({ type: 'turn.cancelled', turnId });
+    }
+    if (hadInFlight && this.inFlightPromptIds.size > 0) {
+      if (this.unacknowledgedCancelTimer) clearTimeout(this.unacknowledgedCancelTimer);
+      // If the ACP child process is wedged (e.g. hung subprocess holding stdout open) and fails
+      // to settle the cancelled session/prompt within 2.5s, forcibly dispose the process tree
+      // so future turns cleanly respawn and resume via session/load.
+      this.unacknowledgedCancelTimer = setTimeout(() => {
+        this.unacknowledgedCancelTimer = null;
+        if (this.inFlightPromptIds.size > 0 && !this.currentTurnId) {
+          this.inFlightPromptIds.clear();
+          void this.dispose().catch(() => {});
+        }
+      }, 2500);
+      this.unacknowledgedCancelTimer.unref?.();
     }
   }
 
@@ -1883,6 +2103,11 @@ export class AcpSessionHandle implements AdapterSessionHandle {
     if (!this._nativeSessionId) {
       throw new Error('ACP session is not initialized');
     }
+    const capturedTurnId = this.currentTurnId ?? input.turnId;
+    const beforeToken =
+      this._nativeSessionId && this.runtimeOpts.flavorPolicy.beforeTurnPrompt
+        ? this.runtimeOpts.flavorPolicy.beforeTurnPrompt(this._nativeSessionId)
+        : undefined;
     const basePromptText = buildPromptWithFileAttachments(input.text, input.attachments);
     const { promptBlocks } = this.buildPromptBlocks(
       input,
@@ -1897,10 +2122,11 @@ export class AcpSessionHandle implements AdapterSessionHandle {
       },
       15 * 60_000,
     );
+    this.inFlightPromptIds.add(reqMeta.rpcId);
     let steerCtx: PromptContext | null = null;
     if (this.nativeHooks) {
       steerCtx = {
-        turnId: input.turnId,
+        turnId: capturedTurnId,
         requestOrdinal: reqMeta.requestOrdinal,
         rpcId: reqMeta.rpcId,
         binding: this.nativeHooks.binding,
@@ -1911,32 +2137,114 @@ export class AcpSessionHandle implements AdapterSessionHandle {
       };
       this.nativeHooks.onPromptStarted?.(steerCtx);
     }
-    try {
-      const res = await reqMeta.promise;
-      if (steerCtx && this.nativeHooks?.onPromptSettled) {
-        try {
-          this.nativeHooks.onPromptSettled(steerCtx, {
-            ok: true,
-            stopReason: res?.stopReason ?? 'end_turn',
-            isCurrentTurn: this.currentTurnId === input.turnId,
-          });
-        } catch {
-          // isolate settlement hook failure
+
+    const tracked = reqMeta.promise.then(
+      (res) => {
+        this.inFlightPromptIds.delete(reqMeta.rpcId);
+        if (this.inFlightPromptIds.size === 0 && this.unacknowledgedCancelTimer) {
+          clearTimeout(this.unacknowledgedCancelTimer);
+          this.unacknowledgedCancelTimer = null;
         }
-      }
-    } catch (err) {
-      if (steerCtx && this.nativeHooks?.onPromptSettled) {
-        try {
-          this.nativeHooks.onPromptSettled(steerCtx, {
-            ok: false,
+        this.hasAcpTurn = true;
+        this.runtimeOpts.onAuthenticated?.();
+        const stopReason = res?.stopReason ?? 'end_turn';
+        const isCurrentTurn = this.currentTurnId === capturedTurnId;
+        let nativeSettlement = null;
+        if (steerCtx && this.nativeHooks?.onPromptSettled) {
+          try {
+            nativeSettlement = this.nativeHooks.onPromptSettled(steerCtx, {
+              ok: true,
+              stopReason,
+              isCurrentTurn,
+            });
+          } catch {
+            nativeSettlement = null;
+          }
+        }
+        if (!isCurrentTurn || this.inFlightPromptIds.size > 0) return;
+        if (nativeSettlement?.kind === 'held') return;
+        this.currentTurnId = null;
+        if (this.thinkingAccum) {
+          const text = this.thinkingAccum;
+          this.thinkingAccum = '';
+          this.emit({ type: 'thinking.completed', turnId: capturedTurnId, text });
+        }
+        if (this.assistantAccum) {
+          const text = this.assistantAccum;
+          this.assistantAccum = '';
+          this.emit({ type: 'message.assistant.completed', turnId: capturedTurnId, text });
+        }
+        if (stopReason === 'cancelled') {
+          this.emit({ type: 'turn.cancelled', turnId: capturedTurnId });
+        } else {
+          const outcome =
+            this._nativeSessionId && this.runtimeOpts.flavorPolicy.afterTurnPrompt
+              ? this.runtimeOpts.flavorPolicy.afterTurnPrompt(
+                  this._nativeSessionId,
+                  beforeToken,
+                  capturedTurnId,
+                  (ev) => this.emit(ev),
+                )
+              : null;
+          if (outcome?.failed) {
+            this.emit({
+              type: 'turn.failed',
+              turnId: capturedTurnId,
+              message: outcome.message || 'Agent steered turn failed silently',
+              ...(outcome.code ? { code: outcome.code } : {}),
+              ...(outcome.failureClass ? { failureClass: outcome.failureClass } : {}),
+              ...(outcome.resetAt !== undefined ? { resetAt: outcome.resetAt } : {}),
+            });
+          } else {
+            this.emit({ type: 'turn.completed', turnId: capturedTurnId, stopReason });
+          }
+        }
+      },
+      (err: Error) => {
+        this.inFlightPromptIds.delete(reqMeta.rpcId);
+        if (this.inFlightPromptIds.size === 0 && this.unacknowledgedCancelTimer) {
+          clearTimeout(this.unacknowledgedCancelTimer);
+          this.unacknowledgedCancelTimer = null;
+        }
+        const isCurrentTurn = this.currentTurnId === capturedTurnId;
+        if (steerCtx && this.nativeHooks?.onPromptSettled) {
+          try {
+            this.nativeHooks.onPromptSettled(steerCtx, {
+              ok: false,
+              message: err instanceof Error ? err.message : String(err),
+              isCurrentTurn,
+            });
+          } catch {
+            // isolate settlement hook failure
+          }
+        }
+        if (isCurrentTurn && this.inFlightPromptIds.size === 0) {
+          this.currentTurnId = null;
+          this.emit({
+            type: 'turn.failed',
+            turnId: capturedTurnId,
             message: err instanceof Error ? err.message : String(err),
-            isCurrentTurn: this.currentTurnId === input.turnId,
           });
-        } catch {
-          // isolate settlement hook failure
         }
-      }
-      throw err;
+        throw err;
+      },
+    );
+    // Attach silent catch so background rejections after acceptance window never trigger unhandledRejection
+    tracked.catch(() => {});
+
+    // Wait briefly to catch immediate protocol rejections (e.g. unsupported concurrent prompt),
+    // without blocking the HTTP steer call for the entire duration of the steered turn.
+    let acceptTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        tracked,
+        new Promise<void>((resolve) => {
+          acceptTimer = setTimeout(resolve, 1200);
+          acceptTimer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (acceptTimer) clearTimeout(acceptTimer);
     }
   }
 
@@ -1964,10 +2272,6 @@ export class AcpSessionHandle implements AdapterSessionHandle {
       this.rpc.respond(pending.rpcId, {
         outcome: { outcome: 'selected', optionId: matched.optionId },
       });
-    } else if (wanted && pending.options[0]?.optionId) {
-      this.rpc.respond(pending.rpcId, {
-        outcome: { outcome: 'selected', optionId: pending.options[0].optionId },
-      });
     } else {
       this.rpc.respond(pending.rpcId, { outcome: { outcome: 'cancelled' } });
     }
@@ -1991,6 +2295,13 @@ export class AcpSessionHandle implements AdapterSessionHandle {
   async dispose(): Promise<void> {
     this.nativeCommandAbort?.abort();
     this.pendingApprovals.clear();
+    if (this.supportsSessionClose && this._nativeSessionId) {
+      try {
+        await this.rpc.request('session/close', { sessionId: this._nativeSessionId }, 2_000);
+      } catch {
+        // Best-effort graceful session close before process teardown
+      }
+    }
     await this.rpc.dispose();
   }
 
@@ -2098,7 +2409,8 @@ export class AcpSessionHandle implements AdapterSessionHandle {
       }
 
       const toolName = String(toolCall.title ?? toolCall.kind ?? 'Tool Permission');
-      const toolKind = mapAcpToolKind(String(toolCall.kind ?? ''));
+      const toolKind = inferAcpToolKind(toolCall, toolName);
+      const commandText = extractAcpCommandText(toolCall, toolName);
       const diffPreview = extractAcpDiff(toolCall);
       const securityWarning =
         this.runtimeOpts.flavorPolicy.extractPermissionSecurityWarning?.(rawOptions);
@@ -2115,7 +2427,7 @@ export class AcpSessionHandle implements AdapterSessionHandle {
         summary,
         input: toolCall.rawInput ?? toolCall,
         diffPreview,
-        riskLevel: classifyAcpRisk(toolKind),
+        riskLevel: securityWarning ? 'high' : classifyAcpRisk(toolKind, commandText),
         ...(securityWarning ? { securityWarning } : {}),
       });
       return;
@@ -2201,7 +2513,7 @@ export class AcpSessionHandle implements AdapterSessionHandle {
       case 'tool_call': {
         const toolCallId = String(update.toolCallId ?? `acp_tc_${Date.now()}`);
         const toolName = String(update.title ?? update.kind ?? 'tool');
-        const toolKind = mapAcpToolKind(String(update.kind ?? ''));
+        const toolKind = inferAcpToolKind(update, toolName);
         this.emit({
           type: 'tool.call.started',
           turnId,
@@ -2346,6 +2658,54 @@ export class AcpSessionHandle implements AdapterSessionHandle {
         break;
       }
 
+      case 'usage_update': {
+        const used = typeof update.used === 'number' && Number.isFinite(update.used) ? update.used : undefined;
+        const size = typeof update.size === 'number' && Number.isFinite(update.size) && update.size > 0 ? update.size : undefined;
+        const rawUsage = (update.usage && typeof update.usage === 'object' ? update.usage : update) as Record<string, unknown>;
+        const inputTokens = Number(rawUsage.inputTokens ?? rawUsage.input_tokens ?? 0) || 0;
+        const outputTokens = Number(rawUsage.outputTokens ?? rawUsage.output_tokens ?? 0) || 0;
+        const cachedTokens = rawUsage.cachedTokens !== undefined
+          ? Number(rawUsage.cachedTokens)
+          : rawUsage.cached_tokens !== undefined
+            ? Number(rawUsage.cached_tokens)
+            : undefined;
+        const contextTokens = used ?? (typeof rawUsage.contextTokens === 'number' ? rawUsage.contextTokens : undefined);
+        const modelContextWindow = size ?? (typeof rawUsage.modelContextWindow === 'number' && rawUsage.modelContextWindow > 0 ? rawUsage.modelContextWindow : undefined);
+        const costObj = update.cost && typeof update.cost === 'object' ? (update.cost as { amount?: unknown }) : undefined;
+        const costUsd = typeof costObj?.amount === 'number'
+          ? costObj.amount
+          : typeof rawUsage.costUsd === 'number'
+            ? rawUsage.costUsd
+            : undefined;
+
+        if (inputTokens > 0 || outputTokens > 0 || contextTokens !== undefined || modelContextWindow !== undefined) {
+          const isLiveCurrent =
+            this.currentTurnId === turnId &&
+            this.currentTurnId !== null &&
+            !this.isHistoryReplayActive &&
+            !this.nativeCommandAbort &&
+            params.sessionId === this._nativeSessionId;
+          const contextReport =
+            isLiveCurrent && this._nativeSessionId
+              ? readNativeContextReport(this._nativeSessionId, contextTokens, modelContextWindow)
+              : undefined;
+          this.emit({
+            type: 'usage.updated',
+            turnId: this.currentTurnId,
+            usage: {
+              inputTokens,
+              outputTokens,
+              ...(cachedTokens !== undefined && Number.isFinite(cachedTokens) ? { cachedTokens } : {}),
+              ...(contextTokens !== undefined ? { contextTokens } : {}),
+              ...(modelContextWindow !== undefined ? { modelContextWindow } : {}),
+              ...(costUsd !== undefined && Number.isFinite(costUsd) ? { costUsd } : {}),
+            },
+            ...(contextReport ? { contextReport } : {}),
+          });
+        }
+        break;
+      }
+
       default:
         break;
     }
@@ -2397,9 +2757,83 @@ export function mapAcpToolKind(kind: string): ToolKind {
   }
 }
 
-export function classifyAcpRisk(kind: ToolKind): RiskLevel {
-  if (kind === 'shell') return 'high';
+export function inferAcpToolKind(toolCall: Record<string, unknown>, fallbackTitle?: string): ToolKind {
+  const title = typeof toolCall.title === 'string' && toolCall.title.trim()
+    ? toolCall.title.trim()
+    : (fallbackTitle ?? '').trim();
+  if (/^mcp\s+tool\b/i.test(title) || /^mcp__/i.test(title)) {
+    return 'mcp';
+  }
+  const mapped = mapAcpToolKind(String(toolCall.kind ?? ''));
+  if (mapped !== 'other') {
+    return mapped;
+  }
+  if (Array.isArray(toolCall.content)) {
+    for (const item of toolCall.content) {
+      if (item && typeof item === 'object' && (item as { type?: unknown }).type === 'diff') {
+        return 'file_edit';
+      }
+    }
+  }
+  const rawInput = toolCall.rawInput && typeof toolCall.rawInput === 'object'
+    ? (toolCall.rawInput as Record<string, unknown>)
+    : null;
+  if (rawInput) {
+    if (
+      'Content' in rawInput || 'Replacement' in rawInput || 'ReplacementContent' in rawInput ||
+      'Edits' in rawInput || 'CodeContent' in rawInput || 'new_string' in rawInput || 'content' in rawInput
+    ) {
+      return 'file_edit';
+    }
+    if ('CommandLine' in rawInput || 'commandLine' in rawInput || 'command' in rawInput || 'cmd' in rawInput) {
+      return 'shell';
+    }
+    if ('Path' in rawInput || 'AbsolutePath' in rawInput || 'TargetFile' in rawInput || 'file_path' in rawInput || 'path' in rawInput) {
+      return 'file_read';
+    }
+  }
+  return 'other';
+}
+
+export function extractAcpCommandText(toolCall: Record<string, unknown>, fallbackTitle?: string): string {
+  const rawInput = toolCall.rawInput && typeof toolCall.rawInput === 'object'
+    ? (toolCall.rawInput as Record<string, unknown>)
+    : null;
+  if (rawInput) {
+    for (const key of ['CommandLine', 'commandLine', 'command_line', 'command', 'cmd', 'script', 'shellCommand']) {
+      const val = rawInput[key];
+      if (typeof val === 'string' && val.trim()) return val.trim();
+    }
+  }
+  if (typeof toolCall.title === 'string' && toolCall.title.trim()) return toolCall.title.trim();
+  return (fallbackTitle ?? '').trim();
+}
+
+const DESTRUCTIVE_SHELL_RE =
+  /(?:\b(?:rm\s+-(?:[a-zA-Z]*r[a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*r)|del\s+\/s|format\s+[a-zA-Z]:|shutdown|mkfs(?:\.[a-z0-9]+)?|git\s+push\b[^\n]*(?:--force\b|-f\b|--force-with-lease\b)|git\s+reset\s+--hard|git\s+clean\s+-[a-zA-Z]*f[a-zA-Z]*d|git\s+clean\s+-[a-zA-Z]*d[a-zA-Z]*f|drop\s+(?:table|database)|truncate\s+table|chmod\b[^\n]*777|(?:npm|pnpm|yarn|cargo)\s+publish|twine\s+upload)\b)|(?:Remove-Item\b[^\n]*-Recurse[^\n]*-Force)|(?:\bdd\b[^\n]*\bof=\/dev\/)|(?:\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|python|node|perl)\b)|(?:\b(?:iwr|Invoke-WebRequest|irm|Invoke-RestMethod)\b[^\n|]*\|\s*(?:iex|Invoke-Expression)\b)|(?:(?:^|[;&|]\s*)(?:sudo|su|runas)\s+)|(?:\bdocker\s+run\b[^\n]*(?:--privileged|-v\s+\/:\/|--pid=host))/i;
+
+const READONLY_SHELL_RE =
+  /^\s*(?:git\s+(?:status|diff|log|show|branch|rev-parse)\b|ls\b|dir\b|cat\b|type\b|head\b|tail\b|rg\b|grep\b|pwd\b|which\b|where\b|echo\b|Get-ChildItem\b|Get-Content\b|Select-String\b|Write-Output\b|Get-Process\b|node\s+--check\b)/i;
+
+export function classifyAcpRisk(kind: ToolKind, commandOrSummary?: string): RiskLevel {
+  if (kind === 'shell') {
+    const text = (commandOrSummary ?? '').trim();
+    if (text && DESTRUCTIVE_SHELL_RE.test(text)) return 'high';
+    if (text && READONLY_SHELL_RE.test(text) && !/[|;&`]|\$\(|>\s*[^&]/.test(text)) return 'low';
+    return 'medium';
+  }
   if (kind === 'file_edit') return 'medium';
+  if (kind === 'mcp') {
+    const text = (commandOrSummary ?? '').trim();
+    if (
+      text &&
+      /(?:^|[._\-\s/])(?:read|list|get|status|search|inspect|query)(?:$|[._\-\s/])/i.test(text) &&
+      !/(?:^|[._\-\s/])(?:delete|destroy|drop|write|update|exec|run)(?:$|[._\-\s/])/i.test(text)
+    ) {
+      return 'low';
+    }
+    return 'medium';
+  }
   return 'low';
 }
 
@@ -2456,4 +2890,92 @@ export function extractAcpDiff(obj: Record<string, unknown>): string | undefined
     }
   }
   return diffs.length > 0 ? diffs.join('\n') : undefined;
+}
+
+const MODE_SYNONYMS: Record<PermissionMode, readonly string[]> = {
+  plan: ['plan', 'plan_mode', 'plan-mode', 'readonly', 'read_only', 'read-only'],
+  manual: ['default', 'manual', 'ask', 'standard', 'normal', 'agent'],
+  accept_edits: ['accept_edits', 'accept-edits', 'acceptedits', 'edit', 'auto_edit', 'auto-edit'],
+  auto: ['auto', 'yolo', 'bypass_permissions', 'bypass-permissions', 'bypasspermissions', 'dont_ask', 'dont-ask', 'dontask', 'full_access', 'full-access', 'fullaccess', 'autonomous'],
+};
+
+function normalizeModeToken(value: string): string {
+  return value.trim().toLowerCase().replace(/[\s_-]+/g, '');
+}
+
+/**
+ * Resolves a HarnessMate `PermissionMode` against the mode IDs advertised by an ACP server.
+ * Falls back to `client_guard` enforcement when the server does not advertise a matching mode.
+ */
+export function matchAdvertisedAcpMode(
+  requested: string,
+  advertised: ReadonlyArray<{ id: string; name?: string }> | undefined,
+  permissionMode: PermissionMode,
+): { modeId: string; enforcement: 'native' | 'client_guard' } {
+  if (!advertised || advertised.length === 0) {
+    return { modeId: requested, enforcement: 'client_guard' };
+  }
+  const exact = advertised.find((m) => m.id === requested);
+  if (exact) {
+    return { modeId: exact.id, enforcement: 'native' };
+  }
+  const synonyms = MODE_SYNONYMS[permissionMode] ?? [requested];
+  const normalizedSynonyms = new Set(synonyms.map(normalizeModeToken));
+  for (const candidate of advertised) {
+    if (normalizedSynonyms.has(normalizeModeToken(candidate.id))) {
+      return { modeId: candidate.id, enforcement: 'native' };
+    }
+  }
+  for (const candidate of advertised) {
+    if (candidate.name && normalizedSynonyms.has(normalizeModeToken(candidate.name))) {
+      return { modeId: candidate.id, enforcement: 'native' };
+    }
+  }
+  return { modeId: requested, enforcement: 'client_guard' };
+}
+
+/**
+ * Standard client-side permission policy evaluator for ACP servers that rely on client approval
+ * decisions (`auto`, `accept_edits`, `plan`, `manual`).
+ */
+export function evaluateClientGuardPermissionPolicy(
+  params: Record<string, unknown>,
+  options: AcpPermissionOption[],
+  permissionMode: PermissionMode,
+): { outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } } | null {
+  if (permissionMode === 'manual') {
+    return null;
+  }
+  const toolCall = (params.toolCall ?? {}) as Record<string, unknown>;
+  const toolCallId = typeof toolCall.toolCallId === 'string' ? toolCall.toolCallId : '';
+  const rawKind = typeof toolCall.kind === 'string' ? toolCall.kind.toLowerCase() : '';
+  if (toolCallId.startsWith('interaction_') || rawKind === 'question') {
+    return null;
+  }
+  const toolKind = inferAcpToolKind(toolCall);
+
+  if (permissionMode === 'auto') {
+    const allow = pickAcpOption(options, 'allow_session') ?? pickAcpOption(options, 'allow_once');
+    return allow ? { outcome: { outcome: 'selected', optionId: allow.optionId } } : null;
+  }
+
+  if (permissionMode === 'accept_edits') {
+    if (toolKind === 'file_read' || toolKind === 'file_edit' || toolKind === 'search') {
+      const allow = pickAcpOption(options, 'allow_once') ?? pickAcpOption(options, 'allow_session');
+      return allow ? { outcome: { outcome: 'selected', optionId: allow.optionId } } : null;
+    }
+    return null;
+  }
+
+  if (permissionMode === 'plan') {
+    if (toolKind === 'file_read' || toolKind === 'search') {
+      const allow = pickAcpOption(options, 'allow_once') ?? pickAcpOption(options, 'allow_session');
+      return allow ? { outcome: { outcome: 'selected', optionId: allow.optionId } } : null;
+    }
+    if (toolKind === 'file_edit' || toolKind === 'shell') {
+      const deny = pickAcpOption(options, 'deny', true);
+      return deny ? { outcome: { outcome: 'selected', optionId: deny.optionId } } : { outcome: { outcome: 'cancelled' } };
+    }
+  }
+  return null;
 }

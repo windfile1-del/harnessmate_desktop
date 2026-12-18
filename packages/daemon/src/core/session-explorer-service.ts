@@ -1616,16 +1616,37 @@ export class SessionExplorerService {
     list.push(userMsg);
 
     const ledger = await this.data.getTaskState(sessionId);
+    const mainEvents = await this.data.getEventsAfter(sessionId, 0, 200);
+    const recentMainTurns: string[] = [];
+    for (const ev of mainEvents) {
+      if (ev.type === 'message.user' && typeof ev.payload.text === 'string' && ev.payload.text.trim()) {
+        recentMainTurns.push(`- 用户: ${ev.payload.text.trim().slice(0, 600)}`);
+      } else if (ev.type === 'message.assistant.completed' && typeof ev.payload.text === 'string' && ev.payload.text.trim()) {
+        recentMainTurns.push(`- 助手: ${ev.payload.text.trim().slice(0, 800)}`);
+      }
+    }
+    const mainExcerpt = recentMainTurns.slice(-14).join('\n').slice(-6000);
+    const priorSideTurns = list
+      .slice(0, -1)
+      .slice(-8)
+      .map((m) => `- ${m.role === 'user' ? '用户' : '助手'}: ${m.text.slice(0, 600)}`)
+      .join('\n');
+
     const contextLines = [
-      `[Side Chat Read-Only Context]`,
-      `Workspace: ${session.cwd}`,
-      ledger?.objective ? `Objective: ${ledger.objective}` : '',
-      ledger?.touchedFiles.length ? `Touched Files: ${ledger.touchedFiles.slice(-8).join(', ')}` : '',
-      ledger?.pinnedFacts.length ? `Pinned Constraints: ${ledger.pinnedFacts.join(' | ')}` : '',
-      `Question: ${userMsg.text}`,
+      `[HarnessMate Side Chat — 只读旁路讨论]`,
+      `你正在主会话的「侧聊」中直接回答用户问题。请勿修改任何文件或执行破坏性操作；请直接基于以下上下文回答用户最新提问。`,
+      `工作区: ${session.cwd}`,
+      `会话标题: ${session.title}`,
+      ledger?.objective ? `当前目标: ${ledger.objective}` : '',
+      ledger?.touchedFiles.length ? `近期涉及文件: ${ledger.touchedFiles.slice(-8).join(', ')}` : '',
+      ledger?.pinnedFacts.length ? `固定约束: ${ledger.pinnedFacts.join(' | ')}` : '',
+      mainExcerpt ? `\n[主会话近期对话记录]\n${mainExcerpt}` : '',
+      priorSideTurns ? `\n[侧聊历史记录]\n${priorSideTurns}` : '',
+      `\n[用户最新提问]\n${userMsg.text}`,
     ].filter(Boolean);
 
     let replyText: string | null = null;
+    let modelError: string | null = null;
     if (this.hooks?.askSideChatModel) {
       try {
         replyText = await this.hooks.askSideChatModel(
@@ -1634,20 +1655,17 @@ export class SessionExplorerService {
           targetHarnessId,
           req.model,
         );
-      } catch {
+      } catch (err) {
+        modelError = err instanceof Error ? err.message : String(err);
         replyText = null;
       }
     }
 
-    if (!replyText) {
-      const ctxSummary = [
-        `工作区 \`${path.basename(session.cwd)}\``,
-        ledger?.objective ? `当前目标「${ledger.objective}」` : null,
-        ledger?.touchedFiles.length ? `近期改动 ${ledger.touchedFiles.length} 个文件` : null,
-      ]
-        .filter(Boolean)
-        .join(' · ');
-      replyText = `（Side Chat 只读参考 · ${targetHarnessId}）已读取 ${ctxSummary || session.title} 的上下文，且未污染主会话时间线。针对「${userMsg.text.slice(0, 120)}」，可继续在此追问或点击「升级为正式分叉」以开启独立代码执行分支。`;
+    if (!replyText || !replyText.trim()) {
+      const reason = modelError
+        ? `调用引擎 ${targetHarnessId} 失败：${modelError}`
+        : `引擎 ${targetHarnessId} 未返回有效文本回复`;
+      replyText = `（侧聊未能从模型获取回答 · ${reason}。请确认所选引擎已就绪并已登录，或切换其他引擎重试。）`;
     }
 
     const assistantMsg: SideChatMessage = {

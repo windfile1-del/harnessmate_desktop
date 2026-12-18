@@ -1153,9 +1153,24 @@ export class IsolatedPluginManager {
       return requested;
     }
     const driverId = desc.driverId.trim();
-    // Built-in categories (codex/claude/acp/agy) always receive deterministic provider-scoped harnessId
+    // Built-in categories always receive deterministic provider-scoped harnessId
     // so external implementations coexist with default plugins independent of load order.
-    if (driverId === 'codex' || driverId === 'claude' || driverId === 'acp' || driverId === 'agy') {
+    if (
+      driverId === 'codex' ||
+      driverId === 'claude' ||
+      driverId === 'acp' ||
+      driverId === 'agy' ||
+      driverId === 'deepseekharness' ||
+      driverId === 'zcode' ||
+      driverId === 'kimicode' ||
+      driverId === 'codebuddy' ||
+      driverId === 'gemini' ||
+      driverId === 'opencode' ||
+      driverId === 'qwen' ||
+      driverId === 'copilot' ||
+      driverId === 'goose' ||
+      driverId === 'kiro'
+    ) {
       return `${entry.instanceId}:${driverId}`;
     }
     const existingEntry = registry.getEntry(driverId);

@@ -60,7 +60,12 @@ import { KernelHttpRouter } from './kernel-http-router.js';
 import { registerPluginSettings } from './routes/plugin-settings.js';
 import { registerUiServices } from './routes/ui-services.js';
 import { WsGateway } from './ws.js';
-import { inspectRemoteTlsConfig } from './remote-tls.js';
+import { inspectRemoteTlsConfig, type RemoteTlsConfig, type RemoteTlsInspectionResult } from './remote-tls.js';
+import {
+  detectLocalLanAddresses,
+  readManagedRemoteTlsRecord,
+  writeManagedRemoteTls,
+} from './self-signed-tls.js';
 
 export interface CreateDaemonOptions {
   dataDir?: string;
@@ -139,8 +144,31 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
   const httpRouter = new KernelHttpRouter();
 
   let boundPort = config.port;
-  const remoteTlsInspection = inspectRemoteTlsConfig();
-  const remoteTls = remoteTlsInspection.config;
+  const hasExplicitTlsEnv = (env: NodeJS.ProcessEnv = process.env): boolean =>
+    Boolean(
+      env.HARNESSMATE_LAN_HTTPS_URL?.trim() ||
+        env.HARNESSMATE_LAN_HTTPS_CERT?.trim() ||
+        env.HARNESSMATE_LAN_HTTPS_KEY?.trim(),
+    );
+
+  const inspectActiveRemoteTls = (): RemoteTlsInspectionResult => {
+    if (hasExplicitTlsEnv()) {
+      return inspectRemoteTlsConfig();
+    }
+    const managed = readManagedRemoteTlsRecord(paths.dataDir);
+    if (managed) {
+      return inspectRemoteTlsConfig({
+        HARNESSMATE_LAN_HTTPS_URL: managed.url,
+        HARNESSMATE_LAN_HTTPS_CERT: managed.certPath,
+        HARNESSMATE_LAN_HTTPS_KEY: managed.keyPath,
+        HARNESSMATE_LAN_HTTPS_BIND: managed.bindHost,
+      });
+    }
+    return inspectRemoteTlsConfig();
+  };
+
+  let remoteTlsInspection: RemoteTlsInspectionResult = inspectActiveRemoteTls();
+  let remoteTls: RemoteTlsConfig | undefined = remoteTlsInspection.config;
   let remoteHttps: HttpsServer | undefined;
   const getRemoteUrl = () => config.lanEnabled && remoteHttps?.listening ? remoteTls?.origin : undefined;
   const allowsTransport = (request: IncomingMessage): boolean => {
@@ -151,8 +179,11 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
 
   const app = Fastify({ logger: false, bodyLimit: 24 * 1024 * 1024 });
 
-  async function startRemoteAccess(): Promise<void> {
-    if (!config.lanEnabled || !remoteTls) return;
+  async function startRemoteAccess(): Promise<{ started: boolean; error?: string }> {
+    if (!config.lanEnabled || !remoteTls) return { started: false };
+    if (remoteHttps?.listening) {
+      await stopRemoteAccess();
+    }
     // A separate TLS listener uses the same Fastify routing and authorization. The Electron URL remains loopback HTTP.
     const server = createHttpsServer({
       cert: remoteTls.cert, key: remoteTls.key, minVersion: 'TLSv1.2',
@@ -161,15 +192,16 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
     server.on('upgrade', (req, socket, head) => wsGateway.handleUpgrade(req, socket, head));
     server.on('error', (error) => app.log.error(error));
     remoteHttps = server;
-    const started = await new Promise<boolean>((resolve) => {
-      const failed = () => resolve(false);
+    const outcome = await new Promise<{ started: boolean; error?: string }>((resolve) => {
+      const failed = (err: Error) => resolve({ started: false, error: err.message });
       server.once('error', failed);
-      server.listen(remoteTls.port, remoteTls.host, () => {
+      server.listen(remoteTls!.port, remoteTls!.host, () => {
         server.off('error', failed);
-        resolve(true);
+        resolve({ started: true });
       });
     });
-    if (!started && remoteHttps === server) remoteHttps = undefined;
+    if (!outcome.started && remoteHttps === server) remoteHttps = undefined;
+    return outcome;
   }
 
   async function stopRemoteAccess(): Promise<void> {
@@ -181,6 +213,41 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
       server.close(() => resolve());
       server.closeAllConnections();
     });
+  }
+
+  async function provisionManagedRemoteTls(input: { host?: string; port?: number }): Promise<void> {
+    if (hasExplicitTlsEnv()) {
+      throw new PluginApiError('E_CONFLICT', '当前已通过环境变量配置远程 HTTPS，如需自动生成请先清除 HARNESSMATE_LAN_HTTPS_* 环境变量');
+    }
+    const detected = detectLocalLanAddresses();
+    const targetHost = (input.host?.trim() || detected.lanAddresses[0] || detected.tailscaleAddresses[0] || '').trim();
+    if (!targetHost) {
+      throw new PluginApiError('E_INVALID_INPUT', '未检测到可用局域网 IP，请手动输入本机局域网 IP 或域名');
+    }
+    const targetPort = input.port ?? 8443;
+    const record = writeManagedRemoteTls(paths.dataDir, targetHost, targetPort, {
+      commonName: config.desktopName || 'HarnessMate Desktop',
+    });
+    const nextInspection = inspectRemoteTlsConfig({
+      HARNESSMATE_LAN_HTTPS_URL: record.url,
+      HARNESSMATE_LAN_HTTPS_CERT: record.certPath,
+      HARNESSMATE_LAN_HTTPS_KEY: record.keyPath,
+      HARNESSMATE_LAN_HTTPS_BIND: record.bindHost,
+    });
+    if (!nextInspection.config) {
+      throw new PluginApiError('E_INVALID_INPUT', nextInspection.diagnostic?.hint ?? '生成的 TLS 证书校验失败');
+    }
+    remoteTlsInspection = nextInspection;
+    remoteTls = nextInspection.config;
+    config.lanEnabled = true;
+    saveConfig(paths.configPath, config);
+    const listenResult = await startRemoteAccess();
+    if (!listenResult.started) {
+      throw new PluginApiError(
+        'E_CONFLICT',
+        `证书已生成，但无法监听端口 ${targetPort}：${listenResult.error ?? '端口可能已被占用，请更换端口重试'}`,
+      );
+    }
   }
 
   const pluginManager = new PluginManager(
@@ -248,11 +315,28 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
       getBoundPort: () => boundPort,
       getBoundHost: () => boundHost,
       getRemoteUrl,
-      remoteTlsConfigured: remoteTls !== undefined,
-      remoteTlsFingerprint256: remoteTls?.fingerprint256,
-      remoteTlsValidTo: remoteTls?.validTo,
-      remoteTlsDiagnostic: remoteTlsInspection.diagnostic,
+      getRemoteTlsState: () => ({
+        configured: remoteTls !== undefined,
+        fingerprint256: remoteTls?.fingerprint256,
+        validTo: remoteTls?.validTo,
+        diagnostic: remoteTlsInspection.diagnostic,
+      }),
+      get remoteTlsConfigured() {
+        return remoteTls !== undefined;
+      },
+      get remoteTlsFingerprint256() {
+        return remoteTls?.fingerprint256;
+      },
+      get remoteTlsValidTo() {
+        return remoteTls?.validTo;
+      },
+      get remoteTlsDiagnostic() {
+        return remoteTlsInspection.diagnostic;
+      },
+      startRemoteAccess,
       stopRemoteAccess,
+      provisionManagedRemoteTls,
+      detectLocalLanAddresses,
       onConfigSave: () => saveConfig(paths.configPath, config),
       report: (error: unknown) => app.log.error(error),
     },
@@ -287,13 +371,16 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
     await pluginManager.ensureBootstrapped();
 
     // Determine required auth mode from registered plugin routes (public | authenticated | local)
-    let requiredAuth: PluginRouteAuthMode = 'authenticated';
+    // Only plugin-owned routes can opt in a paired principal. A valid phone
+    // token is not permission to manage the kernel or alter capability bindings.
+    const dynamicRoute = request.routeOptions.url === '/api/v1/*';
+    let requiredAuth: PluginRouteAuthMode = dynamicRoute ? 'authenticated' : 'local';
     const instRouteMatch = PLUGIN_INSTANCE_ROUTE_RE.exec(urlPath);
     if (instRouteMatch) {
       const instanceId = decodeURIComponent(instRouteMatch[1]!);
       const subPath = instRouteMatch[2] || '/';
       requiredAuth = pluginManager.getRouteAuthMode(instanceId, subPath) ?? 'local';
-    } else {
+    } else if (dynamicRoute) {
       const matchedHttp = httpRouter.match(request.method, urlPath);
       if (matchedHttp) {
         requiredAuth = matchedHttp.route.auth;
@@ -988,6 +1075,16 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
         'harness.driver.claude.v1': pluginManager.resolveServiceSelection('harness.driver.claude.v1', { workspaceId: id, allowSingleCandidate: true }),
         'harness.driver.acp.v1': pluginManager.resolveServiceSelection('harness.driver.acp.v1', { workspaceId: id, allowSingleCandidate: true }),
         'harness.driver.agy.v1': pluginManager.resolveServiceSelection('harness.driver.agy.v1', { workspaceId: id, allowSingleCandidate: true }),
+        'harness.driver.deepseekharness.v1': pluginManager.resolveServiceSelection('harness.driver.deepseekharness.v1', { workspaceId: id, allowSingleCandidate: true }),
+        'harness.driver.zcode.v1': pluginManager.resolveServiceSelection('harness.driver.zcode.v1', { workspaceId: id, allowSingleCandidate: true }),
+        'harness.driver.kimicode.v1': pluginManager.resolveServiceSelection('harness.driver.kimicode.v1', { workspaceId: id, allowSingleCandidate: true }),
+        'harness.driver.codebuddy.v1': pluginManager.resolveServiceSelection('harness.driver.codebuddy.v1', { workspaceId: id, allowSingleCandidate: true }),
+        'harness.driver.gemini.v1': pluginManager.resolveServiceSelection('harness.driver.gemini.v1', { workspaceId: id, allowSingleCandidate: true }),
+        'harness.driver.opencode.v1': pluginManager.resolveServiceSelection('harness.driver.opencode.v1', { workspaceId: id, allowSingleCandidate: true }),
+        'harness.driver.qwen.v1': pluginManager.resolveServiceSelection('harness.driver.qwen.v1', { workspaceId: id, allowSingleCandidate: true }),
+        'harness.driver.copilot.v1': pluginManager.resolveServiceSelection('harness.driver.copilot.v1', { workspaceId: id, allowSingleCandidate: true }),
+        'harness.driver.goose.v1': pluginManager.resolveServiceSelection('harness.driver.goose.v1', { workspaceId: id, allowSingleCandidate: true }),
+        'harness.driver.kiro.v1': pluginManager.resolveServiceSelection('harness.driver.kiro.v1', { workspaceId: id, allowSingleCandidate: true }),
         'agy.runtime.v1': pluginManager.resolveServiceSelection(AGY_RUNTIME_CONTRACT, { workspaceId: id, allowSingleCandidate: true }),
         'agy.accounts.v1': pluginManager.resolveServiceSelection(AGY_ACCOUNTS_CONTRACT, { workspaceId: id, allowSingleCandidate: true }),
         'agy.workbench.v1': pluginManager.resolveServiceSelection(AGY_WORKBENCH_CONTRACT, { workspaceId: id, allowSingleCandidate: true }),

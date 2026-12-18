@@ -34,7 +34,9 @@ Remote pairing, paired device management, token verification, and remote session
    - `{ auth: 'public' }`: unauthenticated (e.g., `/pair/exchange` for exchanging a one-time pairing code).
 
 3. **Filtered Service Subscriptions (`subscribe_service`)**:
-   - Clients can pass `filter: { sessionId }` on `subscribe_service` frames so the kernel `WsGateway` filters `session.data.v1` broadcasts server-side per connection and performs a leading-edge priority flush for the first assistant delta of a turn.
+   - Local desktop clients can pass `filter: { sessionId }` on `subscribe_service` frames so the kernel `WsGateway` filters `session.data.v1` broadcasts server-side per connection and performs a leading-edge priority flush for the first assistant delta of a turn.
+
+   - Paired devices use the authenticated, workspace-scoped legacy `subscribe` frame or `GET /api/v1/sessions/:id/events?afterSeq=…` instead. These expose a bounded projection of messages and progress, not raw tool output. The generic service bus and static kernel administration are desktop-only. See [secure remote access](../remote-https.md) for the pairing and review boundaries.
 
 ## 2. Per-Domain SQL Ownership & Generic Commit Hook (`ctx.db`, Batch 5 W3 + Batch 6 W1)
 

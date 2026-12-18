@@ -29,6 +29,14 @@ export interface DeskApi {
   request<T>(path: string, options?: DeskRequest): Promise<T>;
   invoke<T>(contract: string, method: string, args?: unknown[], scope?: DeskScope): Promise<T>;
 }
+export interface PendingSend {
+  sessionId: string;
+  requestId: string;
+  text: string;
+  attachments: readonly Attachment[];
+  createdAt: number;
+  steered?: boolean;
+}
 export interface DeskApp {
   api: DeskApi;
   route: DeskRoute;
@@ -39,15 +47,17 @@ export interface DeskApp {
   sessions: readonly Session[];
   harnesses: readonly HarnessInfo[];
   plugins: readonly InstalledPluginInfo[];
+  slashCommands?: readonly import('./commands').Workflow[];
   finish?:import('./WorkSignal').Finish;
   events: readonly CanonicalEvent[];
   eventsLoading: boolean;
   eventsMore: boolean;
+  pendingSend?: PendingSend;
   connected: boolean;
   tone: 'light' | 'dark';
   reducedMotion: boolean;
   pinned: ReadonlySet<string>;
-  openManagement?(tab:'plugins'|'instances'|'engines'):Promise<void>;
+  openManagement?(tab:'plugins'|'instances'|'engines',details?:{pluginTab:'installed'|'catalog'|'install';pluginId?:string}):Promise<void>;
   composerActions?:import('react').ReactNode;
   importContribution?(sessionId:string,delta:{text:string;attachments:Attachment[]}):void;
   draft: string;
@@ -75,4 +85,5 @@ export interface DeskApp {
   sendDraft(): Promise<string|void>;
   interrupt(): Promise<void>;
   togglePin(id: string): Promise<void>;
+  onTriageChanged?(row:import('@harnessmate/protocol').SessionTriageState):void;
 }

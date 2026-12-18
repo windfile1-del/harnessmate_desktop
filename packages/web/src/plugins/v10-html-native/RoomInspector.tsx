@@ -1,22 +1,28 @@
+import { FileView, fileViewUrl, type SessionFileViewResponse } from './FileView';
+import { AtelierSelect } from './AtelierSelect';
+import { listDataPanels } from './data-panels';
+import { DataPanel } from './DataPanel';
 import { FailoverPanel } from './Failover';
-import { CheckpointReview } from './GitActions';
+import { CheckpointReview, GitWorkspaceActions } from './GitActions';
 import { TerminalPanel } from './TerminalPanel';
-import { useEffect,useRef,useState, type ReactNode } from 'react';
+import { useEffect,useRef,useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import type { CanonicalEvent, GitStatusSummary, GitFileDiffResult, SessionCheckpointRecord, SessionTaskState, WorkspaceFileEntry } from '@harnessmate/protocol';
+import type { TrustedModulePageBridge } from '../../slots/TrustedPluginModuleHost';
+import type { PublicSlotItemSummary } from '../../slots/surface-mounter';
 import type { DeskApp } from './desk-types';
 import { disabledProvider, ServiceNotice } from './OptionalService';
 import { SideChat, InstructionList, Compression } from './SessionExtras';
 import { Icon } from './blue-ui';
 import { RoomReviewCard } from './WorkPages';
 import { buildTimeline,type Step } from './RoomProjection';
+import { MountedPage } from './WorkspacePages';
 
-export type InspectTab='side-chat'|'rules'|'compression'|'git'|'files'|'terminal'|'tasks'|'usage'|'overview'|'split'|'relay-marks'|'review'|'file-detail'|'checkpoint';
+export type InspectTab=`panel:${string}`|`slot:${string}`|'side-chat'|'rules'|'compression'|'git'|'files'|'terminal'|'tasks'|'usage'|'overview'|'split'|'relay-marks'|'review'|'file-detail'|'checkpoint';
 export interface InspectView {tab:InspectTab; path?:string; diff?:boolean; staged?:boolean; checkpoint?:SessionCheckpointRecord; requestId?:string}
-const tabs=[['git','审查'],['files','文件'],['terminal','终端'],['tasks','任务'],['usage','用量'],['overview','概览'],['split','对照'],['relay-marks','步骤标记'],['side-chat','侧聊'],['rules','规则与技能'],['compression','上下文压缩']] as const;
+const nativeTabs=[['git','审查'],['files','文件'],['terminal','终端'],['tasks','任务'],['usage','用量'],['overview','概览'],['split','对照'],['relay-marks','步骤标记'],['side-chat','侧聊'],['rules','规则与技能'],['compression','上下文压缩']] as const;
 export const humanError=(err:unknown)=>err instanceof Error?err.message:String(err);
 const enc=encodeURIComponent;
 export const sessionUrl=(id:string)=>'/api/v1/sessions/'+enc(id);
-export type FileContent={relativePath:string;content:string;truncated:boolean;sizeBytes:number};
 export async function attachPath(app:DeskApp,id:string,path:string) {
   if(app.session?.id!==id)throw Error('会话已切换，未附加文件。');
   await app.attachReference(path);
@@ -56,7 +62,8 @@ const PathButton=({path,run}:{path:string;run:()=>void;})=><button className="fi
 const localTime=(at:number)=>new Date(at).toLocaleString('zh-CN');
 type Result={stdout:string;stderr:string;exitCode:number;timedOut:boolean};
 
-export function RoomInspector({app,view,choose,close,marks,jump,openFile,onTasksChanged}:{app:DeskApp;view:InspectView;choose:(v:InspectView)=>void;close:()=>void;marks:readonly Step[];jump:(id:string)=>void;openFile:(path:string,diff?:boolean,staged?:boolean)=>void;onTasksChanged:()=>void}) {
+const INSPECTOR_SLOT_CONTEXT = { slotPresentation: 'inspector' };
+export function RoomInspector({app,bridge,inspectorSlots=[],view,choose,close,marks,jump,openFile,onTasksChanged}:{app:DeskApp;bridge?:TrustedModulePageBridge;inspectorSlots?:readonly PublicSlotItemSummary[];view:InspectView;choose:(v:InspectView)=>void;close:()=>void;marks:readonly Step[];jump:(id:string)=>void;openFile:(path:string,diff?:boolean,staged?:boolean)=>void;onTasksChanged:()=>void}) {
   const {session:s,workspace:w}=app;
   const id=s?.id||'';const root=sessionUrl(id);
   const panel=useRef<HTMLElement>(null);
@@ -64,13 +71,78 @@ export function RoomInspector({app,view,choose,close,marks,jump,openFile,onTasks
   const [busy,setBusy]=useState(false),[command,setCommand]=useState(''),[terminalOutput,setTerminalOutput]=useState<Result>();
   const [newTask,setNewTask]=useState('');
   const tab=view.tab;
+  const panels=listDataPanels(app.plugins).filter(entry=>entry.title!=='任务账本');
+  const coreTabs=[...nativeTabs];
+  const extTabs=[
+    ...panels.map(entry=>[entry.tab,entry.title] as const),
+    ...inspectorSlots.map(item=>[`slot:${item.registrationKey}` as const,item.title] as const),
+  ];
+  const tabs=[...coreTabs,...extTabs];
   const [lineLimit,setLineLimit]=useState(800);
+  const [previewMode,setPreviewMode]=useState<'render'|'source'>('render');
+  const [previewNonce,setPreviewNonce]=useState(0);
+  const [draggingInspect,setDraggingInspect]=useState(false);
   useEffect(()=>setLineLimit(800),[view.path,view.diff,view.staged]);
+  useEffect(()=>{
+    setPreviewMode(/\.(?:html?|svg)$/i.test(view.path??'')?'render':'source');
+    setPreviewNonce(0);
+  },[view.path,view.diff]);
+  useEffect(()=>{
+    const clampSaved=()=>{
+      const layout=panel.current?.closest<HTMLElement>('.layout');
+      if(!layout)return;
+      try{
+        const saved=Number(localStorage.getItem('hm.v10.inspectW'));
+        if(Number.isFinite(saved)&&saved>=320&&saved<=1400){
+          const maxAllowed=Math.max(340,Math.round(window.innerWidth*0.58));
+          layout.style.setProperty('--inspect-w',`${Math.min(saved,maxAllowed)}px`);
+        }
+      }catch{/* optional */}
+    };
+    clampSaved();
+    window.addEventListener('resize',clampSaved);
+    return ()=>window.removeEventListener('resize',clampSaved);
+  },[]);
+  const startInspectResize=(e:ReactPointerEvent<HTMLDivElement>)=>{
+    const aside=panel.current;
+    const layout=aside?.closest<HTMLElement>('.layout');
+    if(!aside||!layout)return;
+    e.preventDefault();
+    const startX=e.clientX;
+    const startW=aside.getBoundingClientRect().width;
+    const maxW=Math.max(460,Math.round(window.innerWidth*0.76));
+    setDraggingInspect(true);
+    const el=e.currentTarget;
+    el.setPointerCapture?.(e.pointerId);
+    const apply=(clientX:number)=>{
+      const next=Math.max(320,Math.min(maxW,Math.round(startW+(startX-clientX))));
+      layout.style.setProperty('--inspect-w',`${next}px`);
+      return next;
+    };
+    const onMove=(ev:globalThis.PointerEvent)=>{apply(ev.clientX);};
+    const onUp=(ev:globalThis.PointerEvent)=>{
+      setDraggingInspect(false);
+      el.releasePointerCapture?.(ev.pointerId);
+      window.removeEventListener('pointermove',onMove);
+      window.removeEventListener('pointerup',onUp);
+      window.removeEventListener('pointercancel',onUp);
+      const finalW=apply(ev.clientX);
+      try{localStorage.setItem('hm.v10.inspectW',String(finalW));}catch{/* optional */}
+    };
+    window.addEventListener('pointermove',onMove);
+    window.addEventListener('pointerup',onUp);
+    window.addEventListener('pointercancel',onUp);
+  };
+  const resetInspectWidth=()=>{
+    const layout=panel.current?.closest<HTMLElement>('.layout');
+    layout?.style.removeProperty('--inspect-w');
+    try{localStorage.removeItem('hm.v10.inspectW');}catch{/* optional */}
+  };
   const files=useInspection<{files:WorkspaceFileEntry[]}>(app,tab==='files'&&id?root+'/files?q='+enc(q):undefined,revision);
   const git=useInspection<{git:GitStatusSummary}>(app,tab==='git'&&id?root+'/git':undefined,revision);
   const checkpoints=useInspection<{checkpoints:SessionCheckpointRecord[]}>(app,tab==='git'&&id?root+'/checkpoints':undefined,revision);
   const ledger=usePeerLedger(app,id,s?.workspaceId,tab==='tasks'||tab==='overview',revision);
-  const text=useInspection<FileContent>(app,tab==='file-detail'&&view.path&&!view.diff?root+'/file-content?path='+enc(view.path):undefined);
+  const text=useInspection<SessionFileViewResponse>(app,tab==='file-detail'&&id&&view.path&&!view.diff?fileViewUrl(id,view.path):undefined);
   const diff=useInspection<GitFileDiffResult>(app,tab==='file-detail'&&view.path&&view.diff?root+'/git/file-diff?path='+enc(view.path)+'&staged='+(view.staged?'1':'0'):undefined);
   const options=app.sessions.filter(x=>x.id!==id&&x.status!=='archived');
   const option=options.find(x=>x.id===compare)??options[0];
@@ -107,16 +179,34 @@ export function RoomInspector({app,view,choose,close,marks,jump,openFile,onTasks
     case 'compression':
       body=<Compression app={app} path={root+'/compression'}/>;break;
     case 'git':
-      body=<>{git.data?<><Card title="当前分支" icon="git"><Fact name="当前分支"><code>{git.data.git.branch??'未绑定分支'}</code></Fact><Fact name="工作树"><span className="badge">{git.data.git.isGitRepo?`${git.data.git.changes.length} 处未提交`:'非 Git 项目'}</span></Fact></Card><Card title="变更文件" top={<span className="badge">只读</span>}>{git.data.git.changes.length?git.data.git.changes.map(f=><PathButton key={f.path+f.staged} path={f.path} run={()=>openFile(f.path,true,f.staged)}/>):<p className="aside-note">没有可审查的工作树变更。</p>}</Card></>:<Loading error={git.error}/>}
+      body=<>{git.data?<><Card title="当前分支" icon="git"><Fact name="当前分支"><code>{git.data.git.branch??'未绑定分支'}</code></Fact><Fact name="工作树"><span className="badge">{git.data.git.isGitRepo?`${git.data.git.changes.length} 处未提交`:'非 Git 项目'}</span></Fact></Card><GitWorkspaceActions app={app} root={root} git={git.data.git} locked={locked} onChanged={()=>{setRevision(i=>i+1);void app.refresh();}}/><Card title="变更文件" top={<span className="badge">{git.data.git.changes.length} 项</span>}>{git.data.git.changes.length?git.data.git.changes.map(f=><PathButton key={f.path+f.staged} path={f.path} run={()=>openFile(f.path,true,f.staged)}/>):<p className="aside-note">没有可审查的工作树变更。</p>}</Card></>:<Loading error={git.error}/>}
       <Surface title="会话检查点" icon="history">{checkpoints.data?checkpoints.data.checkpoints.length?checkpoints.data.checkpoints.map(c=><button className="file-row" key={c.checkpointId} type="button" onClick={()=>choose({tab:'checkpoint',checkpoint:c})}><Icon name="history" size={14}/><span>{localTime(c.createdAt)}</span><Icon name="chevron" size={11}/></button>):<p className="aside-note">暂无检查点。</p>:<Loading error={checkpoints.error}/>}
       <button type="button" className="btn" disabled={busy||locked||!git.data?.git.isGitRepo} onClick={()=>void execute(async()=>{if(!await app.confirm('新增检查点','保存当前工作树的检查点，不会提交或合并变更。'))return;await app.api.request(root+'/checkpoints',{method:'POST',body:{}});setRevision(i=>i+1);})}><Icon name="plus" size={13}/>新增检查点</button></Surface></>;break;
     case 'files':
       body=<Surface title="工作区文件"><div className="p6-side-caption"><Icon name="folder" size={14}/><span>{w?.name}</span>{files.data&&<span className="badge">{files.data.files.length} 个文件</span>}</div><label className="search"><Icon name="search" size={14}/><input type="search" id="file-search" aria-label="筛选文件" placeholder="搜索路径、文件名" value={q} onChange={e=>setQ(e.target.value)}/></label><div id="file-list">{files.data?files.data.files.length?files.data.files.map(f=><PathButton key={f.relativePath} path={f.relativePath} run={()=>openFile(f.relativePath)}/>):<p className="aside-note">没有匹配文件。</p>:<Loading error={files.error}/>}</div></Surface>;break;
     case 'file-detail': {
-      const data=view.diff?diff:text; const value=view.diff?diff.data?.diff:text.data?.content;
+      const data=view.diff?diff:text; const value=view.diff?diff.data?.diff:undefined;
       const lines=value?.split('\n')??[];
       const basename=view.path?.split(/[\\/]/).at(-1);
-      body=<article className="p6-file-view"><div className="p6-drawer-hero"><span className="p6-surface-symbol"><Icon name={view.diff?'git':'paper'} size={19}/></span><div className="fit"><p className="p6-annotation">{view.diff?'逐行差异 / DIFF':'文件预览 / SOURCE'}</p><h2 aria-label={view.diff?'逐行差异':'文件预览'}>{basename}</h2></div></div><div className="p6-file-path"><Icon name="folder" size={13}/><code>{view.path}</code></div>{value===undefined?<Loading error={data.error}/>:<div className="p6-code-frame"><div className="p6-code-head"><Icon name={view.diff?'git':'paper'} size={13}/><span>{basename}</span><span className="badge">{lines.length} 行{text.data?.truncated?' · 已截断':''}</span></div><div className="p6-code-grid" aria-label={view.diff?'文件差异':'文件内容'}>{lines.slice(0,lineLimit).map((line,idx)=><div className={'p6-code-line'+(view.diff&&line.startsWith('+')?' add':view.diff&&line.startsWith('-')?' del':'')} key={idx}><span>{idx+1}</span><code>{line||' '}</code></div>)}</div>{lines.length>lineLimit&&<button className="text-btn" type="button" onClick={()=>setLineLimit(n=>n+800)}>继续显示（剩余 {lines.length-lineLimit} 行）</button>}</div>}<div className="p6-drawer-actions"><button type="button" className="btn subtle" onClick={()=>choose({tab:view.diff?'git':'files'})}><Icon name="back" size={13}/>{view.diff?'返回审查':'返回文件列表'}</button>{view.path&&!view.diff&&text.data&&!locked&&<button className="btn primary" type="button" disabled={busy} onClick={()=>void execute(async()=>{await attachPath(app,id,view.path!);app.notify('已加入上下文','ok');close();})}><Icon name="plus" size={13}/>加入上下文</button>}</div></article>;break;
+      const isHtmlPreviewable=Boolean(!view.diff&&view.path&&/\.(?:html?|svg)$/i.test(view.path));
+      const encodedRel=(view.path??'').replace(/\\/g,'/').replace(/^\/+/,'').split('/').map(encodeURIComponent).join('/');
+      const previewRelUrl=id&&encodedRel?`${root}/preview/${encodedRel}`:'';
+      const previewIframeUrl=previewRelUrl?`${previewRelUrl}${previewNonce?`?v=${previewNonce}`:''}`:'';
+      const openInBuiltInBrowser=async()=>{
+        if(!previewRelUrl)return;
+        const fullUrl=new URL(previewRelUrl,window.location.origin).href;
+        await execute(async()=>{
+          try{
+            await app.api.invoke('browser.v1','open',[fullUrl,id],{sessionId:id,workspaceId:s.workspaceId});
+            app.notify('已在内置桌面浏览器打开页面预览','ok');
+            app.go('plugin-pages');
+          }catch{
+            window.open(fullUrl,'_blank','noopener,noreferrer');
+          }
+        });
+      };
+      body=<article className="p6-file-view"><div className="p6-drawer-hero"><span className="p6-surface-symbol"><Icon name={view.diff?'git':'paper'} size={19}/></span><div className="fit"><p className="p6-annotation">{view.diff?'逐行差异 / DIFF':isHtmlPreviewable?'页面预览 / LIVE HTML':'文件预览 / SOURCE'}</p><h2 aria-label={view.diff?'逐行差异':'文件预览'}>{basename}</h2></div></div><div className="p6-file-path"><Icon name="folder" size={13}/><code>{view.path}</code></div>{isHtmlPreviewable?<div className="p6-code-frame"><div className="p6-preview-bar"><div className="p6-preview-seg" role="group" aria-label="预览模式"><button type="button" aria-pressed={previewMode==='render'} onClick={()=>setPreviewMode('render')}>页面预览</button><button type="button" aria-pressed={previewMode==='source'} onClick={()=>setPreviewMode('source')}>源码</button></div><div className="flex">{previewMode==='render'&&<button type="button" className="text-btn" onClick={()=>setPreviewNonce(n=>n+1)}>刷新</button>}<button type="button" className="text-btn" disabled={busy} onClick={()=>void openInBuiltInBrowser()}>在内置浏览器打开</button></div></div>{previewMode==='render'?<div className="p6-html-frame-wrap"><iframe key={previewIframeUrl} className="p6-html-frame" title={`${basename??'HTML'} 实时预览`} src={previewIframeUrl} sandbox="allow-scripts allow-forms allow-modals allow-popups"/></div>:text.data?<FileView key={text.url} result={text.data}/>:<Loading error={text.error}/>}</div>:!view.diff&&text.data?<div className="p6-code-frame"><FileView key={text.url} result={text.data}/></div>:
+        value===undefined?<Loading error={data.error}/>:<div className="p6-code-frame"><div className="p6-code-head"><Icon name={view.diff?'git':'paper'} size={13}/><span>{basename}</span><span className="badge">{lines.length} 行</span></div><div className="p6-code-grid" aria-label={view.diff?'文件差异':'文件内容'}>{lines.slice(0,lineLimit).map((line,idx)=><div className={'p6-code-line'+(view.diff&&line.startsWith('+')?' add':view.diff&&line.startsWith('-')?' del':'')} key={idx}><span>{idx+1}</span><code>{line||' '}</code></div>)}</div>{lines.length>lineLimit&&<button className="text-btn" type="button" onClick={()=>setLineLimit(n=>n+800)}>继续显示（剩余 {lines.length-lineLimit} 行）</button>}</div>}<div className="p6-drawer-actions"><button type="button" className="btn subtle" onClick={()=>choose({tab:view.diff?'git':'files'})}><Icon name="back" size={13}/>{view.diff?'返回审查':'返回文件列表'}</button>{isHtmlPreviewable&&<button type="button" className="btn" disabled={busy} onClick={()=>void openInBuiltInBrowser()}><Icon name="play" size={13}/>内置浏览器打开</button>}{view.diff&&view.path&&!locked&&<button type="button" className="btn caution" disabled={busy} onClick={()=>void execute(async()=>{if(!await app.confirm('还原文件改动',`将丢弃 ${view.path} 的未提交更改，此操作不可撤销。`))return;await app.api.request(root+'/git/discard',{method:'POST',body:{filePath:view.path}});app.notify('已还原文件改动','ok');setRevision(i=>i+1);choose({tab:'git'});})}>还原改动</button>}{view.path&&!view.diff&&text.data&&!locked&&<button className="btn primary" type="button" disabled={busy} onClick={()=>void execute(async()=>{await attachPath(app,id,view.path!);app.notify('已加入上下文','ok');close();})}><Icon name="plus" size={13}/>加入上下文</button>}</div></article>;break;
     }
     case 'review':
       body=view.requestId?<RoomReviewCard app={app} requestId={view.requestId}/>:<p className="aside-note">未找到当前请求。</p>;break;
@@ -132,11 +222,24 @@ export function RoomInspector({app,view,choose,close,marks,jump,openFile,onTasks
     case 'usage':
       body=<><Card title="会话用量" top={<span className="badge">{usage?'引擎报告':'未提供'}</span>}><Fact name="消息回合">{app.events.filter(e=>e.sessionId===id&&e.type==='message.user').length}{app.eventsMore?'（已载入）':''}</Fact><Fact name="上下文占用">{usage?`${usage.contextTokens.toLocaleString()} / ${usage.modelContextWindow.toLocaleString()} Token`:'当前引擎未提供可验证数据'}</Fact>{usage&&<div className="meter"><i style={{width:`${Math.min(100,100*usage.contextTokens/usage.modelContextWindow)}%`}}/></div>}<p className="aside-note">不是供应商账号余额或累计用量。</p></Card><FailoverPanel key={id+s.harnessId} app={app} root={root} locked={locked&&(s.importMode==='mirror'||!['failed','error'].includes(s.status))}/></>;break;
     case 'split':
-      body=<div className="p6-compare"><div className="p6-drawer-hero"><span className="p6-surface-symbol"><Icon name="columns" size={19}/></span><div className="fit"><p className="p6-annotation">会话对照 / SIDE BY SIDE</p><h2>分屏对照会话</h2></div></div><div className="p6-compare-origin"><span>A</span><div className="fit"><p>主会话 · {w?.name}</p><strong>{s.title}</strong></div></div>{option?<><div className="p6-compare-origin alt"><span>B</span><div className="fit"><label htmlFor="split-session">选择对照会话</label><select id="split-session" aria-label="分屏对照会话" value={option.id} onChange={e=>setCompare(e.target.value)}>{options.map(x=><option value={x.id} key={x.id}>{x.title}</option>)}</select></div></div><div className="p6-compare-head"><h3>B · 最近记录</h3><span>{app.workspaces.find(x=>x.id===option.workspaceId)?.name}</span></div><div className="p6-compare-list">{side.data?buildTimeline(side.data.events,option.id).slice(-3).map((item,i)=><article className="p6-compare-msg" key={i}><header><strong>{item.kind==='user'?'你':item.kind==='event'?'会话事件':item.engine||'引擎'}</strong><small>{localTime(item.at)}</small></header><p>{item.kind==='run'?`${item.steps.length} 条工具记录`:item.text}</p></article>):<Loading error={side.error}/>}</div><div className="p6-drawer-actions"><button className="btn primary" type="button" onClick={()=>app.openSession(option.id)}><Icon name="switch" size={13}/>交换主会话</button></div></>:<p className="aside-note">至少有两条会话，才能对照。</p>}</div>;break;
+      body=<div className="p6-compare"><div className="p6-drawer-hero"><span className="p6-surface-symbol"><Icon name="columns" size={19}/></span><div className="fit"><p className="p6-annotation">会话对照 / SIDE BY SIDE</p><h2>分屏对照会话</h2></div></div><div className="p6-compare-origin"><span>A</span><div className="fit"><p>主会话 · {w?.name}</p><strong>{s.title}</strong></div></div>{option?<><div className="p6-compare-origin alt"><span>B</span><div className="fit"><label htmlFor="split-session">选择对照会话</label><AtelierSelect id="split-session" aria-label="分屏对照会话" value={option.id} onChange={e=>setCompare(e.target.value)}>{options.map(x=><option value={x.id} key={x.id}>{x.title}</option>)}</AtelierSelect></div></div><div className="p6-compare-head"><h3>B · 最近记录</h3><span>{app.workspaces.find(x=>x.id===option.workspaceId)?.name}</span></div><div className="p6-compare-list">{side.data?buildTimeline(side.data.events,option.id).slice(-3).map((item,i)=><article className="p6-compare-msg" key={i}><header><strong>{item.kind==='user'?'你':item.kind==='event'?'会话事件':item.engine||'引擎'}</strong><small>{localTime(item.at)}</small></header><p>{item.kind==='run'?`${item.steps.length} 条工具记录`:item.text}</p></article>):<Loading error={side.error}/>}</div><div className="p6-drawer-actions"><button className="btn primary" type="button" onClick={()=>app.openSession(option.id)}><Icon name="switch" size={13}/>交换主会话</button></div></>:<p className="aside-note">至少有两条会话，才能对照。</p>}</div>;break;
     case 'relay-marks':
       body=<Surface title="步骤标记">{marks.length?marks.map(m=><button type="button" className="file-row" key={m.id} onClick={()=>{close();requestAnimationFrame(()=>jump(m.id));}}><Icon name="pin" size={14}/><span>{m.title}</span><Icon name="chevron" size={11}/></button>):<p className="aside-note">当前会话没有已标记的步骤。</p>}</Surface>;break;
     default:
+      if(tab.startsWith('slot:')){
+        const key=tab.slice(5);
+        const slotItem=inspectorSlots.find(item=>item.registrationKey===key);
+        body=slotItem&&bridge
+          ?<MountedPage key={slotItem.registrationKey} bridge={bridge} page={slotItem} app={app} context={INSPECTOR_SLOT_CONTEXT} minHeight={360}/>
+          :<p role="status">插件检视页已停用或不可用。</p>;
+        break;
+      }
+      if(tab.startsWith('panel:')){
+        const entry=panels.find(p=>p.tab===tab);
+        body=entry?<DataPanel app={app} entry={entry} onOpen={close}/>:<p role="status">插件面板已停用或不可用。</p>;
+        break;
+      }
       body=<><Card title="当前接力点" icon="switch"><Fact name="当前引擎">{app.harnesses.find(h=>h.id===s.harnessId)?.displayName??s.harnessId}</Fact><Fact name="当前模型">{s.actualModel??s.model??'引擎默认值'}</Fact><Fact name="连接"><span className={'badge '+(app.connected?'good':'bad')}>{app.connected?'本地在线':'本地离线'}</span></Fact></Card><Card title="任务进展" top={<button className="text-btn" type="button" onClick={()=>choose({tab:'tasks'})}>看账本 <Icon name="chevron" size={11}/></button>}><div className="meter"><i style={{width:steps.length? `${Math.floor(100*done/steps.length)}%`:'0%'}}/></div><p className="meter-label"><span>会话任务</span><span className="mono">{done} / {steps.length}</span></p>{steps.slice(0,3).map(x=><p className="task-mini" key={x.id}><Icon name={x.status==='done'?'check':'circle'} size={12}/>{x.title}</p>)}</Card><Card title="等待你处理" icon="shield"><button type="button" className="text-btn" onClick={()=>app.go('approval')}>打开审批队列 ({s.pendingApprovalCount}) <Icon name="chevron" size={11}/></button></Card></>;
   }
-  return <aside ref={panel} id="inspector" className="inspector open" aria-label="会话侧录" onKeyDown={e=>{if(e.key==='Escape'&&!e.nativeEvent.isComposing){e.stopPropagation();close();}else if(e.key==='ArrowLeft'||e.key==='ArrowRight'){if(!(e.target instanceof HTMLButtonElement)||!e.target.classList.contains('inspect-tab'))return;const idx=tabs.findIndex(t=>t[0]===tab);const next=(idx+(e.key==='ArrowRight'?1:tabs.length-1)+tabs.length)%tabs.length;const nextTab=tabs[next];if(!nextTab)return;e.preventDefault();choose({tab:nextTab[0]});panel.current?.querySelector<HTMLButtonElement>('[data-tab="'+nextTab[0]+'"]')?.focus();}}}><div className="inspect-head"><div className="inspect-title"><h2>会话工具</h2>{(tab==='git'||tab==='files'||tab==='tasks'||tab==='overview')&&<button type="button" className="text-btn" onClick={()=>setRevision(i=>i+1)}>刷新</button>}<button type="button" className="btn subtle close-inspect" onClick={close}><Icon name="close" size={13}/>关闭侧窗</button></div><nav className="inspect-tabs" aria-label="侧录分类">{tabs.map(([key,label])=><button type="button" className={'inspect-tab'+(key===tab?' current':'')} data-tab={key} aria-pressed={key===tab} key={key} onClick={()=>choose({tab:key})}>{label}</button>)}</nav></div><div className="inspect-body" key={tab}>{!app.connected?<p className="aside-note">本地服务未连接。</p>:body}</div></aside>;
+  return <aside ref={panel} id="inspector" className="inspector open" aria-label="会话侧录" onKeyDown={e=>{if(e.key==='Escape'&&!e.nativeEvent.isComposing){e.stopPropagation();close();}else if(e.key==='ArrowLeft'||e.key==='ArrowRight'){if(!(e.target instanceof HTMLButtonElement)||!e.target.classList.contains('inspect-tab'))return;const idx=tabs.findIndex(t=>t[0]===tab);const next=(idx+(e.key==='ArrowRight'?1:tabs.length-1)+tabs.length)%tabs.length;const nextTab=tabs[next];if(!nextTab)return;e.preventDefault();choose({tab:nextTab[0]});panel.current?.querySelector<HTMLButtonElement>('[data-tab="'+CSS.escape(nextTab[0])+'"]')?.focus();}}}><div role="separator" aria-orientation="vertical" aria-label="调整右侧工具面板宽度" title="拖拽调整宽度（双击还原）" className={`inspector-resizer${draggingInspect?' is-dragging':''}`} onPointerDown={startInspectResize} onDoubleClick={resetInspectWidth}/><div className="inspect-head"><div className="inspect-title"><div className="inspect-title-copy"><span className="inspect-kicker">INSPECTOR</span><h2>会话工具</h2></div><div className="inspect-head-actions">{(tab==='git'||tab==='files'||tab==='tasks'||tab==='overview')&&<button type="button" className="iconbtn inspect-icon-btn" aria-label="刷新" title="刷新" onClick={()=>setRevision(i=>i+1)}><Icon name="refresh" size={14}/></button>}<button type="button" className="iconbtn inspect-icon-btn close-inspect" aria-label="关闭侧窗" title="关闭侧窗" onClick={close}><Icon name="close" size={15}/></button></div></div><nav className="inspect-tabs" aria-label="侧录分类"><div className="inspect-tabs-row inspect-tabs-core">{coreTabs.map(([key,label])=><button type="button" className={'inspect-tab'+(key===tab?' current':'')} data-tab={key} aria-pressed={key===tab} key={key} onClick={()=>choose({tab:key})}>{label}</button>)}</div>{extTabs.length>0&&<div className="inspect-tabs-row inspect-tabs-ext" aria-label="扩展视图"><span className="inspect-ext-label">扩展</span>{extTabs.map(([key,label])=><button type="button" className={'inspect-tab inspect-tab-ext'+(key===tab?' current':'')} data-tab={key} aria-pressed={key===tab} key={key} onClick={()=>choose({tab:key})}>{label}</button>)}</div>}</nav></div><div className="inspect-body" key={tab}>{!app.connected?<p className="aside-note">本地服务未连接。</p>:body}</div></aside>;
 }

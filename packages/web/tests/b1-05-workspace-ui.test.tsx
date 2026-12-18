@@ -43,7 +43,7 @@ import {
 } from '../src/slots/PluginSlotSync';
 import { executeSandboxedBridgeMethod } from '../src/slots/sandbox-bridge-handler';
 import { navigationBus } from '../src/kernel/navigation-bus';
-import { createDefaultShellNavigationHandler } from '../src/plugins/shell-default/navigation';
+import { createTestShellNavigationHandler } from './support/test-shell-navigation';
 import { buildIframeSrcDoc } from '../src/slots/sandbox-iframe-utils';
 import { daemonApi } from '../src/api/client';
 import { PluginWorkspaceLinks, PluginWorkspaceStage } from '../src/slots/PluginWorkspace';
@@ -1148,8 +1148,8 @@ describe('B1-05 · SandboxedPluginFrame Bridge & Third-Party Custom Standard Pag
     expect((wsRes as { workspaces: Workspace[] }).workspaces).toHaveLength(2);
 
     const disposeNav = navigationBus.registerHandler(
-      { instanceId: 'hm.plugin.shell-default', runId: 'test-b1-05' },
-      createDefaultShellNavigationHandler(),
+      { instanceId: 'hm.plugin.v10-html-native', runId: 'test-b1-05' },
+      createTestShellNavigationHandler(),
     );
     try {
       const navRes = await executeSandboxedBridgeMethod(execCtx, 'navigateToSession', {

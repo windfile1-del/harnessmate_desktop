@@ -1,8 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
-import { MiniDockRail } from '../src/components/spatial/MiniDockRail';
 import { computeDesktopPaneLayout, showSessionInspector } from '../src/lib/desktop-pane-layout';
-import { getSavedParticleLevel } from '../src/lib/atmosphere';
 import { RequestViewSurface } from '../src/plugins/requests-view-default/main';
 import { requestCall, setRequestViewBridge, type RequestViewBridge } from '../src/plugins/requests-view-default/store';
 
@@ -30,18 +28,6 @@ describe('workbench UI regressions', () => {
     expect(showSessionInspector(true, false, 'workbench', null)).toBe(true);
     expect(showSessionInspector(false, true, 'focus', null)).toBe(false);
   });
-  it('gives the drawer toggle an accessible name and expanded relationship only while its target exists', () => {
-    const noop = () => {};
-    const props = { attentionCount: 0, openWidgets: { note: false, pomo: false, git: false, telemetry: false },
-      onToggleDrawer: noop, onPinSidebar: noop, onNewSession: noop, onOpenPalette: noop,
-      onJumpAttention: noop, onToggleWidget: noop, onOpenPluginStudio: noop, onOpenPlugins: noop, onOpenUsage: noop, onOpenMobile: noop };
-    for (const open of [true, false]) {
-      const html = renderToStaticMarkup(<MiniDockRail {...props} drawerOpen={open} />);
-      expect(html).toContain('aria-label="悬浮会话抽屉"');
-      expect(html).toContain(`aria-expanded="${open}"`);
-      expect(html.includes('aria-controls="hm-floating-sessions"')).toBe(open);
-    }
-  });
   it('renders the actual rules editor for the dedicated surface and the queue for the regular slot', () => {
     const rules = renderToStaticMarkup(<RequestViewSurface bridge={bridge('requests-rules', 'rules')} />);
     expect(rules).toContain('审批高危命令风险规则编辑器');
@@ -57,12 +43,5 @@ describe('workbench UI regressions', () => {
       expect(queue.services.call).not.toHaveBeenCalled();
       await expect(requestCall('listRules', {})).resolves.toBe('chat-owner');
     } finally { setRequestViewBridge(undefined); }
-  });
-  it('uses gentle particles on first launch without overwriting an explicit rich/off choice', () => {
-    for (const value of [null, 'rich', 'off']) {
-      vi.stubGlobal('localStorage', { getItem: () => value });
-      try { expect(getSavedParticleLevel()).toBe(value ?? 'soft'); }
-      finally { vi.unstubAllGlobals(); }
-    }
   });
 });

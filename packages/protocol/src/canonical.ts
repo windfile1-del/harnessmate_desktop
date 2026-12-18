@@ -1,10 +1,25 @@
 import { z } from 'zod';
 import { PluginContributesSchema, PluginManifestSchema, PluginSlotContributionSchema } from '@harnessmate/plugin-api';
 
-export const BuiltinHarnessKindSchema = z.enum(['codex', 'agy', 'claude', 'acp']);
+export const BuiltinHarnessKindSchema = z.enum([
+  'codex',
+  'agy',
+  'claude',
+  'acp',
+  'deepseekharness',
+  'zcode',
+  'kimicode',
+  'codebuddy',
+  'gemini',
+  'opencode',
+  'qwen',
+  'copilot',
+  'goose',
+  'kiro',
+]);
 export type BuiltinHarnessKind = z.infer<typeof BuiltinHarnessKindSchema>;
 
-/** Open driver identifier: supports built-in ('codex'|'agy'|'claude'|'acp') and third-party plugin drivers. */
+/** Open driver identifier: supports built-in and third-party plugin drivers. */
 export const HarnessDriverIdSchema = z
   .string()
   .trim()
@@ -122,6 +137,14 @@ export const ToolKindSchema = z.enum([
 ]);
 export type ToolKind = z.infer<typeof ToolKindSchema>;
 
+export const ModelContextWindowSourceSchema = z.enum([
+  'user_override',
+  'native_config',
+  'live_probe',
+  'catalog_default',
+]);
+export type ModelContextWindowSource = z.infer<typeof ModelContextWindowSourceSchema>;
+
 export const HarnessModelInfoSchema = z.object({
   id: z.string(),
   displayName: z.string(),
@@ -131,6 +154,9 @@ export const HarnessModelInfoSchema = z.object({
   defaultEffort: ReasoningEffortSchema.optional(),
   supportedEfforts: z.array(ReasoningEffortSchema).optional(),
   inputModalities: z.array(z.string()).optional(),
+  contextWindow: z.number().int().positive().optional(),
+  maxOutputTokens: z.number().int().positive().optional(),
+  contextWindowSource: ModelContextWindowSourceSchema.optional(),
 });
 export type HarnessModelInfo = z.infer<typeof HarnessModelInfoSchema>;
 
@@ -282,6 +308,77 @@ export const HarnessInfoSchema = z.object({
   isCustom: z.boolean().optional(),
 });
 export type HarnessInfo = z.infer<typeof HarnessInfoSchema>;
+
+export const HarnessNativeConfigFormatSchema = z.enum(['json', 'jsonc', 'toml', 'yaml', 'readonly']);
+export type HarnessNativeConfigFormat = z.infer<typeof HarnessNativeConfigFormatSchema>;
+
+export const HarnessNativeConfigFieldOptionSchema = z.object({
+  value: z.string(),
+  label: z.string(),
+});
+
+export const HarnessNativeConfigFieldSchema = z.object({
+  key: z.string().min(1),
+  nativeKey: z.string().min(1),
+  label: z.string().min(1),
+  group: z.enum(['model', 'context', 'behavior']),
+  kind: z.enum(['text', 'number', 'boolean', 'select']),
+  description: z.string(),
+  unit: z.enum(['tokens', 'percent', 'turns', 'ratio']).optional(),
+  placeholder: z.string().optional(),
+  defaultValue: z.union([z.string(), z.number(), z.boolean(), z.null()]).optional(),
+  currentValue: z.union([z.string(), z.number(), z.boolean(), z.null()]).optional(),
+  min: z.number().optional(),
+  max: z.number().optional(),
+  step: z.number().optional(),
+  options: z.array(HarnessNativeConfigFieldOptionSchema).optional(),
+});
+export type HarnessNativeConfigField = z.infer<typeof HarnessNativeConfigFieldSchema>;
+
+export const HarnessNativeConfigBackupMetaSchema = z.object({
+  id: z.string().min(1),
+  createdAt: z.number(),
+  summary: z.string(),
+  existedBefore: z.boolean(),
+  isInitialBaseline: z.boolean().optional(),
+  changedKeys: z.array(z.string()),
+  sizeBytes: z.number().int().nonnegative(),
+});
+export type HarnessNativeConfigBackupMeta = z.infer<typeof HarnessNativeConfigBackupMetaSchema>;
+
+export const HarnessNativeConfigInspectionSchema = z.object({
+  harnessId: z.string(),
+  driverId: z.string(),
+  displayName: z.string(),
+  configPath: z.string().nullable(),
+  format: HarnessNativeConfigFormatSchema,
+  exists: z.boolean(),
+  writable: z.boolean(),
+  readonlyReason: z.string().optional(),
+  activeModelId: z.string().nullable(),
+  defaultContextWindow: z.number().int().positive(),
+  defaultContextWindowSource: ModelContextWindowSourceSchema,
+  effectiveContextWindow: z.number().int().positive(),
+  effectiveCompactThresholdPct: z.number().min(0).max(100).nullable(),
+  effectiveCompactTokenLimit: z.number().int().positive().nullable(),
+  fields: z.array(HarnessNativeConfigFieldSchema),
+  values: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])),
+  detectedModels: z.array(HarnessModelInfoSchema),
+  backups: z.array(HarnessNativeConfigBackupMetaSchema),
+  previewSnippet: z.string().optional(),
+});
+export type HarnessNativeConfigInspection = z.infer<typeof HarnessNativeConfigInspectionSchema>;
+
+export const UpdateHarnessNativeConfigRequestSchema = z.object({
+  values: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])),
+  summary: z.string().max(200).optional(),
+});
+export type UpdateHarnessNativeConfigRequest = z.infer<typeof UpdateHarnessNativeConfigRequestSchema>;
+
+export const RollbackHarnessNativeConfigRequestSchema = z.object({
+  backupId: z.string().min(1).optional(),
+});
+export type RollbackHarnessNativeConfigRequest = z.infer<typeof RollbackHarnessNativeConfigRequestSchema>;
 
 export const WorkspaceSchema = z.object({
   id: z.string(),
@@ -653,6 +750,7 @@ export const InstalledPluginInfoSchema = PluginManifestSchema.extend({
   hasRuntimeHook: z.boolean().optional(),
   loadError: z.string().nullable().optional(),
   canRollback: z.boolean().optional(),
+  requiresReconfirmation: z.boolean().optional(),
   packageDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   runtimeState: z.enum(['PENDING', 'LOADING', 'ACTIVE', 'UNLOADING', 'DISPOSED', 'FAILED']).optional(),
   missingServices: z.array(z.string()).optional(),

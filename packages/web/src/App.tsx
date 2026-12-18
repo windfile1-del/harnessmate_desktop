@@ -27,7 +27,7 @@ export function App() {
     <SlotRegistryProvider>
       <KernelSlotSync />
       <ApplicationEntryHost />
-      <a href="#kernel-recovery" aria-label="打开内核恢复" className="fixed bottom-1 right-2 z-50 rounded bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-muted)]">恢复</a>
+      <a href="#kernel-recovery" aria-label="打开内核恢复" className="fixed bottom-0.5 right-1 z-50 rounded bg-[var(--bg-surface)]/85 px-1.5 py-0.5 text-[10px] leading-none text-[var(--text-muted)] opacity-45 transition-opacity hover:opacity-100">恢复</a>
     </SlotRegistryProvider>
   );
 }

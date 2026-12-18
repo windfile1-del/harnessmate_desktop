@@ -29,9 +29,10 @@ const readPath = (value:unknown,cwd?:string) => {
   // of the current session cwd into a relative path; the daemon remains the authority.
   const windows=/^(?:[a-z]:[\\/]|\\\\)/i.test(cwd);
   if(windows){
-    if(!/^(?:[a-z]:[\\/]|\\\\)/i.test(value))return undefined;
+    const normalizedVal=value.replace(/^\/([a-z]:[\\/])/i,'$1');
+    if(!/^(?:[a-z]:[\\/]|\\\\)/i.test(normalizedVal))return undefined;
     const base=cwd.replace(/\\/g,'/').replace(/\/+$/,'')+'/';
-    const actual=value.replace(/\\/g,'/');
+    const actual=normalizedVal.replace(/\\/g,'/');
     return actual.toLowerCase().startsWith(base.toLowerCase())?pathPart(actual.slice(base.length)):undefined;
   }
   if(!cwd.startsWith('/')||!value.startsWith('/')||value.includes('\\'))return undefined;
@@ -47,9 +48,13 @@ const toolFile=(kind:string,name:string,input:Record<string,unknown>,cwd?:string
     const path=Array.isArray(changes)&&changes.length===1?pathPart(record(changes[0]).path):undefined;
     return path?{path}:{gitReview:true};
   }
-  const path=kind==='file_read'
-    ?readPath(input.relativePath??input.file_path??input.path??input.filePath,cwd)
-    :pathPart(input.relativePath)||pathPart(input.path)||pathPart(input.filePath);
+  const rawCandidate =
+    input.relativePath ?? input.file_path ?? input.path ?? input.filePath ??
+    input.TargetFile ?? input.AbsolutePath ?? input.Path ?? input.FilePath ??
+    (/^File\s+(.+)$/i.exec(name)?.[1]);
+  const path=kind==='file_read'||edit
+    ?readPath(rawCandidate,cwd)
+    :pathPart(input.relativePath)||pathPart(input.path)||pathPart(input.filePath)||pathPart(input.Path)||pathPart(input.TargetFile);
   return path?{path}:edit?{gitReview:true}:{};
 };
 const info = (kind: string) => /shell|command/.test(kind) ? 'terminal' : /write|edit/.test(kind) ? 'git' : /read|file/.test(kind) ? 'paper' : /search|grep/.test(kind) ? 'search' : 'nodes';
@@ -59,6 +64,114 @@ const preview = (x: unknown) => {
   // Cap all presentation text; paths and arguments are plain text, never HTML.
   return JSON.stringify(x, null, 2)?.slice(0, 16000) ?? '';
 };
+
+export interface LiveTurnActivity {
+  turnId?: string;
+  phase: 'starting' | 'thinking' | 'tool' | 'responding' | 'waiting';
+  thinkingText: string;
+  activeToolTitle?: string;
+  startedAt?: number;
+  lastEventAt?: number;
+}
+
+export function extractLiveActivity(
+  events: readonly CanonicalEvent[],
+  source: string,
+): LiveTurnActivity {
+  const ordered = [...events].filter((e) => e.sessionId === source).sort((a, b) => a.seq - b.seq);
+  let lastUserIdx = -1;
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    if (ordered[i]!.type === 'message.user') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  const slice = lastUserIdx >= 0 ? ordered.slice(lastUserIdx) : ordered.slice(-40);
+  let turnId: string | undefined;
+  let startedAt: number | undefined;
+  let lastEventAt: number | undefined;
+  let phase: LiveTurnActivity['phase'] = 'starting';
+  let thinkingText = '';
+  const openTools = new Map<string, string>();
+  const pendingApprovals = new Set<string>();
+
+  for (const ev of slice) {
+    if (ev.turnId) turnId = ev.turnId;
+    if (startedAt === undefined) startedAt = ev.createdAt;
+    if (lastEventAt === undefined || ev.createdAt > lastEventAt) lastEventAt = ev.createdAt;
+    const p = ev.payload;
+    switch (ev.type as string) {
+      case 'message.user': {
+        startedAt = ev.createdAt;
+        if (!p.steered) {
+          thinkingText = '';
+          openTools.clear();
+          phase = 'starting';
+        }
+        break;
+      }
+      case 'thinking.delta': {
+        const chunk = str(p.text);
+        if (chunk) {
+          thinkingText = (thinkingText + chunk).slice(-12_000);
+          if (openTools.size === 0 && pendingApprovals.size === 0) phase = 'thinking';
+        }
+        break;
+      }
+      case 'thinking.completed': {
+        const full = str(p.text);
+        if (full) thinkingText = full.slice(-12_000);
+        if (openTools.size === 0 && pendingApprovals.size === 0 && phase === 'starting') phase = 'thinking';
+        break;
+      }
+      case 'tool.call.started': {
+        const key = str(p.toolCallId) || String(ev.seq);
+        const title = str(p.summary) || str(p.toolName) || '执行工具';
+        openTools.set(key, title);
+        if (pendingApprovals.size === 0) phase = 'tool';
+        break;
+      }
+      case 'tool.call.completed': {
+        const key = str(p.toolCallId) || String(ev.seq);
+        openTools.delete(key);
+        if (pendingApprovals.size === 0) {
+          phase = openTools.size > 0 ? 'tool' : thinkingText ? 'thinking' : 'starting';
+        }
+        break;
+      }
+      case 'approval.requested': {
+        const ap = record(p.approval);
+        const aid = str(ap.id);
+        if (aid && ap.status === 'pending') {
+          pendingApprovals.add(aid);
+          phase = 'waiting';
+        }
+        break;
+      }
+      case 'approval.resolved': {
+        const aid = str(p.approvalId);
+        if (aid) pendingApprovals.delete(aid);
+        if (pendingApprovals.size === 0) {
+          phase = openTools.size > 0 ? 'tool' : 'thinking';
+        }
+        break;
+      }
+      case 'message.assistant.delta': {
+        if (str(p.text) && pendingApprovals.size === 0) phase = 'responding';
+        break;
+      }
+      case 'message.assistant.completed': {
+        if (pendingApprovals.size === 0 && openTools.size > 0) phase = 'tool';
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  const activeToolTitle = openTools.size > 0 ? [...openTools.values()].at(-1) : undefined;
+  return { turnId, phase, thinkingText, activeToolTitle, startedAt, lastEventAt };
+}
 
 export function buildTimeline(events: readonly CanonicalEvent[], source: string,cwd?:string): TimelineRecord[] {
   const out: TimelineRecord[] = [];
@@ -88,7 +201,7 @@ export function buildTimeline(events: readonly CanonicalEvent[], source: string,
       }
       return run;
     };
-    switch (ev.type) {
+    switch (ev.type as string) {
       case 'message.user': {
         const files=Array.isArray(p.attachments) ? p.attachments.map(a=>str(record(a).name)).filter(Boolean) : [];
         out.push({kind:'user',id:p.steered?turn+':steer:'+ev.seq:turn||String(ev.seq),engine,at:ev.createdAt,text:str(p.text),files});
@@ -129,7 +242,7 @@ export function buildTimeline(events: readonly CanonicalEvent[], source: string,
         if (!tool) {
           const input=record(p.input);
           const kind=str(p.toolKind),name=str(p.toolName);
-          const command=str(input.command)||str(input.cmd)||str(p.command);
+          const command=str(input.command)||str(input.CommandLine)||str(input.commandLine)||str(input.cmd)||str(p.command);
           const changes=Array.isArray(input.changes)?input.changes:[];
           const patch=changes.map(c=>str(record(c).diff)||str(record(c).patch)).filter(Boolean).join('\n');
           const icon=kind==='file_edit'||name==='FileChange'||input.type==='fileChange'?'git':command?'terminal':info(kind||name.toLowerCase());
@@ -169,6 +282,42 @@ export function buildTimeline(events: readonly CanonicalEvent[], source: string,
         const req=requests.get(str(p.approvalId));if (!req) break;
         req.item.state=p.decision==='deny'||['expired','cancelled'].includes(str(p.status))?'blocking':'ok';
         if(req.run.state==='waiting'&&!req.run.steps.some(x=>x.state==='wait'))req.run.state='running'; break;
+      }
+      case 'turn_block.ext': {
+        const itemId = str(p.itemId) || `ext:${ev.seq}`;
+        const scoped = turn + ':ext:' + itemId;
+        const title = str(p.title) || str(p.blockType) || '扩展进度';
+        const summary = str(p.fallbackSummary);
+        const rawStatus = str(p.status);
+        const state: Step['state'] =
+          rawStatus === 'failed' || rawStatus === 'error' || rawStatus === 'cancelled'
+            ? 'blocking'
+            : rawStatus === 'completed'
+              ? 'ok'
+              : 'running';
+        let step = steps.get(scoped);
+        if (!step) {
+          step = {
+            id: scoped,
+            title,
+            icon: 'nodes',
+            state,
+            detail: summary,
+            output: summary || undefined,
+            started: ev.createdAt,
+          };
+          const run = getRun();
+          run.steps.push(step);
+          steps.set(scoped, step);
+        } else {
+          step.title = title;
+          step.state = state;
+          if (summary) {
+            step.output = summary;
+            step.detail = summary;
+          }
+        }
+        break;
       }
       case 'turn.completed': case 'turn.failed': case 'turn.cancelled': {
         const last=lastMessage.get(turn);

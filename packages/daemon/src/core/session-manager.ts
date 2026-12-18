@@ -243,6 +243,8 @@ type TurnOptions = {
   requestId?: string;
   harnessId?: string;
   requireCurrentHarness?: boolean;
+  /** Internal paired-origin policy. Never inferred from untrusted CLI text. */
+  pairedOrigin?: 'model' | 'human';
   driverProviderInstanceId?: string;
   model?: string | null;
   turnOptions?: TurnOptionsMap;
@@ -1104,7 +1106,10 @@ export class SessionManager {
       .map((f) => f.approval as unknown as ApprovalRequest);
   }
 
-  async createSession(req: CreateSessionRequest): Promise<Session> {
+  async createSession(
+    req: CreateSessionRequest,
+    beforePersist?: (session: Readonly<Session>) => void,
+  ): Promise<Session> {
     await this.pluginManager.ensureBootstrapped();
     const wsFound = await findWorkspaceWithProvider(this.pluginManager, req.workspaceId);
     if (!wsFound) {
@@ -1112,6 +1117,9 @@ export class SessionManager {
     }
     const session = await this.buildSessionFromWorkspace(req, workspaceDtoToModel(wsFound.workspace));
     const driverProviderInstanceId = session.driverProviderInstanceId;
+    // A paired create can persist an opaque receipt before the first durable
+    // side effect. The session ID always originates here, not on the phone.
+    beforePersist?.(session);
     const createdRes = unwrapPeerServiceResult(
       await wsFound.provider.service.createSession({
         expectedWorkspaceRootPath: wsFound.workspace.rootPath,
@@ -2233,10 +2241,11 @@ export class SessionManager {
       cliCommand: turnOpts?.cliCommand,
       nativeSkill: turnOpts?.nativeSkill,
     };
-    if (turnOpts?.expectedNativeHandle || turnOpts?.verifyNativeDispatch || turnOpts?.dispatchProvenance) {
+    if (turnOpts?.expectedNativeHandle || turnOpts?.verifyNativeDispatch || turnOpts?.dispatchProvenance || turnOpts?.pairedOrigin) {
       if (runtimeProvider.instanceId === SESSION_RUNTIME_DEFAULT_PLUGIN_ID && this.runtimeController?.isActive()) {
         const receipt = await this.runtimeController.sendTurnWithLegacyOptions(req, {
           dispatchProvenance: turnOpts.dispatchProvenance,
+          pairedOrigin: turnOpts.pairedOrigin,
           expectedNativeHandle: turnOpts.expectedNativeHandle,
           verifyNativeDispatch: turnOpts.verifyNativeDispatch,
         });
@@ -2250,6 +2259,9 @@ export class SessionManager {
           dataInstanceId: receipt.dataInstanceId,
           runtimeInstanceId: receipt.runtimeInstanceId,
         };
+      }
+      if (turnOpts?.pairedOrigin) {
+        throw new PluginApiError('E_SERVICE_UNAVAILABLE', '远程任务需要启用支持移动端审批校验的默认会话运行插件');
       }
       if (turnOpts?.expectedNativeHandle || turnOpts?.verifyNativeDispatch) {
         throw new PluginApiError('E_SERVICE_UNAVAILABLE', 'AGY 原生直发要求默认会话运行插件处于启用状态');

@@ -1,0 +1,39 @@
+{
+  "id": "core.harness.gemini",
+  "name": "Gemini CLI 引擎插件",
+  "version": "1.0.0",
+  "description": "接入本机 Google Gemini CLI (gemini --acp)，支持 ACP v1 动态模型路由、审批模式与多轮会话。",
+  "author": "HarnessMate Core",
+  "category": "harness",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "harness.driver.v1",
+    "harness.driver.gemini.v1",
+    "harness.gemini"
+  ],
+  "contributes": {
+    "settingsVersion": 1,
+    "settings": {
+      "binaryPath": {
+        "type": "string",
+        "description": "gemini 可执行文件路径"
+      },
+      "acpFlagMode": {
+        "type": "string",
+        "description": "ACP 启动参数（acp 或 experimental-acp）"
+      },
+      "defaultModel": {
+        "type": "string",
+        "description": "启动时附带的 --model 默认模型名"
+      },
+      "homeDir": {
+        "type": "string",
+        "description": "GEMINI_CLI_HOME 配置目录"
+      },
+      "instances": {
+        "type": "array"
+      }
+    }
+  }
+}

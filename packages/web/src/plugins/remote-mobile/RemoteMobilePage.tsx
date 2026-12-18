@@ -1,6 +1,7 @@
 import type { RemoteAccessStatusDto } from '@harnessmate/plugin-api';
 import { Check, Copy, QrCode, RefreshCw, Shield, Smartphone, Wifi } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
+import { confirmedPairingQr } from './paired-qr';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { copyText } from '../../lib/clipboard';
 import type { TrustedModulePageBridge } from '../../slots/TrustedPluginModuleHost';
@@ -95,7 +96,8 @@ export function RemoteMobilePage({ bridge }: { bridge: TrustedModulePageBridge }
   }, [refreshStatus]);
 
   const remoteUrl = getRemoteHttpsUrl(status?.remoteUrl);
-  const pairing = remoteUrl ? status?.activePairing : null;
+  const pairing = remoteUrl && status?.lanEnabled && status.remoteTlsConfigured ? status.activePairing : null;
+  const pairQr = confirmedPairingQr(pairing, remoteUrl ?? undefined, status?.tlsFingerprint256);
   const expiresAt = pairing?.expiresAt;
   useEffect(() => {
     if (expiresAt === undefined) return;
@@ -358,9 +360,9 @@ export function RemoteMobilePage({ bridge }: { bridge: TrustedModulePageBridge }
 
         {pairing && (
           <div className="mt-4 flex flex-col items-center gap-4 sm:flex-row">
-            {pairing.qrUri && (
+            {pairQr && (
               <div className="rounded-xl bg-white p-3">
-                <QRCodeSVG value={pairing.qrUri} size={136} />
+                <QRCodeSVG value={pairQr} size={186} marginSize={4} level="M" title="手机扫码配对桌面端" />
               </div>
             )}
             <div className="flex-1 space-y-2 text-center sm:text-left">
@@ -369,7 +371,7 @@ export function RemoteMobilePage({ bridge }: { bridge: TrustedModulePageBridge }
                 {pairing.code}
               </div>
               <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-                在移动端 HarnessMate「远程桌面」中{pairing.qrUri ? '扫描二维码，或' : ''}输入上方 HTTPS 地址和配对码。
+                在手机端桌面配对页{pairQr ? '扫码，或' : ''}输入上方 HTTPS 地址和配对码，核对证书指纹后确认。
               </p>
             </div>
           </div>

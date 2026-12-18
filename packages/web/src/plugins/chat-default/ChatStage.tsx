@@ -1,14 +1,6 @@
 import { FinalSendError, steeringTarget } from '@harnessmate/protocol';
 import { BoundSessionSurface, useBoundSessionPlugin } from '../../slots/BoundSessionSurface';
 import gliderImage from './assets/glider.webp?inline';
-import blueFoldChatCss from './blue-fold-chat.css?inline';
-import blueDeskChatCss from './blue-desk-room.css?inline';
-import { BlueDeskCue, BlueDeskMasthead, BlueDeskTime } from './BlueDeskRoom';
-import { BLUE_DESK_APPEARANCE, BLUE_FOLD_APPEARANCE, isBlueFoldAppearance, type ShellAppearance } from '../../lib/blue-fold-appearance';
-import { BlueFoldNow, BlueFoldContextSummary } from './BlueFoldPresentation';
-import { resolveBlueFoldContextMeter } from './blue-fold-context';
-import { BlueFoldPresets } from './BlueFoldPresets';
-import { prepareBlueFoldDraftInsertion, revertBlueFoldDraftInsertion, validateBlueFoldPreset, type BlueFoldDraftInsertion, type BlueFoldPreset } from './blue-fold-actions';
 import { useShallow } from 'zustand/react/shallow';
 import type {
   Attachment,
@@ -77,7 +69,6 @@ import { daemonApi, resolveAttachmentUrl } from '../../api/client';
 import { getActiveBridge } from './transport';
 import { AttachmentImage } from './AttachmentImage';
 import { ChatGlider } from './ChatGlider';
-import { dispatchHmUiEvent, playCrystalSfx } from '../../lib/atmosphere';
 import { copyText } from '../../lib/clipboard';
 import { canStartHarness, describeHarnessAvailability } from '../../lib/harness-availability';
 import {
@@ -327,13 +318,8 @@ function SessionUndoRevertBar({ sessionId }: { sessionId: string }) {
   );
 }
 
-export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {}) {
-  const blueFold = isBlueFoldAppearance(appearance);
-  const blueDesk = appearance === BLUE_DESK_APPEARANCE;
-  const [readingSessionId, setReadingSessionId] = useState<string>();
-  const [deskRequestsSessionId, setDeskRequestsSessionId] = useState<string>();
+export function ChatStage() {
   const syncIssue = useAppStore((s) => s.chatSyncIssue);
-  const connected = useAppStore((s) => s.connected);
   const {
     sessions,
     harnesses,
@@ -463,10 +449,6 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
     [sessions, selectedSessionId],
   );
 
-  const verifiedContext = useMemo(
-    () => blueFold && connected ? resolveBlueFoldContextMeter(session, eventChunks) : null,
-    [blueFold, connected, session, eventChunks],
-  );
   const harness = useMemo(
     () => (session ? harnesses.find((h) => h.id === session.harnessId) ?? null : null),
     [harnesses, session],
@@ -606,11 +588,6 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
       ...fromInstance,
       ...fromSession,
     };
-    if (blueFold) {
-      // V10 settings reflect the confirmed session config, not another session's persisted default.
-      delete merged.reasoningEffort;
-      delete merged.effort;
-    }
     if (session.reasoningEffort) {
       if (activeOptionDescriptors.some((d) => d.key === 'reasoningEffort')) {
         merged.reasoningEffort = session.reasoningEffort;
@@ -619,7 +596,7 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
       }
     }
     return sanitizeTraitValues(activeOptionDescriptors, merged);
-  }, [session, traitsByScope, instanceTraitScopeKey, traitScopeKey, activeOptionDescriptors, blueFold]);
+  }, [session, traitsByScope, instanceTraitScopeKey, traitScopeKey, activeOptionDescriptors]);
 
   const handleTraitChange = useCallback(
     (key: string, value: TurnOptionValue | null) => {
@@ -638,20 +615,6 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
   );
 
   const inputText = selectedDraft ?? '';
-  const [draftInsertion, setDraftInsertion] = useState<{ sessionId: string; insertion: BlueFoldDraftInsertion }>();
-  const addWorkSummaryToDraft = useCallback((sessionId: string, summary: string) => {
-    const state = useAppStore.getState();
-    if (state.selectedSessionId !== sessionId) return;
-    const current = state.sessions.find((item) => item.id === sessionId);
-    if (!current || current.status === 'archived' || current.importMode === 'mirror') return;
-    const before = state.draftTextBySession[sessionId] ?? '';
-    const insertion = prepareBlueFoldDraftInsertion(before, summary);
-    if (insertion) {
-      state.setDraftText(sessionId, insertion.before + insertion.appended);
-      setDraftInsertion({ sessionId, insertion });
-    }
-    textareaRef.current?.focus();
-  }, []);
   const attachments = selectedAttachments ?? NO_ATTACHMENTS;
   const pendingTerminalChips = selectedPendingTerminalChips ?? NO_TERMINAL_CHIPS;
 
@@ -912,14 +875,7 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
         onOpenPairing={() => openModal('remote_pairing')}
       />
     );
-    return blueFold ? (
-      <section data-hm-chat-appearance={BLUE_FOLD_APPEARANCE}
-        data-hm-chat-layout={blueDesk ? BLUE_DESK_APPEARANCE : undefined}
-        className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        <style>{blueFoldChatCss}</style>
-        {welcome}
-      </section>
-    ) : welcome;
+    return welcome;
   }
 
   const isRunning = session.status === 'running' || session.status === 'awaiting_approval';
@@ -968,57 +924,18 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
   const steerId = steeringTarget(session, visibleEventChunks);
   const canSteerActive = Boolean(steerId && !pendingTerminalChips.length &&
     (session.harnessKind !== 'codex' || !attachments.length));
-  const contextMeter = blueFold ? verifiedContext : resolveContextWindowMeter(session.usage);
-  const workspaceLabel = blueFold ? workspaces.find((item) => item.id === session.workspaceId)?.name : undefined;
-  const v10Offline = blueFold && !connected;
-  const blueFoldParametersLocked = modeLocked || !connected || session.importMode === 'mirror';
-  const canUndoDraftInsertion = blueFold && draftInsertion?.sessionId === session.id &&
-    revertBlueFoldDraftInsertion(inputText, draftInsertion.insertion) !== null;
-  const undoDraftInsertion = () => {
-    if (!draftInsertion || draftInsertion.sessionId !== session.id) return;
-    const state = useAppStore.getState();
-    if (state.selectedSessionId !== session.id) return;
-    const next = revertBlueFoldDraftInsertion(state.draftTextBySession[session.id] ?? '', draftInsertion.insertion);
-    if (next !== null) state.setDraftText(session.id, next);
-    setDraftInsertion(undefined);
-    textareaRef.current?.focus();
-  };
-
-  const applyBlueFoldPreset = async (preset: BlueFoldPreset, originHarnessId: string) => {
-    const state = useAppStore.getState();
-    const current = state.sessions.find((item) => item.id === session.id);
-    if (!state.connected || state.selectedSessionId !== session.id || !current ||
-      current.harnessId !== originHarnessId || current.importMode === 'mirror' ||
-      current.status !== 'idle' && current.status !== 'error') {
-      throw new Error('当前会话或引擎已变更，或暂不可修改。请重新选择。');
-    }
-    const invalid = validateBlueFoldPreset(state.harnesses.find((item) => item.id === preset.harnessId), preset);
-    if (invalid) throw new Error(invalid);
-    if (preset.harnessId === current.harnessId) {
-      await state.updateSession(current.id, { model: preset.model, reasoningEffort: preset.effort });
-    } else {
-      await state.switchHarness(current.id, { targetHarnessId: preset.harnessId, targetModel: preset.model, reasoningEffort: preset.effort });
-    }
-  };
-
-  const renderEngineControl = (placement: 'top' | 'bottom') => blueFold ? (
-    <button type="button" className="hm-blue-fold-engine"
-      disabled={blueFoldParametersLocked}
-      title="切换引擎与交接配置" aria-label={`切换引擎：${harness?.displayName ?? session.harnessId}`}
-      onClick={() => openModal('handoff')}>
-      <BrandIcon brand={inferBrandKind({ harnessKind: session.harnessKind, harnessId: session.harnessId })} size={13} />
-      <span>{harness?.displayName ?? session.harnessId}</span>
-      <ChevronDown size={12} aria-hidden="true" />
-    </button>
-  ) : <HarnessSwitcher session={session} harnesses={harnesses} disabled={isRunning}
-    placement={placement} onSwitch={(targetHarnessId) => void switchHarness(session.id, { targetHarnessId })} />;
+  const contextMeter = resolveContextWindowMeter(session.usage);
+  const renderEngineControl = (placement: 'top' | 'bottom') => (
+    <HarnessSwitcher session={session} harnesses={harnesses} disabled={isRunning}
+      placement={placement} onSwitch={(targetHarnessId) => void switchHarness(session.id, { targetHarnessId })} />
+  );
   const composerTraits = <Slot
     name="composer.traits"
-    slotProps={{ session, harness, disabled: blueFold ? blueFoldParametersLocked : isRunning,
+    slotProps={{ session, harness, disabled: isRunning,
       values: effectiveTraitValues, onChange: handleTraitChange }}
     compactErrors
     fallback={<TraitsPicker descriptors={activeOptionDescriptors} values={effectiveTraitValues}
-      disabled={blueFold ? blueFoldParametersLocked : isRunning} onChange={handleTraitChange} />}
+      disabled={isRunning} onChange={handleTraitChange} />}
   />;
 
   const handleUploadFiles = async (fileList: FileList | File[]) => {
@@ -1075,7 +992,6 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
   const handleInputChange = (val: string) => {
     setDraftText(session.id, val);
     historyCursorRef.current = -1;
-    if (val.trim().length > 0) dispatchHmUiEvent('hm:composer-typing');
     // Open @file picker when user types "@" followed by non-space token at end
     const atMatch = val.match(/(?:^|\s)@([^\s@]*)$/);
     if (atMatch) {
@@ -1089,13 +1005,11 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
   const handlePolishDraft = () => {
     const raw = inputText.trim();
     if (!raw) return;
-    playCrystalSfx('purr');
     const structured =
       raw.includes('【目标】')
         ? raw
         : `【目标】${raw}\n【要求】先分析关键边界与风险，再给出清晰可落地的实现方案与验证步骤。`;
     setDraftText(session.id, structured);
-    dispatchHmUiEvent('hm:loomi-say', { mood: 'happy', text: '提示词已结构化润色完成，回车即可发送 ✨' });
     textareaRef.current?.focus();
   };
 
@@ -1116,7 +1030,7 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
 
   const handleSend = async (suggestionChoice?: 'apply' | 'original') => {
     const trimmed = inputText.trim();
-    if (v10Offline || (!trimmed && attachments.length === 0 && pendingTerminalChips.length === 0) || sending || pendingModeChanges.current.has(session.id) || (isRunning && !isGoalControl && !canSteerActive) ||
+    if ((!trimmed && attachments.length === 0 && pendingTerminalChips.length === 0) || sending || pendingModeChanges.current.has(session.id) || (isRunning && !isGoalControl && !canSteerActive) ||
       (activeSuggestion && !suggestionChoice)) return;
     if (trimmed) {
       const hist = promptHistoryRef.current;
@@ -1326,16 +1240,6 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
           act.state === 'reconciling',
       )
     : [];
-  const byReasoningOption = (item: { key: string }) => item.key === 'reasoningEffort' || item.key === 'effort';
-  const primaryThinkingOptions = blueFold ? activeOptionDescriptors.filter(byReasoningOption) : [];
-  const advancedComposerTraits = blueFold ? <Slot
-    name="composer.traits"
-    slotProps={{ session, harness, disabled: blueFoldParametersLocked,
-      values: effectiveTraitValues, onChange: handleTraitChange }}
-    compactErrors
-    fallback={<TraitsPicker descriptors={activeOptionDescriptors.filter((item) => !byReasoningOption(item))}
-      values={effectiveTraitValues} disabled={blueFoldParametersLocked} onChange={handleTraitChange} />}
-  /> : null;
   const quickComposerTools = (
       <div className="flex flex-wrap items-center gap-1.5">
               {[
@@ -1348,7 +1252,6 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
                   type="button"
                   disabled={isRunning}
                   onClick={() => {
-                    playCrystalSfx('tap');
                     setDraftText(session.id, chip.text);
                     textareaRef.current?.focus();
                   }}
@@ -1357,16 +1260,6 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
                   {chip.label}
                 </button>
               ))}
-              <button
-                type="button"
-                onClick={() => {
-                  playCrystalSfx('tap');
-                  dispatchHmUiEvent('hm:toggle-widget', { id: 'note' });
-                }}
-                className="hm-liquid-pill cursor-pointer rounded-full px-2.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] transition-all hover:text-[var(--text-primary)]"
-              >
-                📝 便签片段
-              </button>
               {inputText.trim().length > 0 && (
                 <span className="font-mono-code text-[10.5px] text-[var(--text-muted)]">
                   ~{Math.ceil(inputText.trim().length * 0.7)} tok
@@ -1485,7 +1378,7 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
               </button>
             )}
 
-            {!blueFold && contextMeter && (
+            {contextMeter && (
               <button
                 type="button"
                 onClick={() => openModal('usage')}
@@ -1612,16 +1505,7 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
               type="button"
               data-testid="chat-inspector-toggle"
               onClick={() => {
-                const targetOpen = !inspectorOpen;
-                void Promise.resolve(setInspectorOpen(targetOpen) as unknown)
-                  .then((res) => {
-                    if (res && typeof res === 'object' && 'ok' in res && !(res as { ok?: boolean }).ok) {
-                      dispatchHmUiEvent('hm:toggle-inspector', { open: targetOpen });
-                    }
-                  })
-                  .catch(() => {
-                    dispatchHmUiEvent('hm:toggle-inspector', { open: targetOpen });
-                  });
+                void Promise.resolve(setInspectorOpen(!inspectorOpen) as unknown).catch(() => {});
               }}
               aria-label="检视" aria-expanded={inspectorOpen}
               title="切换右侧检视抽屉（变更/文件/终端/日志）"
@@ -1636,49 +1520,13 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
               <span className="hidden sm:inline">检视</span>
             </button>
           </div>;
-  const deskReading = blueDesk && readingSessionId === session.id;
-  const deskRequestsShown = blueDesk && (deskRequestsSessionId === session.id || requestQueueExpanded);
-  const openDeskInspector = (tab: 'files' | 'git' | 'task') => {
-    setInspectorTab(tab);
-    setInspectorOpen(true);
-  };
-  const deskMastActions = <>
-    <button type="button" title="在检视台审查实际 Git 变更" onClick={() => openDeskInspector('git')}>
-      <GitBranch size={13} aria-hidden="true" /><span className="hm-v10-review-text">审查</span>
-    </button>
-    <button type="button" data-testid="chat-inspector-toggle" aria-label="检视" aria-expanded={inspectorOpen}
-      title="打开或关闭会话检视台" onClick={() => {
-        const next = !inspectorOpen;
-        void Promise.resolve(setInspectorOpen(next) as unknown)
-          .then((result) => {
-            if (result && typeof result === 'object' && 'ok' in result && !result.ok) {
-              dispatchHmUiEvent('hm:toggle-inspector', { open: next });
-            }
-          }).catch(() => dispatchHmUiEvent('hm:toggle-inspector', { open: next }));
-      }}><PanelRight size={14} aria-hidden="true" /></button>
-    <button type="button" aria-label="分屏" title="用现有分屏对照会话"
-      onClick={() => dispatchHmUiEvent('hm:toggle-split')}><Columns2 size={14} aria-hidden="true" /></button>
-    <button type="button" aria-label="专注阅读" title="专注阅读，暂时收起输入框" aria-pressed={deskReading}
-      onClick={() => setReadingSessionId(deskReading ? undefined : session.id)}><Focus size={14} aria-hidden="true" /></button>
-    <details className="hm-v10-room-menu">
-      <summary title="会话操作" aria-label="会话操作"><Ellipsis size={16} aria-hidden="true" /></summary>
-      <div className="hm-v10-room-menu-panel">{legacyHeaderActions}</div>
-    </details>
-  </>;
 
   return (
-    <div data-hm-chat-appearance={blueFold ? BLUE_FOLD_APPEARANCE : undefined}
-      data-hm-chat-layout={blueDesk ? BLUE_DESK_APPEARANCE : undefined}
-      data-testid={blueDesk ? 'blue-desk-room' : undefined}
-      data-reading={deskReading ? 'true' : undefined}
-      className="flex h-full min-h-0 min-w-0 flex-1 overflow-hidden">
-      {blueFold && <style>{blueFoldChatCss}</style>}
-      {blueDesk && <style>{blueDeskChatCss}</style>}
+    <div className="flex h-full min-h-0 min-w-0 flex-1 overflow-hidden">
       <div
         className={`hm-conversation h-full min-h-0 min-w-0 flex-1 flex-col ${workbenchReplacesChat ? 'hidden' : 'flex'}`}
       >
-        {blueDesk ? <BlueDeskMasthead session={session} workspace={workspaceLabel ?? '工作区'}
-          heading={titleControl} actions={deskMastActions} connected={connected} /> : <header
+        <header
           className="hm-conversation-bar app-drag flex h-[54px] shrink-0 items-center justify-between gap-2 px-4"
           style={{
             borderBottom: '1px solid var(--border-hairline)',
@@ -1687,7 +1535,7 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
           }}
         >
           <div className="hm-chat-identity app-no-drag flex min-w-0 items-center gap-2">
-            {sidebarCollapsed && !blueFold && (
+            {sidebarCollapsed && (
               <button
                 type="button"
                 onClick={() => setSidebarCollapsed(false)}
@@ -1700,10 +1548,7 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
 
             {renderEngineControl('bottom')}
 
-            <div className={blueFold ? 'hm-blue-fold-heading min-w-0' : 'contents'}>
-              {blueFold && <div className="hm-blue-fold-breadcrumb">
-                <span>工作台</span><span aria-hidden="true">/</span><span>{workspaceLabel ?? '会话'}</span>
-              </div>}
+            <div className="contents">
             {titleControl}
 
             </div>
@@ -1759,22 +1604,10 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
           </div>
 
           {legacyHeaderActions}
-        </header>}
+        </header>
 
-        {blueDesk ? <BlueDeskCue session={session} connected={connected} syncing={syncIssue?.sessionId === session.id}
-          showRequests={Boolean(requestQueueKey)} requestsOpen={deskRequestsShown}
-          onRequests={() => {
-            if (deskRequestsShown) {
-              setDeskRequestsSessionId(undefined);
-              if (requestQueueKey) setRequestQueueLayout({ key: requestQueueKey, expanded: false });
-            } else setDeskRequestsSessionId(session.id);
-          }}
-          onFiles={() => openDeskInspector('files')}
-          tasks={taskLedgerEnabled ? { done: taskState?.steps.filter((item) => item.status === 'done').length ?? 0, total: taskState?.steps.length ?? 0 } : undefined}
-          onLedger={() => openDeskInspector('task')} /> :
-          blueFold && <BlueFoldNow session={session} connected={connected} syncing={syncIssue?.sessionId === session.id} />}
         {syncIssue?.sessionId === session.id && <ChatSyncNotice {...syncIssue} />}
-        {requestQueueKey && (!blueDesk || deskRequestsShown) && (
+        {requestQueueKey && (
           <div
             className={`hm-v10-request-slot min-h-0 overflow-hidden ${requestQueueExpanded ? 'flex-1' : queueControlsLayout ? 'h-12 shrink-0' : 'shrink-0'}`}
             style={queueControlsLayout ? undefined : { height: `min(${requestQueueSlot?.height ?? 180}px, 30%)` }}
@@ -1802,7 +1635,6 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
           <div
             ref={scrollRef}
             data-testid="chat-timeline-scroll"
-            aria-label={blueDesk ? '会话时间线' : undefined}
             style={{ overflowAnchor: 'none' }}
             onScroll={(event) => {
               const el = event.currentTarget;
@@ -1813,8 +1645,7 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
             }}
             className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-5 py-6"
           >
-            <div ref={timelineContentRef} className={`hm-v10-thread-inner mx-auto space-y-7 ${blueDesk ? 'max-w-[790px]' : 'max-w-[760px]'}`}>
-              {blueFold && <h2 className="hm-blue-fold-log" lang="zh-CN">会话记录 <small lang="en">WORK LOG</small></h2>}
+            <div ref={timelineContentRef} className="hm-v10-thread-inner mx-auto max-w-[760px] space-y-7">
               {(firstVisible > 0 || historyMeta?.hasEarlier) && (
                 <button
                   type="button"
@@ -1891,7 +1722,6 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
               {timeline.items.length === 0 ? (
                 <SessionReadyPlaceholder
                   session={session}
-                  blueDesk={blueDesk}
                   onQuickPrompt={(t) => setDraftText(session.id, t)}
                 />
               ) : (
@@ -1913,12 +1743,10 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
                       failoverPolicy={failoverPolicy}
                       fallbackHarnessKind={session.harnessKind}
                       fallbackHarnessId={session.harnessId}
-                      blueDesk={blueDesk}
                       allowFailover={!isRunning && item.status === 'failed'}
                       onFailover={onFailover}
                       onPreviewImage={setLightboxImg}
                       onOpenFile={openFile}
-                      onDraftSummary={blueFold && session.status !== 'archived' && session.importMode !== 'mirror' ? addWorkSummaryToDraft : undefined}
                     />
                   ),
                 )
@@ -1927,7 +1755,7 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
             </div>
           </div>
 
-          {!blueDesk && <StudioMinimap session={session} entries={minimapEntries} activeTurnId={focusedTurn?.turnId} />}
+          <StudioMinimap session={session} entries={minimapEntries} activeTurnId={focusedTurn?.turnId} />
         </div>
         </StudioScope>
 
@@ -1948,11 +1776,11 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
         )}
 
         {/* Floating Glass Composer Dock (Drag-Drop + Paste Image + @file + /slash + ModelPicker) */}
-        <section className="hm-chat-composer-dock shrink-0 px-4 pb-4 pt-1" aria-label={blueDesk ? '编写消息' : undefined}>
-          {!blueFold && <div className="mx-auto mb-1.5 flex max-w-[800px] flex-wrap items-center justify-between gap-2 px-1">
+        <section className="hm-chat-composer-dock shrink-0 px-4 pb-4 pt-1">
+          <div className="mx-auto mb-1.5 flex max-w-[800px] flex-wrap items-center justify-between gap-2 px-1">
             {quickComposerTools}
             {composerStatus}
-          </div>}
+          </div>
           <div
             onDragOver={(e) => {
               e.preventDefault();
@@ -2084,8 +1912,8 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
               <p className="text-[var(--text-primary)]">插件建议 · {activeSuggestion.pluginNames.join('、')}</p>
               <pre className="my-2 max-h-44 overflow-auto whitespace-pre-wrap break-words text-[var(--text-secondary)]">{activeSuggestion.text}</pre>
               <div className="flex justify-end gap-3 text-[var(--accent-indigo)]">
-                <button type="button" disabled={v10Offline || sending || isRunning} onClick={() => void handleSend('original')}>发送原文</button>
-                <button type="button" disabled={v10Offline || sending || isRunning} onClick={() => void handleSend('apply')}>采用建议并发送</button>
+                <button type="button" disabled={sending || isRunning} onClick={() => void handleSend('original')}>发送原文</button>
+                <button type="button" disabled={sending || isRunning} onClick={() => void handleSend('apply')}>采用建议并发送</button>
               </div>
             </section>}
 
@@ -2188,7 +2016,7 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
               }}
             />
 
-            {nativeWorkbenchActive && (!blueDesk || session.harnessKind === 'agy') &&
+            {nativeWorkbenchActive &&
               (nativeCommandSubmission || (isRunning && !canSteerActive)) && (
               <div
                 role="status"
@@ -2222,7 +2050,6 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
 
             <textarea
               ref={textareaRef}
-              aria-label={blueDesk ? '消息输入' : undefined}
               data-session-composer
               rows={1}
               value={inputText}
@@ -2275,8 +2102,7 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
                         ? activeNativeMode.placeholder
                         : isCodex && session.permissionMode === 'plan'
                           ? '描述要规划的任务… · Shift+Tab 切换到执行'
-                          : blueDesk ? `让 ${harness?.displayName ?? session.harnessId} 继续，或用 / 找命令`
-                            : `向 ${harness?.displayName ?? session.harnessId} 发送指令 · / 对话命令 · @ 引用文件 · Ctrl+V 贴图`
+                          : `向 ${harness?.displayName ?? session.harnessId} 发送指令 · / 对话命令 · @ 引用文件 · Ctrl+V 贴图`
               }
               className="max-h-[164px] min-h-[34px] w-full resize-none bg-transparent px-1.5 py-1 text-[13.5px] leading-snug text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
             />
@@ -2295,7 +2121,6 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
                         disabled={uploading || isRunning}
                         onClick={() => fileInputRef.current?.click()}
                         title="上传图片或文件（也支持拖拽与 Ctrl+V 粘贴截图）"
-                        aria-label={blueDesk ? '添加上下文' : undefined}
                         className="hm-v10-attach inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg px-2 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
                         style={{
                           backgroundColor: 'var(--bg-elevated)',
@@ -2307,10 +2132,10 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
                         ) : (
                           <ImagePlus size={12.5} />
                         )}
-                        <span className="hidden md:inline">{blueDesk ? '添加上下文' : '附件'}</span>
+                        <span className="hidden md:inline">附件</span>
                       </button>
 
-                      {!blueDesk && <button
+                      <button
                         type="button"
                         disabled={isRunning}
                         onClick={() => {
@@ -2325,7 +2150,7 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
                         }}
                       >
                         <AtSign size={12.5} />
-                      </button>}
+                      </button>
                     </>
                   )}
 
@@ -2359,9 +2184,7 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
                       harnessInstanceId={session.harnessId}
                       value={session.model}
                       defaultModelId={harness.defaultModelId}
-                      disabled={blueFold ? blueFoldParametersLocked : isRunning}
-                      compact={blueFold}
-                      deskLayout={blueDesk}
+                      disabled={isRunning}
                       placement="top"
                       onChange={(nextModel) => {
                         const nextMeta = harness.models.find((m) => m.id === nextModel);
@@ -2377,52 +2200,19 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
                     />
                   )}
 
-                  {blueFold && primaryThinkingOptions.length > 0 && <div className="hm-blue-fold-effort">
-                    <TraitsPicker descriptors={primaryThinkingOptions} values={effectiveTraitValues}
-                      disabled={blueFoldParametersLocked} onChange={handleTraitChange} />
-                  </div>}
-                  {blueFold && <BlueFoldPresets
-                    key={session.id}
-                    session={session}
-                    harnesses={harnesses}
-                    disabled={blueFoldParametersLocked || !harness || !canStartHarness(harness)}
-                    apply={applyBlueFoldPreset}
-                  />}
                   {/* Permission Mode Custom Popover */}
                   <PermissionModePopover
                     value={session.permissionMode}
                     modes={[...permissionModes]}
                     codex={isCodex}
                     saving={savingMode}
-                    deskLayout={blueDesk}
-                    disabled={(blueFold ? blueFoldParametersLocked : modeLocked) || savingMode}
+                    disabled={modeLocked || savingMode}
                     onChange={(mode) => void changePermissionMode(mode)}
                   />
-                  {blueFold && <details className="hm-blue-fold-composer-tools" key={session.id}>
-                    <summary aria-label="更多输入工具" title="更多输入工具"><Ellipsis size={14} aria-hidden="true" /></summary>
-                    <div className="hm-blue-fold-tools-panel" aria-label="更多输入工具">
-                      {quickComposerTools}
-                      <div>{composerStatus}</div>
-                      <div>{advancedComposerTraits}</div>
-                      <div className="hm-blue-fold-additional-actions">
-                        {blueDesk && attachmentsEnabled && <button type="button" disabled={isRunning}
-                          className="hm-blue-fold-draft-work" onClick={(event) => {
-                            event.currentTarget.closest('details')?.removeAttribute('open');
-                            setFilePickerOpen(true);
-                            setFilePickerQuery('');
-                          }}><AtSign size={11} aria-hidden="true" /> 引用工作区文件</button>}
-                        {composerActions}
-                      </div>
-                      {inputText.trim().length > 0 && !isRunning &&
-                        <button type="button" className="hm-blue-fold-draft-work" onClick={handlePolishDraft}>润色草稿</button>}
-                    </div>
-                  </details>}
-                  {canUndoDraftInsertion && <button type="button" className="hm-blue-fold-draft-work" onClick={undoDraftInsertion}>撤回带入</button>}
                 </div>
 
                 <div className="hm-composer-submit flex shrink-0 items-center gap-1.5">
-                  {blueFold && <BlueFoldContextSummary meter={contextMeter} compact={blueDesk} onOpenUsage={() => openModal('usage')} />}
-                  {!blueFold && inputText.trim().length > 0 && !isRunning && (
+                  {inputText.trim().length > 0 && !isRunning && (
                     <button
                       type="button"
                       onClick={handlePolishDraft}
@@ -2451,9 +2241,9 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
                   {(!isRunning || isGoalControl || canSteerActive) && (
                     <button
                       type="button"
-                      title={v10Offline ? '本地服务未连接' : canSteerActive ? '发送运行中引导指令 (Mid-turn Steering)' : '发送'}
+                      title={canSteerActive ? '发送运行中引导指令 (Mid-turn Steering)' : '发送'}
                       aria-label={canSteerActive ? '发送运行中引导指令' : '发送'}
-                      disabled={v10Offline || (!inputText.trim() && attachments.length === 0 && pendingTerminalChips.length === 0) || sending || savingMode}
+                      disabled={(!inputText.trim() && attachments.length === 0 && pendingTerminalChips.length === 0) || sending || savingMode}
                       onClick={() => void handleSend()}
                       className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-white transition-all hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-35"
                       style={{ backgroundColor: canSteerActive ? 'var(--accent-emerald)' : 'var(--accent-indigo)' }}
@@ -2464,16 +2254,12 @@ export function ChatStage({ appearance }: { appearance?: ShellAppearance } = {})
                 </div>
               </div>
 
-              {!blueFold && <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 {composerTraits}
                 {composerActions}
-              </div>}
+              </div>
             </div>
           </div>
-          {blueDesk && <div className="hm-v10-compose-foot">
-            <span>{isRunning ? '草稿可继续编辑' : '输入 / 调用命令'}</span>
-            <span>Enter 发送 · Shift+Enter 换行</span>
-          </div>}
         </section>
         </div>
       </div>
@@ -2602,12 +2388,10 @@ const TurnBlock = memo(function TurnBlock({
   failoverPolicy,
   fallbackHarnessKind,
   fallbackHarnessId,
-  blueDesk = false,
   allowFailover,
   onFailover,
   onPreviewImage,
   onOpenFile,
-  onDraftSummary,
 }: {
   session: Session;
   turn: ProjectedTurn;
@@ -2616,12 +2400,10 @@ const TurnBlock = memo(function TurnBlock({
   failoverPolicy: FailoverPolicy | null;
   fallbackHarnessKind: Session['harnessKind'];
   fallbackHarnessId: string;
-  blueDesk?: boolean;
   allowFailover: boolean;
   onFailover: (targetHarnessId: string) => void;
   onPreviewImage: (src: string) => void;
   onOpenFile: (file: FileLink) => void;
-  onDraftSummary?: (sessionId: string, summary: string) => void;
 }) {
   const effectiveKind = turn.harnessKind ?? fallbackHarnessKind;
   const effectiveId = turn.harnessId ?? fallbackHarnessId;
@@ -2645,7 +2427,6 @@ const TurnBlock = memo(function TurnBlock({
           <button
             type="button"
             onClick={() => {
-              playCrystalSfx('tap');
               void copyText(turn.assistantText);
             }}
             className="cursor-pointer rounded-full px-2 py-0.5 text-[10.5px] font-semibold text-[var(--text-secondary)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
@@ -2653,37 +2434,10 @@ const TurnBlock = memo(function TurnBlock({
             📋 复制
           </button>
         )}
-        {(turn.assistantText || turn.userText) && (
-          <button
-            type="button"
-            onClick={() => {
-              playCrystalSfx('tap');
-              dispatchHmUiEvent('hm:append-note', {
-                text: (turn.assistantText || turn.userText).slice(0, 260),
-              });
-            }}
-            className="cursor-pointer rounded-full px-2 py-0.5 text-[10.5px] font-semibold text-[var(--text-secondary)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
-          >
-            📌 存便签
-          </button>
-        )}
-        {turn.userText && (
-          <button
-            type="button"
-            onClick={() => {
-              playCrystalSfx('tap');
-              dispatchHmUiEvent('hm:insert-draft', { text: turn.userText, replace: true });
-            }}
-            className="cursor-pointer rounded-full px-2 py-0.5 text-[10.5px] font-semibold text-[var(--text-secondary)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
-          >
-            ↻ 重填指令
-          </button>
-        )}
       </div>
       {/* User Prompt + Attachments */}
       {(turn.userText || turn.userAttachments.length > 0) && (
         <div className="hm-v10-user-turn flex flex-col items-end gap-2">
-          {blueDesk && <div className="hm-v10-byline"><strong>你</strong><BlueDeskTime at={turn.userTimestamp} /></div>}
           {turn.userAttachments.length > 0 && (
             <div className="flex max-w-[82%] flex-wrap justify-end gap-2">
               {turn.userAttachments.map((att) =>
@@ -2751,7 +2505,7 @@ const TurnBlock = memo(function TurnBlock({
 
       {/* Assistant Execution & Response Column (Per-Turn Harness & Confirmed Model Attribution) */}
       <div className="hm-v10-assistant-turn space-y-3">
-        {!blueDesk && <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--text-muted)]">
+        <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--text-muted)]">
           <span className="h-2 w-2 rounded-full" style={{ backgroundColor: meta.accentColor }} />
           <span className="font-medium text-[var(--text-secondary)]">
             {meta.shortLabel || effectiveId}
@@ -2776,24 +2530,18 @@ const TurnBlock = memo(function TurnBlock({
           {turn.status === 'cancelled' && (
             <span className="text-[var(--accent-star)]">已中止</span>
           )}
-        </div>}
+        </div>
 
         {groupedSegments.length > 0 ? (
           <div className="space-y-2.5">
             {groupedSegments.map((segment) => {
               if (segment.kind === 'work_group') {
-                return <StudioWorkGroup key={segment.groupId} session={session} group={segment} onDraftSummary={onDraftSummary}
-                  compactTitle={blueDesk ? (meta.shortLabel || effectiveId) : undefined} />;
+                return <StudioWorkGroup key={segment.groupId} session={session} group={segment} />;
               }
               const block = segment.block;
               if (block.type === 'assistant_text') {
                 return (
                   <div key={block.blockId} data-item-id={block.blockId} className="hm-v10-answer pl-0.5">
-                    {blueDesk && <div className="hm-v10-byline">
-                      <BrandIcon brand={inferBrandKind({ harnessId: effectiveId, harnessKind: effectiveKind })} size={14} />
-                      <strong>{meta.shortLabel || effectiveId}</strong><BlueDeskTime at={block.createdAt} />
-                      {turnModelLabel && <small title="此轮实际或请求模型">{turnModelLabel}</small>}
-                    </div>}
                     <Slot
                       name="chat.message.wrapper"
                       slotProps={{ session, turn, children: null }}
@@ -2927,7 +2675,6 @@ const TurnBlock = memo(function TurnBlock({
 
             {turn.assistantText && (
               <div className="hm-v10-answer pl-0.5">
-                {blueDesk && <div className="hm-v10-byline"><strong>{meta.shortLabel || effectiveId}</strong></div>}
                 <Slot
                   name="chat.message.wrapper"
                   slotProps={{ session, turn, children: null }}
@@ -3093,11 +2840,9 @@ function ToolCallCard({ session, tool }: { session: Session; tool: ProjectedTool
 
 function SessionReadyPlaceholder({
   session,
-  blueDesk = false,
   onQuickPrompt,
 }: {
   session: Session;
-  blueDesk?: boolean;
   onQuickPrompt: (prompt: string) => void;
 }) {
   const suggestions = [
@@ -3108,14 +2853,14 @@ function SessionReadyPlaceholder({
 
   return (
     <div className="hm-v10-ready py-10 text-center">
-      {!blueDesk && <div className="mx-auto mb-3.5 inline-flex">
+      <div className="mx-auto mb-3.5 inline-flex">
         <StarLoomCrest size={42} />
-      </div>}
+      </div>
       <h2 className="text-[18px] font-semibold tracking-tight text-[var(--text-primary)]">
-        {blueDesk ? '接下来要做什么？' : session.title}
+        {session.title}
       </h2>
       <p className="mx-auto mt-1.5 max-w-[540px] font-mono-code text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-        {blueDesk ? '描述一个具体目标，或从下方选一条，只带入草稿。' : session.cwd}
+        {session.cwd}
       </p>
 
       <div

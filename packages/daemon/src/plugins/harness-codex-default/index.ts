@@ -55,6 +55,7 @@ function wrapAdapterLifecycle(
     presentation: base.presentation,
     supportedCommands: base.supportedCommands ?? identity.supportedCommands,
     isCustom: base.isCustom,
+    supportsStrictReadOnly: base.supportsStrictReadOnly,
     pluginMcpTransport: base.pluginMcpTransport,
     ...(base.probePassive ? { probePassive: () => base.probePassive!() } : {}),
     probe: () => base.probe(),

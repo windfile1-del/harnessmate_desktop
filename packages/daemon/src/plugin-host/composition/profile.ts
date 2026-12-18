@@ -91,6 +91,7 @@ function encodeSafeJsonValue(parsed: unknown): unknown {
 
 function parseYaml(content: string): LayerEntry[] {
   const parsed = load(content, { schema: JSON_SCHEMA });
+  if (parsed == null) throw new PluginApiError('E_INVALID_INPUT', '组合补丁为空，空配置请使用 []');
   return entriesSchema.parse(encodeSafeJsonValue(parsed));
 }
 
@@ -216,7 +217,7 @@ export class PluginComposition {
       return;
     }
     const profileText = readFile(this.profileFile);
-    const profile = profileText ? profileSchema.parse(JSON.parse(profileText)) : { bundles: [defaultBundle] };
+    const profile = profileText === undefined ? { bundles: [defaultBundle] } : profileSchema.parse(JSON.parse(profileText));
     const layers = this.readLayers(profile.bundles);
     const patchText = readFile(this.patchFile);
     const patch = patchText === undefined
@@ -402,14 +403,18 @@ export class PluginComposition {
     for (const { source, entries: layer } of this.layers) {
       for (const entry of layer) merge(entry, source);
     }
-    const empty = this.profile.bundles.length === 0 && patch.every((entry) => entry.disabled === true);
+    // In an opt-in composition, explicitly enabling one package must not enable its neighbours.
+    const optIn = this.profile.bundles.length === 0;
     const bound = new Set([...entries.values(), ...patch].map(({ name }) => name).filter(Boolean) as string[]);
     for (const name of installed) {
       if (!bound.has(name) && !entries.has(name)) {
-        merge({ id: name, name, ...(empty ? { disabled: true } : {}) }, '已安装');
+        merge({ id: name, name, ...(optIn ? { disabled: true } : {}) }, '已安装');
       }
     }
-    for (const entry of patch) merge(entry, 'patch.yml');
+    for (const entry of patch) {
+      // An explicit entry (including an alias) opts in unless it is disabled.
+      merge(optIn ? { disabled: false, ...entry } : entry, 'patch.yml');
+    }
     const resolved = [...entries.values()];
     const bindings = this.contractBindings;
     return {
@@ -430,7 +435,8 @@ export class PluginComposition {
     const existing = this.patch.find((item) => item.id === id) ?? { id };
     const value: LayerEntry = { ...existing };
     if (!entry) value.name = name;
-    if ((baseline?.disabled ?? false) === !enabled) delete value.disabled;
+    if (this.profile.bundles.length === 0) value.disabled = !enabled;
+    else if ((baseline?.disabled ?? false) === !enabled) delete value.disabled;
     else value.disabled = !enabled;
     if (value.disabled === existing.disabled && value.name === existing.name) return;
     const patch = this.patch.filter((item) => item.id !== id);

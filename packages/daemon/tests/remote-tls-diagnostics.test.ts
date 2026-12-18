@@ -2,6 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { inspectRemoteTlsConfig, loadRemoteTlsConfig } from '../src/server/remote-tls.js';
+import { generateSelfSignedServerCert, writeManagedRemoteTls } from '../src/server/self-signed-tls.js';
+import { createDaemon } from '../src/server/app.js';
+import { fileURLToPath } from 'node:url';
 import { RemoteMobileService } from '../src/plugins/remote-mobile/index.js';
 import type { RemoteDeviceRepository } from '../src/plugins/remote-mobile/persistence.js';
 
@@ -97,5 +100,73 @@ describe('remote TLS diagnostics and certificate fingerprint surfacing', () => {
     expect(status.tlsValidTo).toBe('2027-01-01T00:00:00.000Z');
     expect(status.activePairing?.qrUri).toBe('');
     expect(JSON.stringify(status)).not.toContain('local-secret-never-leaked');
+  });
+
+  it('generates valid self-signed X.509 v3 certs for IPv4 and DNS SANs that pass inspectRemoteTlsConfig', () => {
+    fs.mkdirSync(tmpBase, { recursive: true });
+    const dir = fs.mkdtempSync(path.join(tmpBase, 'self-signed-'));
+    createdDirs.push(dir);
+
+    const ipRecord = writeManagedRemoteTls(dir, '192.168.48.212', 18443, { commonName: 'Test Desk' });
+    const ipInspect = inspectRemoteTlsConfig({
+      HARNESSMATE_LAN_HTTPS_URL: ipRecord.url,
+      HARNESSMATE_LAN_HTTPS_CERT: ipRecord.certPath,
+      HARNESSMATE_LAN_HTTPS_KEY: ipRecord.keyPath,
+      HARNESSMATE_LAN_HTTPS_BIND: ipRecord.bindHost,
+    });
+    expect(ipInspect.diagnostic).toBeUndefined();
+    expect(ipInspect.config?.origin).toBe('https://192.168.48.212:18443');
+    expect(ipInspect.config?.fingerprint256).toBe(ipRecord.fingerprint256);
+
+    const dnsCert = generateSelfSignedServerCert('my-pc.tailnet.ts.net');
+    expect(dnsCert.fingerprint256).toMatch(/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/);
+    expect(() => generateSelfSignedServerCert('127.0.0.1')).toThrow();
+  });
+
+  it('provisions managed LAN HTTPS live via POST /api/v1/remote/tls/setup and persists across restart', async () => {
+    fs.mkdirSync(tmpBase, { recursive: true });
+    const dir = fs.mkdtempSync(path.join(tmpBase, 'live-tls-'));
+    createdDirs.push(dir);
+    const bundledPluginsDir = fileURLToPath(new URL('../../../plugins/bundled/', import.meta.url));
+    const tlsPort = 18440 + Math.floor(Math.random() * 500);
+
+    const daemon1 = createDaemon({ dataDir: dir, port: 0, bundledPluginsDir });
+    await daemon1.start();
+    try {
+      const setupRes = await daemon1.app.inject({
+        method: 'POST',
+        url: '/api/v1/remote/tls/setup',
+        headers: { host: '127.0.0.1' },
+        payload: { host: '192.168.48.212', port: tlsPort, issuePairing: true },
+      });
+      expect(setupRes.statusCode).toBe(200);
+      const status = setupRes.json();
+      expect(status.remoteTlsConfigured).toBe(true);
+      expect(status.lanEnabled).toBe(true);
+      expect(status.remoteUrl).toBe(`https://192.168.48.212:${tlsPort}`);
+      expect(status.tlsFingerprint256).toMatch(/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/);
+      expect(status.activePairing?.code).toMatch(/^\d{6}$/);
+      expect(status.activePairing?.qrUri).toContain('harnessmate://pair?v=2');
+      expect(status.activePairing?.qrUri).toContain(encodeURIComponent(`https://192.168.48.212:${tlsPort}`));
+    } finally {
+      await daemon1.stop();
+    }
+
+    // Verify managed TLS automatically reloads on next startup
+    const daemon2 = createDaemon({ dataDir: dir, port: 0, bundledPluginsDir });
+    await daemon2.start();
+    try {
+      const statusRes = await daemon2.app.inject({
+        method: 'GET',
+        url: '/api/v1/remote/status',
+        headers: { host: '127.0.0.1' },
+      });
+      expect(statusRes.statusCode).toBe(200);
+      const status2 = statusRes.json();
+      expect(status2.remoteTlsConfigured).toBe(true);
+      expect(status2.remoteUrl).toBe(`https://192.168.48.212:${tlsPort}`);
+    } finally {
+      await daemon2.stop();
+    }
   });
 });

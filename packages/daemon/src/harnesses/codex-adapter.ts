@@ -679,8 +679,27 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     try {
       const mcp = config.strictReadOnly ? undefined : config.pluginMcp;
       const prefix = `mcp_servers.${pluginMcpServerName}`;
+      const disableMcpArgs = config.strictReadOnly
+        ? readCodexConfiguredMcpServerNames(resolvedCodexHome).flatMap((name) => [
+            '-c',
+            `mcp_servers.${name}.enabled=false`,
+          ])
+        : [];
       const args = config.strictReadOnly
-        ? [...this.extraArgs, '-c', 'mcp_servers={}', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="read-only"']
+        ? [
+            ...this.extraArgs,
+            '-c',
+            'features.plugins=false',
+            '-c',
+            'features.apps=false',
+            '-c',
+            'mcp_servers={}',
+            ...disableMcpArgs,
+            '-c',
+            'approval_policy="never"',
+            '-c',
+            'sandbox_mode="read-only"',
+          ]
         : mcp
           ? [...this.extraArgs, '-c', `${prefix}.url=${mcp.url}`,
               '-c', `${prefix}.bearer_token_env_var=${pluginMcpTokenEnv}`, '-c', `${prefix}.startup_timeout_sec=3`]
@@ -777,6 +796,19 @@ function readCodexModelCatalog(
             ? item.inputModalities.map(String)
             : undefined;
 
+        const contextWindow =
+          typeof item.context_window === 'number' && Number.isFinite(item.context_window) && item.context_window > 0
+            ? Math.round(item.context_window)
+            : typeof item.contextWindow === 'number' && Number.isFinite(item.contextWindow) && item.contextWindow > 0
+              ? Math.round(item.contextWindow)
+              : undefined;
+        const maxOutputTokens =
+          typeof item.max_output_tokens === 'number' && Number.isFinite(item.max_output_tokens) && item.max_output_tokens > 0
+            ? Math.round(item.max_output_tokens)
+            : typeof item.maxOutputTokens === 'number' && Number.isFinite(item.maxOutputTokens) && item.maxOutputTokens > 0
+              ? Math.round(item.maxOutputTokens)
+              : undefined;
+
         models.push({
           id,
           displayName,
@@ -786,6 +818,8 @@ function readCodexModelCatalog(
           defaultEffort,
           supportedEfforts: supportedEfforts.length > 0 ? supportedEfforts : undefined,
           inputModalities,
+          ...(contextWindow !== undefined ? { contextWindow } : {}),
+          ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
         });
       }
 
@@ -807,6 +841,22 @@ function readCodexModelCatalog(
 export function readCodexConfigDefaultModel(codexHome?: string): string | null {
   const home = codexHome?.trim() || process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex');
   return readCodexModelConfig(home).model;
+}
+
+function readCodexConfiguredMcpServerNames(codexHome?: string): string[] {
+  const home = codexHome?.trim() || process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex');
+  let content: string;
+  try {
+    content = fs.readFileSync(path.join(home, 'config.toml'), 'utf8');
+  } catch {
+    return [];
+  }
+  const names = new Set<string>();
+  for (const line of content.split(/\r?\n/)) {
+    const match = line.match(/^\s*\[mcp_servers\.([A-Za-z0-9_-]+)\]\s*(?:#.*)?$/);
+    if (match?.[1]) names.add(match[1]);
+  }
+  return [...names];
 }
 
 function readCodexModelConfig(codexHome: string): { model: string | null; catalogJson: string | null } {
@@ -894,7 +944,7 @@ export function classifyCodexError(message: string, rawCode?: unknown): CodexErr
   if (
     combined.includes('usage_limit') ||
     combined.includes('insufficient_quota') ||
-    /rate.?limit|usage.?limit|quota|429/i.test(combined)
+    /rate.?limit|usage.?limit|quota|\b429\b/i.test(combined)
   ) {
     return 'usage_limit';
   }
@@ -1053,8 +1103,27 @@ export class CodexSessionHandle implements AdapterSessionHandle {
     if (this.config.strictReadOnly) {
       // No MCP helper processes can be trusted to honor the CLI sandbox.
       // Verify the effective app-server configuration, not just our override.
-      const mcp = await this.rpc.request<{ data?: unknown[]; nextCursor?: string | null }>('mcpServerStatus/list', { limit: 1 }, 8_000);
-      if (!Array.isArray(mcp?.data) || mcp.data.length !== 0 || mcp.nextCursor) {
+      // Codex 0.147+ may still list explicitly disabled stubs with serverInfo: null, tools: {}, resources: [].
+      const mcp = await this.rpc.request<{
+        data?: Array<{
+          serverInfo?: unknown;
+          tools?: Record<string, unknown>;
+          resources?: unknown[];
+          resourceTemplates?: unknown[];
+        }>;
+        nextCursor?: string | null;
+      }>('mcpServerStatus/list', { limit: 50 }, 8_000);
+      const isInactiveDisabledStub = (entry: unknown): boolean => {
+        if (!entry || typeof entry !== 'object') return false;
+        const rec = entry as Record<string, unknown>;
+        if (rec.serverInfo !== null) return false;
+        if (!rec.tools || typeof rec.tools !== 'object' || Object.keys(rec.tools as Record<string, unknown>).length > 0) return false;
+        if (Array.isArray(rec.resources) && rec.resources.length > 0) return false;
+        if (Array.isArray(rec.resourceTemplates) && rec.resourceTemplates.length > 0) return false;
+        return true;
+      };
+      const activeServers = Array.isArray(mcp?.data) ? mcp.data.filter((item) => !isInactiveDisabledStub(item)) : null;
+      if (!activeServers || activeServers.length !== 0 || mcp?.nextCursor) {
         throw new Error('Codex 无法确认只读委派已禁用全部 MCP；未启动会话');
       }
     }
@@ -1306,11 +1375,24 @@ export class CodexSessionHandle implements AdapterSessionHandle {
     }
   }
 
-  async updateConfig(patch: Partial<AdapterSessionConfig> & { serviceTier?: 'default' | 'fast' }): Promise<void> {
+  async updateConfig(
+    patch: Partial<AdapterSessionConfig> & { serviceTier?: 'default' | 'fast' },
+  ): Promise<void> {
     if (patch.model !== undefined) this.activeModel = patch.model;
     if (patch.reasoningEffort !== undefined) this.activeEffort = patch.reasoningEffort;
     if (patch.permissionMode !== undefined) this.activePermissionMode = patch.permissionMode;
     if (patch.serviceTier !== undefined) this.activeServiceTier = patch.serviceTier;
+    this.emit({
+      type: 'config.confirmed',
+      model: this.activeModel ?? null,
+      thoughtLevel: this.activeEffort ?? null,
+      modeId: this.activePermissionMode,
+      permissionEnforcement: 'native',
+    });
+  }
+
+  syncPermissionMode(mode: PermissionMode): void {
+    this.activePermissionMode = mode;
   }
 
   acquireTurnDispatch(): () => void {

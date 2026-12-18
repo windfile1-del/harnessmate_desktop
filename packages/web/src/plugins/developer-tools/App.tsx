@@ -298,15 +298,18 @@ export function DeveloperToolsApp({ bridge }: { bridge: TrustedModulePageBridge 
           if (!alive) return;
           setTasks(r.tasks);
           const curId = activeTaskIdRef.current;
-          if (curId && handledCompletedTaskRef.current !== curId) {
+          if (curId) {
             const cur = r.tasks.find((t) => t.taskId === curId);
             if (cur && cur.status !== 'running' && cur.status !== 'queued') {
-              handledCompletedTaskRef.current = curId;
-              void refreshPlugins();
-              loadDevPlugins();
-              const dep = getTaskDeployment(cur);
-              if (cur.status === 'completed' && dep?.installedId) {
-                setIteratePluginId(dep.installedId);
+              activeTaskIdRef.current = null;
+              if (handledCompletedTaskRef.current !== curId) {
+                handledCompletedTaskRef.current = curId;
+                void refreshPlugins();
+                loadDevPlugins();
+                const dep = getTaskDeployment(cur);
+                if (cur.status === 'completed' && dep?.installedId) {
+                  setIteratePluginId(dep.installedId);
+                }
               }
             }
           }
@@ -512,7 +515,7 @@ export function DeveloperToolsApp({ bridge }: { bridge: TrustedModulePageBridge 
   return (
     <section
       ref={rootRef}
-      className="hm-developer flex h-full flex-col overflow-hidden text-sm"
+      className="hm-developer flex h-full max-h-full min-h-0 flex-1 flex-col overflow-hidden text-sm"
       data-developer-instance={bridge.instanceId}
     >
       {/* Minimal Top Bar */}
@@ -529,6 +532,7 @@ export function DeveloperToolsApp({ bridge }: { bridge: TrustedModulePageBridge 
               <span className="truncate">正在修改：{iteratePlugin?.name ?? iteratePluginId}</span>
               <button
                 type="button"
+                aria-label="切换为新做插件"
                 title="切换为新做插件"
                 onClick={() => setIteratePluginId('')}
                 className="ml-0.5 cursor-pointer rounded-full p-0.5 hover:bg-[var(--accent-indigo)]/15"
@@ -907,7 +911,7 @@ export function DeveloperToolsApp({ bridge }: { bridge: TrustedModulePageBridge 
       </div>
 
       {/* Bottom Compact Chat Composer (matches normal chat) */}
-      <div className="shrink-0 px-4 pb-4 pt-2 sm:px-6">
+      <div className="shrink-0 px-4 pb-3 pt-1.5 sm:px-6">
         <div className="mx-auto w-full max-w-[820px]">
           {error && (
             <div
@@ -917,6 +921,7 @@ export function DeveloperToolsApp({ bridge }: { bridge: TrustedModulePageBridge 
               <span>{error}</span>
               <button
                 type="button"
+                aria-label="关闭错误提示"
                 onClick={() => setError('')}
                 className="cursor-pointer rounded p-0.5 hover:bg-[var(--accent-rose)]/15"
               >
@@ -946,6 +951,7 @@ export function DeveloperToolsApp({ bridge }: { bridge: TrustedModulePageBridge 
 
             <textarea
               ref={textareaRef}
+              aria-label="插件需求输入"
               rows={2}
               value={prompt}
               disabled={isGenerating}

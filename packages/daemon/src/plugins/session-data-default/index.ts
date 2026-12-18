@@ -750,7 +750,10 @@ export function createDefaultSessionDataPlugin(
               });
             }
 
-            const latestSession = repo.getSession(req.sessionId)!;
+            const latestSession = repo.getSession(req.sessionId);
+            if (!latestSession) {
+              throw new PluginApiError('E_INVALID_INPUT', `Session not found: ${req.sessionId}`);
+            }
             const fallbackSeq = committedEvents.length > 0
               ? committedEvents[committedEvents.length - 1]!.seq
               : latestSession.lastSeq;

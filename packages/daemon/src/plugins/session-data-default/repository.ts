@@ -1038,7 +1038,10 @@ export class SessionDataRepository {
       const today = Math.floor(Date.now() / 86_400_000) * 86_400_000;
       const cutoffMs = today - 370 * 86_400_000;
       function recordUsage(agg: ReturnType<typeof ensure>, usage: TokenUsage, timestamp: number) {
-        const { inputTokens = 0, outputTokens = 0, costUsd = 0 } = usage;
+        const rawInput = usage.inputTokens ?? 0;
+        const outputTokens = usage.outputTokens ?? 0;
+        const costUsd = usage.costUsd ?? 0;
+        const inputTokens = rawInput > 0 ? rawInput : (outputTokens === 0 && (usage.contextTokens ?? 0) > 0 ? usage.contextTokens! : 0);
         const cachedTokens = usage.cachedTokens || usage.cacheReadTokens || 0;
         agg.inputTokens += inputTokens;
         agg.outputTokens += outputTokens;
@@ -1056,9 +1059,17 @@ export class SessionDataRepository {
       for (const row of runRows) {
         const agg = ensure(row.instance_id);
         agg._sessions.add(row.session_id);
-        sessionsCoveredByRuns.add(`${row.instance_id}::${row.session_id}`);
         const usage = safeJsonParse<TokenUsage | null>(row.usage_json, null);
-        if (usage) recordUsage(agg, usage, row.started_at);
+        if (
+          usage &&
+          ((usage.inputTokens ?? 0) > 0 ||
+            (usage.outputTokens ?? 0) > 0 ||
+            (usage.cachedTokens ?? usage.cacheReadTokens ?? 0) > 0 ||
+            (usage.costUsd ?? 0) > 0)
+        ) {
+          sessionsCoveredByRuns.add(`${row.instance_id}::${row.session_id}`);
+          recordUsage(agg, usage, row.started_at);
+        }
       }
 
       const sessionRows = tx.query<{

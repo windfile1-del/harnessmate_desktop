@@ -50,14 +50,27 @@ export function parseAgyUsageUpdate(
     typeof update.size === 'number' && Number.isFinite(update.size) && update.size > 0
       ? update.size
       : undefined;
-  if (used === undefined && size === undefined) return null;
+  const readNum = (...keys: string[]): number | undefined => {
+    for (const k of keys) {
+      const v = update[k];
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return v;
+    }
+    return undefined;
+  };
+  const inputTokens = readNum('inputTokens', 'input_tokens', 'promptTokens', 'prompt_tokens');
+  const outputTokens = readNum('outputTokens', 'output_tokens', 'completionTokens', 'completion_tokens');
+  const cachedTokens = readNum('cachedTokens', 'cached_tokens', 'cacheReadTokens', 'cache_read_input_tokens');
+  const costUsd = readNum('costUsd', 'cost_usd', 'totalCostUsd');
+  if (used === undefined && size === undefined && inputTokens === undefined && outputTokens === undefined) return null;
 
   return {
     type: 'usage.updated',
     turnId,
     usage: {
-      inputTokens: 0,
-      outputTokens: 0,
+      inputTokens: inputTokens ?? (used ?? 0),
+      outputTokens: outputTokens ?? 0,
+      ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+      ...(costUsd !== undefined ? { costUsd } : {}),
       ...(used !== undefined ? { contextTokens: used } : {}),
       ...(size !== undefined ? { modelContextWindow: size } : {}),
     },

@@ -1,0 +1,39 @@
+{
+  "id": "core.harness.qwen",
+  "name": "Qwen Code 引擎插件",
+  "version": "1.0.0",
+  "description": "接入本机 Alibaba Qwen Code CLI (qwen --acp)，支持通义千问与自定义 OpenAI 兼容模型提供商及 ACP 会话。",
+  "author": "HarnessMate Core",
+  "category": "harness",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "harness.driver.v1",
+    "harness.driver.qwen.v1",
+    "harness.qwen"
+  ],
+  "contributes": {
+    "settingsVersion": 1,
+    "settings": {
+      "binaryPath": {
+        "type": "string",
+        "description": "qwen 可执行文件路径"
+      },
+      "acpFlagMode": {
+        "type": "string",
+        "description": "ACP 启动参数（acp 或 experimental-acp）"
+      },
+      "defaultModel": {
+        "type": "string",
+        "description": "启动时附带的 --model 默认模型名"
+      },
+      "homeDir": {
+        "type": "string",
+        "description": "QWEN_HOME 配置目录"
+      },
+      "instances": {
+        "type": "array"
+      }
+    }
+  }
+}

@@ -2,8 +2,7 @@
 @import "./desktop.css";
 
 :root,
-[data-theme="dark"],
-[data-atmosphere="obsidian"] {
+[data-theme="dark"] {
   color-scheme: dark;
   --bg-canvas: #060812;
   --bg-rail: rgba(16, 20, 38, 0.56);
@@ -73,48 +72,7 @@
   --ease-bouncy: cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
-[data-atmosphere="aurora"] {
-  color-scheme: dark;
-  --bg-canvas: #020a10;
-  --bg-rail: rgba(6, 22, 34, 0.56);
-  --bg-surface: rgba(10, 30, 44, 0.56);
-  --bg-surface-solid: #091d2b;
-  --bg-elevated: rgba(125, 211, 252, 0.09);
-  --bg-glass: rgba(8, 26, 40, 0.66);
-  --bg-hover: rgba(125, 211, 252, 0.14);
-  --bg-active: rgba(56, 189, 248, 0.24);
-
-  --lg-surface: linear-gradient(145deg, rgba(165, 243, 252, 0.13) 0%, rgba(255, 255, 255, 0.035) 48%, rgba(167, 243, 208, 0.085) 100%);
-  --lg-surface-strong: linear-gradient(145deg, rgba(8, 30, 46, 0.78) 0%, rgba(5, 18, 32, 0.88) 100%);
-  --lg-pill: linear-gradient(180deg, rgba(165, 243, 252, 0.16) 0%, rgba(255, 255, 255, 0.05) 100%);
-  --lg-active-grad: linear-gradient(135deg, rgba(56, 189, 248, 0.30), rgba(52, 211, 153, 0.24));
-  --lg-border: rgba(165, 243, 252, 0.22);
-  --lg-border-strong: rgba(165, 243, 252, 0.36);
-  --lg-rim-shadow:
-    inset 0 1.5px 1px rgba(224, 242, 254, 0.42),
-    inset 1px 0 1px rgba(103, 232, 249, 0.20),
-    inset 0 -1.5px 2px rgba(52, 211, 153, 0.20),
-    0 24px 58px -14px rgba(0, 8, 18, 0.76);
-  --lg-glint: rgba(165, 243, 252, 0.30);
-
-  --border-hairline: rgba(165, 243, 252, 0.18);
-  --border-strong: rgba(165, 243, 252, 0.32);
-  --border-focus: #38bdf8;
-
-  --text-primary: #f0fdff;
-  --text-secondary: rgba(196, 232, 245, 0.84);
-  --text-muted: rgba(138, 186, 204, 0.70);
-
-  --accent-indigo: #38bdf8;
-  --accent-indigo-soft: rgba(56, 189, 248, 0.20);
-  --accent-cyan: #22d3ee;
-  --accent-emerald: #34d399;
-  --action-bg: linear-gradient(135deg, #06b6d4 0%, #34d399 52%, #a855f7 100%);
-  --code-bg: rgba(2, 10, 18, 0.68);
-}
-
-[data-theme="light"],
-[data-atmosphere="frost"] {
+[data-theme="light"] {
   color-scheme: light;
   --bg-canvas: #dce8fb;
   --bg-rail: rgba(255, 255, 255, 0.56);
@@ -177,59 +135,6 @@
   --hero-dot: #c2410c;
   --diff-add-bg: rgba(5, 150, 105, 0.12);
   --diff-del-bg: rgba(220, 38, 38, 0.10);
-}
-
-[data-atmosphere="rose"] {
-  color-scheme: dark;
-  --bg-canvas: #130914;
-  --bg-rail: rgba(34, 16, 36, 0.56);
-  --bg-surface: rgba(44, 22, 44, 0.58);
-  --bg-surface-solid: #241126;
-  --bg-elevated: rgba(255, 210, 220, 0.085);
-  --bg-glass: rgba(38, 18, 38, 0.68);
-  --bg-hover: rgba(255, 210, 220, 0.13);
-  --bg-active: rgba(244, 114, 182, 0.24);
-
-  --lg-surface: linear-gradient(145deg, rgba(255, 228, 230, 0.13) 0%, rgba(255, 255, 255, 0.04) 48%, rgba(253, 186, 116, 0.085) 100%);
-  --lg-surface-strong: linear-gradient(145deg, rgba(44, 22, 42, 0.78) 0%, rgba(24, 12, 26, 0.88) 100%);
-  --lg-pill: linear-gradient(180deg, rgba(255, 228, 230, 0.16) 0%, rgba(255, 255, 255, 0.05) 100%);
-  --lg-active-grad: linear-gradient(135deg, rgba(244, 114, 182, 0.28), rgba(251, 146, 60, 0.22));
-  --lg-border: rgba(255, 220, 228, 0.20);
-  --lg-border-strong: rgba(255, 220, 228, 0.34);
-  --lg-rim-shadow:
-    inset 0 1.5px 1px rgba(255, 241, 242, 0.38),
-    inset 1px 0 1px rgba(253, 186, 116, 0.18),
-    inset 0 -1.5px 2px rgba(244, 114, 182, 0.20),
-    0 24px 56px -14px rgba(14, 2, 12, 0.72);
-  --lg-glint: rgba(255, 228, 230, 0.26);
-
-  --border-hairline: rgba(255, 220, 228, 0.16);
-  --border-strong: rgba(255, 220, 228, 0.28);
-  --border-focus: #f9a8d4;
-
-  --text-primary: #fff7f9;
-  --text-secondary: rgba(246, 216, 226, 0.84);
-  --text-muted: rgba(206, 168, 184, 0.68);
-
-  --accent-indigo: #f9a8d4;
-  --accent-indigo-soft: rgba(249, 168, 212, 0.20);
-  --accent-cyan: #fdba74;
-  --action-bg: linear-gradient(135deg, #f472b6 0%, #fb923c 55%, #c084fc 100%);
-  --code-bg: rgba(18, 8, 20, 0.66);
-}
-
-/* View Transitions Circular Ripple for Theme Switch (scoped so page switches never clash) */
-html[data-hm-transition="theme"]::view-transition-old(root),
-html[data-hm-transition="theme"]::view-transition-new(root) {
-  animation: none;
-  mix-blend-mode: normal;
-}
-html[data-hm-transition="theme"]::view-transition-new(root) {
-  animation: hm-theme-ripple 0.48s cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-@keyframes hm-theme-ripple {
-  from { clip-path: circle(0px at var(--hm-ripple-x, 50%) var(--hm-ripple-y, 50%)); }
-  to   { clip-path: circle(160vmax at var(--hm-ripple-x, 50%) var(--hm-ripple-y, 50%)); }
 }
 
 /* Native <select> & <option> dark/light theme readability safeguard */

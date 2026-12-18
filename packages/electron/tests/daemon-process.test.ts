@@ -70,4 +70,25 @@ describe('owned daemon lifecycle', () => {
       await daemon.stop();
     }
   });
+
+  it('resolves exited with exit code when the daemon terminates unexpectedly after ready', async () => {
+    const fixture = `
+      const { createServer } = require('node:net');
+      const server = createServer((c) => c.end());
+      server.listen(0, '127.0.0.1', () => {
+        process.send({ type: 'harnessmate:daemon-ready', port: server.address().port }, () => {
+          setTimeout(() => process.exit(42), 30);
+        });
+      });
+    `;
+    const daemon = startManagedDaemon(process.execPath, ['-e', fixture], { startTimeoutMs: 3000 });
+    try {
+      const port = await daemon.ready;
+      expect(port).toBeGreaterThan(0);
+      const info = await daemon.exited;
+      expect(info.code).toBe(42);
+    } finally {
+      await daemon.stop();
+    }
+  });
 });

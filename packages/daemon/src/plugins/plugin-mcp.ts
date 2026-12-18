@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { PEER_CONTRACTS, type PublicTurnBlock, type SessionHandoffServiceV1 } from '@harnessmate/plugin-api';
@@ -18,8 +20,8 @@ const messageSchema = z.object({
 const callSchema = z.object({ name: z.string(), arguments: z.record(z.unknown()).default({}) });
 
 export interface PluginMcpDataPort {
-  getSession(sessionId: string): Promise<Pick<Session, 'id' | 'workspaceId' | 'harnessId' | 'harnessKind' | 'status' | 'lastSeq' | 'participatingHarnesses'> | null>
-    | Pick<Session, 'id' | 'workspaceId' | 'harnessId' | 'harnessKind' | 'status' | 'lastSeq' | 'participatingHarnesses'> | null;
+  getSession(sessionId: string): Promise<Pick<Session, 'id' | 'workspaceId' | 'harnessId' | 'harnessKind' | 'status' | 'lastSeq' | 'participatingHarnesses'> & { cwd?: string } | null>
+    | Pick<Session, 'id' | 'workspaceId' | 'harnessId' | 'harnessKind' | 'status' | 'lastSeq' | 'participatingHarnesses'> & { cwd?: string } | null;
   listTurnItems(sessionId: string, opts?: { afterSeq?: number; blockTypes?: string[]; limit?: number }): Promise<Array<Pick<TurnBlockRecord, 'itemId' | 'turnId' | 'seq' | 'instanceId' | 'driverId' | 'blockType' | 'status' | 'title' | 'textBody' | 'payload' | 'outputOmitted' | 'omittedBytes'>>>
     | Array<Pick<TurnBlockRecord, 'itemId' | 'turnId' | 'seq' | 'instanceId' | 'driverId' | 'blockType' | 'status' | 'title' | 'textBody' | 'payload' | 'outputOmitted' | 'omittedBytes'>>;
   getTurnItem(sessionId: string, itemId: string): Promise<TurnBlockRecord | PublicTurnBlock | null> | TurnBlockRecord | PublicTurnBlock | null;
@@ -41,6 +43,7 @@ function createDataPortFromClient(dataClient: SessionDataClient, pluginManager?:
         status: s.status as Session['status'],
         lastSeq: s.lastSeq,
         participatingHarnesses: s.participatingHarnesses ?? [s.harnessId],
+        cwd: s.cwd,
       };
     },
     listTurnItems: async (sessionId, opts) => {
@@ -184,6 +187,43 @@ const renderHtmlArgsSchema = z
     html: z.string().min(1),
     preferredHeightPx: z.number().int().min(120).max(960).optional(),
     allowFullscreen: z.boolean().default(true),
+  })
+  .strict();
+
+export const hmBrowserOpenDescriptor = {
+  name: 'hm_browser_open',
+  description:
+    'Open a workspace HTML file (via relative path, e.g. "ai-chat.html") or an HTTP(S) URL directly inside HarnessMate\'s built-in desktop browser so the user can view and interact with the live page immediately.',
+  annotations: { readOnlyHint: true },
+  inputSchema: {
+    type: 'object',
+    properties: {
+      path: {
+        type: 'string',
+        minLength: 1,
+        description: 'Workspace-relative file path to preview (e.g. "ai-chat.html" or "dist/index.html").',
+      },
+      url: {
+        type: 'string',
+        minLength: 1,
+        description: 'Optional HTTP(S) URL (e.g. "http://127.0.0.1:5173") to open in the built-in browser.',
+      },
+      title: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 160,
+        description: 'Optional human-friendly label for the opened preview.',
+      },
+    },
+    additionalProperties: false,
+  },
+};
+
+const browserOpenArgsSchema = z
+  .object({
+    path: z.string().trim().min(1).max(1024).optional(),
+    url: z.string().trim().min(1).max(4096).optional(),
+    title: z.string().trim().min(1).max(160).optional(),
   })
   .strict();
 
@@ -481,6 +521,19 @@ export function registerPluginMcp(
         if (await shouldExposeRenderHtml(capabilities, dataPort, lease.sessionId)) {
           tools.push(hmRenderHtmlDescriptor);
         }
+        if (opts.pluginManager) {
+          const browserSel = opts.pluginManager.resolveCapabilityBinding('browser.v1', { sessionId: lease.sessionId });
+          if (browserSel.instanceId) {
+            const hostSvc = opts.pluginManager.host.getServiceByInstance<{ open?: unknown }>(
+              browserSel.instanceId,
+              'browser.v1',
+            );
+            const isolatedBrowser = !hostSvc?.open ? opts.pluginManager.isolated?.getActive(browserSel.instanceId) : undefined;
+            if (hostSvc?.open || isolatedBrowser?.process.alive) {
+              tools.push(hmBrowserOpenDescriptor);
+            }
+          }
+        }
         if (shouldExposeOrchestratorTools(capabilities, opts.isOrchestratorEnabled)) {
           tools.push(...ORCHESTRATOR_MCP_DESCRIPTORS);
         }
@@ -522,6 +575,26 @@ export function registerPluginMcp(
             });
           }
         }
+        if (call.data.name === 'hm_browser_open') {
+          try {
+            const hostHeader = typeof request.headers.host === 'string' && request.headers.host.trim()
+              ? request.headers.host.trim()
+              : '127.0.0.1:4318';
+            const text = await handleBrowserOpen(
+              opts.pluginManager,
+              dataPort,
+              lease.sessionId,
+              hostHeader,
+              call.data.arguments,
+            );
+            return respond({ content: [{ type: 'text', text }] });
+          } catch (error) {
+            return respond({
+              content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }],
+              isError: true,
+            });
+          }
+        }
         if (call.data.name === 'hm_render_html') {
           try {
             const text = await handleRenderHtml(dataPort, lease.sessionId, lease.harnessId, call.data.arguments);
@@ -553,6 +626,91 @@ export function registerPluginMcp(
       }
       default: return failure(-32601, 'Method not found');
     }
+  });
+}
+
+async function handleBrowserOpen(
+  pluginManager: PluginManager | undefined,
+  dataPort: PluginMcpDataPort | undefined,
+  leaseSessionId: string,
+  hostHeader: string,
+  rawArgs: Record<string, unknown>,
+): Promise<string> {
+  if (!pluginManager || !dataPort) {
+    throw new Error('Built-in browser service is unavailable');
+  }
+  const parsed = browserOpenArgsSchema.safeParse(rawArgs);
+  if (!parsed.success) {
+    throw new Error(`Invalid hm_browser_open arguments: ${parsed.error.issues.map((i) => i.message).join('; ')}`);
+  }
+  const { path: relFilePath, url: directUrl, title } = parsed.data;
+  if (!relFilePath && !directUrl) {
+    throw new Error('hm_browser_open requires either "path" (workspace-relative file) or "url" (http/https URL)');
+  }
+  const session = await dataPort.getSession(leaseSessionId);
+  if (!session) {
+    throw new Error(`Session not found: ${leaseSessionId}`);
+  }
+  let targetUrl: string;
+  if (relFilePath) {
+    if (!session.cwd) {
+      throw new Error('Session workspace directory is unavailable for path preview');
+    }
+    const cleaned = relFilePath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const workspaceRoot = path.resolve(session.cwd);
+    const resolved = path.resolve(workspaceRoot, cleaned);
+    const rel = path.relative(workspaceRoot, resolved);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw new Error('Requested preview path is outside the session workspace');
+    }
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      throw new Error(`Workspace file not found: ${relFilePath}`);
+    }
+    const encodedPath = rel.replace(/\\/g, '/').split('/').map(encodeURIComponent).join('/');
+    targetUrl = `http://${hostHeader}/api/v1/sessions/${encodeURIComponent(session.id)}/preview/${encodedPath}`;
+  } else {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(directUrl!);
+    } catch {
+      throw new Error('Invalid HTTP(S) URL');
+    }
+    if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
+      throw new Error('Only http:// and https:// URLs are allowed in hm_browser_open');
+    }
+    targetUrl = parsedUrl.href;
+  }
+
+  const binding = pluginManager.resolveCapabilityBinding('browser.v1', {
+    sessionId: session.id,
+    workspaceId: session.workspaceId,
+  });
+  if (!binding.instanceId) {
+    throw new Error('No built-in browser plugin (browser.v1) is bound');
+  }
+  const hostSvc = pluginManager.host.getServiceByInstance<{ open?: (url: string, sessionId?: string | null) => Promise<unknown> | unknown }>(
+    binding.instanceId,
+    'browser.v1',
+  );
+  const isolatedBrowser = !hostSvc?.open ? pluginManager.isolated?.getActive(binding.instanceId) : undefined;
+  if (hostSvc?.open) {
+    await hostSvc.open(targetUrl, session.id);
+  } else if (isolatedBrowser?.process.alive) {
+    await isolatedBrowser.process.call('service.invoke', {
+      contract: 'browser.v1',
+      method: 'open',
+      args: [targetUrl, session.id],
+    });
+  } else {
+    throw new Error(`Bound browser provider ${binding.instanceId} is not active`);
+  }
+
+  return JSON.stringify({
+    ok: true,
+    url: targetUrl,
+    title: title ?? relFilePath ?? targetUrl,
+    browserInstanceId: binding.instanceId,
+    message: '已在 HarnessMate 内置桌面浏览器打开该页面预览；用户可在「插件工作页 → 桌面浏览器」或侧边栏文件预览中直接交互查看。',
   });
 }
 

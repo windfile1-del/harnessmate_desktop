@@ -51,16 +51,27 @@ export interface ActivePairingCode {
   expiresAt: number;
 }
 
+export interface RemoteTlsRuntimeState {
+  configured: boolean;
+  fingerprint256?: string;
+  validTo?: string;
+  diagnostic?: RemoteTlsDiagnosticDto;
+}
+
 export interface RemoteMobileRuntimeContext {
   config: DaemonPersistedConfig;
   paths: DaemonRuntimePaths;
   getBoundPort(): number;
   getRemoteUrl(): string | undefined;
+  getRemoteTlsState?(): RemoteTlsRuntimeState;
   remoteTlsConfigured: boolean;
   remoteTlsFingerprint256?: string;
   remoteTlsValidTo?: string;
   remoteTlsDiagnostic?: RemoteTlsDiagnosticDto;
+  startRemoteAccess?(): Promise<{ started: boolean; error?: string }>;
   stopRemoteAccess(): Promise<void>;
+  provisionManagedRemoteTls?(input: { host?: string; port?: number }): Promise<void>;
+  detectLocalLanAddresses?(): { lanAddresses: string[]; tailscaleAddresses: string[] };
 }
 
 function peerOk<T>(value: T): ServiceMethodResult<T> {
@@ -72,6 +83,24 @@ function peerErr<T = never>(
   message: string,
 ): ServiceMethodResult<T> {
   return { ok: false, error: { code, message } };
+}
+
+// Only advertise the already-listening TLS origin. The handset requires
+// both a person-confirmed SHA-256 leaf pin and matching, current certificate.
+function mobileQrUri(url: string | undefined, fingerprint: string | undefined, code: string): string {
+  const pin = fingerprint?.replace(/:/g, '').toLowerCase();
+  if (!url || !pin || !/^[0-9a-f]{64}$/.test(pin) || !/^\d{6}$/.test(code)) return '';
+  try {
+    const origin = new URL(url);
+    if (origin.protocol !== 'https:' || origin.username || origin.password ||
+        origin.pathname !== '/' || origin.search || origin.hash) return '';
+    const args = new URLSearchParams({ v: '2', c: code, u: origin.origin, f: pin, h: 'HM' });
+    const uri = 'harnessmate://pair?' + args;
+    // Android scanner supports QR versions up to 10/M. Longer hosts can pair manually.
+    return Buffer.byteLength(uri, 'utf8') <= 213 ? uri : '';
+  } catch {
+    return '';
+  }
 }
 
 export class RemoteMobileService {
@@ -220,30 +249,47 @@ export class RemoteMobileService {
     return this.repo.findActiveByTokenHash(hashToken(token));
   }
 
+  private readTlsState(): RemoteTlsRuntimeState {
+    if (this.runtime.getRemoteTlsState) {
+      return this.runtime.getRemoteTlsState();
+    }
+    return {
+      configured: this.runtime.remoteTlsConfigured,
+      fingerprint256: this.runtime.remoteTlsFingerprint256,
+      validTo: this.runtime.remoteTlsValidTo,
+      diagnostic: this.runtime.remoteTlsDiagnostic,
+    };
+  }
+
   buildStatus(includeInvitation = false, restartRequired?: boolean): RemoteAccessStatusDto {
     const active = includeInvitation ? this.getActivePairing() : null;
     const port = this.runtime.getBoundPort();
     const { config } = this.runtime;
     const remoteUrl = this.runtime.getRemoteUrl();
+    const tls = this.readTlsState();
+    const detected = includeInvitation && this.runtime.detectLocalLanAddresses
+      ? this.runtime.detectLocalLanAddresses()
+      : { lanAddresses: [], tailscaleAddresses: [] };
     return {
       protocolVersion: PROTOCOL_VERSION,
       desktopId: config.desktopId,
       desktopName: config.desktopName,
       port,
       lanEnabled: config.lanEnabled,
-      lanAddresses: [],
-      tailscaleAddresses: [],
-      remoteTlsConfigured: this.runtime.remoteTlsConfigured,
+      lanAddresses: detected.lanAddresses,
+      tailscaleAddresses: detected.tailscaleAddresses,
+      remoteTlsConfigured: tls.configured,
       ...(remoteUrl ? { remoteUrl } : {}),
-      ...(this.runtime.remoteTlsFingerprint256 ? { tlsFingerprint256: this.runtime.remoteTlsFingerprint256 } : {}),
-      ...(this.runtime.remoteTlsValidTo ? { tlsValidTo: this.runtime.remoteTlsValidTo } : {}),
-      ...(this.runtime.remoteTlsDiagnostic ? { tlsDiagnostic: this.runtime.remoteTlsDiagnostic } : {}),
+      ...(tls.fingerprint256 ? { tlsFingerprint256: tls.fingerprint256 } : {}),
+      ...(tls.validTo ? { tlsValidTo: tls.validTo } : {}),
+      ...(tls.diagnostic ? { tlsDiagnostic: tls.diagnostic } : {}),
       activePairing: active
         ? {
             code: active.code,
             expiresAt: active.expiresAt,
-            // Old scanners assume HTTP for bare hosts. Never issue a plaintext pairing URL.
-            qrUri: '',
+            qrUri: config.lanEnabled && tls.configured
+              ? mobileQrUri(remoteUrl, tls.fingerprint256, active.code)
+              : '',
           }
         : null,
       pairedDevices: this.listDevices() as RemoteDeviceDto[],
@@ -251,9 +297,10 @@ export class RemoteMobileService {
     };
   }
 
-  updateLanEnabled(lanEnabled: boolean): RemoteAccessStatusDto {
-    const { config, paths, remoteTlsConfigured, getRemoteUrl, stopRemoteAccess } = this.runtime;
-    if (lanEnabled && !remoteTlsConfigured) {
+  async updateLanEnabled(lanEnabled: boolean): Promise<RemoteAccessStatusDto> {
+    const { config, paths, getRemoteUrl, startRemoteAccess, stopRemoteAccess } = this.runtime;
+    const tls = this.readTlsState();
+    if (lanEnabled && !tls.configured) {
       throw new PluginApiError('E_NOT_SUPPORTED', '请先配置受信任的 HTTPS 地址、证书和私钥，再开启局域网访问');
     }
     const previous = config.lanEnabled;
@@ -264,9 +311,22 @@ export class RemoteMobileService {
     }
     if (!lanEnabled) {
       this.activePairing = null;
-      void stopRemoteAccess();
+      await stopRemoteAccess();
+    } else if (startRemoteAccess && !getRemoteUrl()) {
+      await startRemoteAccess();
     }
     return this.buildStatus(true, lanEnabled && !getRemoteUrl());
+  }
+
+  async setupManagedTls(input: { host?: string; port?: number; issuePairing?: boolean }): Promise<RemoteAccessStatusDto> {
+    if (!this.runtime.provisionManagedRemoteTls) {
+      throw new PluginApiError('E_NOT_SUPPORTED', '当前运行环境不支持一键生成本机 HTTPS 证书');
+    }
+    await this.runtime.provisionManagedRemoteTls({ host: input.host, port: input.port });
+    if (input.issuePairing !== false) {
+      this.generatePairingCode();
+    }
+    return this.buildStatus(true, false);
   }
 }
 
@@ -285,11 +345,15 @@ export function apply(ctx: HostPluginContext): void {
     paths: DaemonRuntimePaths;
     getBoundPort: () => number;
     getRemoteUrl: () => string | undefined;
+    getRemoteTlsState: () => RemoteTlsRuntimeState;
     remoteTlsConfigured: boolean;
     remoteTlsFingerprint256?: string;
     remoteTlsValidTo?: string;
     remoteTlsDiagnostic?: RemoteTlsDiagnosticDto;
+    startRemoteAccess: () => Promise<{ started: boolean; error?: string }>;
     stopRemoteAccess: () => Promise<void>;
+    provisionManagedRemoteTls: (input: { host?: string; port?: number }) => Promise<void>;
+    detectLocalLanAddresses: () => { lanAddresses: string[]; tailscaleAddresses: string[] };
   }>;
   if (!kernel.config || !kernel.paths || !kernel.getBoundPort || !kernel.getRemoteUrl || !kernel.stopRemoteAccess) {
     throw new Error('core.remote-mobile requires generic host startup config context');
@@ -306,11 +370,15 @@ export function apply(ctx: HostPluginContext): void {
     paths: kernel.paths,
     getBoundPort: kernel.getBoundPort,
     getRemoteUrl: kernel.getRemoteUrl,
+    getRemoteTlsState: kernel.getRemoteTlsState,
     remoteTlsConfigured: Boolean(kernel.remoteTlsConfigured),
     remoteTlsFingerprint256: kernel.remoteTlsFingerprint256,
     remoteTlsValidTo: kernel.remoteTlsValidTo,
     remoteTlsDiagnostic: kernel.remoteTlsDiagnostic,
+    startRemoteAccess: kernel.startRemoteAccess,
     stopRemoteAccess: kernel.stopRemoteAccess,
+    provisionManagedRemoteTls: kernel.provisionManagedRemoteTls,
+    detectLocalLanAddresses: kernel.detectLocalLanAddresses,
   };
 
   const svc = new RemoteMobileService(repo, runtimeCtx, (deviceId, reason) => {
@@ -341,7 +409,7 @@ export function apply(ctx: HostPluginContext): void {
       return peerOk(svc.buildStatus(true));
     },
     async updateConfig(input) {
-      return peerOk(svc.updateLanEnabled(Boolean(input.lanEnabled)));
+      return peerOk(await svc.updateLanEnabled(Boolean(input.lanEnabled)));
     },
     async createPairing(input) {
       svc.generatePairingCode(input?.ttlMs);
@@ -402,13 +470,35 @@ export function apply(ctx: HostPluginContext): void {
   );
   ctx.routes?.register(
     '/config',
-    (req: PluginRouteRequest) => {
+    async (req: PluginRouteRequest) => {
       if (req.principal?.kind !== 'local') {
         return { status: 403, body: { error: 'Remote config can only be changed locally from Desktop' } };
       }
       const parsed = UpdateRemoteConfigRequestSchema.safeParse(req.body);
       if (!parsed.success) return { status: 400, body: { error: 'Invalid remote config' } };
-      return { status: 200, body: svc.updateLanEnabled(parsed.data.lanEnabled) };
+      return { status: 200, body: await svc.updateLanEnabled(parsed.data.lanEnabled) };
+    },
+    { auth: 'local' },
+  );
+  ctx.routes?.register(
+    '/tls/setup',
+    async (req: PluginRouteRequest) => {
+      if (req.principal?.kind !== 'local') {
+        return { status: 403, body: { error: 'Remote TLS can only be configured locally from Desktop' } };
+      }
+      const raw = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        host?: unknown;
+        port?: unknown;
+        issuePairing?: unknown;
+      };
+      const host = typeof raw.host === 'string' && raw.host.trim() ? raw.host.trim() : undefined;
+      const port = typeof raw.port === 'number' && Number.isInteger(raw.port) ? raw.port : undefined;
+      const issuePairing = typeof raw.issuePairing === 'boolean' ? raw.issuePairing : true;
+      return {
+        status: 200,
+        headers: { 'cache-control': 'no-store' },
+        body: await svc.setupManagedTls({ host, port, issuePairing }),
+      };
     },
     { auth: 'local' },
   );
@@ -468,7 +558,27 @@ export function apply(ctx: HostPluginContext): void {
       if (!parsed.success) {
         return reply.code(400).send({ error: 'Invalid remote config' });
       }
-      return svc.updateLanEnabled(parsed.data.lanEnabled);
+      return await svc.updateLanEnabled(parsed.data.lanEnabled);
+    },
+    { auth: 'local' },
+  );
+  ctx.http?.registerRoute(
+    'POST',
+    '/api/v1/remote/tls/setup',
+    async (request, reply) => {
+      if (!isLoopbackAddress(request.socket.remoteAddress)) {
+        return reply.code(403).send({ error: 'Remote TLS can only be configured locally from Desktop' });
+      }
+      const raw = (request.body && typeof request.body === 'object' ? request.body : {}) as {
+        host?: unknown;
+        port?: unknown;
+        issuePairing?: unknown;
+      };
+      const host = typeof raw.host === 'string' && raw.host.trim() ? raw.host.trim() : undefined;
+      const port = typeof raw.port === 'number' && Number.isInteger(raw.port) ? raw.port : undefined;
+      const issuePairing = typeof raw.issuePairing === 'boolean' ? raw.issuePairing : true;
+      reply.header('cache-control', 'no-store');
+      return await svc.setupManagedTls({ host, port, issuePairing });
     },
     { auth: 'local' },
   );

@@ -693,7 +693,7 @@ export class RequestBroker {
         kind: a.kind ?? 'command_approval',
         toolName: a.toolName,
         toolKind: a.toolKind,
-        readOnly: a.toolKind === 'file_read',
+        readOnly: a.toolKind === 'file_read' || a.toolKind === 'search',
         riskLevel: a.riskLevel,
         supportedDecisions: a.supportedDecisions ?? ['allow_once', 'deny'],
         source: fact.origin.runtimeId ? 'native' : fact.origin.connectionId === 'model_tool' ? 'model_tool' : 'cli',

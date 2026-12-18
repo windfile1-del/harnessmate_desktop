@@ -23,7 +23,7 @@ import {
   invokeShell,
   shellSnapshot,
 } from '../src/slots/shell-bridge';
-import { createDefaultShellNavigationHandler } from '../src/plugins/shell-default/navigation';
+import { createTestShellNavigationHandler } from './support/test-shell-navigation';
 import { useAppStore } from '../src/stores/app-store';
 import { useKernelStore } from '../src/stores/kernel-store';
 
@@ -121,6 +121,7 @@ describe('B5-W1: Kernel Boundary & Static Ownership Guard (B5-A8)', () => {
     'components/CommandPalette',
     'components/TriageInbox',
     'plugins/shell-default',
+    'plugins/v10-html-native',
     'plugins/remote-mobile',
   ];
 
@@ -280,8 +281,8 @@ describe('B5-W1: File Links, NavigationBus & UiContributionRegistry (B5-A2)', ()
     });
 
     const dispose = navigationBus.registerHandler(
-      { instanceId: 'hm.plugin.shell-default', runId: 'r-nav' },
-      createDefaultShellNavigationHandler(),
+      { instanceId: 'hm.plugin.v10-html-native', runId: 'r-nav' },
+      createTestShellNavigationHandler(),
     );
 
     const fileOk = await navigationBus.navigate({

@@ -54,7 +54,7 @@ it('subscribes before the history boundary, deduplicates live races, restores th
 
 type Batch = Parameters<Parameters<PageBridge['services']['subscribe']>[1]>[0];
 
-async function recoveryFixture(options: { failFirstStreamRead?: boolean; failFirstWrite?: boolean; blueFold?: boolean; failFirstPermission?: boolean } = {}) {
+async function recoveryFixture(options: { failFirstStreamRead?: boolean; failFirstWrite?: boolean; failFirstPermission?: boolean } = {}) {
   const { startView } = await import('../src/plugins/chat-default/transport');
   const { rememberTimelinePosition } = await import('../src/plugins/chat-default/work-groups');
   const a = { id: 'a', workspaceId: 'workspace-a' };
@@ -69,7 +69,7 @@ async function recoveryFixture(options: { failFirstStreamRead?: boolean; failFir
   const bridge: PageBridge = {
     instanceId: 'chat',
     session: a,
-    props: options.blueFold ? { hmChatAppearance: 'blue-fold-v10' } : {},
+    props: {},
     call: async <T,>(method: string) => (method === 'shell.snapshot' ? { sessions: [a, b] } : { status: 'ready', instanceId: 'data' }) as T,
     navigateToFile: async () => undefined,
     onContext: (listener) => { onContext = listener; return () => {}; },
@@ -220,49 +220,6 @@ it('keeps a draft when the service rejects a save and replays only the unsaved e
     expect(f.recorded.get('a')?.text).toBe('unsaved local draft');
   } finally {
     f.dispose();
-  }
-});
-
-it('verifies first-turn context identity once through the real session read before showing usage', async () => {
-  vi.useFakeTimers();
-  const f = await recoveryFixture({ blueFold: true });
-  try {
-    await vi.advanceTimersByTimeAsync(0);
-    const { daemonApi } = await import('../src/api/client');
-    const verified = {
-      id: 'a', workspaceId: 'workspace-a', harnessId: 'codex-a', nativeSessionId: 'native-a',
-      model: null, actualModel: 'actual-test', lastSeq: 4,
-    };
-    f.store.setState({
-      sessions: [{ ...verified, nativeSessionId: null, lastSeq: 0 }],
-    });
-    let complete!: () => void;
-    const details = new Promise<Awaited<ReturnType<typeof daemonApi.getSession>>>((resolve) => {
-      complete = () => resolve({ session: verified } as Awaited<ReturnType<typeof daemonApi.getSession>>);
-    });
-    const read = vi.spyOn(daemonApi, 'getSession').mockReturnValue(details);
-    const snapshot = {
-      harnessId: 'codex-a', nativeSessionId: 'native-a', requestedModel: null, actualModel: 'actual-test',
-      contextTokens: 4400, modelContextWindow: 24000,
-    };
-    f.emitContextReport(1, null);
-    f.emitContextReport(2, { ...snapshot, nativeSessionId: 'bad-no-window', modelContextWindow: null });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(read).not.toHaveBeenCalled();
-    f.emitContextReport(3, snapshot);
-    f.emitContextReport(4, snapshot);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(read).toHaveBeenCalledExactlyOnceWith('a');
-    expect(f.store.getState().sessions[0].nativeSessionId).toBeNull();
-    complete();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(f.store.getState().sessions[0].nativeSessionId).toBe('native-a');
-    f.emitContextReport(5, snapshot);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(read).toHaveBeenCalledTimes(1);
-  } finally {
-    f.dispose();
-    vi.restoreAllMocks();
   }
 });
 

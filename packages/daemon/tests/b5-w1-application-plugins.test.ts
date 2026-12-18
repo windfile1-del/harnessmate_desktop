@@ -60,16 +60,8 @@ describe('B5-W1: Daemon Application Entry, Layout Switching, Draft Preservation 
     expect(infoRes.ok).toBe(true);
     expect(infoRes.value.info.layoutId).toBe('hm.plugin.v10-html-native');
 
-    // Classic peer layout (hm.plugin.shell-default) remains available and persists its own layout state
-    const classicSvc = env.manager.host.getServiceByInstance<{
-      getInfo: () => Promise<{ ok: boolean; value: { info: { layoutId: string } } }>;
-      writeLayoutState: (req: { scope: string; patch: Record<string, unknown> }) => Promise<{ ok: boolean; value: { state: Record<string, unknown> } }>;
-      readLayoutState: (req: { scope: string }) => Promise<{ ok: boolean; value: { state: Record<string, unknown> } }>;
-    }>('hm.plugin.shell-default', APPLICATION_VIEW_CONTRACT);
-    expect(classicSvc).toBeTruthy();
-    await classicSvc!.writeLayoutState({ scope: 'default', patch: { sidebarCollapsed: true } });
-    const persisted = await classicSvc!.readLayoutState({ scope: 'default' });
-    expect(persisted.value.state.sidebarCollapsed).toBe(true);
+    // Legacy hm.plugin.shell-default has been removed; only default Blue V10 layout is bundled
+    expect(env.manager.host.getServiceByInstance('hm.plugin.shell-default', APPLICATION_VIEW_CONTRACT)).toBeUndefined();
 
     // 2. Create a real workspace + active running session + unsent draft in chat.view.v1
     const now = Date.now();
@@ -124,10 +116,9 @@ describe('B5-W1: Daemon Application Entry, Layout Switching, Draft Preservation 
       expectedDigest: previewV1.digest,
     });
 
-    // All bundled and external layouts are peer candidates for application.view.v1
+    // Bundled and external layouts are peer candidates for application.view.v1
     const afterInstall = env.manager.resolveServiceSelection(APPLICATION_VIEW_CONTRACT);
     expect(afterInstall.candidates.map((c) => c.instanceId).sort()).toEqual([
-      'hm.plugin.shell-default',
       'hm.plugin.shell-lite',
       'hm.plugin.v10-html-native',
     ]);

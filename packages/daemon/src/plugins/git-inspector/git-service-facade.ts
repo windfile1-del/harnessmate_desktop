@@ -23,7 +23,10 @@ import {
   workspaceTruthDigest,
 } from '../../core/git-service.js';
 
+import { reviewPairedChanges } from './mobile-review.js';
+
 export const gitService = {
+  reviewPairedChanges,
   status: getGitStatusSummary,
   inspect: inspectGitRepo,
   init: initGitRepo,

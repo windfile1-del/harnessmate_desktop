@@ -8,7 +8,6 @@ import { Loader2, ShieldAlert, X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { daemonApi, getSharedDaemonWs } from '../api/client';
 import { isAbortError } from '../api/peer-workspace-client';
-import { getSavedAtmosphere, subscribeAtmosphere } from '../lib/atmosphere';
 import { useKernelStore } from '../stores/kernel-store';
 import { useSlotRegistry, useSlotTheme } from './hooks';
 import { executeSandboxedBridgeMethod, type SandboxedBridgeExecContext } from './sandbox-bridge-handler';
@@ -72,18 +71,15 @@ export function SandboxedPluginFrame({
   const effectiveInstanceId = instanceId ?? pluginId;
   const registry = useSlotRegistry();
   const storeTheme = useSlotTheme();
-  const [atmosphereTick, setAtmosphereTick] = useState(() => getSavedAtmosphere());
-  useEffect(() => subscribeAtmosphere(() => setAtmosphereTick(getSavedAtmosphere())), []);
-  const theme: 'dark' | 'light' =
-    typeof document !== 'undefined' && document.documentElement.getAttribute('data-theme') === 'light'
-      ? 'light'
-      : typeof document !== 'undefined' && document.documentElement.getAttribute('data-theme') === 'dark'
-        ? 'dark'
-        : storeTheme;
+  const theme: 'dark' | 'light' = storeTheme;
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  // The loading node is already projected through the owning layout's slot.
+  // Read that scope before the iframe exists, and the iframe itself thereafter.
+  const loadingScope = useRef<HTMLElement | null>(null);
+  const captureLoadingScope = (node: HTMLElement | null) => { loadingScope.current = node; };
   const compactRootRef = useRef<HTMLDivElement>(null);
   const collapseGuardUntilRef = useRef<number>(0);
-  const [doc, setDoc] = useState<{ html: string; csp: string; runId: string } | null>(null);
+  const [doc, setDoc] = useState<{ html: string; csp: string; runId: string; cssVars: Record<string, string> } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [height, setHeight] = useState<number>(
     compact ? 28 : (defaultHeight ?? 220),
@@ -135,7 +131,10 @@ export function SandboxedPluginFrame({
       .getPluginUiDoc(effectiveInstanceId, ui, controller.signal)
       .then((res) => {
         if (controller.signal.aborted) return;
-        setDoc({ html: res.html, csp: res.csp, runId: res.runId });
+        setDoc({
+          html: res.html, csp: res.csp, runId: res.runId,
+          cssVars: collectThemeCssVars(loadingScope.current ?? iframeRef.current),
+        });
       })
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;
@@ -159,7 +158,7 @@ export function SandboxedPluginFrame({
       html: doc.html,
       csp: doc.csp,
       theme: initialThemeRef.current,
-      cssVars: collectThemeCssVars(),
+      cssVars: doc.cssVars,
       pluginId,
       instanceId: effectiveInstanceId,
       runId: doc.runId,
@@ -172,17 +171,17 @@ export function SandboxedPluginFrame({
     });
   }, [doc, pluginId, effectiveInstanceId, slotId, slot]);
 
-  // Live theme & atmosphere CSS variable sync without reloading iframe
+  // Live theme CSS variable sync without reloading iframe
   useEffect(() => {
     const win = iframeRef.current?.contentWindow;
     if (!win || !doc) return;
     const message: PluginSlotBridgeHostMessage = {
       type: 'hm:theme',
       theme,
-      cssVars: collectThemeCssVars(),
+      cssVars: collectThemeCssVars(iframeRef.current),
     };
     win.postMessage(message, '*');
-  }, [theme, atmosphereTick, doc]);
+  }, [theme, doc]);
 
   // Live session/props sync without reloading iframe
   useEffect(() => {
@@ -382,7 +381,7 @@ export function SandboxedPluginFrame({
           {
             type: 'hm:theme',
             theme: useKernelStore.getState().theme,
-            cssVars: collectThemeCssVars(),
+            cssVars: collectThemeCssVars(iframeRef.current),
           } satisfies PluginSlotBridgeHostMessage,
           '*',
         );
@@ -517,14 +516,14 @@ export function SandboxedPluginFrame({
   if (!srcDoc) {
     if (compact) {
       return (
-        <span className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2 text-[10.5px] text-[var(--text-muted)]">
+        <span ref={captureLoadingScope} className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2 text-[10.5px] text-[var(--text-muted)]">
           <Loader2 size={11} className="animate-spin text-[var(--accent-indigo)]" />
           <span className="max-w-[96px] truncate">{title}</span>
         </span>
       );
     }
     return (
-      <div className="flex items-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-[11.5px] text-[var(--text-muted)]">
+      <div ref={captureLoadingScope} className="flex items-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-[11.5px] text-[var(--text-muted)]">
         <Loader2 size={12.5} className="animate-spin text-[var(--accent-indigo)]" />
         <span>正在加载沙箱视图 {title}…</span>
       </div>
@@ -577,7 +576,7 @@ export function SandboxedPluginFrame({
               const win = iframeRef.current?.contentWindow;
               if (!win) return;
               win.postMessage({
-                type: 'hm:theme', theme: initialThemeRef.current, cssVars: collectThemeCssVars(),
+                type: 'hm:theme', theme: initialThemeRef.current, cssVars: collectThemeCssVars(iframeRef.current),
               } satisfies PluginSlotBridgeHostMessage, '*');
               win.postMessage({
                 type: 'hm:context', session: sessionDtoRef.current, props: safePropsRef.current,
@@ -606,7 +605,7 @@ export function SandboxedPluginFrame({
         const win = iframeRef.current?.contentWindow;
         if (!win) return;
         win.postMessage({
-          type: 'hm:theme', theme: initialThemeRef.current, cssVars: collectThemeCssVars(),
+          type: 'hm:theme', theme: initialThemeRef.current, cssVars: collectThemeCssVars(iframeRef.current),
         } satisfies PluginSlotBridgeHostMessage, '*');
         win.postMessage({
           type: 'hm:context', session: sessionDtoRef.current, props: safePropsRef.current,

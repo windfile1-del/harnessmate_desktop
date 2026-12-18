@@ -255,6 +255,16 @@ export function SessionSearchWorkspacePage({
       ['codex', 'Codex'],
       ['claude', 'Claude'],
       ['agy', 'Antigravity (AGY)'],
+      ['deepseekharness', 'DeepSeek Harness'],
+      ['zcode', 'ZCode'],
+      ['kimicode', 'Kimi Code'],
+      ['codebuddy', 'CodeBuddy'],
+      ['gemini', 'Gemini CLI'],
+      ['opencode', 'OpenCode'],
+      ['qwen', 'Qwen Code'],
+      ['copilot', 'GitHub Copilot CLI'],
+      ['goose', 'Goose'],
+      ['kiro', 'Kiro CLI'],
       ['acp', 'Custom ACP'],
     ] as const) {
       if (!seen.has(fallback[0])) seen.set(fallback[0], fallback[1]);

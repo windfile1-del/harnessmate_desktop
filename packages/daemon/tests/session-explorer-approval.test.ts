@@ -114,12 +114,16 @@ class InteractiveTestAdapter implements HarnessAdapter {
 
   async createSession(config: AdapterSessionConfig): Promise<AdapterSessionHandle> {
     const nativeId = config.nativeSessionId ?? `native_${this.id}_${crypto.randomBytes(3).toString('hex')}`;
+    const handleListeners = new Set<(ev: NormalizedAdapterEvent) => void>();
+    const emitLocal = (ev: NormalizedAdapterEvent) => {
+      for (const listener of [...handleListeners]) listener(ev);
+    };
     return {
       nativeSessionId: nativeId,
       sendTurn: async (input: TurnInput) => {
-        this.emitEvent({ type: 'turn.started', turnId: input.turnId });
+        emitLocal({ type: 'turn.started', turnId: input.turnId });
         if (input.text.includes('__WAIT_APPROVAL__')) {
-          this.emitEvent({
+          emitLocal({
             type: 'approval.requested',
             turnId: input.turnId,
             nativeRequestId: `nat_req_${input.turnId}`,
@@ -133,7 +137,7 @@ class InteractiveTestAdapter implements HarnessAdapter {
           return;
         }
         if (input.text.includes('__WAIT_SECRET__')) {
-          this.emitEvent({
+          emitLocal({
             type: 'approval.requested',
             turnId: input.turnId,
             nativeRequestId: `nat_secret_${input.turnId}`,
@@ -152,7 +156,7 @@ class InteractiveTestAdapter implements HarnessAdapter {
           return;
         }
         if (input.text.includes('__WAIT_QUESTION__')) {
-          this.emitEvent({
+          emitLocal({
             type: 'approval.requested',
             turnId: input.turnId,
             nativeRequestId: `nat_q_${input.turnId}`,
@@ -173,12 +177,12 @@ class InteractiveTestAdapter implements HarnessAdapter {
           });
           return;
         }
-        this.emitEvent({
+        emitLocal({
           type: 'message.assistant.completed',
           turnId: input.turnId,
           text: `Mock reply for: ${input.text}`,
         });
-        this.emitEvent({ type: 'turn.completed', turnId: input.turnId });
+        emitLocal({ type: 'turn.completed', turnId: input.turnId });
       },
       runNativeCommand: async (command: string) => {
         if (command === 'fork' && this.capabilitiesV2.supportsNativeFork) {
@@ -194,17 +198,24 @@ class InteractiveTestAdapter implements HarnessAdapter {
       resolveSecret: async (nativeRequestId, secretValue) => {
         this.secretCalls.push({ nativeRequestId, secretValue });
         const turnId = nativeRequestId.replace(/^nat_secret_/, '');
-        this.emitEvent({ type: 'turn.completed', turnId });
+        emitLocal({ type: 'turn.completed', turnId });
       },
       resolveQuestion: async (nativeRequestId, answer) => {
         this.questionCalls.push({ nativeRequestId, answer });
         const turnId = nativeRequestId.replace(/^nat_q_/, '');
-        this.emitEvent({ type: 'turn.completed', turnId });
+        emitLocal({ type: 'turn.completed', turnId });
       },
-      dispose: async () => {},
+      dispose: async () => {
+        for (const l of handleListeners) this.listeners.delete(l);
+        handleListeners.clear();
+      },
       onEvent: (listener) => {
+        handleListeners.add(listener);
         this.listeners.add(listener);
-        return () => this.listeners.delete(listener);
+        return () => {
+          handleListeners.delete(listener);
+          this.listeners.delete(listener);
+        };
       },
     };
   }
@@ -564,6 +575,8 @@ describe('Phase 2.3 · Session Explorer (FTS5, Streaming Import, Fork/MergeBack,
     const parentSeqBeforeSide = (await daemon.sessionManager.getSessionAsync(parent.id))!.lastSeq;
     const sideRes = await daemon.sessionManager.sendSideChat(parent.id, { text: 'Quick question about worker.ts' });
     expect(sideRes.messages.length).toBe(2);
+    expect(sideRes.reply.text).toContain('Mock reply for:');
+    expect(sideRes.reply.text).toContain('Initial architecture setup');
     expect((await daemon.sessionManager.getSessionAsync(parent.id))!.lastSeq).toBe(parentSeqBeforeSide);
     const promoted = await daemon.sessionManager.promoteSideChatToFork(parent.id, { title: 'Promoted Side Chat' });
     expect(promoted.session.parentSessionId).toBe(parent.id);

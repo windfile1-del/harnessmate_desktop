@@ -247,9 +247,16 @@ export class SearchFtsRepository {
 
       const runLikeFallback = (): SessionSearchHit[] => {
         if (!hasFts) return [];
-        const escapedPattern = `%${escapeLikePattern(rawQuery)}%`;
+        const searchTerms = terms.length > 1 ? terms.slice(0, 6) : [rawQuery];
+        const likeClauses: string[] = [];
+        const likeParams: unknown[] = [];
+        for (const term of searchTerms) {
+          const pat = `%${escapeLikePattern(term)}%`;
+          likeClauses.push("(f.body LIKE ? ESCAPE '\\' OR f.title LIKE ? ESCAPE '\\')");
+          likeParams.push(pat, pat);
+        }
         const filter = buildFilterClauses({ session: 's', item: 'ti', ftsDriverExpr: 'f.driver_id' });
-        const whereParts = ["(f.body LIKE ? ESCAPE '\\' OR f.title LIKE ? ESCAPE '\\')", ...filter.clauses];
+        const whereParts = [...likeClauses, ...filter.clauses];
         const rows = tx.query<{
           session_id: string;
           session_title: string;
@@ -278,7 +285,7 @@ export class SearchFtsRepository {
            WHERE ${whereParts.join(' AND ')}
            ORDER BY created_at DESC
            LIMIT ? OFFSET ?`,
-          [escapedPattern, escapedPattern, ...filter.params, limit, offset],
+          [...likeParams, ...filter.params, limit, offset],
         );
         return rows.map((row) => {
           const snippet = buildSafeHighlightedSnippet(row.body || row.session_title, terms);

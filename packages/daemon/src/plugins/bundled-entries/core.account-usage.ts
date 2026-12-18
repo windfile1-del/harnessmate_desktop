@@ -32,8 +32,12 @@ export function apply(ctx: HostPluginContext): void {
   } satisfies UsageContract);
   ctx.provide(modelCatalogContract, {
     async listModels({ harnessInstanceId, refresh }) {
-      const info = await kernel.registry.probeInstance(harnessInstanceId, refresh);
+      let info = await kernel.registry.probeInstance(harnessInstanceId, refresh);
       if (!info) return null;
+      if (!refresh && info.health === 'ready' && info.models.length === 0) {
+        const refreshed = await kernel.registry.probeInstance(harnessInstanceId, true);
+        if (refreshed) info = refreshed;
+      }
       const { models, defaultModelId, health, healthMessage } = info;
       return { models, defaultModelId, health, healthMessage };
     },

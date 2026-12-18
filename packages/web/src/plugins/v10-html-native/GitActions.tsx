@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
-import type { CheckpointRevertMode, CheckpointRevertResult, GitDryRunMergeResult, GitWorktreeEntry, SessionCheckpointRecord } from '@harnessmate/protocol';
+import { AtelierSelect } from './AtelierSelect';
+import { useEffect, useState, type FormEvent } from 'react';
+import type { CheckpointRevertMode, CheckpointRevertResult, GitDryRunMergeResult, GitStatusSummary, GitWorktreeEntry, SessionCheckpointRecord } from '@harnessmate/protocol';
 import type { DeskApp } from './desk-types';
 import { Icon } from './blue-ui';
 
@@ -120,10 +121,90 @@ export function CheckpointReview({app,checkpoint,root,locked,back,changed}:{
     {!!checkpoint.skippedLargeFiles.length&&<p>未包含的大文件 · {checkpoint.skippedLargeFiles.join('、')}</p>}
     {result?<div role="status"><p>已还原 {result.filesRestored} 个文件，移除 {result.untrackedRemoved} 个新增文件。</p>
       <button className="btn" disabled={busy||locked||!preview} onClick={()=>void revert(true)}>撤销文件回滚</button></div>:
-      <><label className="field">回滚方式<select value={mode} onChange={e=>setMode(e.target.value as CheckpointRevertMode)}>
+      <><label className="field">回滚方式<AtelierSelect value={mode} onChange={e=>setMode(e.target.value as CheckpointRevertMode)}>
         {Object.entries(modes).map(([key,label])=><option key={key} value={key} disabled={key==='native_and_files'&&!native}>{label}</option>)}
-      </select></label>
+      </AtelierSelect></label>
       <button className="btn caution" disabled={busy||locked||!preview} onClick={()=>void revert(false)}>回滚到此检查点</button></>}
     <button className="text-btn" disabled={busy} onClick={()=>refresh(n=>n+1)}>重新检查</button>
+  </section>;
+}
+
+export function GitWorkspaceActions({app,root,git,locked,onChanged}:{
+  app:DeskApp;root:string;git:GitStatusSummary;locked:boolean;onChanged:()=>void;
+}) {
+  const [message,setMessage]=useState('');
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState('');
+  const paused=busy||locked;
+
+  async function runAction(title:string,description:string,path:string,body:Record<string,unknown>,successText:string,after?:()=>void) {
+    if(paused)return;
+    setError('');
+    if(!await app.confirm(title,description))return;
+    setBusy(true);
+    try{
+      await app.api.request(root+path,{method:'POST',body});
+      after?.();
+      app.notify(successText,'ok');
+      onChanged();
+    }catch(e){
+      const msg=e instanceof Error?e.message:String(e);
+      setError(msg);
+      app.notify(msg,'error');
+    }finally{setBusy(false);}
+  }
+
+  const submitCommit=(e:FormEvent)=>{
+    e.preventDefault();
+    const trimmed=message.trim();
+    if(!trimmed||paused||!git.changes.length)return;
+    void runAction(
+      '提交工作树变更',
+      `将在分支 ${git.branch??'当前分支'} 暂存并提交 ${git.changes.length} 处改动：\n${trimmed}`,
+      '/git/commit',
+      {message:trimmed,stageAll:true},
+      '已提交变更',
+      ()=>setMessage(''),
+    );
+  };
+
+  if(!git.isGitRepo){
+    return <section className="panel-card">
+      <div className="cardtop"><h3>Git 操作</h3><Icon name="git" size={14}/></div>
+      {error&&<p className="aside-note" role="alert">{error}</p>}
+      <button type="button" className="btn" disabled={paused} onClick={()=>void runAction(
+        '初始化 Git 仓库',
+        '将在当前工作区执行 git init，不会修改已有文件。',
+        '/git/init',
+        {},
+        '已初始化 Git 仓库',
+      )}>初始化 Git 仓库</button>
+    </section>;
+  }
+
+  return <section className="panel-card">
+    <div className="cardtop"><h3>Git 操作</h3><Icon name="git" size={14}/></div>
+    {error&&<p className="aside-note" role="alert">{error}</p>}
+    <div className="flex">
+      <button type="button" className="btn" disabled={paused} onClick={()=>void runAction(
+        '拉取远端变更',
+        `将对当前分支 ${git.branch??''} 执行 git pull。`,
+        '/git/pull',
+        {},
+        '已拉取远端变更',
+      )}>拉取 (Pull)</button>
+      <button type="button" className="btn" disabled={paused} onClick={()=>void runAction(
+        '推送当前分支',
+        `将推送当前分支 ${git.branch??''} 到远端仓库。`,
+        '/git/push',
+        {setUpstream:true},
+        '已推送当前分支',
+      )}>推送 (Push)</button>
+    </div>
+    {git.changes.length>0&&<form className="inline-form" data-form="git-commit" onSubmit={submitCommit}>
+      <input aria-label="提交说明" placeholder="输入提交说明 (Commit message)" maxLength={4000}
+        value={message} onChange={e=>setMessage(e.target.value)} disabled={paused}/>
+      <button type="submit" className="btn primary" disabled={paused||!message.trim()}>提交</button>
+    </form>}
   </section>;
 }

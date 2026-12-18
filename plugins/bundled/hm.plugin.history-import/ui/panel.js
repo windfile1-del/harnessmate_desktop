@@ -52,6 +52,8 @@
 
   const state = {
     activeTab: 'native',
+    scanState: 'loading',
+    scanRevision: 0,
     instanceId: hm.instanceId || hm.pluginId || 'hm.plugin.history-import',
     workspaceId: hm.workspaceId || (hm.props && hm.props.workspaceId) || '',
     workspaces: Array.isArray(hm.props && hm.props.workspaces) ? hm.props.workspaces : [],
@@ -304,9 +306,15 @@
     if (filtered.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'empty-state';
-      empty.textContent = state.sessions.length === 0
-        ? '当前未发现可导入的历史会话。请检查来源插件或点击“刷新扫描”。'
-        : '没有匹配当前筛选条件的历史会话。';
+      if (state.sessions.length) {
+        empty.textContent = '没有匹配当前筛选条件的历史会话。';
+      } else if (state.scanState === 'loading') {
+        empty.textContent = '正在扫描来源…';
+      } else if (state.scanState === 'failed') {
+        empty.textContent = '扫描未完成，请点击“刷新扫描”重试。';
+      } else {
+        empty.textContent = '当前未发现可导入的历史会话。请检查来源插件或点击“刷新扫描”。';
+      }
       els.sessionGroups.appendChild(empty);
       return;
     }
@@ -464,12 +472,16 @@
   }
 
   async function loadInitialData() {
+    const revision = ++state.scanRevision;
+    state.scanState = 'loading';
+    renderSessionList();
     setStatus('正在加载工作区与历史来源…');
     try {
       const [wsRes, srcRes] = await Promise.all([
         callPluginRoute('GET', '/workspaces', undefined, 'workspaces'),
         callPluginRoute('GET', '/sources', undefined, 'sources'),
       ]);
+      if (revision !== state.scanRevision) return;
       if (wsRes && wsRes.ok && wsRes.value && Array.isArray(wsRes.value.workspaces)) {
         state.workspaces = wsRes.value.workspaces;
         renderWorkspaceOptions();
@@ -479,12 +491,16 @@
         renderSourceFilter();
       }
     } catch (err) {
+      if (revision !== state.scanRevision) return;
       setStatus(`初始化失败: ${err && err.message ? err.message : String(err)}`);
     }
     await runDiscover();
   }
 
   async function runDiscover() {
+    const revision = ++state.scanRevision;
+    state.scanState = 'loading';
+    if (!state.sessions.length) renderSessionList();
     setStatus('正在扫描来源历史会话…');
     if (els.btnDiscover) els.btnDiscover.disabled = true;
     try {
@@ -496,10 +512,9 @@
         'discover',
         sourceInstanceId ? { sourceInstanceId } : {},
       );
-      if (!res || !res.ok) {
-        const msg = (res && res.error && res.error.message) || '扫描失败';
-        setStatus(`扫描失败: ${msg}`);
-        return;
+      if (revision !== state.scanRevision) return;
+      if (!res?.ok || !res.value) {
+        throw new Error(res?.error?.message || '未收到扫描结果');
       }
       if (Array.isArray(res.value.sources)) {
         state.sources = res.value.sources;
@@ -507,13 +522,18 @@
       }
       state.sessions = Array.isArray(res.value.sessions) ? res.value.sessions : [];
       state.sourceErrors = Array.isArray(res.value.errors) ? res.value.errors : [];
+      state.scanState = 'ready';
       renderSourceErrors();
       renderSessionList();
       setStatus(`已扫描 ${state.sources.length} 个来源，发现 ${state.sessions.length} 条历史会话。`);
     } catch (err) {
-      setStatus(`扫描异常: ${err && err.message ? err.message : String(err)}`);
+      if (revision !== state.scanRevision) return;
+      state.scanState = 'failed';
+      const retained = state.sessions.length ? '（仍显示上次结果）' : '';
+      setStatus(`扫描失败: ${err?.message || String(err)}${retained}`);
+      if (!state.sessions.length) renderSessionList();
     } finally {
-      if (els.btnDiscover) els.btnDiscover.disabled = false;
+      if (revision === state.scanRevision && els.btnDiscover) els.btnDiscover.disabled = false;
     }
   }
 
@@ -789,6 +809,11 @@
           state.instanceId = props.instanceId;
           if (els.instanceBadge) els.instanceBadge.textContent = state.instanceId;
           if (changed) {
+            state.sessions = [];
+            state.sources = [];
+            state.sourceErrors = [];
+            renderSourceErrors();
+            renderSourceFilter();
             state.inFlightImport = null;
             state.selectedKey = '';
             state.selectedSummary = null;

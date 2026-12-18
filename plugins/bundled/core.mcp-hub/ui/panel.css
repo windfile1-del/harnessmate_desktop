@@ -7,6 +7,9 @@ header { margin-bottom: 12px; background: radial-gradient(ellipse at 95% 0, var(
 h1, h2, h3, p { margin: 0; }
 h1 { font-size: clamp(20px, 4vw, 29px); letter-spacing: -.035em; }
 h2 { font-size: 16px; }
+:root[data-hm-host-title="true"] main { max-width: none; padding: 14px 16px 20px; }
+:root[data-hm-host-title="true"] header > h1 { display: none; }
+:root[data-hm-host-title="true"] header { padding: 12px 14px; background: var(--bg-surface); }
 p { color: var(--text-secondary); }
 section { margin-block: 12px; }
 button, input, select, textarea { display: inline-block; min-height: 34px; max-width: 100%; padding: 5px 10px; color: inherit; background: var(--bg-elevated); border: 1px solid var(--border-hairline, #444); border-radius: 9px; font: inherit; }
@@ -22,6 +25,6 @@ label > input[type=text], textarea { flex: 1; min-width: min(180px, 100%); }
 .error:empty { display: none; }
 .empty { padding: 15px; border: 1px dashed var(--border-strong); border-radius: 12px; text-align: center; }
 .servers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(255px, 100%), 1fr)); gap: 9px; }
-.servers section { min-width: 0; margin: 0; }
+.servers section { min-width: 0; margin: 0; overflow-wrap: anywhere; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 small { color: var(--text-muted, #aaa); }

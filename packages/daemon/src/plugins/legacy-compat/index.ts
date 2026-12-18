@@ -37,6 +37,8 @@ import {
   SideChatRequestSchema,
   SwitchHarnessRequestSchema,
   UpdateCompressionConfigRequestSchema,
+  UpdateHarnessNativeConfigRequestSchema,
+  RollbackHarnessNativeConfigRequestSchema,
   UpdateSessionRequestSchema,
   WsClientFrameSchema,
   type CanonicalEvent,
@@ -51,6 +53,13 @@ import {
 } from '../../core/agy-peer-router.js';
 import type { CommandOutputHub } from '../../core/command-output-hub.js';
 import { CONTEXT_COMPRESSION_PLUGIN_ID } from '../../core/context-compression-service.js';
+import {
+  applyHarnessNativeConfigUpdate,
+  getNativeContextSpecsForHarness,
+  inspectHarnessNativeConfig,
+  rollbackHarnessNativeConfig,
+} from '../../core/harness-native-config.js';
+import { enrichHarnessModelsWithContext } from '../../core/model-catalog-specs.js';
 import type { HistoryImportAdapter } from '../../core/history-import-adapter.js';
 import { SessionDataClient } from '../../core/session-data-client.js';
 import type { SessionManager } from '../../core/session-manager.js';
@@ -71,6 +80,8 @@ import { registerTerminalCompatRoutes } from '../../server/routes/terminal-compa
 import type { AcpPluginFacade } from '../harness-acp-default/index.js';
 import { readPluginPanel } from '../plugin-panels.js';
 import { requireKernelRuntime } from '../bundled-entries/_kernel-runtime.js';
+import { mobileApproval, withPairedMobile } from './mobile-bridge.js';
+import { approvedCwd, safeEvent } from './mobile-safety.js';
 
 export const LEGACY_COMPAT_PLUGIN_ID = 'hm.plugin.legacy-compat';
 
@@ -178,7 +189,9 @@ export function apply(ctx: HostPluginContext): void {
   });
 
   if (ctx.http) {
-    const app = createDynamicFastifyAdapter(ctx.http, 'authenticated');
+    const app = createDynamicFastifyAdapter(withPairedMobile(ctx.http, {
+      registry, pluginManager, kernelDb, sm: sessionManagerProxy, pluginId: LEGACY_COMPAT_PLUGIN_ID,
+    }), 'authenticated');
 
     const sendPluginError = (reply: FastifyReply, err: unknown, fallbackStatus = 400) => {
       if (err instanceof PluginApiError) {
@@ -252,12 +265,58 @@ export function apply(ctx: HostPluginContext): void {
 
     // ── Harnesses ────────────────────────────────────────────────────────
 
+    const resolveHarnessPluginSettings = (harness: { providerInstanceId?: string; id: string }): Readonly<Record<string, unknown>> | undefined => {
+      const pid = harness.providerInstanceId;
+      if (!pid) return undefined;
+      return config.pluginConfig?.[pid];
+    };
+
+    const enrichWithNativeContext = (list: Awaited<ReturnType<typeof registry.probeAll>>) =>
+      list.map((h) => {
+        const nativeSpecs = getNativeContextSpecsForHarness({
+          driverId: h.driverId ?? h.kind,
+          pluginSettings: resolveHarnessPluginSettings(h),
+          activeModelId: h.defaultModelId ?? h.models[0]?.id ?? null,
+        });
+        if (
+          !nativeSpecs.nativeGlobalContextWindow &&
+          !nativeSpecs.nativeGlobalMaxOutputTokens &&
+          nativeSpecs.perModelNativeSpecs.size === 0
+        ) {
+          return h;
+        }
+        return {
+          ...h,
+          models: enrichHarnessModelsWithContext(h.models, {
+            driverId: h.driverId ?? h.kind,
+            ...nativeSpecs,
+          }),
+        };
+      });
+
     app.get('/api/v1/harnesses', async (request) => {
       const query = request.query as { refresh?: string; workspaceId?: string; sessionId?: string };
-      const harnesses = await registry.probeAll(query.refresh === '1' || query.refresh === 'true');
+      const harnesses = enrichWithNativeContext(
+        await registry.probeAll(query.refresh === '1' || query.refresh === 'true'),
+      );
       if (query.workspaceId || query.sessionId) {
         const selectedByCategory: Record<string, string | null> = {};
-        for (const category of ['codex', 'claude', 'acp', 'agy']) {
+        for (const category of [
+          'codex',
+          'claude',
+          'acp',
+          'agy',
+          'deepseekharness',
+          'zcode',
+          'kimicode',
+          'codebuddy',
+          'gemini',
+          'opencode',
+          'qwen',
+          'copilot',
+          'goose',
+          'kiro',
+        ]) {
           const res = pluginManager.resolveServiceSelection(`harness.driver.${category}.v1`, {
             workspaceId: query.workspaceId,
             sessionId: query.sessionId,
@@ -268,6 +327,83 @@ export function apply(ctx: HostPluginContext): void {
         return { harnesses, selectedByCategory };
       }
       return { harnesses };
+    });
+
+    app.get('/api/v1/harnesses/:id/native-config', async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const probed = await registry.probeInstance(id, false);
+      if (!probed) {
+        return reply.code(404).send({ error: `未找到引擎: ${id}` });
+      }
+      const inspection = inspectHarnessNativeConfig({
+        harness: probed,
+        dataDir: paths.dataDir,
+        pluginSettings: resolveHarnessPluginSettings(probed),
+      });
+      return { inspection };
+    });
+
+    app.put('/api/v1/harnesses/:id/native-config', async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const parsed = UpdateHarnessNativeConfigRequestSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? '无效的底层配置参数' });
+      }
+      const probed = await registry.probeInstance(id, false);
+      if (!probed) {
+        return reply.code(404).send({ error: `未找到引擎: ${id}` });
+      }
+      try {
+        const pluginSettings = resolveHarnessPluginSettings(probed);
+        const result = applyHarnessNativeConfigUpdate({
+          harness: probed,
+          dataDir: paths.dataDir,
+          pluginSettings,
+          values: parsed.data.values,
+          summary: parsed.data.summary,
+        });
+        registry.invalidateProbeCache(id);
+        const refreshed = (await registry.probeInstance(id, false)) ?? probed;
+        const inspection = inspectHarnessNativeConfig({
+          harness: refreshed,
+          dataDir: paths.dataDir,
+          pluginSettings,
+        });
+        return { inspection, appliedKeys: result.appliedKeys, backupId: result.backupId };
+      } catch (err) {
+        return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+
+    app.post('/api/v1/harnesses/:id/native-config/rollback', async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const parsed = RollbackHarnessNativeConfigRequestSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? '无效的回退参数' });
+      }
+      const probed = await registry.probeInstance(id, false);
+      if (!probed) {
+        return reply.code(404).send({ error: `未找到引擎: ${id}` });
+      }
+      try {
+        const pluginSettings = resolveHarnessPluginSettings(probed);
+        const result = rollbackHarnessNativeConfig({
+          harness: probed,
+          dataDir: paths.dataDir,
+          pluginSettings,
+          backupId: parsed.data.backupId,
+        });
+        registry.invalidateProbeCache(id);
+        const refreshed = (await registry.probeInstance(id, false)) ?? probed;
+        const inspection = inspectHarnessNativeConfig({
+          harness: refreshed,
+          dataDir: paths.dataDir,
+          pluginSettings,
+        });
+        return { inspection, restoredBackupId: result.restoredBackupId };
+      } catch (err) {
+        return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+      }
     });
 
     app.post('/api/v1/harnesses/custom', async (request, reply) => {
@@ -1762,6 +1898,10 @@ export function apply(ctx: HostPluginContext): void {
         }
         const frame = parsed.data;
         const state = getConnState(conn);
+        if (!conn.isLocal && (frame.op === 'subscribe_attention' || frame.op === 'subscribe_command_output')) {
+          conn.send({ op: 'error', code: 'E_PERMISSION_DENIED', message: 'Unscoped desktop feeds are local only' });
+          return;
+        }
 
         switch (frame.op) {
           case 'subscribe': {
@@ -1774,6 +1914,28 @@ export function apply(ctx: HostPluginContext): void {
             const afterSeq = frame.afterSeq ?? 0;
             const clientStream = (frame as { stream?: SessionDataStreamIdentity }).stream;
             state.sessionUnsubs.get(sessionId)?.();
+            let stopped = false;
+            let reviewCwd: string | undefined;
+            if (!conn.isLocal) {
+              // Attach the cancellation marker before awaiting anything; a
+              // revoke, close or subscribe replacement must not leave a listener.
+              state.sessionUnsubs.set(sessionId, () => { stopped = true; });
+              const session = await sm.getSessionAsync(sessionId);
+              const workspace = session && await sm.getWorkspaceAsync(session.workspaceId);
+              if (stopped) return;
+              if (!workspace || !session || workspace.id !== session.workspaceId || session.id !== sessionId) {
+                state.sessionUnsubs.delete(sessionId);
+                conn.send({ op: 'error', code: 'E_NOT_FOUND', message: 'Session unavailable' });
+                return;
+              }
+              reviewCwd = await approvedCwd(sm, pluginManager, session, workspace).catch(() => undefined);
+              if (stopped) return;
+            }
+            const sendEvent = (event: CanonicalEvent) => {
+              if (stopped || event.sessionId !== sessionId || event.seq <= maxSentSeq) return;
+              maxSentSeq = event.seq;
+              conn.send({ op: 'event', event: conn.isLocal ? event : safeEvent(event, reviewCwd) });
+            };
 
             let replaying = true;
             let maxSentSeq = afterSeq;
@@ -1784,10 +1946,7 @@ export function apply(ctx: HostPluginContext): void {
                 liveBuffer.push(event);
                 return;
               }
-              if (event.seq > maxSentSeq) {
-                maxSentSeq = event.seq;
-                conn.send({ op: 'event', event });
-              }
+              sendEvent(event);
             };
 
             const unsubBus = eventBus.subscribeSession(sessionId, pushEvent);
@@ -1808,13 +1967,16 @@ export function apply(ctx: HostPluginContext): void {
                 }
               },
             );
-            state.sessionUnsubs.set(sessionId, () => {
+            const unsubscribe = () => {
+              stopped = true;
               unsubBus();
               unsubChannel?.();
-            });
+            };
+            state.sessionUnsubs.set(sessionId, unsubscribe);
 
             try {
-              const page = await sm.getSessionEventsPageAsync(sessionId, 0);
+              let page = await sm.getSessionEventsPageAsync(sessionId, afterSeq);
+              if (stopped) return;
               const activeStream = page.stream;
               const streamMismatch = Boolean(
                 clientStream &&
@@ -1825,27 +1987,25 @@ export function apply(ctx: HostPluginContext): void {
               const effectiveAfterSeq = streamMismatch ? 0 : afterSeq;
               maxSentSeq = effectiveAfterSeq;
 
-              const eventsToReplay =
-                effectiveAfterSeq === 0 ? page.events : page.events.filter((ev) => ev.seq > effectiveAfterSeq);
-
-              for (const ev of eventsToReplay) {
-                if (ev.seq > maxSentSeq) {
-                  maxSentSeq = ev.seq;
-                  conn.send({ op: 'event', event: ev });
+              if (streamMismatch && afterSeq > 0) page = await sm.getSessionEventsPageAsync(sessionId, 0);
+              while (!stopped) {
+                const before = maxSentSeq;
+                for (const ev of page.events) sendEvent(ev);
+                if (!page.hasMore) break;
+                if (maxSentSeq <= before) throw new Error('Session cursor did not advance');
+                page = await sm.getSessionEventsPageAsync(sessionId, maxSentSeq);
+                if (page.stream?.streamId !== activeStream?.streamId ||
+                    page.stream?.providerInstanceId !== activeStream?.providerInstanceId) {
+                  throw new Error('Session stream changed during replay');
                 }
               }
-
+              if (stopped) return;
               replaying = false;
-              for (const ev of liveBuffer) {
-                if (ev.seq > maxSentSeq) {
-                  maxSentSeq = ev.seq;
-                  conn.send({ op: 'event', event: ev });
-                }
-              }
-
+              for (const ev of liveBuffer) sendEvent(ev);
+              const approvals = sm.listPendingApprovals(sessionId);
               conn.send({
                 op: 'pending_approvals',
-                approvals: sm.listPendingApprovals(sessionId),
+                approvals: conn.isLocal ? approvals : approvals.map(mobileApproval),
               });
               conn.send({
                 op: 'replay_complete',
@@ -1855,11 +2015,13 @@ export function apply(ctx: HostPluginContext): void {
                 ...(streamMismatch ? { streamMismatch: true } : {}),
               });
             } catch (err) {
-              replaying = false;
+              if (stopped) return;
+              unsubscribe();
+              state.sessionUnsubs.delete(sessionId);
               conn.send({
                 op: 'error',
                 code: 'SERVICE_UNAVAILABLE',
-                message: err instanceof Error ? err.message : String(err),
+                message: conn.isLocal ? (err instanceof Error ? err.message : String(err)) : 'Session unavailable',
               });
             }
             return;

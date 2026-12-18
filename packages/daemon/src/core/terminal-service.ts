@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import { PluginApiError } from '@harnessmate/plugin-api';
-import { killProcessTree } from '../harnesses/process.js';
+import { DEFAULT_STRIP_ENV_KEYS, killProcessTree } from '../harnesses/process.js';
 
 export interface TerminalExecResult {
   command: string;
@@ -44,19 +44,24 @@ export class WorkspaceTerminalRunner {
       throw new Error('Command cannot be empty');
     }
 
+    const sanitizedEnv: NodeJS.ProcessEnv = { ...process.env };
+    for (const key of DEFAULT_STRIP_ENV_KEYS) {
+      delete sanitizedEnv[key];
+    }
+
     const startedAt = Date.now();
     return new Promise((resolve) => {
       const isWin = process.platform === 'win32';
       const child = isWin
         ? spawn('powershell.exe', ['-NoProfile', '-Command', trimmed], {
             cwd,
-            env: process.env,
+            env: sanitizedEnv,
             stdio: ['ignore', 'pipe', 'pipe'],
             windowsHide: true,
           })
         : spawn(process.env.SHELL || '/bin/sh', ['-lc', trimmed], {
             cwd,
-            env: process.env,
+            env: sanitizedEnv,
             stdio: ['ignore', 'pipe', 'pipe'],
           });
 

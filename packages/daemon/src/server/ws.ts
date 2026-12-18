@@ -367,6 +367,12 @@ export class WsGateway {
       }
 
       if (op === 'subscribe_service') {
+        // Plugin service channels can carry raw patches, terminal output or
+        // request payloads. Paired clients use the scoped session projections.
+        if (!isLocal) {
+          this.send(ws, { op: 'error', code: 'E_PERMISSION_DENIED', message: 'Service channels are local only' });
+          return;
+        }
         const subscriptionId = typeof frame.subscriptionId === 'string' ? frame.subscriptionId : '';
         const contract = typeof frame.contract === 'string' ? frame.contract : '';
         const instanceId = typeof frame.instanceId === 'string' ? frame.instanceId : '';
@@ -537,7 +543,7 @@ export class WsGateway {
           this.send(ws, {
             op: 'error',
             code: 'PLUGIN_WS_ERROR',
-            message: err instanceof Error ? err.message : String(err),
+            message: isLocal ? (err instanceof Error ? err.message : String(err)) : 'Request not available',
           });
         }
         return;

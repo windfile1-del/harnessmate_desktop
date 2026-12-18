@@ -1,5 +1,7 @@
+import { AtelierSelect } from './AtelierSelect';
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import type { ForkSessionResult, GitDryRunMergeResult, GitFileDiffResult, HarnessInfo, OrchestratorBoardResponse, PortableSessionBundleV2, Session, SubagentMergeBackResult, SubagentRunRecord } from '@harnessmate/protocol';
+import { getCliEngineVisual } from './engine-profiles';
 import { disabledProvider, ServiceNotice } from './OptionalService';
 import { Empty, Icon, Page, Ribbon, Surface } from './blue-ui';
 import type { DeskApp } from './desk-types';
@@ -26,7 +28,10 @@ function Button({children,icon,primary,onClick,disabled,label:ariaLabel}:{childr
 function EngineRows({engines,caption,value,onChange}:{engines:readonly HarnessInfo[];caption:string;value:string;onChange:(id:string)=>void}) {
   const name=useId();
   return <fieldset className="p7-control p7-engine-control"><legend>{caption}</legend><div className="p7-engine-cards">
-    {engines.map(h=><label className="p7-engine-card" data-engine={h.kind} key={h.id}><input type="radio" name={name} aria-label={label(h)} checked={value===idOf(h)} disabled={!ready(h)} onChange={()=>onChange(idOf(h))}/><span className="p7-card-main"><span className="eng-icon"><Icon name={h.kind==='agy'?'wave':h.kind==='claude'?'sun':'terminal'} size={14}/></span><span><strong>{label(h)}</strong><small>{ready(h)?'本机已就绪':'不可用'}</small></span><span className="p7-engine-seal" aria-hidden="true"><Icon name="check" size={13}/></span></span></label>)}
+    {engines.map(h=>{
+      const visual = getCliEngineVisual(h.kind, h.id);
+      return <label className="p7-engine-card" data-engine={h.kind} key={h.id}><input type="radio" name={name} aria-label={label(h)} checked={value===idOf(h)} disabled={!ready(h)} onChange={()=>onChange(idOf(h))}/><span className="p7-card-main"><span className={`eng-icon ${visual.toneClass}`}><Icon name={visual.icon} size={14}/></span><span><strong>{label(h)}</strong><small>{ready(h)?'本机已就绪':'不可用'}</small></span><span className="p7-engine-seal" aria-hidden="true"><Icon name="check" size={13}/></span></span></label>;
+    })}
   </div>{!engines.length&&<p className="no-data">没有配置本机引擎。</p>}</fieldset>;
 }
 
@@ -217,7 +222,7 @@ function BranchPage({app,branch,finished,back,refreshed}:{app:DeskApp;branch:Sub
     <section className="branch-review">
       <div className="branch-provenance"><div className="flex"><span className="eng-icon"><Icon name="terminal"/></span><div><strong>{label(app.harnesses.find(h=>idOf(h)===branch.targetInstanceId))}</strong><p>{branch.branchName??'尚无工作树分支'}</p></div></div>
         <p>{branch.summary??branch.error??status[branch.status]}</p><span className="mono">{branch.diffStat?branch.diffStat.filesChanged+' FILE · '+(branch.diffStat.insertions+branch.diffStat.deletions)+' LINES':'尚无文件统计'}</span></div>
-      <div className="change-console"><header><span><Icon name="paper" size={14}/>{files.length?<select aria-label="差异文件" value={path} onChange={e=>selectPath(e.target.value)}>{files.map(file=><option key={file} value={file}>{file}</option>)}</select>:'暂无后端提供的差异文件'}</span>
+      <div className="change-console"><header><span><Icon name="paper" size={14}/>{files.length?<AtelierSelect aria-label="差异文件" value={path} onChange={e=>selectPath(e.target.value)}>{files.map(file=><option key={file} value={file}>{file}</option>)}</AtelierSelect>:'暂无后端提供的差异文件'}</span>
         {branch.diffStat&&<><span className="chip-add">+{branch.diffStat.insertions}</span><span className="chip-del">−{branch.diffStat.deletions}</span></>}</header>
         {diffError?<p role="alert">{diffError}</p>:diff?.binary?<p>二进制变更不能在这里预览。</p>:diff?.diff?<><Diff diff={diff.diff}/>{diff.truncated&&<p>后端预览已截断。</p>}</>:<p>{path?'没有可显示的当前工作树差异（已提交变更可能不在此预览中）。':'没有差异可预览。'}</p>}
       </div>
@@ -307,9 +312,9 @@ function ExportPage({app,session}:{app:DeskApp;session:Session}) {
   }
   return <Page page="work-export" title="脱敏导出" description="先检查确切将写入文件的内容，再下载文件。原记录不会改动。" returnTo={{label:'返回原会话',onClick:()=>app.openSession(session.id)}}>
     <div className="detail-cols"><Surface title="导出范围"><Row title="会话" detail={session.title}/><Row title="草稿与附件" detail="不导出草稿、附件、结构化工作区路径"/>
-      <label className="field">导出格式<select value={markdown?'md':'json'} onChange={e=>setMarkdown(e.target.value==='md')}>
+      <label className="field">导出格式<AtelierSelect value={markdown?'md':'json'} onChange={e=>setMarkdown(e.target.value==='md')}>
         <option value="json">JSON</option><option value="md">Markdown</option>
-      </select></label>
+      </AtelierSelect></label>
       <label className="task-item"><input type="checkbox" checked={tools} onChange={e=>setTools(e.target.checked)}/><span>包括脱敏工具摘要</span></label>
       <p className="risk-ribbon">后端按已知模式遮盖常见凭据、邮箱和本机路径，不能保证识别所有敏感内容，下载前请检查右侧。</p>
       <Button icon="download" primary disabled={!preview} onClick={download}>下载预览 {markdown?'Markdown':'JSON'}</Button>

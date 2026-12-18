@@ -356,6 +356,12 @@ export interface PublicHarnessCapabilitiesV2 extends PublicHarnessCapabilities {
   optionDescriptors: PublicProviderOptionDescriptor[];
 }
 
+export type PublicModelContextWindowSource =
+  | 'user_override'
+  | 'native_config'
+  | 'live_probe'
+  | 'catalog_default';
+
 export interface PublicHarnessModelInfo {
   id: string;
   displayName: string;
@@ -365,6 +371,9 @@ export interface PublicHarnessModelInfo {
   defaultEffort?: PublicReasoningEffort;
   supportedEfforts?: PublicReasoningEffort[];
   inputModalities?: string[];
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  contextWindowSource?: PublicModelContextWindowSource;
 }
 
 export interface PublicHarnessDriverDescriptor {
@@ -793,6 +802,16 @@ export const PEER_CONTRACT_VERSIONS = {
   'harness.driver.claude.v1': HARNESS_DRIVER_CONTRACT_VERSION,
   'harness.driver.acp.v1': HARNESS_DRIVER_CONTRACT_VERSION,
   'harness.driver.agy.v1': HARNESS_DRIVER_CONTRACT_VERSION,
+  'harness.driver.deepseekharness.v1': HARNESS_DRIVER_CONTRACT_VERSION,
+  'harness.driver.zcode.v1': HARNESS_DRIVER_CONTRACT_VERSION,
+  'harness.driver.kimicode.v1': HARNESS_DRIVER_CONTRACT_VERSION,
+  'harness.driver.codebuddy.v1': HARNESS_DRIVER_CONTRACT_VERSION,
+  'harness.driver.gemini.v1': HARNESS_DRIVER_CONTRACT_VERSION,
+  'harness.driver.opencode.v1': HARNESS_DRIVER_CONTRACT_VERSION,
+  'harness.driver.qwen.v1': HARNESS_DRIVER_CONTRACT_VERSION,
+  'harness.driver.copilot.v1': HARNESS_DRIVER_CONTRACT_VERSION,
+  'harness.driver.goose.v1': HARNESS_DRIVER_CONTRACT_VERSION,
+  'harness.driver.kiro.v1': HARNESS_DRIVER_CONTRACT_VERSION,
   'session.handoff.v1': SESSION_HANDOFF_CONTRACT_VERSION,
   'session.compression.v1': SESSION_COMPRESSION_CONTRACT_VERSION,
   'session.collaboration.v1': SESSION_COLLABORATION_CONTRACT_VERSION,

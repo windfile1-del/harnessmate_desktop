@@ -3,6 +3,7 @@ import { Check, ChevronDown, RefreshCw, Search, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { daemonApi } from '../api/client';
 import { useAppStore } from '../stores/app-store';
+import { formatCliModelFallbackLabel } from '../lib/cli-engine-profiles';
 import { isImeComposing } from '../lib/ime';
 import { BrandIcon, inferBrandKind } from './BrandMark';
 
@@ -127,9 +128,9 @@ export function ModelPicker({
   const buttonLabel = selectedModel
     ? selectedModel.displayName
     : value
-      ? value
+      ? formatCliModelFallbackLabel(value)
       : defaultModelId
-        ? `默认 (${models.find((m) => m.id === defaultModelId)?.displayName ?? defaultModelId})`
+        ? `默认 (${models.find((m) => m.id === defaultModelId)?.displayName ?? formatCliModelFallbackLabel(defaultModelId)})`
         : 'CLI 默认模型';
 
   const activeBrand = useMemo(

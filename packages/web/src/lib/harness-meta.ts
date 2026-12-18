@@ -122,10 +122,11 @@ export function resolveHarnessOptionDescriptors(
   selectedModelId?: string | null,
 ): ProviderOptionDescriptor[] {
   if (!harness) return [];
-  const raw =
+  const raw = (
     (harness.optionDescriptors && harness.optionDescriptors.length > 0
       ? harness.optionDescriptors
-      : harness.capabilitiesV2?.optionDescriptors) ?? [];
+      : harness.capabilitiesV2?.optionDescriptors) ?? []
+  ).filter((desc) => desc.key !== 'model');
 
   if (raw.length > 0) {
     const modelMeta = selectedModelId
@@ -135,9 +136,21 @@ export function resolveHarnessOptionDescriptors(
       return raw;
     }
     const allowed = new Set<string>(modelMeta.supportedEfforts);
+    const matchesAllowed = (value: string) => {
+      const normalized = value.trim().toLowerCase();
+      if (allowed.has(value) || allowed.has(normalized)) return true;
+      if (normalized === 'off' && (allowed.has('none') || allowed.has('disabled'))) return true;
+      return false;
+    };
     return raw.map((desc) => {
-      if (desc.kind === 'select' && (desc.key === 'reasoningEffort' || desc.key === 'effort')) {
-        const filtered = desc.options.filter((opt) => allowed.has(opt.value));
+      if (
+        desc.kind === 'select' &&
+        (desc.key === 'reasoningEffort' ||
+          desc.key === 'reasoning_effort' ||
+          desc.key === 'thought_level' ||
+          desc.key === 'effort')
+      ) {
+        const filtered = desc.options.filter((opt) => matchesAllowed(opt.value));
         if (filtered.length > 0) {
           return {
             ...desc,

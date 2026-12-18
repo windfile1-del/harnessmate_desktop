@@ -297,7 +297,17 @@ export class UsageService {
     const promise = Promise.resolve().then(async (): Promise<CachedRemoteUsage | null> => {
       const fetchedAt = this.now();
       try {
-        const result = await adapter.readUsageLimits!();
+        let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+        const result = await Promise.race([
+          adapter.readUsageLimits!(),
+          new Promise<never>((_, reject) => {
+            timeoutHandle = setTimeout(() => {
+              reject(new Error(`Usage probe timed out after 5000ms (${adapter.id})`));
+            }, 5_000);
+          }),
+        ]).finally(() => {
+          if (timeoutHandle) clearTimeout(timeoutHandle);
+        });
         if (this.inflight.get(adapter) !== promise || this.registry.get(adapter.id) !== adapter) return null;
         const entry: CachedRemoteUsage = { adapter, result, fetchedAt };
         this.remoteCache.set(adapter.id, entry);

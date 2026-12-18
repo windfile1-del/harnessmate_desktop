@@ -2,14 +2,17 @@ import { useEffect,useLayoutEffect,useMemo,useRef,useState,type ReactNode } from
 import type { HarnessCommandInfo, SessionTaskState, WorkspaceFileEntry } from '@harnessmate/protocol';
 import { steeringTarget } from '@harnessmate/protocol';
 import { Icon, Artwork } from './blue-ui';
-import { commandOptions, type CommandCatalog } from './commands';
+import { commandOptions, withPluginCommands, type CommandCatalog } from './commands';
 import { FinishStamp,canSettle,groupSummary } from './WorkSignal';
 import { RecordIndex, StepReader, stepLabel } from './Activity';
 import { Answer, CopyButton } from './Answer';
 import { ComposerControls, ContextControl, PermissionPicker } from './Controls';
+import type { TrustedModulePageBridge } from '../../slots/TrustedPluginModuleHost';
+import type { PublicSlotItemSummary } from '../../slots/surface-mounter';
 import type { DeskApp } from './desk-types';
-import { buildTimeline,type Run,type Message,type Step } from './RoomProjection';
-import { RoomInspector,attachPath,humanError,sessionUrl,useInspection,usePeerLedger,type InspectView,type FileContent } from './RoomInspector';
+import { buildTimeline,extractLiveActivity,type Run,type Message,type Step } from './RoomProjection';
+import { RoomInspector,attachPath,humanError,sessionUrl,useInspection,usePeerLedger,type InspectTab,type InspectView } from './RoomInspector';
+import { FileView, fileViewUrl, type SessionFileViewResponse } from './FileView';
 import { readV10Preferences,V10_PREFERENCES_CHANGE } from './tools-preferences';
 import roomCss from './room.css?inline';
 
@@ -20,9 +23,29 @@ const draftsFor=(app:DeskApp,text:string)=>app.appendDraft(text);
 function Action({label,icon,act,run,klass='',pressed,expanded,disabled,children}:{label:string;icon?:string;act:string;run:()=>void;klass?:string;pressed?:boolean;expanded?:boolean;disabled?:boolean;children?:ReactNode}) {
  return <button type="button" className={klass||'iconbtn'} title={label} aria-label={label} aria-pressed={pressed} aria-expanded={expanded} disabled={disabled} data-act={act} onClick={run}>{icon&&<Icon name={icon} size={14}/>} {children}</button>;
 }
+function formatEventText(raw: string): string {
+ const trimmed = raw.trim();
+ if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+  try {
+   const parsed = JSON.parse(trimmed) as { error?: { message?: unknown; code?: unknown; type?: unknown }; message?: unknown; status?: unknown };
+   const msg = typeof parsed.error?.message === 'string'
+    ? parsed.error.message
+    : typeof parsed.message === 'string'
+     ? parsed.message
+     : '';
+   if (msg) {
+    const code = typeof parsed.error?.code === 'string' ? parsed.error.code : typeof parsed.status === 'number' ? `HTTP ${parsed.status}` : '';
+    return code ? `${msg} (${code})` : msg;
+   }
+  } catch {
+   // Fall back to raw text when not valid JSON
+  }
+ }
+ return raw;
+}
 function Turn({turn,engine,onReview,onTasks}:{turn:Message;engine:string;onReview:()=>void;onTasks:()=>void}) {
  const [collapsed,fold]=useState(false);
- if(turn.kind==='event')return <div className="eventline"><Icon name="switch" size={14}/><span>{turn.text}</span></div>;
+ if(turn.kind==='event')return <div className="eventline"><Icon name="switch" size={14}/><span>{formatEventText(turn.text)}</span></div>;
  const user=turn.kind==='user';
  return <article className={'turn-row'+(user?' turn-user':'')} data-interim={!!turn.interim} data-streaming={!!turn.streaming} data-reply={turn.key} data-turn-id={turn.id} tabIndex={-1}>
   {user?<span className="turn-avatar user">你</span>:<span className="eng-icon"><Icon name="terminal" size={15}/></span>}
@@ -39,8 +62,8 @@ function Turn({turn,engine,onReview,onTasks}:{turn:Message;engine:string;onRevie
  </article>;
 }
 const openerKey=(s:string)=>'v10-room-marks:'+s;
-export function Room(props:{app:DeskApp;focusTurn?:string;onFocused?:()=>void}) {return <ActiveRoom key={props.app.session?.id??'none'} {...props}/>;}
-function ActiveRoom({app,focusTurn,onFocused}:{app:DeskApp;focusTurn?:string;onFocused?:()=>void}) {
+export function Room(props:{app:DeskApp;bridge?:TrustedModulePageBridge;inspectorSlots?:readonly PublicSlotItemSummary[];focusTurn?:string;onFocused?:()=>void;requestedInspect?:{tab:InspectTab;seq:number};onInspectHandled?:()=>void}) {return <ActiveRoom key={props.app.session?.id??'none'} {...props}/>;}
+function ActiveRoom({app,bridge,inspectorSlots,focusTurn,onFocused,requestedInspect,onInspectHandled}:{app:DeskApp;bridge?:TrustedModulePageBridge;inspectorSlots?:readonly PublicSlotItemSummary[];focusTurn?:string;onFocused?:()=>void;requestedInspect?:{tab:InspectTab;seq:number};onInspectHandled?:()=>void}) {
  const {session:s,workspace:w}=app, id=s?.id??'';
  const [prefs,setPrefs]=useState(readV10Preferences);
  useEffect(()=>{const load=()=>setPrefs(readV10Preferences());window.addEventListener(V10_PREFERENCES_CHANGE,load);return()=>window.removeEventListener(V10_PREFERENCES_CHANGE,load);},[]);
@@ -61,6 +84,25 @@ function ActiveRoom({app,focusTurn,onFocused}:{app:DeskApp;focusTurn?:string;onF
  const forkSummary=app.events.find(e=>e.sessionId===id&&e.type==='session.forked'&&e.payload.seedKind==='user_summary'&&typeof e.payload.summary==='string')?.payload.summary;
  const rows=useMemo(()=>buildTimeline(app.events,id,s?.cwd),[app.events,id,s?.cwd]);
  const runs=useMemo(()=>rows.filter((x):x is Run&{kind:'run'}=>x.kind==='run'),[rows]);
+ const liveActivity=useMemo(()=>extractLiveActivity(app.events,id),[app.events,id]);
+ const [showLiveThought,setShowLiveThought]=useState(false);
+ const [elapsedSec,setElapsedSec]=useState(0);
+ const [stalledSec,setStalledSec]=useState(0);
+ const isSending=Boolean(app.pendingSend&&app.pendingSend.sessionId===id);
+ const isSessionRunning=Boolean(s&&(s.status==='running'||s.status==='awaiting_approval'));
+ const liveStartAt=isSending?app.pendingSend?.createdAt:(isSessionRunning?liveActivity.startedAt:undefined);
+ const liveLastEventAt=isSending?app.pendingSend?.createdAt:(isSessionRunning?(liveActivity.lastEventAt??liveActivity.startedAt):undefined);
+ useEffect(()=>{
+   if(!liveStartAt){setElapsedSec(0);setStalledSec(0);return;}
+   const update=()=>{
+     const now=Date.now();
+     setElapsedSec(Math.max(0,Math.floor((now-liveStartAt)/1000)));
+     setStalledSec(liveLastEventAt?Math.max(0,Math.floor((now-liveLastEventAt)/1000)):0);
+   };
+   update();
+   const timer=window.setInterval(update,1000);
+   return()=>window.clearInterval(timer);
+ },[liveStartAt,liveLastEventAt]);
  const initialReceipt=useRef(app.finish);
  const finish=app.finish!==initialReceipt.current&&app.connected&&s?.status==='idle'&&app.finish?.sessionId===id?app.finish:undefined;
  const [settled,setSettled]=useState<Set<string>>(()=>new Set());
@@ -86,34 +128,58 @@ function ActiveRoom({app,focusTurn,onFocused}:{app:DeskApp;focusTurn?:string;onF
  useLayoutEffect(()=>{
    const el=thread.current;
    if(!follow||!el||typeof ResizeObserver==='undefined')return;
-   const observer=new ResizeObserver(()=>{el.scrollTop=el.scrollHeight;});
+   let rafId:number|null=null;
+   const scrollSoon=()=>{
+     if(rafId!==null)return;
+     rafId=window.requestAnimationFrame(()=>{
+       rafId=null;
+       if(thread.current)thread.current.scrollTop=thread.current.scrollHeight;
+     });
+   };
+   const observer=new ResizeObserver(scrollSoon);
    observer.observe(el);
    if(el.firstElementChild)observer.observe(el.firstElementChild);
-   return()=>observer.disconnect();
+   return()=>{observer.disconnect();if(rafId!==null)window.cancelAnimationFrame(rafId);};
  },[follow,id]);
  useLayoutEffect(()=>{if(scrollWas.current&&thread.current){thread.current.scrollTop=scrollWas.current.top+thread.current.scrollHeight-scrollWas.current.h;scrollWas.current=undefined;}
     else if(follow&&thread.current)end();else if(!initial.current)setNudge(true);
-    initial.current=false;},[app.events,follow]);
+    initial.current=false;},[app.events,app.pendingSend,follow]);
  useEffect(()=>{if(attach&&!dialog.current?.open)dialog.current?.showModal();else if(!attach&&dialog.current?.open)dialog.current.close();},[attach]);
  useEffect(()=>{if(!pendingFocus)return;const frame=requestAnimationFrame(()=>{room.current?.querySelector<HTMLElement>('[data-step-id="'+CSS.escape(pendingFocus)+'"]')?.scrollIntoView({block:'nearest',behavior:app.reducedMotion?'auto':'smooth'});setPendingFocus(undefined);});return()=>cancelAnimationFrame(frame);},[pendingFocus,app.reducedMotion]);
  useEffect(()=>{if(menu&&!menuNode.current?.open)menuNode.current?.showModal();else if(!menu&&menuNode.current?.open)menuNode.current.close();if(menu==='rename')menuNode.current?.querySelector<HTMLInputElement>('input')?.focus();},[menu]);
  const requestedTurn=focusTurn;
  useEffect(()=>{if(!requestedTurn)return;const frame=requestAnimationFrame(()=>{const node=room.current?.querySelector<HTMLElement>('[data-turn-id="'+CSS.escape(requestedTurn)+'"]');if(node){setFollow(false);node.scrollIntoView({block:'nearest'});node.focus({preventScroll:true});onFocused?.();}});return()=>cancelAnimationFrame(frame);},[requestedTurn,app.events,onFocused]);
+ useEffect(()=>{
+  if(!requestedInspect||!s)return;
+  const next:InspectView={tab:requestedInspect.tab};
+  lastInspectorTab.current=next;
+  setView(next);
+  onInspectHandled?.();
+ },[requestedInspect,s,onInspectHandled]);
  const attachFiles=useInspection<{files:WorkspaceFileEntry[]}>(app,attach&&id?sessionUrl(id)+'/files?q='+encodeURIComponent(attachQ):undefined);
  const listed=attachFiles.data?.files??[];
  const previewPath=attachPreview??listed[0]?.relativePath;
- const preview=useInspection<FileContent>(app,attach&&id&&previewPath?sessionUrl(id)+'/file-content?path='+encodeURIComponent(previewPath):undefined);
+ const preview=useInspection<SessionFileViewResponse>(app,attach&&id&&previewPath?fileViewUrl(id,previewPath):undefined);
  const attached=(path:string)=>app.draftAttachments.some(x=>x.relativePath===path);
  const [output,setOutput]=useState('');
  const catalog=useInspection<CommandCatalog>(app,slash&&id?sessionUrl(id)+'/commands':undefined);
  const ledger=usePeerLedger(app,id,s?.workspaceId,Boolean(id&&app.connected),savedTask.length+ledgerRevision);
  const cmdPrefix=app.draft.startsWith('/')?app.draft.slice(1).trim().toLowerCase():'';
- const suggestedCommands=commandOptions(catalog.data).filter(c=>c.command.replace(/^\//,'').toLowerCase().startsWith(cmdPrefix)).slice(0,12);
+ const suggestedCommands=commandOptions(withPluginCommands(catalog.data,app)).filter(c=>c.command.replace(/^\//,'').toLowerCase().startsWith(cmdPrefix)).slice(0,12);
  const activateCommand=(c:HarnessCommandInfo)=>{if(c.supported===false){app.notify(c.reason||'此命令当前不可用','error');return;}if(app.draft&&!app.draft.startsWith('/')){app.notify('请先保留或清空当前草稿，再选择命令。','info');return;}app.setDraft('/'+c.command.replace(/^\//,'')+' ');setSlash(false);compose.current?.focus();};
  if(!s)return <main id="main" className="main" tabIndex={-1}><section className="screen"><div className="empty start"><h2>{w?.name??'从项目开始'}</h2><p>从一条开发会话开始。以后切换引擎，历史仍在这里。</p><button className="btn primary" type="button" onClick={()=>app.openDialog('new')}><Icon name="plus" size={14}/>新建会话</button></div></section></main>;
  const current=s, mirror=s.importMode==='mirror', archived=s.status==='archived', readOnly=mirror||archived;
  const name=(key?:string)=>app.harnesses.find(h=>h.id===(key??s.harnessId))?.displayName??key??s.harnessId;
  const running=s.status==='running'||s.status==='awaiting_approval', waiting=s.status==='awaiting_approval'||s.pendingApprovalCount>0;
+ const livePhaseLabel=isSending?'连接引擎并准备本轮'
+   :waiting?'等待审批'
+   :liveActivity.phase==='tool'?(liveActivity.activeToolTitle?`执行工具 · ${liveActivity.activeToolTitle}`:'执行工具中')
+   :liveActivity.phase==='thinking'?'思考中'
+   :liveActivity.phase==='responding'?'输出中'
+   :'思考与准备中';
+ const showOptimisticUser=isSending&&app.pendingSend&&!rows.some(
+   r=>r.kind==='user'&&r.text===app.pendingSend!.text&&Math.abs(r.at-app.pendingSend!.createdAt)<15_000,
+ );
  const target=steeringTarget(s,[app.events]);
  const canSteer=!!target&&!app.draft.trimStart().startsWith('/')&&!app.draftAttachments.length&&!app.terminalContexts?.length;
  const closed=()=>{setView(undefined);requestAnimationFrame(()=>opener.current?.focus({preventScroll:true}));};
@@ -136,7 +202,7 @@ function ActiveRoom({app,focusTurn,onFocused}:{app:DeskApp;focusTurn?:string;onF
   setBusy(true);setSlash(false);try{const result=await app.sendDraft();setOutput(result||'');endLatest();}catch(err){app.notify(humanError(err),'error');}finally{setBusy(false);}
  };
  const stop=async()=>{
-  if(cancelBusy||!running||!app.connected)return; setCancelBusy(true);try{await app.interrupt();}catch(err){app.notify(humanError(err),'error');}finally{setCancelBusy(false);}
+  if(cancelBusy||(!running&&!isSending)||!app.connected)return; setCancelBusy(true);try{await app.interrupt();}catch(err){app.notify(humanError(err),'error');}finally{setCancelBusy(false);}
  };
  const reviewRequest=(a?:string)=>{
    const req=a??runs.flatMap(r=>r.steps).reverse().find(x=>x.state==="wait"&&x.requestId)?.requestId;
@@ -160,7 +226,7 @@ function ActiveRoom({app,focusTurn,onFocused}:{app:DeskApp;focusTurn?:string;onF
   }catch(error){app.notify(humanError(error),'error');}finally{setBusy(false);}
  };
  const actualTask=ledger.data, num=actualTask?.steps.length??0, done=actualTask?.steps.filter(x=>x.status==='done').length??0;
- const phase=!app.connected?'offline':waiting?'waiting':running?'running':s.status==='error'?'interrupted':'ready';
+ const phase=!app.connected?'offline':waiting?'waiting':(running||isSending)?'running':s.status==='error'?'interrupted':'ready';
  const closeMenu=()=>{setMenu(undefined);requestAnimationFrame(()=>menuOpener.current?.focus());};
  const showMenu=()=>{const root=room.current?.getRootNode();menuOpener.current=root instanceof ShadowRoot&&root.activeElement instanceof HTMLElement?root.activeElement:null;setMenu('actions');};
  const archive=async()=>{
@@ -205,7 +271,7 @@ function ActiveRoom({app,focusTurn,onFocused}:{app:DeskApp;focusTurn?:string;onF
  };
  return <><style>{roomCss}</style><main ref={room} id="main" tabIndex={-1} className={'main'+(focused?' v10-room-focus':'')} data-v10-inspect={String(Boolean(view))} data-arrived={!!finish} data-busy={phase==='running'} data-testid="v10-native-room">
   <header className="room-head relay-mast prism-mast" data-work-state={phase}><Artwork kind="desk"/><div className="room-pre"><div className="trail"><Icon name="folder" size={13}/><span>{w?.name??'工作区'}</span>{prefs.showBranch&&s.worktreeBranch&&<><Icon name="chevron" size={10}/><code>{s.worktreeBranch}</code></>}</div><span className="meta" title={s.id}>{s.id.slice(0,12).toUpperCase()}</span></div><div className="room-titleline"><h1 title={s.title}>{s.title}</h1><div className="room-actions"><Action label="审查变更" act="toggle-review" icon="git" klass="btn" expanded={view?.tab==='git'} run={()=>view?.tab==='git'?closed():review()}><span className="inspect-text">审查</span></Action><Action label={view?'关闭工具面板':'打开工具面板'} act="toggle-inspector" icon="columns" expanded={Boolean(view)} run={()=>view?closed():choose(lastInspectorTab.current)}/><Action label={app.pinned.has(id)?'取消置顶':'置顶会话'} act="pin-session" klass="iconbtn less-mobile" icon="pin" pressed={app.pinned.has(id)} run={()=>void app.togglePin(id)}/><Action label="打开分屏对照" act="split-open" klass="iconbtn less-mobile" icon="stack" run={()=>choose({tab:'split'})}/><Action label={focused?'退出专注阅读':'专注阅读'} act="relay-focus" klass="iconbtn less-mobile" icon="focus" pressed={focused} run={()=>setFocused(o=>!o)}/><Action label="会话操作" act="session-menu" icon="more" run={showMenu}/></div></div>
-   <div className="stage-signal relay-signal" data-state={phase} id="stage-signal"><div className="signal-copy">{finish&&!waiting?<FinishStamp key={finish.seq} finish={finish} steps={runs.reduce((n,r)=>n+(r.turnId===finish.turnId?r.steps.length:0),0)}/>:<><span className="dot"/><span>{!app.connected?'已断开 · 草稿保留':waiting?`${name()} · 等待审批`:running?`${name()} · 执行中`:`已就绪${s.actualModel?' · '+s.actualModel:''}`}</span></>}</div><div className="relay-ops">{Boolean(latestSteps.length)&&<nav className="relay-ruler" aria-label="本轮工具刻度">{latestSteps.slice(-6).map((step,i)=><button type="button" key={step.id} className={'relay-tick'+(marked.includes(step.id)?' is-marked':'')} data-act="relay-jump" aria-label={`定位第 ${Math.max(0,latestSteps.length-6)+i+1} 步：${step.title}`} title={step.title} aria-current={(selected??latestSteps.at(-1)?.id)===step.id?'step':undefined} onClick={()=>jump(step.id)}><span>{String(Math.max(0,latestSteps.length-6)+i+1).padStart(2,'0')}</span></button>)}</nav>}<button type="button" className="followctl" data-act="relay-follow" aria-label="跟随新步骤" aria-pressed={follow} onClick={()=>follow?setFollow(false):endLatest()}><Icon name="focus" size={13}/><span>跟随</span></button></div></div>
+   <div className="stage-signal relay-signal" data-state={phase} id="stage-signal"><div className="signal-copy">{finish&&!waiting?<FinishStamp key={finish.seq} finish={finish} steps={runs.reduce((n,r)=>n+(r.turnId===finish.turnId?r.steps.length:0),0)}/>:<><span className="dot"/><span>{!app.connected?'已断开 · 草稿保留':waiting?`${name()} · 等待审批`:(running||isSending)?`${name()} · ${livePhaseLabel}${elapsedSec>0?` (${elapsedSec}s)`:''}`:s.status==='error'?`${name()} · 上轮执行失败${s.actualModel?' · '+s.actualModel:''}`:`已就绪${s.actualModel?' · '+s.actualModel:''}`}</span></>}</div><div className="relay-ops">{Boolean(latestSteps.length)&&<nav className="relay-ruler" aria-label="本轮工具刻度">{latestSteps.slice(-6).map((step,i)=><button type="button" key={step.id} className={'relay-tick'+(marked.includes(step.id)?' is-marked':'')} data-act="relay-jump" aria-label={`定位第 ${Math.max(0,latestSteps.length-6)+i+1} 步：${step.title}`} title={step.title} aria-current={(selected??latestSteps.at(-1)?.id)===step.id?'step':undefined} onClick={()=>jump(step.id)}><span>{String(Math.max(0,latestSteps.length-6)+i+1).padStart(2,'0')}</span></button>)}</nav>}<button type="button" className="followctl" data-act="relay-follow" aria-label="跟随新步骤" aria-pressed={follow} onClick={()=>follow?setFollow(false):endLatest()}><Icon name="focus" size={13}/><span>跟随</span></button></div></div>
    {!app.connected&&<div className="connection-alert" role="status"><Icon name="alert" size={14}/><span>本地连接已断开。可继续记草稿。</span><button type="button" className="btn subtle" onClick={()=>void app.refresh()}>重试连接</button></div>}
   </header><div id="p6-dock" className="p6-dock" role="group" aria-label="会话快捷动作"><PermissionPicker app={app} busy={busy} onBusy={setBusy}/><div className="p6-fast-primary" data-wait={waiting}>{readOnly?<button type="button" className="btn p6-fast-main" onClick={endLatest}><Icon name="down" size={13}/>查看最新记录</button>:<button type="button" className="btn p6-fast-main" onClick={waiting?()=>reviewRequest():running?endLatest:focusDraft}><Icon name={waiting?'shield':running?'down':'paper'} size={13}/>{waiting?'审阅待批操作':running?'看本轮进度':'继续这轮工作'}</button>}</div><div className="p6-fast-rest"><button type="button" className="btn p6-fast desk-side-chat" onClick={()=>choose({tab:'side-chat'})}><Icon name="wave" size={13}/>侧聊</button><button type="button" className="btn p6-fast desk-terminal" onClick={()=>choose({tab:'terminal'})}><Icon name="terminal" size={13}/>终端</button><button type="button" className="btn p6-fast" aria-label="直达本会话文件" onClick={()=>choose({tab:'files'})}><Icon name="folder" size={13}/>文件</button><button type="button" className="btn p6-fast" aria-label="直达本会话任务" onClick={tasks}><Icon name="paper" size={13}/>任务{num?` ${done}/${num}`:''}</button></div></div>
   <div className="thread-stack"><RecordIndex key={id} rows={rows} jump={jump} locate={key=>{
@@ -213,7 +279,7 @@ function ActiveRoom({app,focusTurn,onFocused}:{app:DeskApp;focusTurn?:string;onF
     const item=thread.current?.querySelector<HTMLElement>('[data-reply="'+CSS.escape(key)+'"]');
     item?.querySelector<HTMLButtonElement>('.interim-label[aria-expanded=false]')?.click();
     item?.focus({preventScroll:true});item?.scrollIntoView({behavior:app.reducedMotion?'auto':'smooth',block:'center'});
-  }}/><section ref={thread} className="thread" tabIndex={0} aria-label="会话时间线" onScroll={e=>{const el=e.currentTarget;if(el.scrollHeight-el.scrollTop-el.clientHeight<51){setNudge(false);}else if(follow)setFollow(false);}}><div className="thread-inner">{typeof forkSummary==='string'&&<article className="turn-block" data-testid="v10-fork-summary"><header className="turn-byline"><strong>分叉摘要</strong><span className="meta">由你填写 · 未发送</span></header><p className="turn-text">{forkSummary}</p>{!readOnly&&<button type="button" className="answer-link" disabled={app.draft.includes(forkSummary)} onClick={()=>{const original=app.draft;app.appendDraft(forkSummary);setUndo({original,result:original?(original+'\n'+forkSummary).slice(0,256_000):forkSummary});focusDraft();}}>带到草稿</button>}</article>}{app.eventsMore&&<button type="button" className="btn subtle" disabled={app.eventsLoading} onClick={()=>{if(thread.current){scrollWas.current={h:thread.current.scrollHeight,top:thread.current.scrollTop};setFollow(false);}void app.loadMoreEvents();}}>加载更早的记录</button>}{rows.length?<><div className="transcript-cap">会话记录 <span>WORK LOG</span></div>{rows.map((row,i)=>row.kind==='run'?previewRun(row):<Turn key={row.key??row.kind+row.id+i} turn={row} engine={name(row.engine)} onReview={review} onTasks={tasks}/>)}</>:<div className="empty start"><h2>{app.eventsLoading?'正在读取会话…':'接下来要做什么？'}</h2><p>告诉 {name()} 一个具体目标，或从下面开始。</p><div className="prompt-starts">{textSuggestions.map(([label,value])=><button key={label} type="button" className="btn suggestion" disabled={readOnly} onClick={()=>{app.appendDraft(value);focusDraft();}}>{label}</button>)}</div></div>}</div></section>{nudge&&<button type="button" className="relay-nudge" id="relay-latest" onClick={endLatest}><Icon name="down" size={13}/>回到最新</button>}</div>
+  }}/><section ref={thread} className="thread" tabIndex={0} aria-label="会话时间线" onScroll={e=>{const el=e.currentTarget;if(el.scrollHeight-el.scrollTop-el.clientHeight<51){setNudge(false);}else if(follow)setFollow(false);}}><div className="thread-inner">{typeof forkSummary==='string'&&<article className="turn-block" data-testid="v10-fork-summary"><header className="turn-byline"><strong>分叉摘要</strong><span className="meta">由你填写 · 未发送</span></header><p className="turn-text">{forkSummary}</p>{!readOnly&&<button type="button" className="answer-link" disabled={app.draft.includes(forkSummary)} onClick={()=>{const original=app.draft;app.appendDraft(forkSummary);setUndo({original,result:original?(original+'\n'+forkSummary).slice(0,256_000):forkSummary});focusDraft();}}>带到草稿</button>}</article>}{app.eventsMore&&<button type="button" className="btn subtle" disabled={app.eventsLoading} onClick={()=>{if(thread.current){scrollWas.current={h:thread.current.scrollHeight,top:thread.current.scrollTop};setFollow(false);}void app.loadMoreEvents();}}>加载更早的记录</button>}{(rows.length||showOptimisticUser)?<><div className="transcript-cap">会话记录 <span>WORK LOG</span></div>{rows.map((row,i)=>row.kind==='run'?previewRun(row):<Turn key={row.key??row.kind+row.id+i} turn={row} engine={name(row.engine)} onReview={review} onTasks={tasks}/>)}{showOptimisticUser&&app.pendingSend&&<Turn key={'pending:'+app.pendingSend.requestId} turn={{kind:'user',id:'pending:'+app.pendingSend.requestId,at:app.pendingSend.createdAt,text:app.pendingSend.text,files:app.pendingSend.attachments.map(a=>a.name).filter(Boolean)}} engine={name()} onReview={review} onTasks={tasks}/>}{(isSending||running)&&<div className="v10-live-status" role="status" aria-live="polite" data-phase={isSending?'sending':liveActivity.phase}><div className="v10-live-status-head"><span className="v10-live-pulse" aria-hidden="true"/><strong>{name()}</strong><span>{livePhaseLabel}</span>{elapsedSec>0&&<time className="meta">{elapsedSec}s</time>}{liveActivity.thinkingText&&<button type="button" className="text-btn" aria-expanded={showLiveThought} onClick={()=>setShowLiveThought(v=>!v)}>{showLiveThought?'收起思考':'查看思考'}</button>}</div>{liveActivity.thinkingText&&showLiveThought&&<pre className="v10-live-thought">{liveActivity.thinkingText}</pre>}{liveActivity.thinkingText&&!showLiveThought&&liveActivity.phase==='thinking'&&<p className="v10-live-thought-preview">{liveActivity.thinkingText.replace(/\s+/g,' ').slice(-180)}</p>}{!waiting&&stalledSec>=35&&<p className="v10-live-stall-hint"><span>已 {stalledSec}s 未收到引擎新事件（可能正在执行外部脚本或子进程阻塞）</span><button type="button" className="text-btn" disabled={cancelBusy} onClick={()=>void stop()}>{cancelBusy?'正在停止…':'强制停止本轮'}</button></p>}</div>}</>:<div className="empty start"><h2>{app.eventsLoading?'正在读取会话…':'接下来要做什么？'}</h2><p>告诉 {name()} 一个具体目标，或从下面开始。</p><div className="prompt-starts">{textSuggestions.map(([label,value])=><button key={label} type="button" className="btn suggestion" disabled={readOnly} onClick={()=>{app.appendDraft(value);focusDraft();}}>{label}</button>)}</div></div>}</div></section>{nudge&&<button type="button" className="relay-nudge" id="relay-latest" onClick={endLatest}><Icon name="down" size={13}/>回到最新</button>}</div>
   {output&&<aside className="command-result" aria-label="命令结果">
     <header><strong>命令结果</strong><CopyButton text={output} label="复制"/><Action act="close-output" icon="close" label="关闭命令结果" run={()=>setOutput('')}/></header>
     <pre>{output}</pre>
@@ -231,18 +297,18 @@ function ActiveRoom({app,focusTurn,onFocused}:{app:DeskApp;focusTurn?:string;onF
    }}/>
    {slash&&<div className="slash-menu" id="slash-list" aria-label="斜杠命令">{catalog.error?<p className="aside-note">{catalog.error}</p>:suggestedCommands.length?suggestedCommands.map((c,index)=><button key={c.command} type="button" className="btn subtle" title={c.reason??c.description} disabled={c.supported===false} aria-current={index===slashIndex?'true':undefined} onClick={()=>activateCommand(c)}>/{c.command}<small>{c.reason||c.description}</small></button>):<p className="aside-note">{catalog.data?'当前引擎未提供命令。':'正在读取命令…'}</p>}</div>}
    <div className="compose-files">{app.terminalContexts?.map(c=><button type="button" className="btn subtle" key={c.id} title={c.cleanText} aria-label={'移除终端输出 '+c.terminalTitle} onClick={()=>app.detachTerminal?.(c.id)}><Icon name="terminal" size={12}/>{c.terminalTitle} · {c.lineStart}–{c.lineEnd}<Icon name="close" size={10}/></button>)}{app.draftAttachments.map(a=><button type="button" className="btn subtle" key={a.id} aria-label={`移除 ${a.name}`} onClick={()=>app.detachFile(a.id)}><Icon name="paper" size={11}/>{a.name}<Icon name="close" size={10}/></button>)}</div>
-   <div className="compose-bar">{!readOnly&&app.composerActions}<button ref={attachButton} type="button" className="btn subtle attach-btn" data-act="attach" aria-label="添加上下文" disabled={running||!app.connected} onClick={()=>{setAttachQ('');setAttachPreview(undefined);setAttachChosen([]);setAttach(true);}}><Icon name="plus" size={14}/><span>添加上下文</span></button><button type="button" className="btn subtle" data-act="slash-open" aria-label="斜杠命令" onClick={()=>{setSlash(x=>!x);focusDraft();}}>/</button><ComposerControls app={app}/><span className="compose-spacer"/><span id="draft-label" className="draft-indicator" role="status">{app.draft||app.draftAttachments.length?'草稿已保留':''}</span><ContextControl app={app}/>{canSteer&&<button type="submit" className="btn primary" aria-label="追加到本轮" disabled={busy||!app.connected||!app.draft.trim()}>追加</button>}{running?<button type="button" className="btn caution send-circle" aria-label="停止本轮" disabled={cancelBusy} onClick={()=>void stop()}><Icon name="stop" size={17}/></button>:<button id="send-button" type="submit" className="btn primary send-circle" aria-label="发送" title={prefs.enterSend?'发送 (Enter)':'发送 (Ctrl + Enter)'} disabled={busy||!app.connected||(!app.draft.trim()&&!app.draftAttachments.length&&!app.terminalContexts?.length)}><Icon name="send" size={17}/></button>}</div>
+   <div className="compose-bar">{!readOnly&&app.composerActions}<button ref={attachButton} type="button" className="btn subtle attach-btn" data-act="attach" aria-label="添加上下文" disabled={running||!app.connected} onClick={()=>{setAttachQ('');setAttachPreview(undefined);setAttachChosen([]);setAttach(true);}}><Icon name="plus" size={14}/><span>添加上下文</span></button><button type="button" className="btn subtle" data-act="slash-open" aria-label="斜杠命令" onClick={()=>{setSlash(x=>!x);focusDraft();}}>/</button><ComposerControls app={app}/><span className="compose-spacer"/><span id="draft-label" className="draft-indicator" role="status">{app.draft||app.draftAttachments.length?'草稿已保留':''}</span><ContextControl app={app}/>{canSteer&&<button type="submit" className="btn primary" aria-label="追加到本轮" disabled={busy||!app.connected||!app.draft.trim()}>追加</button>}{(running||isSending)?<button type="button" className="btn caution send-circle" aria-label="停止本轮" title={cancelBusy?'正在停止本轮…':'停止本轮'} disabled={cancelBusy} onClick={()=>void stop()}><Icon name="stop" size={17}/></button>:<button id="send-button" type="submit" className="btn primary send-circle" aria-label="发送" title={prefs.enterSend?'发送 (Enter)':'发送 (Ctrl + Enter)'} disabled={busy||!app.connected||(!app.draft.trim()&&!app.draftAttachments.length&&!app.terminalContexts?.length)}><Icon name="send" size={17}/></button>}</div>
    <input ref={files} type="file" accept="image/*" multiple hidden onChange={e=>{const chosen=[...(e.target.files??[])];e.target.value='';if(chosen.length){void app.attachFiles(chosen).then(()=>{closeAttach();focusDraft();},err=>app.notify(humanError(err),'error'));}}}/>
   </form><div className="cMeta"><span id="composer-feedback" className="cmd">{waiting?'待审批 · 草稿可编辑':canSteer?'运行中 · 可追加文字':running?'运行中 · 草稿可编辑':'输入 / 调用命令'}</span>{undo&&app.draft===undo.result&&<button type="button" className="text-btn" onClick={()=>{app.setDraft(undo.original);setUndo(undefined);focusDraft();}}>撤回带入</button>}<span className="shortcut-hint">{prefs.enterSend?'Enter 发送 · Shift + Enter 换行':'Ctrl + Enter 发送'}</span></div></>}</div></section>}
-  <dialog ref={menuNode} id="v10-session-actions" aria-labelledby="v10-session-actions-title" onCancel={e=>{e.preventDefault();closeMenu();}}><header className="modal-head"><div><h2 id="v10-session-actions-title">{menu==='rename'?'重命名会话':'会话操作'}</h2><p>{menu==='rename'?'不改变这份会话的引擎或历史。':s.title}</p></div><button type="button" className="iconbtn" aria-label="关闭" onClick={closeMenu}><Icon name="close" size={14}/></button></header><div className="modal-body">{menu==='rename'?<form className="modal-form" data-form="rename" onSubmit={e=>{e.preventDefault();void rename();}}><label className="field">会话名称<input name="title" value={title} maxLength={160} required onChange={e=>setTitle(e.target.value)}/></label><div className="modal-actions"><button type="button" className="btn subtle" onClick={closeMenu}>取消</button><button type="submit" className="btn primary" disabled={!title.trim()||busy}>保存名称</button></div></form>:<div className="p6-session-menu"><section className="p6-menu-cluster"><h3>继续工作</h3><div><Action label="侧聊" act="side-chat" icon="wave" klass="btn" run={()=>{closeMenu();choose({tab:'side-chat'});}}>侧聊</Action><Action label="分叉会话" act="work-fork" icon="git" klass="btn" run={()=>{closeMenu();app.go('work-fork',id);}}>分叉会话</Action><Action label="脱敏导出" act="work-export" icon="download" klass="btn" run={()=>{closeMenu();app.go('work-export',id);}}>脱敏导出</Action><Action label={focused?'退出专注阅读':'专注阅读'} act="relay-focus" icon="focus" klass="btn" run={()=>{closeMenu();setFocused(o=>!o);}}>{focused?'退出专注阅读':'专注阅读'}</Action></div></section><section className="p6-menu-cluster"><h3>整理记录</h3><div><Action label={app.pinned.has(id)?'取消置顶':'置顶会话'} act="pin-session" icon="pin" klass="btn" run={()=>{closeMenu();void app.togglePin(id);}}>{app.pinned.has(id)?'取消置顶':'置顶会话'}</Action><Action label="重命名会话" act="rename" icon="paper" klass="btn" run={()=>{setTitle(s.title);setMenu('rename');}}>重命名会话</Action><Action label={archived?'恢复到项目栏':'归档会话'} act="archive-toggle" icon="history" klass="btn" disabled={running||!app.connected||busy} run={()=>{menuNode.current?.close();void archive().finally(closeMenu);}}>{archived?'恢复到项目栏':'归档会话'}</Action><Action label="查看会话档案" act="archive-detail" icon="paper" klass="btn" run={()=>{closeMenu();app.go('archive-detail',id);}}>查看会话档案</Action></div></section></div>}</div></dialog>
+  <dialog ref={menuNode} id="v10-session-actions" aria-labelledby="v10-session-actions-title" onCancel={e=>{e.preventDefault();closeMenu();}}><header className="modal-head"><div><h2 id="v10-session-actions-title">{menu==='rename'?'重命名会话':'会话操作'}</h2><p>{menu==='rename'?'不改变这份会话的引擎或历史。':s.title}</p></div><button type="button" className="iconbtn" aria-label="关闭" onClick={closeMenu}><Icon name="close" size={14}/></button></header><div className="modal-body">{menu==='rename'?<form className="modal-form" data-form="rename" onSubmit={e=>{e.preventDefault();void rename();}}><label className="field">会话名称<input name="title" value={title} maxLength={160} required onChange={e=>setTitle(e.target.value)}/></label><div className="modal-actions"><button type="button" className="btn subtle" onClick={closeMenu}>取消</button><button type="submit" className="btn primary" disabled={!title.trim()||busy}>保存名称</button></div></form>:<div className="p6-session-menu"><section className="p6-menu-cluster"><h3>继续工作</h3><div><Action label="侧聊" act="side-chat" icon="wave" klass="btn" run={()=>{closeMenu();choose({tab:'side-chat'});}}>侧聊</Action><Action label="分叉会话" act="work-fork" icon="git" klass="btn" run={()=>{closeMenu();app.go('work-fork',id);}}>分叉会话</Action><Action label="脱敏导出" act="work-export" icon="download" klass="btn" run={()=>{closeMenu();app.go('work-export',id);}}>脱敏导出</Action><Action label={focused?'退出专注阅读':'专注阅读'} act="relay-focus" icon="focus" klass="btn" run={()=>{closeMenu();setFocused(o=>!o);}}>{focused?'退出专注阅读':'专注阅读'}</Action></div></section><section className="p6-menu-cluster"><h3>整理记录</h3><div><Action label={app.pinned.has(id)?'取消置顶':'置顶会话'} act="pin-session" icon="pin" klass="btn" run={()=>{closeMenu();void app.togglePin(id);}}>{app.pinned.has(id)?'取消置顶':'置顶会话'}</Action><Action label="重命名会话" act="rename" icon="paper" klass="btn" run={()=>{setTitle(s.title);setMenu('rename');}}>重命名会话</Action><Action label={archived?'恢复到项目栏':'归档会话'} act="archive-toggle" icon="history" klass="btn" disabled={running||!app.connected||busy} run={()=>{setMenu(undefined);menuNode.current?.close();void archive();}}>{archived?'恢复到项目栏':'归档会话'}</Action><Action label="查看会话档案" act="archive-detail" icon="paper" klass="btn" run={()=>{closeMenu();app.go('archive-detail',id);}}>查看会话档案</Action></div></section></div>}</div></dialog>
   <dialog ref={dialog} id="v10-room-attach" aria-labelledby="v10-attach-title" onCancel={e=>{e.preventDefault();closeAttach();}}>
    <header className="modal-head"><div><h2 id="v10-attach-title">添加上下文</h2><p>当前会话 · 选文件名预览，勾选可批量加入。</p></div><button type="button" className="iconbtn" aria-label="关闭" onClick={closeAttach}><Icon name="close" size={14}/></button></header>
    <div className="modal-body"><div className="p6-attachment">
     <div className="p6-attach-top"><span className="p6-annotation"><Icon name="folder" size={14}/> {w?.name??'当前工作区'}</span><button type="button" className="btn subtle" onClick={()=>files.current?.click()} disabled={busy}>选取本机图片</button></div>
     <label className="search p6-attach-search"><Icon name="search" size={15}/><input autoFocus type="search" id="p6-attach-filter" aria-label="搜索可加入的文件" placeholder="按文件名或路径查找" value={attachQ} onChange={e=>{setAttachQ(e.target.value);setAttachPreview(undefined);}}/></label>
     <div className="p6-attach-grid"><div id="p6-attach-list">{listed.map(({relativePath:p})=>{const basename=p.split(/[\\/]/).at(-1)??p,added=attached(p),active=previewPath===p;return <div className={'p6-attach-row'+(active?' selected':'')} key={p}><label className="p6-check-file" title={added?'已在上下文':'选中这个文件'}><input type="checkbox" aria-label={'选中 '+p} checked={added||attachChosen.includes(p)} disabled={busy||added} onChange={e=>{const checked=e.currentTarget.checked;setAttachChosen(prev=>checked?[...prev,p].slice(0,10):prev.filter(x=>x!==p));}}/></label><button type="button" className="p6-file-peek" onClick={()=>setAttachPreview(p)} aria-pressed={active} aria-label={'预览 '+p}><span><Icon name={basename.endsWith('.md')?'paper':'terminal'} size={14}/></span><span><strong>{basename}</strong><small>{p.slice(0,p.length-basename.length)||'项目根目录'}</small></span></button><button type="button" className="iconbtn p6-one-attach" disabled={added||busy} aria-label={'加入 '+p} onClick={()=>void withAttachments([p])}><Icon name={added?'check':'plus'} size={16}/></button></div>;})}{!listed.length&&<p className="aside-note" role="status">{attachFiles.error||(!attachFiles.data?'正在列出文件…':'没有找到文件')}</p>}</div>
-     <div id="p6-attach-preview"><div className="p6-attach-preview-file">{previewPath?<><div className="p6-code-head"><Icon name="paper" size={14}/><strong>{previewPath.split(/[\\/]/).at(-1)}</strong><span className={'badge'+(attached(previewPath)?' good':'')}>{attached(previewPath)?'已加入':preview.data?.truncated?'截断预览':'工作区预览'}</span></div>{preview.data?<div className="p6-code-pad diff-view" aria-label="附件预览内容" tabIndex={0}>{preview.data.content.split('\n').slice(0,160).map((line,i)=><div className="p6-code-line" key={i}><i>{i+1}</i><code>{line}</code></div>)}</div>:<p className="aside-note" role="status">{preview.error??'正在获取预览…'}</p>}</>:<p className="aside-note">点文件名预览，或勾选一次加入多项。</p>}</div></div>
+     <div id="p6-attach-preview"><div className="p6-attach-preview-file">{previewPath?<><div className="p6-code-head"><Icon name="paper" size={14}/><strong>{previewPath.split(/[\\/]/).at(-1)}</strong><span className={'badge'+(attached(previewPath)?' good':'')}>{attached(previewPath)?'已加入':preview.data?.file.truncated?'截断预览':'工作区预览'}</span></div>{preview.data?<FileView key={preview.url} result={preview.data} attachment/>:<p className="aside-note" role="status">{preview.error??'正在获取预览…'}</p>}</>:<p className="aside-note">点文件名预览，或勾选一次加入多项。</p>}</div></div>
     </div><div id="p6-attach-foot" className="p6-attach-foot"><span className="p6-attach-count">{attachChosen.length?'已选 '+attachChosen.length+' 项':'未选择文件'}</span><div className="flex"><button className="btn subtle" type="button" onClick={closeAttach}>取消</button><button className="btn primary" type="button" disabled={!attachChosen.length||busy} onClick={()=>void withAttachments(attachChosen,true)}><Icon name="plus" size={14}/> {attachChosen.length?'加入所选 '+attachChosen.length+' 项':'加入所选'}</button></div></div>
    </div></div></dialog>
- </main>{view&&<><button type="button" className="scrim" tabIndex={-1} aria-label="关闭侧栏浮层" onClick={closed}/><RoomInspector app={{...app,session:current}} view={view} choose={choose} close={closed} marks={noted} jump={jump} openFile={file} onTasksChanged={()=>setLedgerRevision(revision=>revision+1)}/></>}</>;
+ </main>{view&&<><button type="button" className="scrim" tabIndex={-1} aria-label="关闭侧栏浮层" onClick={closed}/><RoomInspector app={{...app,session:current}} bridge={bridge} inspectorSlots={inspectorSlots} view={view} choose={choose} close={closed} marks={noted} jump={jump} openFile={file} onTasksChanged={()=>setLedgerRevision(revision=>revision+1)}/></>}</>;
 }

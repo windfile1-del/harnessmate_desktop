@@ -171,3 +171,16 @@
 }
 @keyframes wire-current { to { stroke-dashoffset:-64 } }
 @keyframes management-arrive { from { transform:translateY(4px);opacity:.6 } }
+.studio-management .cli-inline-config {
+  margin-top:12px;padding:14px 16px;border-radius:10px;
+  background:var(--panel);border:1px solid var(--line);display:grid;gap:12px;
+}
+.studio-management .cli-inline-hint { margin:0;font-size:12px;color:var(--muted) }
+.studio-management .cli-inline-fields { display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr)) }
+.studio-management .cli-inline-field { display:grid;gap:5px;font-size:12px;font-weight:500;color:var(--ink) }
+.studio-management .cli-inline-field :is(input,select,textarea) { width:100%;background:var(--paper) }
+.studio-management .cli-cap-row { display:flex;flex-wrap:wrap;gap:5px;padding-top:4px }
+.studio-management .cli-cap-chip {
+  display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:11px;
+  background:var(--wash);color:var(--brand);border:1px solid color-mix(in srgb,var(--brand) 24%,var(--line));
+}

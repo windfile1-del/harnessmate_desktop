@@ -30,7 +30,7 @@ function tokens(line:string){
 }
 
 export const CodePanel=memo(function CodePanel({value,language,plain=false}:{value:string;language:string;plain?:boolean}){
-  const [wrap,setWrap]=useState(plain);
+  const [wrap,setWrap]=useState(true);
   const [limit,setLimit]=useState(14);
   const diff=/^(patch|diff)$/i.test(language);
   const lines=value.split(/\r?\n/);

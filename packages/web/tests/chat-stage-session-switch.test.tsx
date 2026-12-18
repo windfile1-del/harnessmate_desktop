@@ -105,7 +105,7 @@ describe('ChatStage session transition & hook-order stability', () => {
     expect(sessionHtml).not.toContain('插件开发');
   });
 
-  it('prevents stale chat unmount from wiping a newer mounted bridge and keeps radial menu free of transform-overriding animate-fade-up', () => {
+  it('prevents stale chat unmount from wiping a newer mounted bridge', () => {
     const bridgeA = { instanceId: 'a' } as unknown as PageBridge;
     const bridgeB = { instanceId: 'b' } as unknown as PageBridge;
     setChatBridge(bridgeA);
@@ -114,12 +114,5 @@ describe('ChatStage session transition & hook-order stability', () => {
     expect(getActiveBridge()).toBe(bridgeB);
     clearChatBridge(bridgeB);
     expect(getActiveBridge()).toBeUndefined();
-
-    const radialSrc = fs.readFileSync(
-      path.resolve(__dirname, '../src/components/spatial/RadialMenu.tsx'),
-      'utf8',
-    );
-    expect(radialSrc).not.toContain('animate-fade-up');
-    expect(radialSrc).toContain('hm-radial-item');
   });
 });

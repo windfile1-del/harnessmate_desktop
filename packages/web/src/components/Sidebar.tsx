@@ -13,11 +13,9 @@ import {
   Puzzle,
   Search,
   Smartphone,
-  StickyNote,
   Sun,
   Trash2,
 } from 'lucide-react';
-import { dispatchHmUiEvent } from '../lib/atmosphere';
 import {
   APPLICATION_VIEW_CONTRACT,
   GIT_WORKSPACE_CONTRACT,
@@ -612,13 +610,6 @@ export function Sidebar() {
             onClick={() => openModal('remote_pairing')}
           />
         )}
-
-        <DockTile
-          icon={<StickyNote size={13.5} style={{ color: 'var(--accent-cyan, var(--accent-indigo))' }} />}
-          title="灵感便签"
-          subtitle="悬浮草稿与片段"
-          onClick={() => dispatchHmUiEvent('hm:toggle-widget', { id: 'note' })}
-        />
       </div>
     </aside>
   );

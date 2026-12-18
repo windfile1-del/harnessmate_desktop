@@ -96,7 +96,7 @@ export function detectSilentAgyTurnError(
     }>;
 
     for (const row of rows) {
-      const text = typeof row.body === 'string' ? row.body : JSON.stringify(row.body ?? '');
+      const text = typeof row.body === 'string' ? row.body : row.body == null ? '' : JSON.stringify(row.body);
       if (/INVALID_THINKING_SIGNATURE/i.test(text)) {
         return {
           failed: true,

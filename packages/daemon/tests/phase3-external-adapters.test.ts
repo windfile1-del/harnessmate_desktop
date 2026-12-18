@@ -460,7 +460,7 @@ describe('Phase 3 Step 1: External Non-ACP Harness Adapters (DeepSeek & OpenCode
     expect(reverted.modeUsed).toBe('files_only');
     expect(reverted.nativeRolledBack).toBe(false);
     expect(reverted.filesRestored).toBeGreaterThanOrEqual(1);
-    expect(fs.readFileSync(path.join(wsDir, 'tracked.txt'), 'utf8')).toBe('INITIAL_STATE\n');
+    expect(fs.readFileSync(path.join(wsDir, 'tracked.txt'), 'utf8').replace(/\r\n/g, '\n')).toBe('INITIAL_STATE\n');
 
     // Uninstalling plugin removes driver cleanly while historical ext:deepseek.reasoning_budget remains readable
     await daemon.pluginManager.uninstallPlugin('hm.adapter.deepseek');

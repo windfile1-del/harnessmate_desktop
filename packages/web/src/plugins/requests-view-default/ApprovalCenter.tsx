@@ -531,8 +531,6 @@ export function ComposerPendingRequestBar({
         </div>
       )}
 
-      {active.annotations?.map(note => <p key={`${note.pluginId}:${note.label}`}>{note.label}: {note.detail}</p>)}
-
       {/* Interactive body by request kind */}
       {kind === 'secret_request' ? (
         <SecretRequestInputCard

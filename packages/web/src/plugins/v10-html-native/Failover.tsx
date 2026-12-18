@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { FailoverPolicy, FailoverRecommendation } from '@harnessmate/protocol';
 import type { DeskApp } from './desk-types';
+import { AtelierSelect } from './AtelierSelect';
 import { Surface } from './blue-ui';
 
 const url='/api/v1/usage/failover-policy';
@@ -41,16 +42,16 @@ export function PolicyEditor({app}:{app:DeskApp}){
     {error&&<p role="alert">{error}</p>}
     {!policy?<button className="text-btn" onClick={()=>reload(n=>n+1)}>{error?'重新加载':'加载中…'}</button>:
     <fieldset className="policy" disabled={busy||!app.connected}>
-      <label>切换方式<select value={policy.mode} onChange={e=>set({...policy,mode:e.target.value as FailoverPolicy['mode']})}>
-        {Object.entries(modes).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select></label>
-      <label>每会话自动切换上限<select value={policy.maxAutoSwitchesPerSession} onChange={e=>set({...policy,maxAutoSwitchesPerSession:Number(e.target.value)})}>
-        {Array.from({length:11},(_,i)=><option key={i} value={i}>{i} 次</option>)}</select></label>
+      <label>切换方式<AtelierSelect value={policy.mode} onChange={e=>set({...policy,mode:e.target.value as FailoverPolicy['mode']})}>
+        {Object.entries(modes).map(([k,v])=><option key={k} value={k}>{v}</option>)}</AtelierSelect></label>
+      <label>每会话自动切换上限<AtelierSelect value={policy.maxAutoSwitchesPerSession} onChange={e=>set({...policy,maxAutoSwitchesPerSession:Number(e.target.value)})}>
+        {Array.from({length:11},(_,i)=><option key={i} value={i}>{i} 次</option>)}</AtelierSelect></label>
       <label><input type="checkbox" checked={policy.autoRetryInterruptedPrompt} onChange={e=>set({...policy,autoRetryInterruptedPrompt:e.target.checked})}/>自动重试中断的请求</label>
       <label><input type="checkbox" checked={policy.notifyOnQuotaReset} onChange={e=>set({...policy,notifyOnQuotaReset:e.target.checked})}/>额度重置时通知</label>
-      <label>优先顺序<select aria-label="添加候选引擎" value="" onChange={e=>set({...policy,priorityChain:[...chain,e.target.value]})}>
+      <label>优先顺序<AtelierSelect aria-label="添加候选引擎" value="" onChange={e=>set({...policy,priorityChain:[...chain,e.target.value]})}>
         <option value="" disabled>添加候选引擎</option>
         {app.harnesses.filter(h=>!chain.includes(h.id)).map(h=><option key={h.id} value={h.id}>{h.displayName}</option>)}
-      </select></label>
+      </AtelierSelect></label>
       {chain.map((id,i)=><div key={id+i} className="flex"><span>{i+1}. {app.harnesses.find(h=>h.id===id)?.displayName??id}</span>
         <button className="btn" disabled={!i} onClick={()=>reorder(i,-1)}>上移</button>
         <button className="btn" disabled={i===chain.length-1} onClick={()=>reorder(i,1)}>下移</button>

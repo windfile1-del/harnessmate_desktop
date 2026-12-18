@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { isSafePluginUiPath } from '@harnessmate/plugin-api';
+import { isSafePluginModulePath, isSafePluginUiPath } from '@harnessmate/plugin-api';
 import { PluginManifestSchema, type PluginManifest } from '@harnessmate/protocol';
 
 export const MANIFEST_FILE = 'harnessmate-plugin.json';
@@ -26,10 +26,11 @@ export interface RevisionPointer {
 
 export function manifestPluginPackage(manifest: PluginManifest): PluginPackage {
   const files = new Map([[MANIFEST_FILE, Buffer.from(JSON.stringify(manifest, null, 2))]]);
+  validatePackageReferencedFiles(manifest, files);
   return { manifest, files, digest: hashFiles(files) };
 }
 
-export function packageFromFilesRecord(record: Record<string, string | Buffer>): PluginPackage {
+export function packageFromFilesRecord(record: Record<string, string | Buffer>, expectedDigest?: string): PluginPackage {
   const files = new Map<string, Buffer>();
   let totalSize = 0;
   const entries = Object.entries(record).sort(([a], [b]) => a.localeCompare(b));
@@ -42,13 +43,14 @@ export function packageFromFilesRecord(record: Record<string, string | Buffer>):
     const buf = Buffer.isBuffer(rawContent) ? rawContent : Buffer.from(rawContent, 'utf8');
     totalSize += buf.length;
     if (totalSize > 24 * 1024 * 1024) throw new Error('插件包超过 24 MiB');
+    if (files.has(normalized)) throw new Error(`插件包包含重复文件路径: ${normalized}`);
     files.set(normalized, buf);
   }
   const manifestFile = files.get(MANIFEST_FILE);
   if (!manifestFile) throw new Error(`插件包缺少 ${MANIFEST_FILE}`);
   const manifest = PluginManifestSchema.parse(JSON.parse(manifestFile.toString('utf8').replace(/^\uFEFF/, '')));
   validatePackageReferencedFiles(manifest, files);
-  return { manifest, files, digest: hashFiles(files) };
+  return { manifest, files, digest: hashFiles(files, expectedDigest) };
 }
 
 function validatePackageReferencedFiles(manifest: PluginManifest, files: Map<string, Buffer>): void {
@@ -64,6 +66,12 @@ function validatePackageReferencedFiles(manifest: PluginManifest, files: Map<str
     if (!isSafePluginUiPath(uiPath) || !files.has(uiPath)) {
       throw new Error(`插件 UI 插槽 ${slot.id} 指向的入口文件不存在或路径无效: ${slot.ui}`);
     }
+    if (slot.module) {
+      const modulePath = slot.module.replace(/^\.\//, '');
+      if (!isSafePluginModulePath(modulePath) || !files.has(modulePath)) {
+        throw new Error(`插件 UI 插槽 ${slot.id} 指向的模块文件不存在或路径无效: ${slot.module}`);
+      }
+    }
   }
 }
 
@@ -71,7 +79,7 @@ export function requiresPluginTrust(manifest: PluginManifest): boolean {
   return Boolean(manifest.entry || manifest.main || manifest.contributes.harnesses?.length || manifest.contributes.mcpPresets?.length);
 }
 
-export function readPluginPackage(directory: string): PluginPackage {
+export function readPluginPackage(directory: string, expectedDigest?: string): PluginPackage {
   const files = new Map<string, Buffer>();
   let size = 0;
   let count = 0;
@@ -98,10 +106,33 @@ export function readPluginPackage(directory: string): PluginPackage {
   if (!manifestFile) throw new Error(`插件目录缺少 ${MANIFEST_FILE}`);
   const manifest = PluginManifestSchema.parse(JSON.parse(manifestFile.toString('utf8').replace(/^\uFEFF/, '')));
   validatePackageReferencedFiles(manifest, files);
-  return { manifest, files, digest: hashFiles(files) };
+  return { manifest, files, digest: hashFiles(files, expectedDigest) };
 }
 
-export function hashFiles(files: Map<string, Buffer>): string {
+export function hashFiles(files: Map<string, Buffer>, expectedDigest?: string): string {
+  // Sign the normalized, full paths in a locale- and filesystem-independent order.
+  const entries = [...files];
+  const canonical = hashOrdered(entries.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+  if (!expectedDigest || canonical === expectedDigest) return canonical;
+
+  // A saved revision may predate canonical ordering (directory walk) or come
+  // from an old signed index (flat locale sort). Never accept a digest without
+  // recomputing it over every current file, including its path and byte count.
+  const legacyFlat = hashOrdered([...files].sort(([a], [b]) => a.localeCompare(b)));
+  if (legacyFlat === expectedDigest) return legacyFlat;
+  const legacyTree = hashOrdered([...files].sort(([a], [b]) => {
+    const left = a.split('/');
+    const right = b.split('/');
+    for (let i = 0; i < Math.min(left.length, right.length); ++i) {
+      const order = left[i]!.localeCompare(right[i]!);
+      if (order) return order;
+    }
+    return left.length - right.length;
+  }));
+  return legacyTree === expectedDigest ? legacyTree : canonical;
+}
+
+function hashOrdered(files: Iterable<[string, Buffer]>): string {
   const hash = crypto.createHash('sha256');
   for (const [name, file] of files) {
     hash.update(JSON.stringify([name, file.length]));
@@ -119,6 +150,9 @@ export function readRevisionPointer(root: string): RevisionPointer | undefined {
   }
   for (const digest of [pointer.currentDigest, pointer.previousDigest]) {
     if (digest !== undefined && !/^[a-f0-9]{64}$/.test(digest)) throw new Error('插件版本摘要无效');
+  }
+  for (const trusted of [pointer.currentTrusted, pointer.previousTrusted]) {
+    if (trusted !== undefined && typeof trusted !== 'boolean') throw new Error('插件版本信任记录无效');
   }
   return pointer;
 }

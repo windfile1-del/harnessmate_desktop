@@ -33,7 +33,7 @@ const ISOLATED_BOOTSTRAP_STUB =
   "'use strict';{const ks=[];const onD=c=>{const i=c.indexOf(10);if(i<0){ks.push(c);return;}ks.push(c.subarray(0,i));process.stdin.off('data',onD);process.stdin.pause();const rest=c.subarray(i+1);if(rest.length)process.stdin.unshift(rest);const code=JSON.parse(Buffer.concat(ks).toString('utf8'));new Function('require',code)(require);};process.stdin.on('data',onD);}";
 
 export const ISOLATED_TIMEOUTS = {
-  handshake: 5_000,
+  handshake: 15_000,
   command: 10_000,
   event: 2_000,
   waterfall: 2_000,
@@ -213,7 +213,7 @@ export class IsolatedPluginProcess {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new PluginApiError('E_TIMEOUT', `插件调用 ${method} 超时 (${timeoutMs}ms)`));
+        reject(new PluginApiError('E_TIMEOUT', `插件 [${this.pluginId}/${this.instanceId}] 调用 ${method} 超时 (${timeoutMs}ms)`));
       }, timeoutMs);
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
       try {

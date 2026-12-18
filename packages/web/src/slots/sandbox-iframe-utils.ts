@@ -2,6 +2,7 @@ import type { AnyPluginSlotKey, PublicSession, Session } from '@harnessmate/prot
 
 export const THEME_CSS_VAR_NAMES = [
   '--bg-canvas',
+  '--bg-base',
   '--bg-rail',
   '--bg-surface',
   '--bg-surface-solid',
@@ -10,9 +11,13 @@ export const THEME_CSS_VAR_NAMES = [
   '--bg-hover',
   '--bg-active',
   '--border-hairline',
+  '--border-subtle',
   '--border-strong',
   '--border-focus',
   '--text-primary',
+  '--text-on-accent',
+  '--action-bg',
+  '--action-text',
   '--text-secondary',
   '--text-muted',
   '--accent-indigo',
@@ -137,6 +142,12 @@ export function buildIframeSrcDoc(params: {
   var browserFrameListeners = new Set();
   var browserStatusListeners = new Set();
 
+  function syncPageHeading() {
+    if (init.slot !== 'workspace.pages') return;
+    var title = init.props && init.props.hostPageTitle;
+    document.documentElement.setAttribute('data-hm-host-title', typeof title === 'string' && title.trim() ? 'true' : 'false');
+  }
+
   function applyTheme(theme, cssVars) {
     init.theme = theme;
     init.cssVars = cssVars || {};
@@ -198,6 +209,7 @@ export function buildIframeSrcDoc(params: {
     } else if (data.type === 'hm:context') {
       init.session = data.session || null;
       init.props = data.props || {};
+      syncPageHeading();
       for (var i = 0; i < contextListeners.length; i++) {
         try { contextListeners[i](init.session, init.props); } catch (_) {}
       }
@@ -361,6 +373,7 @@ export function buildIframeSrcDoc(params: {
   };
 
   document.documentElement.setAttribute('data-theme', init.theme);
+  syncPageHeading();
   window.addEventListener('DOMContentLoaded', function () {
     post({ type: 'hm:ready', slotId: init.slotId });
     reportHeight();
@@ -385,7 +398,7 @@ export function buildIframeSrcDoc(params: {
     params.slot === 'composer.traits' ||
     params.slot === 'session.header.title';
   const trailingCompactGuard = isCompactSlot
-    ? `\n<style id="hm-compact-slot-guard">html { color-scheme: ${params.theme} !important; background: transparent !important; } html, body { height: auto !important; min-height: 0 !important; margin: 0 !important; padding: 0 !important; background: transparent !important; } body > button:first-of-type { height: 28px !important; min-height: 28px !important; padding: 0 10px !important; line-height: 26px !important; font-size: 11px !important; font-weight: 500 !important; border-radius: 8px !important; background: var(--bg-elevated) !important; border: 1px solid var(--border-hairline) !important; color: var(--text-secondary) !important; white-space: nowrap !important; } body > button:first-of-type:hover { background: var(--bg-hover) !important; color: var(--text-primary) !important; } button { white-space: nowrap !important; } select { color-scheme: inherit; } select option { background-color: var(--bg-surface-solid, #14192e); color: var(--text-primary, inherit); } [role="listbox"], [role="menu"] { position: static !important; margin-top: 6px !important; margin-bottom: 0 !important; width: 100% !important; max-width: 100% !important; box-shadow: none !important; }</style>`
+    ? `\n<style id="hm-compact-slot-guard">html[data-theme="dark"] { color-scheme: dark !important; } html[data-theme="light"] { color-scheme: light !important; } html, body { height: auto !important; min-height: 0 !important; margin: 0 !important; padding: 0 !important; background: transparent !important; } body > button:first-of-type { height: 28px !important; min-height: 28px !important; padding: 0 10px !important; line-height: 26px !important; font-size: 11px !important; font-weight: 500 !important; border-radius: 8px !important; background: var(--bg-elevated) !important; border: 1px solid var(--border-hairline) !important; color: var(--text-secondary) !important; white-space: nowrap !important; } body > button:first-of-type:hover { background: var(--bg-hover) !important; color: var(--text-primary) !important; } button { white-space: nowrap !important; } select { color-scheme: inherit; } select option { background-color: var(--bg-surface-solid, #14192e); color: var(--text-primary, inherit); } [role="listbox"], [role="menu"] { position: static !important; margin-top: 6px !important; margin-bottom: 0 !important; width: 100% !important; max-width: 100% !important; box-shadow: none !important; }</style>`
     : `\n<style id="hm-theme-guard">html { color-scheme: ${params.theme}; }</style>`;
   // Keep the CSP and bridge ahead of plugin markup in the document.
   return `<!doctype html><html><head>${injectedHead}</head>

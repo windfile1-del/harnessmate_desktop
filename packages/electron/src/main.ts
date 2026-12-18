@@ -16,6 +16,7 @@ import {
 } from 'electron';
 import { startManagedDaemon, type ManagedDaemonProcess } from './daemon-process';
 import { registerPluginBrowser } from './plugin-browser';
+import { restoreInputFocus } from './input-focus';
 import { registerPluginLocalFolder } from './plugin-local-folder';
 
 const DEV_WEB_URL = process.env.HARNESSMATE_DEV_URL || 'http://127.0.0.1:5173';
@@ -38,12 +39,19 @@ if (!gotLock) {
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let daemonProcess: ManagedDaemonProcess | null = null;
+let daemonAlive = false;
+let daemonRecovery: Promise<void> | null = null;
+let daemonRestartTimestamps: number[] = [];
 let appUrl: string | null = null;
 let liveDaemonPort: number | null = null;
 let closePluginBrowsers: (owner: WebContents) => void = () => {};
 let isQuitting = false;
 let quitAfterDaemonStops = false;
 let daemonShutdown: Promise<void> | undefined;
+
+const AUTO_RESTART_WINDOW_MS = 60_000;
+const AUTO_RESTART_LIMIT = 3;
+const AUTO_RESTART_DELAYS_MS = [500, 1500, 3000] as const;
 let contributedTrayItems: Array<{
   key: string;
   id: string;
@@ -162,6 +170,14 @@ function createWindow(): void {
   });
 
   const contents = mainWindow.webContents;
+  if (process.platform === 'win32') {
+    // Only repair this window after Windows has activated it, including a
+    // cold start or a tray restore. Never bring a background app forward.
+    const win = mainWindow;
+    const recover = () => setImmediate(() => restoreInputFocus(win));
+    win.on('focus', recover);
+    contents.on('did-finish-load', recover);
+  }
   contents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url) && new URL(url).origin !== new URL(readyUrl).origin) void shell.openExternal(url);
     return { action: 'deny' };
@@ -223,6 +239,10 @@ function rebuildTrayMenu(): void {
       },
       ...(pluginEntries.length > 0 ? [{ type: 'separator' as const }, ...pluginEntries] : []),
       { type: 'separator' as const },
+      {
+        label: daemonAlive ? '重启后台守护' : '重新启动后台守护（当前已断开）',
+        click: () => void recoverDaemon('manual'),
+      },
       {
         label: SAFE_MODE ? '重新正常启动' : '重新以安全模式启动',
         click: () => restartInMode(!SAFE_MODE),
@@ -287,6 +307,10 @@ ipcMain.handle('desktop:restartApp', async (event, options?: { safeMode?: boolea
   return { ok: true };
 });
 
+ipcMain.on('desktop:focusEditable', (event) => {
+  if (trustedOwner(event)) restoreInputFocus(mainWindow);
+});
+
 ipcMain.handle('dialog:pickDirectory', async (event) => {
   if (!trustedOwner(event)) return null;
   const win = mainWindow ?? BrowserWindow.getFocusedWindow();
@@ -309,10 +333,138 @@ ipcMain.on('desktop:notify', (event, payload: { title: string; body: string }) =
   }
 });
 
+async function attachDaemon(nextDaemon: ManagedDaemonProcess): Promise<number> {
+  daemonProcess = nextDaemon;
+  const port = await nextDaemon.ready;
+  if (isQuitting || daemonProcess !== nextDaemon) return port;
+  const localUrl = `http://127.0.0.1:${port}`;
+  daemonAlive = true;
+  liveDaemonPort = port;
+  appUrl = IS_DEV ? DEV_WEB_URL : localUrl;
+  closePluginBrowsers = registerPluginBrowser(port, appUrl, trustedOwner);
+  tray?.setToolTip('HarnessMate Desktop — 多 Harness 守护服务运行中');
+  rebuildTrayMenu();
+
+  void nextDaemon.exited.then(({ code, signal }) => {
+    if (isQuitting || daemonProcess !== nextDaemon) return;
+    daemonAlive = false;
+    console.error(`[daemon] unexpected exit (code=${code ?? 'null'}, signal=${signal ?? 'null'})`);
+    tray?.setToolTip('HarnessMate Desktop — 后台守护已断开，正在自动恢复…');
+    rebuildTrayMenu();
+    void recoverDaemon('auto');
+  });
+
+  return port;
+}
+
+function recoverDaemon(reason: 'auto' | 'manual' | 'second-instance'): Promise<void> {
+  if (isQuitting) return Promise.resolve();
+  if (daemonRecovery) return daemonRecovery;
+
+  const task = (async () => {
+    if (reason === 'auto') {
+      const now = Date.now();
+      daemonRestartTimestamps = daemonRestartTimestamps.filter((ts) => now - ts < AUTO_RESTART_WINDOW_MS);
+      if (daemonRestartTimestamps.length >= AUTO_RESTART_LIMIT) {
+        tray?.setToolTip('HarnessMate Desktop — 后台守护已停止（右键可重试）');
+        rebuildTrayMenu();
+        const owner = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+        const boxOpts = {
+          type: 'error' as const,
+          title: 'HarnessMate 后台守护已停止',
+          message: '后台守护进程多次意外退出，自动重启已暂停。',
+          buttons: ['保持窗口', '重试启动后台', '以安全模式重启'],
+          cancelId: 0,
+        };
+        const { response } = owner
+          ? await dialog.showMessageBox(owner, boxOpts)
+          : await dialog.showMessageBox(boxOpts);
+        if (response === 1) {
+          daemonRestartTimestamps = [];
+          daemonRecovery = null;
+          void recoverDaemon('manual');
+        } else if (response === 2) {
+          restartInMode(true);
+        }
+        return;
+      }
+      const attemptIndex = daemonRestartTimestamps.length;
+      daemonRestartTimestamps.push(now);
+      const delayMs = AUTO_RESTART_DELAYS_MS[Math.min(attemptIndex, AUTO_RESTART_DELAYS_MS.length - 1)] ?? 1500;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      if (isQuitting) return;
+    } else {
+      daemonRestartTimestamps = [];
+      const current = daemonProcess;
+      daemonProcess = null;
+      daemonAlive = false;
+      if (current) {
+        await current.stop().catch((err) => {
+          console.error('[daemon] stop before manual restart failed:', err);
+        });
+      }
+      if (isQuitting) return;
+    }
+
+    const previousPort = liveDaemonPort;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      closePluginBrowsers(mainWindow.webContents);
+    }
+
+    try {
+      const next = startDesktopDaemon();
+      const port = await attachDaemon(next);
+      if (isQuitting || appUrl === null) return;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (previousPort !== null && previousPort !== port) {
+          const wasVisible = mainWindow.isVisible();
+          const old = mainWindow;
+          mainWindow = null;
+          old.destroy();
+          if (wasVisible) createWindow();
+        } else {
+          void mainWindow.loadURL(appUrl);
+        }
+      }
+    } catch (err) {
+      if (isQuitting) return;
+      daemonAlive = false;
+      console.error('[daemon] recovery failed:', err);
+      tray?.setToolTip('HarnessMate Desktop — 后台守护启动失败（右键可重试）');
+      rebuildTrayMenu();
+      const owner = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+      const boxOpts = {
+        type: 'error' as const,
+        title: 'HarnessMate 后台守护恢复失败',
+        message: err instanceof Error ? err.message : String(err),
+        buttons: SAFE_MODE ? ['保持窗口', '重试'] : ['保持窗口', '重试', '以安全模式重启'],
+        cancelId: 0,
+      };
+      const { response } = owner
+        ? await dialog.showMessageBox(owner, boxOpts)
+        : await dialog.showMessageBox(boxOpts);
+      if (response === 1) {
+        daemonRecovery = null;
+        void recoverDaemon('manual');
+      } else if (!SAFE_MODE && response === 2) {
+        restartInMode(true);
+      }
+    }
+  })().finally(() => {
+    if (daemonRecovery === task) daemonRecovery = null;
+  });
+
+  daemonRecovery = task;
+  return task;
+}
+
 app.on('second-instance', (_event, args) => {
   if (!SAFE_MODE && args.includes('--safe-mode') && !isQuitting) {
     restartInMode(true);
     return;
+  }
+  if (!daemonAlive && !isQuitting) {
+    void recoverDaemon('second-instance');
   }
   showOrCreateWindow();
 });
@@ -320,8 +472,8 @@ app.on('second-instance', (_event, args) => {
 app.whenReady().then(async () => {
   if (isQuitting) return;
   try {
-    daemonProcess = startDesktopDaemon();
-    const port = await daemonProcess.ready;
+    const initialDaemon = startDesktopDaemon();
+    const port = await attachDaemon(initialDaemon);
     if (isQuitting) return;
     const localUrl = `http://127.0.0.1:${port}`;
     const reloadPlugin = SOURCE_RUN && process.env.HARNESSMATE_SOURCE_RELOAD_PLUGIN;
@@ -333,9 +485,6 @@ app.whenReady().then(async () => {
       if (!response.ok) throw new Error(`刷新已挂接项目插件 ${reloadPlugin} 失败：${(await response.json()).error ?? response.status}`);
     }
     if (isQuitting) return;
-    liveDaemonPort = port;
-    appUrl = IS_DEV ? DEV_WEB_URL : localUrl;
-    closePluginBrowsers = registerPluginBrowser(port, appUrl, trustedOwner);
     createTray();
     createWindow();
   } catch (err) {

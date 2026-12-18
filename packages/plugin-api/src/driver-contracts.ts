@@ -15,6 +15,16 @@ export const HARNESS_DRIVER_CODEX_CONTRACT = 'harness.driver.codex.v1';
 export const HARNESS_DRIVER_CLAUDE_CONTRACT = 'harness.driver.claude.v1';
 export const HARNESS_DRIVER_ACP_CONTRACT = 'harness.driver.acp.v1';
 export const HARNESS_DRIVER_AGY_CONTRACT = 'harness.driver.agy.v1';
+export const HARNESS_DRIVER_DEEPSEEKHARNESS_CONTRACT = 'harness.driver.deepseekharness.v1';
+export const HARNESS_DRIVER_ZCODE_CONTRACT = 'harness.driver.zcode.v1';
+export const HARNESS_DRIVER_KIMICODE_CONTRACT = 'harness.driver.kimicode.v1';
+export const HARNESS_DRIVER_CODEBUDDY_CONTRACT = 'harness.driver.codebuddy.v1';
+export const HARNESS_DRIVER_GEMINI_CONTRACT = 'harness.driver.gemini.v1';
+export const HARNESS_DRIVER_OPENCODE_CONTRACT = 'harness.driver.opencode.v1';
+export const HARNESS_DRIVER_QWEN_CONTRACT = 'harness.driver.qwen.v1';
+export const HARNESS_DRIVER_COPILOT_CONTRACT = 'harness.driver.copilot.v1';
+export const HARNESS_DRIVER_GOOSE_CONTRACT = 'harness.driver.goose.v1';
+export const HARNESS_DRIVER_KIRO_CONTRACT = 'harness.driver.kiro.v1';
 
 export function harnessDriverCategoryContract(driverId: string): string {
   const normalized = driverId.trim().toLowerCase();

@@ -1,5 +1,6 @@
 const badgeEl = document.getElementById('instance-badge');
 const statusEl = document.getElementById('status');
+const retryStatusBtn = document.getElementById('retry-status');
 const queryInput = document.getElementById('query');
 const workspaceSelect = document.getElementById('workspace-filter');
 const driverSelect = document.getElementById('driver-filter');
@@ -27,6 +28,8 @@ const uiState = {
   lastInitialQuery: '',
   workspaceInitialized: false,
   statusTimer: null,
+  statusRevision: 0,
+  statusPending: false,
   workspaces: [],
 };
 
@@ -150,7 +153,7 @@ function renderStatus(val) {
 
   if (val.activeJob && !uiState.statusTimer) {
     uiState.statusTimer = setInterval(() => {
-      void refreshStatus();
+      if (!uiState.statusPending) void refreshStatus();
     }, 800);
   } else if (!val.activeJob && uiState.statusTimer) {
     clearInterval(uiState.statusTimer);
@@ -311,9 +314,32 @@ async function executeSearch(offset = 0) {
 }
 
 async function refreshStatus() {
-  const res = await callPlugin('GET', '/status', {}, { type: 'getStatus' });
-  if (res && res.ok) renderStatus(res.value);
+  const revision = ++uiState.statusRevision;
+  uiState.statusPending = true;
+  if (retryStatusBtn) retryStatusBtn.disabled = true;
+  try {
+    const res = await callPlugin('GET', '/status', {}, { type: 'getStatus' });
+    if (revision !== uiState.statusRevision) return;
+    if (!res?.ok || !res.value) throw new Error(res?.error?.message || '未收到索引状态');
+    renderStatus(res.value);
+    if (retryStatusBtn) retryStatusBtn.hidden = true;
+  } catch (err) {
+    if (revision !== uiState.statusRevision) return;
+    if (uiState.statusTimer) clearInterval(uiState.statusTimer);
+    uiState.statusTimer = null;
+    cancelBtn.hidden = true;
+    resumeBtn.hidden = true;
+    statusEl.textContent = `索引状态读取失败: ${err?.message || String(err)}`;
+    if (retryStatusBtn) retryStatusBtn.hidden = false;
+  } finally {
+    if (revision === uiState.statusRevision) {
+      uiState.statusPending = false;
+      if (retryStatusBtn) retryStatusBtn.disabled = false;
+    }
+  }
 }
+
+retryStatusBtn?.addEventListener('click', () => void refreshStatus());
 
 workspaceSelect.addEventListener('change', syncScopeCheckboxState);
 searchBtn.addEventListener('click', () => {
@@ -384,8 +410,10 @@ if (window.harnessMate) {
   applyContext(window.harnessMate.session, window.harnessMate.props || {});
   if (typeof window.harnessMate.onContext === 'function') {
     window.harnessMate.onContext((session, props) => {
+      const previousId = uiState.instanceId;
       applyContext(session, props || {});
+      if (uiState.instanceId !== previousId) void refreshStatus();
     });
   }
-  void refreshStatus().catch(() => {});
 }
+void refreshStatus();

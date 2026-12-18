@@ -657,7 +657,8 @@ it('enforces V4 permissions, handoff/approval/tool hooks, coverFuture upgrades, 
       headers: { authorization: `Bearer ${mcpConn!.token}` },
       payload: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
     });
-    const tools = listRes.json().result.tools;
+    const allTools = listRes.json().result.tools as Array<{ name: string; inputSchema: { required: string[] } }>;
+    const tools = allTools.filter((t) => t.name !== 'hm_browser_open');
     expect(tools).toHaveLength(1);
     expect(tools[0].inputSchema.required).toEqual(['a', 'b']);
 

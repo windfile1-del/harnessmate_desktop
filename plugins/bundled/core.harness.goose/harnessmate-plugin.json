@@ -1,0 +1,39 @@
+{
+  "id": "core.harness.goose",
+  "name": "Goose 引擎插件",
+  "version": "1.0.0",
+  "description": "接入本机 Block Goose CLI (goose acp)，支持多模型提供商、MCP 扩展与 ACP 会话。",
+  "author": "HarnessMate Core",
+  "category": "harness",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "harness.driver.v1",
+    "harness.driver.goose.v1",
+    "harness.goose"
+  ],
+  "contributes": {
+    "settingsVersion": 1,
+    "settings": {
+      "binaryPath": {
+        "type": "string",
+        "description": "goose 可执行文件路径"
+      },
+      "provider": {
+        "type": "string",
+        "description": "GOOSE_PROVIDER 默认提供商（如 anthropic / openai / ollama）"
+      },
+      "defaultModel": {
+        "type": "string",
+        "description": "GOOSE_MODEL 默认模型"
+      },
+      "configDir": {
+        "type": "string",
+        "description": "GOOSE_CONFIG_DIR 配置目录"
+      },
+      "instances": {
+        "type": "array"
+      }
+    }
+  }
+}

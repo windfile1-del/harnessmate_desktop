@@ -107,10 +107,12 @@ export function getInitialKernelTheme(): 'dark' | 'light' {
   try {
     const saved = localStorage.getItem('hm_desktop_theme');
     if (saved === 'light' || saved === 'dark') return saved;
+    const v10Tone = localStorage.getItem('hm-native-v10:tone');
+    if (v10Tone === 'light' || v10Tone === 'dark') return v10Tone;
   } catch {
     // ignore storage errors
   }
-  return 'dark';
+  return 'light';
 }
 
 const KERNEL_STORE_GLOBAL_KEY = Symbol.for('harnessmate.kernelStore.v1');

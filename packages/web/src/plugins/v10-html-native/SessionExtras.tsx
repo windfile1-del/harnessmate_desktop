@@ -1,3 +1,4 @@
+import { AtelierSelect } from './AtelierSelect';
 import { TreeActions } from './GitActions';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { ForkSessionResult, GitWorktreeEntry, HarnessAccountUsage, SessionCompressionStatus, SideChatMessage } from '@harnessmate/protocol';
@@ -52,10 +53,29 @@ export function SideChat({app,path}:Props) {
   const {data,setData,controls,busy,run}=usePanel<{messages:SideChatMessage[]}>({app,path});
   const [text,setText]=useState('');
   const [engine,setEngine]=useState('');
+  const [pendingPrompt,setPendingPrompt]=useState<string|null>(null);
   const list=useRef<HTMLDivElement>(null);
   const entries=data?.messages??[];
   const locked=busy||!data||!app.connected||app.session?.status==='archived'||app.session?.importMode==='mirror';
-  useEffect(()=>{if(list.current)list.current.scrollTop=list.current.scrollHeight;},[entries.length]);
+  useEffect(()=>{if(list.current)list.current.scrollTop=list.current.scrollHeight;},[entries.length,pendingPrompt]);
+  const submitSideChat=()=>{
+    const promptText=text.trim();
+    if(locked||!promptText)return;
+    setText('');
+    setPendingPrompt(promptText);
+    void run(async ()=>{
+      try{
+        return await app.api.request<{messages:SideChatMessage[]}>(path,{method:'POST',body:{
+          text:promptText,...(engine?{harnessId:engine}:{})
+        }});
+      }catch(err){
+        setText((cur)=>cur.trim()?cur:promptText);
+        throw err;
+      }finally{
+        setPendingPrompt(null);
+      }
+    },value=>{setData(value);});
+  };
   async function promote() {
     if(locked||!entries.length||!await app.confirm('转为独立会话','用这段侧聊创建分叉会话，并切换到新会话。'))return;
     await run(()=>app.api.request<ForkSessionResult>(path+'/promote',{method:'POST',body:{}}),result=>{
@@ -70,7 +90,7 @@ export function SideChat({app,path}:Props) {
     });
   }
   return <Panel title="侧聊">
-    <p>使用当前项目与任务上下文，单独讨论问题。发送会调用引擎。</p>
+    <p>结合主会话近期上下文单独讨论，不污染主时间线；每次提问都会实际调用所选模型（只读模式）。</p>
     {controls}
     <div className="side-messages" ref={list}>
       {entries.map(m=><article key={m.id}>
@@ -79,22 +99,31 @@ export function SideChat({app,path}:Props) {
         <CopyButton text={m.text} label="复制"/>
         <button type="button" className="text-btn" disabled={locked} onClick={()=>app.appendDraft(m.text)}>带到主草稿</button>
       </article>)}
+      {pendingPrompt&&<>
+        <article>
+          <strong>你</strong>
+          <p className="turn-text">{pendingPrompt}</p>
+        </article>
+        <div className="v10-live-status" role="status" aria-live="polite" data-phase="thinking">
+          <div className="v10-live-status-head">
+            <span className="v10-live-pulse" aria-hidden="true"/>
+            <strong>{app.harnesses.find(h=>h.id===(engine||app.session?.harnessId))?.displayName||engine||app.session?.harnessId||'引擎'}</strong>
+            <span>侧聊模型思考中…</span>
+          </div>
+        </div>
+      </>}
     </div>
-    <form onSubmit={e=>{
-      e.preventDefault();
-      if(locked||!text.trim())return;
-      void run(()=>app.api.request<{messages:SideChatMessage[]}>(path,{method:'POST',body:{
-        text:text.trim(),...(engine?{harnessId:engine}:{})
-      }}),value=>{setData(value);setText('');});
-    }}>
-      <select aria-label="侧聊引擎" value={engine} onChange={e=>setEngine(e.target.value)} disabled={locked}>
+    <form onSubmit={e=>{e.preventDefault();submitSideChat();}}>
+      <AtelierSelect aria-label="侧聊引擎" value={engine} onChange={e=>setEngine(e.target.value)} disabled={locked}>
         <option value="">当前引擎</option>
         {app.harnesses.filter(h=>h.health==='ready').map(h=><option value={h.id} key={h.id}>{h.displayName}</option>)}
-      </select>
+      </AtelierSelect>
       <textarea aria-label="侧聊问题" rows={3} value={text} maxLength={16000} disabled={locked}
-        onChange={e=>setText(e.target.value)} placeholder="提问，不写入主时间线"/>
+        onChange={e=>setText(e.target.value)}
+        onKeyDown={e=>{if(!e.nativeEvent.isComposing&&e.keyCode!==229&&e.key==='Enter'&&!e.shiftKey){e.preventDefault();submitSideChat();}}}
+        placeholder="提问，不写入主时间线（Enter 发送，Shift + Enter 换行）"/>
       <div className="flex">
-        <button className="btn primary" disabled={locked||!text.trim()}>发送侧聊</button>
+        <button className="btn primary" disabled={locked||!text.trim()}>{pendingPrompt?'思考中…':'发送侧聊'}</button>
         <button type="button" className="btn" disabled={locked||!entries.length} onClick={()=>void promote()}>转为独立会话</button>
         <button type="button" className="text-btn" disabled={locked||!entries.length} onClick={()=>void clear()}>清空</button>
       </div>

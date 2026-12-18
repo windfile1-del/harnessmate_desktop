@@ -1,8 +1,11 @@
+import { Answer } from './Answer';
+import { AtelierSelect } from './AtelierSelect';
 import { disabledProvider, ServiceNotice } from './OptionalService';
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { SecretRequestSpecSchema, UserQuestionSpecSchema, type CanonicalEvent, type CustomRiskRule, type Session, type SessionTaskState, type SessionTriageState } from '@harnessmate/protocol';
 import type { HistoryImportPreviewResponse, HistoryImportExecuteResponse, HistorySourceDiscoverResponse, HistorySummary, RuntimeRequestDto, SessionSearchQueryResponse } from '@harnessmate/plugin-api';
 import { Page, Surface, Ribbon, Icon } from './blue-ui';
+import { getCliEngineVisual } from './engine-profiles';
 import type { DeskApp } from './desk-types';
 import { combineHistoryPages, historyRefKey } from './history-discovery';
 import { readArchiveReturnState, writeArchiveReturnState, readApprovalDetailTab, scopedApprovalDetailTab, type ArchiveFilter } from './work-route-state';
@@ -116,11 +119,11 @@ function Archive({app}: Props) {
     {!search && <Tabs entries={ [['active','当前会话'],['archived','已归档'],['imports','导入记录']] } selected={filter} change={value=>{if(value==='active'||value==='archived'||value==='imports')setFilter(value);}}/>}
     <form className="filters" onSubmit={perform}>
       <label className="search"><Icon name="search" size={15}/><input aria-label="搜索历史会话" type="search" value={query} disabled={searching} onChange={e => {setQuery(e.target.value); clearResult();}} placeholder={search?'搜索标题、消息正文或项目':'筛选标题或项目'}/></label>
-      <select aria-label="筛选引擎" value={driver} disabled={searching} onChange={e => {setDriver(e.target.value); clearResult();}}>
-        <option value="">所有引擎</option>{[...new Set(app.harnesses.map(h=>h.kind).concat(app.sessions.map(s=>s.harnessKind)))].map(kind=><option key={kind}>{kind}</option>)}
-      </select>
-      <select aria-label="筛选项目" value={workspace} disabled={searching} onChange={e=>{setWorkspace(e.target.value); clearResult();}}>
-        <option value="">全部项目</option>{app.workspaces.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</select>
+      <AtelierSelect aria-label="筛选引擎" value={driver} disabled={searching} onChange={e => {setDriver(e.target.value); clearResult();}}>
+        <option value="">所有引擎</option>{[...new Set(app.harnesses.map(h=>h.kind).concat(app.sessions.map(s=>s.harnessKind)))].map(kind=><option key={kind} value={kind}>{app.harnesses.find(h=>h.kind===kind)?.displayName ?? getCliEngineVisual(kind).displayNameFallback}</option>)}
+      </AtelierSelect>
+      <AtelierSelect aria-label="筛选项目" value={workspace} disabled={searching} onChange={e=>{setWorkspace(e.target.value); clearResult();}}>
+        <option value="">全部项目</option>{app.workspaces.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</AtelierSelect>
         {search&&<button className="btn" type="submit" disabled={!term || searching}>{searching ? '搜索中' : '搜索'}</button>}
     </form>
     {failure && <p role="alert">{failure}</p>}
@@ -160,11 +163,11 @@ function RecordPage({app}: Props) {
     try {await app.api.request(sessionUrl(s.id),{method:'PATCH',body:{archived:s.status!=='archived'}}); await app.refresh(); }
     catch(e){app.notify(errorText(e),'error');} finally{setBusy(false);}
   };
-  const selected = (load.data?.events ?? []).filter(e => e.type === 'message.user' || e.type === 'message.assistant.completed').slice(-5);
+  const selected = (load.data?.events ?? []).filter(e => e.type === 'message.user' || e.type === 'message.assistant.completed').slice(-20);
   return <Page page="archive-detail" title={s?.title ?? '会话档案'} description={s ? '会话档案 · '+workspaceName(app,s.workspaceId) : '找不到当前会话。'}
     returnTo={<B run={()=>app.go(from?.page??(app.route.tab==='search'?'search':'history'),undefined,from ? app.route.tab : undefined)}>返回会话档案</B>}
     actions={s && <div className="flex"><B disabled={busy} run={()=>void archive()}>{s.status==='archived'?'恢复到项目栏':'归档会话'}</B><B primary run={()=>app.openSession(s.id)}>打开原会话</B></div>}>
-    <Surface title="会话原始记录">{load.data?.hasMore&&<p>此处仅展示已读取的一页；打开原会话可浏览更多记录。</p>}{load.error ? <p role="alert">{load.error}</p> : load.data ? (selected.length ? selected.map(e=><article className="route-row" key={e.seq}><div><strong>{e.type==='message.user'?'你':'引擎'}</strong><p>{String((e.payload as Record<string,unknown>).text??'')}</p></div></article>) : <Empty title="这一页没有可展示的对话消息"/>) : <p role="status">读取会话记录…</p>}</Surface>
+    <Surface title="会话原始记录">{load.data?.hasMore&&<p>此处展示当前已加载的最近 {selected.length} 条对话；打开原会话可浏览完整记录。</p>}{load.error ? <p role="alert">{load.error}</p> : load.data ? (selected.length ? selected.map(e=><article className="route-row" key={e.seq} style={{alignItems:'flex-start'}}><div style={{minWidth:0,flex:1}}><strong>{e.type==='message.user'?'你':'引擎'}</strong>{e.type==='message.user'?<p style={{whiteSpace:'pre-wrap',marginTop:4}}>{String((e.payload as Record<string,unknown>).text??'')}</p>:<div style={{marginTop:4}}><Answer text={String((e.payload as Record<string,unknown>).text??'')}/></div>}</div></article>) : <Empty title="这一页没有可展示的对话消息"/>) : <p role="status">读取会话记录…</p>}</Surface>
   </Page>;
 }
 
@@ -190,14 +193,14 @@ function ImportPage({app}:Props){
     <div className="detail-cols">
       <Surface title="选择历史来源">
         {providers.error && <p role="alert">{providers.error}</p>}
-        <label className="field"><span>历史来源</span><select value={source} disabled={busy} onChange={e=>{setSource(e.target.value);resetDiscovery();}}><option value="">请选择来源</option>{providers.data?.providers.map(p=><option key={p.instanceId} value={p.instanceId}>{p.displayName??p.name??p.instanceId}</option>)}</select></label>
+        <label className="field"><span>历史来源</span><AtelierSelect value={source} disabled={busy} onChange={e=>{setSource(e.target.value);resetDiscovery();}}><option value="">请选择来源</option>{providers.data?.providers.map(p=><option key={p.instanceId} value={p.instanceId}>{p.displayName??p.name??p.instanceId}</option>)}</AtelierSelect></label>
         <B disabled={!source||busy} run={()=>discover()}>发现历史</B>
         {items?.length===0 && <Empty title="此来源暂未返回历史"/>}
         {items?.map(item=><Row key={historyRefKey(item.ref)} title={item.title} detail={dateText(item.updatedAt)} action={<B disabled={busy} primary={selected!=null&&historyRefKey(selected.ref)===historyRefKey(item.ref)} run={()=>{setSelected(item);setPreview(null);}}>选择</B>}/>)}
         {discovery?.nextCursor && <div className="form-foot"><B disabled={busy} run={()=>discover(discovery.nextCursor??undefined)}>加载更多历史</B></div>}
       </Surface>
       <Surface title="导入选项">
-        <label className="field"><span>目标项目</span><select value={target} disabled={busy} onChange={e=>{setTarget(e.target.value);resetDiscovery();}}><option value="">选择项目</option>{app.workspaces.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</select></label>
+        <label className="field"><span>目标项目</span><AtelierSelect value={target} disabled={busy} onChange={e=>{setTarget(e.target.value);resetDiscovery();}}><option value="">选择项目</option>{app.workspaces.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</AtelierSelect></label>
         {(['mirror','attach'] as const).map(m=><label key={m} className="choice-row"><input type="radio" name="import-mode" checked={mode===m} disabled={busy} onChange={()=>{setMode(m);setPreview(null);}}/>{m==='mirror'?'镜像：保留只读记录':'接管：继续原生上下文'}</label>)}
         <div className="form-foot"><B disabled={!input||!target||busy} run={()=>{if(input)void run(()=>app.api.invoke<HistoryImportPreviewResponse>(historyImport,'preview',[{input,workspaceId:target}],{workspaceId:target}),setPreview);}}>预览导入</B></div>
         {preview && <><p>{preview.readStatus==='partial'?'来源只提供了部分内容':'来源已完成本次预览'}</p>{preview.warnings.map((w,i)=><p key={i}>{w}</p>)}{preview.items.slice(0,5).map(item=><Row key={item.itemId} title={item.role==='user'?'你':'引擎'} detail={item.text}/>)}
@@ -226,8 +229,10 @@ function Approval({app}:Props){
     : Promise.resolve({requests:[]}),showRequests?3000:undefined);
   const rules=useLoad(showRules?'rules':'no-rules',signal=>showRules
     ? app.api.invoke<{rules:CustomRiskRule[]}>(requests,'listRules',[],{signal}) : Promise.resolve({rules:[]}));
-  const rows=(data.data?.requests??[]).filter(r=>!r.closed&&(!scopedSession||r.sessionId===scopedSession));
-  const shown=rows.filter(r=>(r.status==='pending')===(tab==='queue'));
+  const nowMs = Date.now();
+  const rows=(data.data?.requests??[]).filter(r=>(!scopedSession||r.sessionId===scopedSession));
+  const isActionablePending=(r:RuntimeRequestDto)=>r.status==='pending'&&!r.closed&&r.deadlineAtMs>nowMs;
+  const shown=rows.filter(r=>tab==='queue'?isActionablePending(r):!isActionablePending(r));
   if(view==='rule')return <RuleForm app={app} rule={rules.data?.rules.find(r=>r.id===app.route.id)} onSaved={rules.refresh}/>;
   if(view==='approval-detail'){
     const r=rows.find(row=>row.requestId===app.route.id);
@@ -238,7 +243,7 @@ function Approval({app}:Props){
   }
   return <Page page="approval" title="审批中心" description={scopedSession?'只显示来自该会话的请求。':'集中整理待处理请求、历史决定和常用规则。'} actions={<div className="flex"><B run={()=>{data.refresh();rules.refresh();}}>刷新</B>{tab==='rules'&&<B primary run={()=>app.go('rule')}>新增规则</B>}</div>}>
     <Ribbon title="先看清请求，再作决定" description="确认请求的实际内容、来源会话与提交后的真实回执。"/>
-    <Tabs entries={ [['queue','待处理 '+(data.data?rows.filter(r=>r.status==='pending').length:'')],['past','审批历史'],['rules','批准规则']] } selected={tab} change={v=>app.go('approval',v==='rules'?undefined:scopedSession,v)}/>
+    <Tabs entries={ [['queue','待处理 '+(data.data?rows.filter(isActionablePending).length:'')],['past','审批历史'],['rules','批准规则']] } selected={tab} change={v=>app.go('approval',v==='rules'?undefined:scopedSession,v)}/>
     {tab==='rules'?<Surface title="规则清单">
       {rules.error&&<p role="alert">{rules.error}</p>}
       {rules.data?.rules.map(rule=><Row key={rule.id} title={rule.name} detail={rule.severity+' · '+rule.reason} action={<div className="flex"><B run={()=>app.go('rule',rule.id,'read')}>详情</B>{!rule.builtin&&<B run={()=>app.go('rule',rule.id)}>编辑</B>}
@@ -283,10 +288,13 @@ export function ReviewCard({app,value:r,refresh}:Props&{value:RuntimeRequestDto;
       if(out.conflict||!out.accepted)setFailure('请求状态已经改变；没有重放决定。'); refresh(); void app.refresh();}
     catch(e){setFailure(input.secretValue ? '未能交付凭据，请检查当前引擎连接。' : errorText(e));}finally{input.secretValue=undefined;setBusy(false);}
   };
+  const titleText=requestName(r);
+  const rawSummary=String(r.approval.summary??'').trim();
+  const distinctSummary=rawSummary&&rawSummary!==titleText?rawSummary:'';
   return <article className="p6-request">
-    <header className="p6-request-top"><span className="p6-request-icon"><Icon name="shield" size={22}/></span><div className="fit"><div className="p6-annotation">操作单 / {r.requestId}</div><h2>{requestName(r)}</h2></div><span className={'badge '+(pending?'warn':'')}>{requestStatus(r)}</span></header>
-    <div className="p6-request-body"><p className="p6-full-summary">{String(r.approval.summary??'引擎未提供操作摘要。')}</p><div className="p6-facts"><div>操作与引擎<br/><strong>{s?engineName(app,s):r.origin.providerInstanceId}</strong></div><div>来源会话<br/><strong>{s?.title??r.sessionId}</strong></div></div></div>
-    {!pending&&<div className="p6-verdict" role="status">送达状态：{r.delivery}；{r.decisionReceipt?.scope?'授权范围：'+r.decisionReceipt.scope:'未提供授权范围'}</div>}
+    <header className="p6-request-top"><span className="p6-request-icon"><Icon name="shield" size={18}/></span><div className="fit"><div className="p6-annotation">操作单 · {r.requestId}</div><h2>{titleText}</h2></div><span className={'badge '+(pending?'warn':'good')}>{requestStatus(r)}</span></header>
+    <div className="p6-request-body">{distinctSummary&&<p className="p6-full-summary">{distinctSummary}</p>}<div className="p6-facts"><div><span>操作与引擎</span><strong>{s?engineName(app,s):r.origin.providerInstanceId}</strong></div><div><span>来源会话</span><strong>{s?.title??r.sessionId}</strong></div></div></div>
+    {!pending&&<div className="p6-verdict" role="status"><span>送达状态：{r.delivery}</span><span aria-hidden="true">·</span><span>{r.decisionReceipt?.scope?'授权范围：'+r.decisionReceipt.scope:'未提供授权范围'}</span></div>}
     {(pending&&critical)&&<label className="p6-review-actions"><input type="checkbox" checked={armed} onChange={e=>setArmed(e.target.checked)}/>我已审阅上述高风险操作</label>}
     {pending&&userQuestion&&<form className="detail-form p6-request-body" onSubmit={e=>{
       e.preventDefault();
@@ -371,11 +379,11 @@ function RuleForm({app,rule,onSaved}:Props&{rule?:CustomRiskRule;onSaved:()=>voi
         {current.builtin&&<p>内置安全规则不可修改。</p>}</> : <Empty title="规则未找到或尚未加载"/> :
       <form key={verified?JSON.stringify(verified):'new-rule'} className="detail-form" onSubmit={save}>
         <label className="field"><span>规则名称</span><input name="name" maxLength={120} defaultValue={current?.name} disabled={busy} required/></label>
-        <label className="field"><span>匹配模式</span><input name="pattern" maxLength={300} defaultValue={current?.pattern} readOnly={locked} disabled={busy} required/></label>
-        <label className="field"><span>目标</span><select name="target" defaultValue={current?.target??'any'} disabled={busy||locked}><option value="any">全部</option><option value="command">命令</option><option value="file_path">文件路径</option><option value="mcp">MCP</option></select></label>
-        <label className="field"><span>风险等级</span><select name="severity" defaultValue={current?.severity??'medium'} disabled={busy}>
+        <label className="field"><span>匹配模式</span><input name="pattern" maxLength={300} placeholder="例如：rm\\s+-rf|\\.env|DROP\\s+TABLE（支持正则）" defaultValue={current?.pattern} readOnly={locked} disabled={busy} required/></label>
+        <label className="field"><span>目标</span><AtelierSelect name="target" defaultValue={current?.target??'any'} disabled={busy||locked}><option value="any">全部</option><option value="command">命令</option><option value="file_path">文件路径</option><option value="mcp">MCP</option></AtelierSelect></label>
+        <label className="field"><span>风险等级</span><AtelierSelect name="severity" defaultValue={current?.severity??'medium'} disabled={busy}>
           {riskRuleLevels.map(([id,label],index)=><option key={id} value={id} disabled={editing&&index<originalSeverity}>{label}</option>)}
-        </select></label>
+        </AtelierSelect></label>
         <label className="field"><span>说明</span><textarea name="reason" maxLength={300} defaultValue={current?.reason} disabled={busy} required/></label>
         {editing&&!locked&&<label className="choice-row"><input type="checkbox" name="enabled" disabled={busy}/>启用此规则</label>}
         {locked&&<p>已启用规则的匹配条件和目标保持不变，风险等级不可下调。</p>}
@@ -415,7 +423,7 @@ function Ledger({app}:Props){
   };
   return <Page page="ledger" title="任务账本" description="把跨会话的待办放在一起看，操作结果也会反映到会话侧窗。">
     <Ribbon title="分清正在做、做完和等确认" description="范围可以切换到单个项目。"/>
-    <div className="filters"><label className="field"><span>项目范围</span><select value={workspace} onChange={e=>setWorkspace(e.target.value)}><option value="">全部项目</option>{app.workspaces.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</select></label>
+    <div className="filters"><label className="field"><span>项目范围</span><AtelierSelect value={workspace} onChange={e=>setWorkspace(e.target.value)}><option value="">全部项目</option>{app.workspaces.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</AtelierSelect></label>
       <B run={load.refresh}>刷新</B></div>
     {load.error&&<p role="alert">{load.error}</p>}
     {!load.error&&!load.data&&<p role="status">加载实际任务账本…</p>}
@@ -506,7 +514,7 @@ export function WorkPage({app}:Props){
     case 'approval':case 'approval-detail':case 'rule':return <Approval app={app}/>;
     case 'ledger':return <Ledger app={app}/>;
     case 'inbox':return disabledProvider(app,'session.inbox.v1')
-      ?<Page page="inbox" title="通知与分诊"><ServiceNotice app={app} service="session.inbox.v1" label="会话通知"/></Page>
+      ?<Page page="inbox" title="通知与分诊" description="这里汇集需要处理的审批、任务和接力，不遮住输入区。"><ServiceNotice app={app} service="session.inbox.v1" label="会话通知"/></Page>
       :<Inbox app={app}/>;
     default:return null;
   }
@@ -581,7 +589,7 @@ function NativeFields({spec,disabled,submit}:{spec:NativeFormSpec;disabled:boole
   return <form className="detail-form p6-request-body" onSubmit={finish}><p>{spec.message}</p>
     {spec.fields.map(field=><label className="field" key={field.name}><span>{field.title??field.name}</span>
       {field.description&&<small>{field.description}</small>}
-      {field.type==='boolean'?<select name={field.name} required={field.required}><option value="">请选择</option><option value="true">是</option><option value="false">否</option></select>
+      {field.type==='boolean'?<AtelierSelect name={field.name} required={field.required}><option value="">请选择</option><option value="true">是</option><option value="false">否</option></AtelierSelect>
         :field.enum ? <select name={field.name} multiple={field.type==='string_array'} required={field.required}>
           {field.type!=='string_array'&&<option value="">请选择</option>}{field.enum.map(value=><option key={value}>{value}</option>)}</select>
         :field.type==='string_array' ? <textarea name={field.name} required={field.required} placeholder="每行一项"/>

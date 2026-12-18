@@ -49,7 +49,6 @@ import {
   WORKSPACE_RULES_CONTRACT,
   isContractAvailableClientSide,
 } from '../api/peer-contracts';
-import { dispatchHmUiEvent, playCrystalSfx } from '../lib/atmosphere';
 import { copyText } from '../lib/clipboard';
 import { MIN_INSPECTOR_PANE_WIDTH } from '../lib/desktop-pane-layout';
 import { formatTokenCount } from '../lib/harness-meta';
@@ -277,7 +276,6 @@ export function InspectorDrawer({
     (key: string, text: string, label = '已复制') => {
       void copyText(text)
         .then(() => {
-          playCrystalSfx('tap');
           setCopiedKey(key);
           setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1400);
           pushToast({ kind: 'info', title: label });
@@ -291,8 +289,9 @@ export function InspectorDrawer({
 
   const sendPromptToComposer = useCallback(
     (text: string, toastTitle = '已填入输入框') => {
-      dispatchHmUiEvent('hm:insert-draft', { text });
-      playCrystalSfx('tap');
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('hm:insert-draft', { detail: { text } }));
+      }
       pushToast({ kind: 'info', title: toastTitle });
     },
     [pushToast],
@@ -629,7 +628,6 @@ export function InspectorDrawer({
         relativePath: entry.relativePath,
         sizeBytes: entry.sizeBytes,
       });
-      playCrystalSfx('tap');
       pushToast({ kind: 'info', title: `已添加引用 @${entry.relativePath}` });
     },
     [addDraftAttachment, pushToast, session.id],

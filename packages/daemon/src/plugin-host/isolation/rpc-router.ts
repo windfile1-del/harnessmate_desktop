@@ -899,7 +899,22 @@ export class IsolatedPluginRpcRouter {
           ),
           supportsModelTools: Boolean(
             adapter?.pluginMcpTransport
-            ?? (session.harnessKind === 'codex' || session.harnessKind === 'claude' || session.harnessKind === 'agy' || session.harnessKind === 'acp'),
+            ?? (
+              session.harnessKind === 'codex' ||
+              session.harnessKind === 'claude' ||
+              session.harnessKind === 'agy' ||
+              session.harnessKind === 'acp' ||
+              session.harnessKind === 'deepseekharness' ||
+              session.harnessKind === 'zcode' ||
+              session.harnessKind === 'kimicode' ||
+              session.harnessKind === 'codebuddy' ||
+              session.harnessKind === 'gemini' ||
+              session.harnessKind === 'opencode' ||
+              session.harnessKind === 'qwen' ||
+              session.harnessKind === 'copilot' ||
+              session.harnessKind === 'goose' ||
+              session.harnessKind === 'kiro'
+            ),
           ),
         };
         return caps;

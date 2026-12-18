@@ -23,7 +23,13 @@ body {
   background: radial-gradient(ellipse at 94% 0, var(--accent-indigo-soft), transparent 68%), var(--bg-surface);
 }
 
+:root[data-hm-host-title="true"] .topbar { padding: 12px 14px; background: var(--bg-surface); }
+:root[data-hm-host-title="true"] .title-group h1 { display: none; }
+
 .title-group {
+  min-width: 0;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -120,10 +126,11 @@ button:disabled {
   cursor: not-allowed;
 }
 
-button.primary {
+button.primary,
+button.primary:hover:not(:disabled) {
   background: var(--accent-indigo, #4f46e5);
   border-color: var(--accent-indigo, #6366f1);
-  color: #ffffff;
+  color: var(--text-on-accent, var(--bg-surface-solid, #fff));
   font-weight: 500;
 }
 
@@ -142,6 +149,7 @@ button.ghost {
 }
 
 .status-line {
+  overflow-wrap: anywhere;
   font-size: 12px;
   color: var(--text-secondary, #aeb7c8);
   margin-bottom: 10px;
@@ -398,7 +406,8 @@ button.ghost {
   font-size: 12px;
 }
 
-.tabs button.active {
+.tabs button.active,
+.tabs button.active:hover:not(:disabled) {
   background: var(--accent-indigo, #4f46e5);
-  color: #ffffff;
+  color: var(--text-on-accent, var(--bg-surface-solid, #fff));
 }

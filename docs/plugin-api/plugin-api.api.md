@@ -331,6 +331,7 @@ export interface PublicHarnessCapabilitiesV2 extends PublicHarnessCapabilities {
     nativeCommands: string[];
     optionDescriptors: PublicProviderOptionDescriptor[];
 }
+export type PublicModelContextWindowSource = 'user_override' | 'native_config' | 'live_probe' | 'catalog_default';
 export interface PublicHarnessModelInfo {
     id: string;
     displayName: string;
@@ -340,6 +341,9 @@ export interface PublicHarnessModelInfo {
     defaultEffort?: PublicReasoningEffort;
     supportedEfforts?: PublicReasoningEffort[];
     inputModalities?: string[];
+    contextWindow?: number;
+    maxOutputTokens?: number;
+    contextWindowSource?: PublicModelContextWindowSource;
 }
 export interface PublicHarnessDriverDescriptor {
     driverId: string;
@@ -788,6 +792,16 @@ export declare const PEER_CONTRACT_VERSIONS: {
     readonly 'harness.driver.claude.v1': "1.0.0";
     readonly 'harness.driver.acp.v1': "1.0.0";
     readonly 'harness.driver.agy.v1': "1.0.0";
+    readonly 'harness.driver.deepseekharness.v1': "1.0.0";
+    readonly 'harness.driver.zcode.v1': "1.0.0";
+    readonly 'harness.driver.kimicode.v1': "1.0.0";
+    readonly 'harness.driver.codebuddy.v1': "1.0.0";
+    readonly 'harness.driver.gemini.v1': "1.0.0";
+    readonly 'harness.driver.opencode.v1': "1.0.0";
+    readonly 'harness.driver.qwen.v1': "1.0.0";
+    readonly 'harness.driver.copilot.v1': "1.0.0";
+    readonly 'harness.driver.goose.v1': "1.0.0";
+    readonly 'harness.driver.kiro.v1': "1.0.0";
     readonly 'session.handoff.v1': "1.0.0";
     readonly 'session.compression.v1': "1.0.0";
     readonly 'session.collaboration.v1': "1.0.0";
@@ -3322,6 +3336,16 @@ export declare const HARNESS_DRIVER_CODEX_CONTRACT = "harness.driver.codex.v1";
 export declare const HARNESS_DRIVER_CLAUDE_CONTRACT = "harness.driver.claude.v1";
 export declare const HARNESS_DRIVER_ACP_CONTRACT = "harness.driver.acp.v1";
 export declare const HARNESS_DRIVER_AGY_CONTRACT = "harness.driver.agy.v1";
+export declare const HARNESS_DRIVER_DEEPSEEKHARNESS_CONTRACT = "harness.driver.deepseekharness.v1";
+export declare const HARNESS_DRIVER_ZCODE_CONTRACT = "harness.driver.zcode.v1";
+export declare const HARNESS_DRIVER_KIMICODE_CONTRACT = "harness.driver.kimicode.v1";
+export declare const HARNESS_DRIVER_CODEBUDDY_CONTRACT = "harness.driver.codebuddy.v1";
+export declare const HARNESS_DRIVER_GEMINI_CONTRACT = "harness.driver.gemini.v1";
+export declare const HARNESS_DRIVER_OPENCODE_CONTRACT = "harness.driver.opencode.v1";
+export declare const HARNESS_DRIVER_QWEN_CONTRACT = "harness.driver.qwen.v1";
+export declare const HARNESS_DRIVER_COPILOT_CONTRACT = "harness.driver.copilot.v1";
+export declare const HARNESS_DRIVER_GOOSE_CONTRACT = "harness.driver.goose.v1";
+export declare const HARNESS_DRIVER_KIRO_CONTRACT = "harness.driver.kiro.v1";
 export declare function harnessDriverCategoryContract(driverId: string): string;
 export interface DriverProviderIdentity {
     pluginId: string;

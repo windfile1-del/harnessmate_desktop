@@ -20,7 +20,16 @@ export interface ResolvedDriverSelection {
   source: 'explicit' | 'session_owner' | 'service_selection' | 'registry';
 }
 
-const KNOWN_CATEGORY_ALIASES = new Set(['codex', 'claude', 'acp', 'agy']);
+const KNOWN_CATEGORY_ALIASES = new Set([
+  'codex',
+  'claude',
+  'acp',
+  'agy',
+  'deepseekharness',
+  'zcode',
+  'kimicode',
+  'codebuddy',
+]);
 
 export function recordDriverOwner(
   store: KernelResourceOwnerStore,

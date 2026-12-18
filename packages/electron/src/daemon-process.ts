@@ -11,9 +11,15 @@ interface DaemonProcessOptions {
   onStderr?: (chunk: string) => void;
 }
 
+export interface DaemonExitInfo {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+}
+
 export interface ManagedDaemonProcess {
   readonly child: ChildProcess;
   readonly ready: Promise<number>;
+  readonly exited: Promise<DaemonExitInfo>;
   stop(): Promise<void>;
 }
 
@@ -41,15 +47,16 @@ export function startManagedDaemon(
   const child = spawn(executable, args, { env, stdio: ['ignore', 'ignore', 'pipe', 'ipc'], windowsHide: true });
   let stderr = '';
   let exited = false;
-  let resolveExit: () => void;
-  const exit = new Promise<void>((resolve) => { resolveExit = resolve; });
-  function onExit(): void {
+  let resolveExit: (info: DaemonExitInfo) => void;
+  const exit = new Promise<DaemonExitInfo>((resolve) => { resolveExit = resolve; });
+  function onExit(code: number | null, signal: NodeJS.Signals | null): void {
+    if (exited) return;
     exited = true;
-    resolveExit();
+    resolveExit({ code, signal });
   }
-  child.once('exit', onExit);
+  child.once('exit', (code, signal) => onExit(code, signal));
   child.on('error', (error) => {
-    if (child.pid === undefined) onExit();
+    if (child.pid === undefined) onExit(null, null);
     onStderr?.(error.message);
   });
   child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
@@ -114,5 +121,5 @@ export function startManagedDaemon(
     return stopping;
   }
 
-  return { child, ready, stop };
+  return { child, ready, exited: exit, stop };
 }

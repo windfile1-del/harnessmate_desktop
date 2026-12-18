@@ -310,20 +310,30 @@ export class PluginRegistryService {
     return [...this.cachedEntries];
   }
 
-  findEntry(pluginId: string, version?: string): EvaluatedRemotePluginEntry | undefined {
-    const matching = this.cachedEntries.filter(({ entry }) => entry.id === pluginId && (!version || entry.version === version));
+  findEntry(
+    pluginId: string,
+    version?: string,
+    selection?: { registryUrl?: string; packageDigest?: string },
+  ): EvaluatedRemotePluginEntry | undefined {
+    const matching = this.cachedEntries.filter(({ entry, registryUrl }) =>
+      entry.id === pluginId && (!version || entry.version === version) &&
+      (!selection?.registryUrl || registryUrl === selection.registryUrl) &&
+      (!selection?.packageDigest || entry.packageDigest === selection.packageDigest));
+    if (matching.length > 1) {
+      throw new PluginApiError('E_CONFLICT', '索引中有多个匹配的版本或来源，请重新选择具体的插件条目');
+    }
     return matching[0];
   }
 
   async resolveRemotePackage(
     pluginId: string,
     version?: string,
-    options?: { allowUntrusted?: boolean },
+    options?: { allowUntrusted?: boolean; registryUrl?: string; packageDigest?: string },
   ): Promise<{ pack: PluginPackage; evaluated: EvaluatedRemotePluginEntry }> {
-    let found = this.findEntry(pluginId, version);
+    let found = this.findEntry(pluginId, version, options);
     if (!found && this.config.indexUrls.length > 0 && this.lastSyncedAt === null) {
       await this.refresh();
-      found = this.findEntry(pluginId, version);
+      found = this.findEntry(pluginId, version, options);
     }
     if (!found) {
       throw new PluginApiError('E_INVALID_INPUT', `在远程插件索引中找不到插件 ${pluginId}${version ? `@${version}` : ''}`);
@@ -354,7 +364,7 @@ export class PluginRegistryService {
       throw new PluginApiError('E_INVALID_INPUT', `远程索引条目 ${pluginId} 缺少包内容或下载地址`);
     }
 
-    const pack = packageFromFilesRecord(filesRecord);
+    const pack = packageFromFilesRecord(filesRecord, found.entry.packageDigest);
     if (pack.manifest.id !== found.entry.id || pack.manifest.version !== found.entry.version) {
       throw new PluginApiError('E_CONFLICT', '远程插件包内的清单 ID/版本与索引声明不一致');
     }

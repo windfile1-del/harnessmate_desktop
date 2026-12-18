@@ -21,7 +21,7 @@ export const kernelShellFields = [
 /**
  * Layout-published presentation fields forwarded to nested child plugin surfaces.
  * Populated dynamically by whichever `application.view.v1` layout is active
- * (e.g. `hm.plugin.shell-default` or external `hm.plugin.shell-lite`).
+ * (e.g. `hm.plugin.v10-html-native` or external `hm.plugin.shell-lite`).
  */
 export const layoutShellFields = [
   'sidebarCollapsed',

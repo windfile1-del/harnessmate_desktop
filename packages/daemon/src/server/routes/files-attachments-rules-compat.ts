@@ -388,6 +388,76 @@ export function registerFilesAttachmentsRulesCompatRoutes(
     }
   });
 
+  app.get('/api/v1/sessions/:id/preview/*', async (request, reply) => {
+    const { id, '*': rawWildcard } = request.params as { id: string; '*'?: string };
+    const session = await sessionManager.getSessionAsync(id);
+    if (!session) return reply.code(404).send({ error: 'Session not found' });
+    const rawRel = (rawWildcard ?? '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!rawRel || rawRel.includes('\0')) {
+      return reply.code(400).send({ error: 'Missing preview file path' });
+    }
+    let decodedRel = rawRel;
+    if (rawRel.includes('%')) {
+      try {
+        decodedRel = rawRel.split('/').map((seg) => decodeURIComponent(seg)).join('/');
+      } catch {
+        decodedRel = rawRel;
+      }
+    }
+    const workspaceRoot = path.resolve(session.cwd);
+    const resolvedTarget = path.resolve(workspaceRoot, decodedRel);
+    const relCheck = path.relative(workspaceRoot, resolvedTarget);
+    if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+      return reply.code(403).send({ error: 'Preview path is outside session workspace' });
+    }
+    if (!fs.existsSync(resolvedTarget)) {
+      return reply.code(404).send({ error: 'Preview file not found' });
+    }
+    let realRoot: string;
+    let realTarget: string;
+    try {
+      realRoot = fs.realpathSync(workspaceRoot);
+      realTarget = fs.realpathSync(resolvedTarget);
+    } catch {
+      return reply.code(404).send({ error: 'Preview file unavailable' });
+    }
+    const realRel = path.relative(realRoot, realTarget);
+    if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+      return reply.code(403).send({ error: 'Preview symlink escapes session workspace' });
+    }
+    const stat = fs.statSync(realTarget);
+    if (!stat.isFile()) return reply.code(400).send({ error: 'Preview path must be a file' });
+    if (stat.size > 12 * 1024 * 1024) {
+      return reply.code(413).send({ error: 'Preview file exceeds 12MB limit' });
+    }
+    const ext = path.extname(realTarget).toLowerCase();
+    const PREVIEW_MIME: Record<string, string> = {
+      '.html': 'text/html; charset=utf-8',
+      '.htm': 'text/html; charset=utf-8',
+      '.svg': 'image/svg+xml; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.js': 'text/javascript; charset=utf-8',
+      '.mjs': 'text/javascript; charset=utf-8',
+      '.json': 'application/json; charset=utf-8',
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.gif': 'image/gif',
+      '.ico': 'image/x-icon',
+      '.woff2': 'font/woff2',
+      '.woff': 'font/woff',
+      '.ttf': 'font/ttf',
+      '.txt': 'text/plain; charset=utf-8',
+      '.md': 'text/markdown; charset=utf-8',
+    };
+    const mime = PREVIEW_MIME[ext] ?? inferMimeType(realTarget);
+    reply.header('Cache-Control', 'no-store');
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.type(mime);
+    return reply.send(fs.readFileSync(realTarget));
+  });
+
   app.get('/api/v1/sessions/:id/rules', async (request, reply) => {
     const { id } = request.params as { id: string };
     const session = await sessionManager.getSessionAsync(id);

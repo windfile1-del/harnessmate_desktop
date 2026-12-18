@@ -285,6 +285,7 @@ export function registerDesktopViewKernel(
     else throw new Error('不支持的桌面视图操作');
   };
 
+  ipcMain.removeHandler('desktop-view:call');
   ipcMain.handle('desktop-view:call', (event, viewId: string, method: string, data?: unknown) =>
     handleCall(event, viewId, method, data, 'desktop-view:event'));
 

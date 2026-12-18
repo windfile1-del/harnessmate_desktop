@@ -40,7 +40,7 @@ import { DaemonEventBus } from '../core/event-bus.js';
 import type { KernelDatabase } from '../db/kernel-db.js';
 import type { HarnessRegistry } from '../harnesses/registry.js';
 import type { HarnessAdapter } from '../harnesses/types.js';
-import { MANIFEST_FILE, manifestPluginPackage, readPluginPackage, readRevisionPointer, requiresPluginTrust, revisionDirectory, writeRevision,
+import { MANIFEST_FILE, hashFiles, manifestPluginPackage, readPluginPackage, readRevisionPointer, requiresPluginTrust, revisionDirectory, writeRevision,
   writeRevisionPointer, type PluginPackage } from './plugin-package.js';
 import { PluginRuntime } from './plugin-runtime.js';
 import { normalizePluginManifest } from '../plugin-host/manifest/normalize.js';
@@ -276,8 +276,22 @@ export class PluginManager {
     return !this.safeComposition && !this.compositionError && this.composition.isEmptyComposition;
   }
 
+  private resolvedComposition(records = this.plugins) {
+    if (this.safeComposition) return this.safeComposition.resolve([]);
+    const resolved = this.composition.resolve(this.installedNames(records));
+    if (this.compositionError) {
+      // A failed load leaves the default (or last good) layers in memory. They
+      // cannot prove a third-party package is still meant to run.
+      for (const entry of resolved.entries) {
+        const record = records.get(entry.name) ?? records.get(entry.id);
+        if (!record?.info.builtin) entry.disabled = true;
+      }
+    }
+    return resolved;
+  }
+
   getComposition() {
-    const resolved = this.safeComposition?.resolve([]) ?? this.composition.resolve(this.installedNames());
+    const resolved = this.resolvedComposition();
     return {
       ...resolved,
       emptyComposition: this.isEmptyComposition(),
@@ -298,7 +312,7 @@ export class PluginManager {
   }
 
   private isEntryInComposition(instanceId: string): boolean {
-    const resolved = this.safeComposition?.resolve([]) ?? this.composition.resolve(this.installedNames());
+    const resolved = this.resolvedComposition();
     return resolved.entries.some((entry) => entry.id === instanceId && !entry.disabled);
   }
 
@@ -330,7 +344,7 @@ export class PluginManager {
     if (inst) return !inst.info.enabled;
     const pkg = this.plugins.get(instanceId);
     if (pkg) return !pkg.info.enabled;
-    const resolved = (this.safeComposition ?? this.composition).resolve(this.installedNames());
+    const resolved = this.resolvedComposition();
     return Boolean(resolved.entries.find((entry) => entry.id === instanceId)?.disabled);
   }
 
@@ -829,21 +843,34 @@ export class PluginManager {
         const pointer = readRevisionPointer(root);
         const directory = pointer ? revisionDirectory(root, pointer.current) : root;
         if (!pointer && !fs.existsSync(path.join(root, MANIFEST_FILE))) continue;
-        const pack = readPluginPackage(directory);
+        const pack = readPluginPackage(directory, pointer?.currentDigest);
         manifest = pack.manifest;
         if (pointer?.currentDigest && pointer.currentDigest !== pack.digest) {
           throw new Error('插件文件已变更，请重新预览并安装');
         }
-        this.checkPackageTrust(pack, pointer?.currentDigest, pointer?.currentTrusted);
         if (next.has(pack.manifest.id)) throw new Error('插件 ID 重复');
+        if (this.devWatcher.has(pack.manifest.id)) continue; // do not initialize the shadowed package
         this.validateManifest(pack.manifest, next);
+        if (pointer?.currentDigest === pack.digest && requiresPluginTrust(manifest) && !pointer.currentTrusted) {
+          // Keep a verified snapshot discoverable, but expose no executable
+          // contributions or runtime until the user previews and accepts it.
+          next.set(manifest.id, { digest: pack.digest, info: {
+            id: manifest.id, name: manifest.name, version: manifest.version,
+            description: manifest.description, category: manifest.category, contributes: {},
+            builtin: false, enabled: false, sourcePath: root, packageDigest: pack.digest,
+            requiresReconfirmation: true, canRollback: Boolean(pointer.previous), hasRuntimeHook: false,
+            loadError: '此版本缺少信任确认，请在插件中心重新预览并确认信任',
+          } });
+          continue;
+        }
+        this.checkPackageTrust(pack, pointer?.currentDigest, pointer?.currentTrusted);
         const enabled = this.desiredEnabled(pack.manifest.id, false);
         const record = await this.prepare(pack, directory, root, enabled, Boolean(pointer?.previous));
         next.set(pack.manifest.id, record);
       } catch (error) {
         const previous = [...this.plugins.values()].find((record) => record.info.sourcePath === root);
         const message = error instanceof Error ? error.message : String(error);
-        if (previous && !next.has(previous.info.id) && !previous.runtime?.failed && !requiresPluginTrust(previous.info)) {
+        if (previous?.packageRoot && !next.has(previous.info.id) && !previous.runtime?.failed && !requiresPluginTrust(previous.info)) {
           previous.info.loadError = message;
           next.set(previous.info.id, previous);
         } else {
@@ -856,7 +883,7 @@ export class PluginManager {
             version: previous?.info.version ?? manifest?.version ?? '0.0.0',
             description: previous?.info.description ?? manifest?.description ?? '插件加载失败',
             category: previous?.info.category ?? manifest?.category ?? 'workflow',
-            contributes: previous?.info.contributes ?? {}, builtin: false, enabled: false,
+            contributes: {}, builtin: false, enabled: false, packageDigest: undefined, requiresReconfirmation: undefined,
             sourcePath: root, hasRuntimeHook: false, loadError: message,
             canRollback: Boolean(this.tryPrevious(root)),
           } });
@@ -894,7 +921,8 @@ export class PluginManager {
         });
       }
     }
-    if (!this.safeComposition) this.devWatcher.startAllWatchers();
+    if (this.safeComposition || this.compositionError) this.devWatcher.close();
+    else this.devWatcher.startAllWatchers();
 
     await this.activate(next);
   }
@@ -905,7 +933,7 @@ export class PluginManager {
 
   private async activate(next: Map<string, LoadedPluginRecord>): Promise<void> {
     const previousAdapters = this.registry.listAdapters();
-    const composition = this.safeComposition?.resolve([]) ?? this.composition.resolve(this.installedNames(next));
+    const composition = this.resolvedComposition(next);
     this.host.setDefaultBindings(composition.bindings ?? {});
 
     const nextInstances = new Map<string, LoadedPluginRecord>();
@@ -917,9 +945,8 @@ export class PluginManager {
       if (!pkg) continue;
       seenPlugins.add(pkg.info.id);
       const { info, digest, packageRoot } = pkg;
-      const enabled = this.safeComposition
-        ? (info.builtin && !entry.disabled)
-        : !entry.disabled;
+      const enabled = !entry.disabled && !info.requiresReconfirmation && (!info.loadError || Boolean(packageRoot)) &&
+        (!this.safeComposition || info.builtin);
       const trustedLocal = Boolean(
         info.devTrustedLocal || (info.sourceKind === 'bundled' && BUNDLED_TRUSTED_LOCAL_IDS.has(info.id)),
       );
@@ -1062,11 +1089,10 @@ export class PluginManager {
     if (this.safeComposition) {
       return builtin && !this.safeComposition.resolve([]).entries.find((e) => e.id === id || e.name === id)?.disabled;
     }
-    if (this.compositionError && !builtin) return this.plugins.get(id)?.info.enabled ?? false;
+    if (this.compositionError && !builtin) return false;
     const installed = this.installedNames();
     if (!builtin && !installed.includes(id)) installed.push(id);
-    const entry = this.composition.resolve(installed).entries.find((e) => e.id === id || e.name === id);
-    return entry ? !entry.disabled : false;
+    return this.composition.resolve(installed).entries.some((e) => (e.id === id || e.name === id) && !e.disabled);
   }
 
   private async prepare(pack: PluginPackage, directory: string, root: string, enabled: boolean, canRollback: boolean) {
@@ -1250,10 +1276,16 @@ export class PluginManager {
     return out;
   }
 
+  private isInstalledRelease(id: string, version: string, digest?: string): boolean {
+    const current = this.plugins.get(id);
+    return Boolean(current?.packageRoot && !current.info.loadError && current.info.version === version &&
+      (!digest || current.digest === digest));
+  }
+
   listCatalog(): PluginCatalogItem[] {
     const builtinItems: PluginCatalogItem[] = CURATED_PLUGIN_CATALOG.map((item) => ({
       ...item,
-      installed: this.plugins.has(item.id),
+      installed: this.isInstalledRelease(item.id, item.version),
       source: 'builtin',
       compatible: true,
       incompatibleReason: null,
@@ -1267,7 +1299,7 @@ export class PluginManager {
       category: item.entry.category,
       engines: item.entry.engines,
       contributes: {},
-      installed: this.plugins.has(item.entry.id),
+      installed: this.isInstalledRelease(item.entry.id, item.entry.version, item.entry.packageDigest),
       tags: item.entry.tags,
       source: 'remote',
       registryUrl: item.registryUrl,
@@ -1294,7 +1326,12 @@ export class PluginManager {
   }
 
   isPluginEnabled(id: string): boolean {
-    return this.isInstanceEnabled(id);
+    // Commands and grants belong to the package. Runtime access still uses
+    // isInstanceEnabled with the exact instance id (including aliases).
+    for (const [instanceId, record] of this.instances) {
+      if (record.info.id === id && this.isInstanceEnabled(instanceId)) return true;
+    }
+    return false;
   }
 
   listActiveSlashCommands(): Array<PluginSlashCommand & { pluginId: string; pluginName: string }> {
@@ -1339,7 +1376,7 @@ export class PluginManager {
       let candidate: LoadedPluginRecord = { ...record, info: { ...record.info, enabled }, runtime: undefined };
       if (enabled && !record.info.builtin) {
         if (!record.packageRoot) throw new Error('请先修复或回退损坏的插件');
-        const pack = readPluginPackage(record.packageRoot);
+        const pack = readPluginPackage(record.packageRoot, record.digest);
         if (record.packageRoot !== record.info.devSourceDir && record.digest !== pack.digest) {
           throw new Error('插件文件已变更，请重新预览并安装');
         }
@@ -1361,7 +1398,8 @@ export class PluginManager {
       }
       if (enabled) this.isolated?.clearCrashHistory(id);
       const nextPlugins = new Map(this.plugins);
-      if (id === pluginId) nextPlugins.set(pluginId, candidate);
+      // Legacy entry hooks are shared by all instances of a package.
+      if (enabled || !this.desiredEnabled(pluginId, record.info.builtin)) nextPlugins.set(pluginId, candidate);
       await this.activate(nextPlugins);
       if (!enabled) await this.isolated?.awaitPendingDisposals();
       return this.listInstalled();
@@ -1400,8 +1438,7 @@ export class PluginManager {
 
   private checkPackageTrust(pack: PluginPackage, digest?: string, trusted?: boolean): void {
     const manifest = pack.manifest;
-    const legacyCodeApproval = manifest.entry && !manifest.contributes.harnesses?.length && !manifest.contributes.mcpPresets?.length;
-    if (requiresPluginTrust(manifest) && (digest !== pack.digest || !(trusted || legacyCodeApproval))) {
+    if (requiresPluginTrust(manifest) && (digest !== pack.digest || trusted !== true)) {
       throw new Error('请在插件中心重新预览并确认信任此插件包');
     }
   }
@@ -1411,6 +1448,21 @@ export class PluginManager {
       throw new PluginApiError('E_INVALID_INPUT', '远程索引插件请使用异步预览或安装接口');
     }
     if (req.mode === 'local_dir') return readPluginPackage(req.dirPath);
+    if (req.mode === 'installed') {
+      const current = this.plugins.get(req.pluginId);
+      const root = current?.info.sourcePath;
+      if (!root || !current.info.requiresReconfirmation || !current.digest) {
+        throw new PluginApiError('E_INVALID_INPUT', '当前插件没有可重新确认的版本');
+      }
+      this.checkPluginRoot(root);
+      const pointer = readRevisionPointer(root);
+      if (!pointer || pointer.currentDigest !== current.digest || pointer.currentTrusted) throw new PluginRevisionConflictError();
+      const pack = readPluginPackage(revisionDirectory(root, pointer.current), current.digest);
+      if (pack.manifest.id !== req.pluginId || pack.digest !== current.digest || !requiresPluginTrust(pack.manifest)) {
+        throw new PluginRevisionConflictError();
+      }
+      return pack;
+    }
     const source = req.mode === 'manifest' ? req.manifest : CURATED_PLUGIN_CATALOG.find(({ id }) => id === req.catalogId);
     if (!source) throw new Error('找不到目录中的插件');
     const manifest = PluginManifestSchema.parse(source);
@@ -1422,6 +1474,8 @@ export class PluginManager {
     if (req.mode === 'remote_index') {
       const { pack } = await this.registryService.resolveRemotePackage(req.pluginId, req.version, {
         allowUntrusted: req.allowUntrusted,
+        registryUrl: req.registryUrl,
+        packageDigest: req.packageDigest,
       });
       return pack;
     }
@@ -1440,9 +1494,14 @@ export class PluginManager {
       requiresTrust: requiresPluginTrust(manifest) };
   }
 
+  private enabledInstanceIds(pluginId: string): string[] {
+    return [...this.instances].filter(([, rec]) => rec.info.id === pluginId && rec.info.enabled)
+      .map(([instanceId]) => instanceId);
+  }
+
   installPlugin(req: InstallPluginRequest): Promise<InstalledPluginInfo[]> {
     return this.serialize(async () => {
-      if (this.safeComposition) throw new PluginApiError('E_NOT_SUPPORTED', '请正常启动后安装插件');
+      if (this.safeComposition || this.compositionError) throw new PluginApiError('E_NOT_SUPPORTED', '请恢复组合配置并正常启动后安装插件');
       const pack = await this.resolveInstallPackageAsync(req);
       if (req.expectedDigest && req.expectedDigest !== pack.digest) throw new Error('插件文件已更改，请重新预览');
       const trusted = requiresPluginTrust(pack.manifest);
@@ -1451,59 +1510,92 @@ export class PluginManager {
       const id = pack.manifest.id;
       this.appendHostLog(id, 'info', `正在安装插件 v${pack.manifest.version} (${req.mode})`);
       const old = this.checkInstalledDigest(id, req.expectedInstalledDigest);
-      const broken = [...this.plugins.values()].find(({ info }) => info.id === `broken.${id}`);
+      if (old?.info.builtin || old?.info.devMode) {
+        throw new PluginApiError('E_CONFLICT', '不能覆盖预装或正在关联开发目录的插件');
+      }
+      const broken = this.plugins.get(`broken.${id}`);
       const root = old?.info.sourcePath ?? broken?.info.sourcePath ?? path.join(this.pluginsDir, id);
       this.checkPluginRoot(root);
       const pointer = readRevisionPointer(root);
-      const legacy = !pointer && old?.packageRoot ? readPluginPackage(old.packageRoot) : undefined;
-      const previous = pointer?.current ?? (legacy ? writeRevision(root, legacy.files) : undefined);
-      const previousDigest = pointer?.currentDigest ?? old?.digest ?? legacy?.digest;
-      const revision = writeRevision(root, pack.files);
-      const directory = revisionDirectory(root, revision);
+      // Pre-canonical revisions can have a different digest for identical bytes.
+      // Preserve their rollback target, but still publish the newly reviewed digest.
+      const sameRevision = pointer !== undefined && (pointer.currentDigest === pack.digest ||
+        (pointer.currentDigest !== undefined && old?.info.version === pack.manifest.version &&
+          hashFiles(pack.files, pointer.currentDigest) === pointer.currentDigest));
+      if (req.mode === 'installed' && (!sameRevision || req.expectedInstalledDigest !== pack.digest)) {
+        throw new PluginRevisionConflictError();
+      }
+      // A no-op reimport must not rotate an older, distinct rollback revision.
+      // Still verify the installed bytes: a damaged copy must remain repairable.
+      if (sameRevision && old?.packageRoot && !old.info.loadError && old.digest === pack.digest &&
+          (!trusted || pointer.currentTrusted) && old.packageRoot === revisionDirectory(root, pointer.current)) {
+        try {
+          if (readPluginPackage(old.packageRoot, old.digest).digest === pack.digest) return this.listInstalled();
+        } catch { /* replace the damaged copy with the reviewed package below */ }
+      }
+      const previousRecords = new Map(this.plugins);
+      const activeIds = this.enabledInstanceIds(id).filter((instanceId) => this.isInstanceEnabled(instanceId));
+      const previousRuntime = old?.runtime && old.packageRoot ? readPluginPackage(old.packageRoot, old.digest) : undefined;
+      if (previousRuntime && previousRuntime.digest !== old?.digest) throw new PluginRevisionConflictError();
+      const legacy = !pointer && old?.packageRoot ? readPluginPackage(old.packageRoot, old.digest) : undefined;
+      const previous = sameRevision ? pointer.previous : pointer?.current ?? (legacy ? writeRevision(root, legacy.files) : undefined);
+      const previousDigest = sameRevision ? pointer.previousDigest : pointer?.currentDigest ?? old?.digest ?? legacy?.digest;
+      const previousTrusted = sameRevision ? pointer.previousTrusted : pointer?.currentTrusted;
       const enabled = this.desiredEnabled(id, false);
       let candidate: LoadedPluginRecord | undefined;
+      let revision: string | undefined;
+      let activating = false;
       try {
-        const saved = readPluginPackage(directory);
+        revision = req.mode === 'installed' && pointer ? pointer.current : writeRevision(root, pack.files);
+        const directory = revisionDirectory(root, revision);
+        const saved = readPluginPackage(directory, pack.digest);
         if (saved.digest !== pack.digest) throw new PluginApiError('E_CONFLICT', '待安装插件包内容发生变化');
-        candidate = await this.prepare(saved, directory, root, true, Boolean(previous));
-        if (!enabled) {
-          candidate.runtime?.retire();
-          candidate = { ...candidate, runtime: undefined, info: { ...candidate.info, enabled, hasRuntimeHook: false } };
+        candidate = await this.prepare(saved, directory, root, enabled, Boolean(previous));
+        this.isolated?.clearCrashHistory(id);
+        const next = new Map(previousRecords);
+        for (const [otherId, record] of next) {
+          if (otherId !== id && otherId.startsWith('broken.') && record.info.sourcePath === root) next.delete(otherId);
         }
+        activating = true;
+        await this.activate(next.set(id, candidate));
+        // A new installation may legitimately be waiting for a service/permission,
+        // but an update cannot take an already active instance out of service.
+        const inactive = activeIds.find((instanceId) => !this.isInstanceEnabled(instanceId));
+        if (inactive) {
+          const status = this.host.status(inactive);
+          const reason = status?.error || status?.missingServices.join('、') || status?.state || inactive;
+          throw new PluginApiError('E_SERVICE_UNAVAILABLE', `升级版本未就绪，已保留原版本：${reason}`);
+        }
+        const { info } = candidate;
+        const awaitingProvidePermission = (info.provides ?? []).some(
+          (service) => isBuiltinPublicService(service) && !this.permissions?.isGranted(info, `service:provide:${service}`, GLOBAL_WORKSPACE_SCOPE),
+        );
+        if (info.main && !awaitingProvidePermission) {
+          for (const instanceId of this.enabledInstanceIds(id)) {
+            const status = this.host.status(instanceId);
+            if (status?.state === 'FAILED' && !status.error?.includes('E_CONFLICT') && !status.error?.includes('已经')) {
+              throw new Error(status.error ?? '隔离插件激活失败');
+            }
+          }
+        }
+        writeRevisionPointer(root, { current: revision, previous, currentDigest: candidate.digest,
+          previousDigest, currentTrusted: trusted, previousTrusted });
       } catch (error) {
-        candidate?.runtime?.retire();
-        this.removeRevision(root, revision);
+        if (candidate?.runtime !== old?.runtime) candidate?.runtime?.retire();
+        if (activating) {
+          if (previousRuntime && old?.packageRoot && !old.runtime?.reusable) {
+            const restored = await this.prepare(previousRuntime, old.packageRoot, root, true, Boolean(old.info.canRollback));
+            previousRecords.set(id, { ...restored, info: old.info });
+          }
+          await this.activate(previousRecords);
+          await this.isolated?.awaitPendingDisposals();
+        }
+        if (revision && revision !== pointer?.current) this.removeRevision(root, revision);
         if (!pointer && previous) this.removeRevision(root, previous);
         throw error;
       }
-      this.isolated?.clearCrashHistory(id);
-      const next = new Map(this.plugins);
-      for (const [otherId, record] of next) {
-        if (otherId !== id && otherId.startsWith('broken.') && record.info.sourcePath === root) next.delete(otherId);
-      }
-      await this.activate(next.set(id, candidate));
-      // Candidate-ready-first upgrade: commit saved revision pointer ONLY after candidate is ready!
-      const status = this.host.status(id);
-      const awaitingProvidePermission = (candidate.info.provides ?? []).some(
-        (service) => isBuiltinPublicService(service) && !this.permissions?.isGranted(candidate.info, `service:provide:${service}`, GLOBAL_WORKSPACE_SCOPE),
-      );
-      const provideConflict = Boolean(status?.error && (status.error.includes('E_CONFLICT') || status.error.includes('已经')));
-      if (enabled && candidate.info.main && status?.state === 'FAILED' && !awaitingProvidePermission && !provideConflict) {
-        const failMessage = status.error ?? '隔离插件激活失败';
-        await this.isolated?.awaitPendingDisposals();
-        if (!pointer && !previous) {
-          try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* best-effort cleanup */ }
-        }
-        this.removeRevision(root, revision);
-        const restored = new Map(this.plugins);
-        if (old) restored.set(id, old);
-        else restored.delete(id);
-        await this.activate(restored);
-        throw new Error(failMessage);
-      }
-      writeRevisionPointer(root, { current: revision, previous, currentDigest: candidate.digest, previousDigest,
-        currentTrusted: trusted, previousTrusted: pointer?.currentTrusted });
-      if (pointer?.previous) this.removeRevision(root, pointer.previous);
+      const expired = sameRevision ? pointer.current : pointer?.previous;
+      if (expired && expired !== revision && expired !== previous) this.removeRevision(root, expired);
       return this.listInstalled();
     });
   }
@@ -1523,7 +1615,7 @@ export class PluginManager {
       if (!root || !pointer?.previous) throw new Error('没有可回退的版本');
       this.checkPluginRoot(root);
       const directory = revisionDirectory(root, pointer.previous);
-      const pack = readPluginPackage(directory);
+      const pack = readPluginPackage(directory, pointer.previousDigest);
       if (pointer.previousDigest && pointer.previousDigest !== pack.digest) {
         throw new Error('回退版本的插件文件已变更，请重新预览并安装');
       }
@@ -1532,7 +1624,7 @@ export class PluginManager {
       const occupied = new Map(previousRecords);
       occupied.delete(id);
       this.validateManifest(pack.manifest, occupied);
-      const currentPackage = current?.runtime && current.packageRoot ? readPluginPackage(current.packageRoot) : undefined;
+      const currentPackage = current?.runtime && current.packageRoot ? readPluginPackage(current.packageRoot, current.digest) : undefined;
       if (currentPackage && currentPackage.digest !== current?.digest) {
         throw new Error('当前版本文件已变更，请在安全模式中回退');
       }
@@ -1540,9 +1632,9 @@ export class PluginManager {
       this.isolated?.clearCrashHistory(id);
       try {
         await this.activate(new Map(previousRecords).set(id, candidate));
-        const status = this.host.status(id);
-        if (candidate.info.enabled && status?.state !== 'ACTIVE') {
-          throw new Error(status?.error || '回退版本未就绪，请检查授权或服务依赖');
+        for (const instanceId of this.enabledInstanceIds(id)) {
+          const status = this.host.status(instanceId);
+          if (status?.state !== 'ACTIVE') throw new Error(status?.error || '回退版本未就绪，请检查授权或服务依赖');
         }
         writeRevisionPointer(root, { current: pointer.previous, previous: pointer.current,
           currentDigest: pack.digest, previousDigest: pointer.currentDigest,
@@ -1615,7 +1707,7 @@ export class PluginManager {
     const directory = link.current
       ? revisionDirectory(this.devRevisionRoot(link.id), link.current.revision)
       : link.dirPath;
-    const pack = readPluginPackage(directory);
+    const pack = readPluginPackage(directory, link.current?.digest);
     if (pack.manifest.id !== link.id || (link.current && pack.digest !== link.current.digest)) {
       throw new PluginApiError('E_CONFLICT', '开发插件的 ID 或保存版本摘要不匹配');
     }
@@ -1637,20 +1729,21 @@ export class PluginManager {
     try {
       await this.activate(new Map(previous).set(link.id, candidate));
       await this.isolated?.awaitPendingDisposals();
-      const status = this.host.status(link.id);
+      const status = this.enabledInstanceIds(link.id).map((instanceId) => this.host.status(instanceId))
+        .find((item) => item?.state !== 'ACTIVE');
       const awaitingPermission = candidate.info.provides?.some(
         (service) => isBuiltinPublicService(service) &&
           !this.permissions?.isGranted(candidate.info, `service:provide:${service}`, GLOBAL_WORKSPACE_SCOPE),
       );
       const waitingForSetup = !existing?.digest && (awaitingPermission || status?.state === 'PENDING');
-      if (enabled && status?.state !== 'ACTIVE' && !waitingForSetup) {
+      if (enabled && status && !waitingForSetup) {
         throw new Error(status?.error || '候选版本未就绪，请检查授权或服务依赖');
       }
       this.devWatcher.set(link);
     } catch (error) {
       candidate.runtime?.retire();
       if (existing?.runtime && !existing.runtime.reusable && existing.packageRoot) {
-        const saved = readPluginPackage(existing.packageRoot);
+        const saved = readPluginPackage(existing.packageRoot, existing.digest);
         const restored = await this.prepare(saved, existing.packageRoot, existing.info.sourcePath!,
           existing.info.enabled, Boolean(existing.info.canRollback));
         previous.set(link.id, { ...restored, info: existing.info });
@@ -1679,7 +1772,7 @@ export class PluginManager {
 
   linkDevPlugin(dirPath: string, trustedId?: string): Promise<InstalledPluginInfo[]> {
     return this.serialize(async () => {
-      if (this.safeComposition) throw new PluginApiError('E_NOT_SUPPORTED', '请正常启动后关联开发插件');
+      if (this.safeComposition || this.compositionError) throw new PluginApiError('E_NOT_SUPPORTED', '请恢复组合配置并正常启动后关联开发插件');
       const resolvedDir = fs.realpathSync(dirPath);
       const pack = readPluginPackage(resolvedDir);
       const id = pack.manifest.id;
@@ -1705,7 +1798,7 @@ export class PluginManager {
 
   reloadDevPlugin(id: string, force = true): Promise<InstalledPluginInfo[]> {
     return this.serialize(async () => {
-      if (this.safeComposition) throw new PluginApiError('E_NOT_SUPPORTED', '请正常启动后重载开发插件');
+      if (this.safeComposition || this.compositionError) throw new PluginApiError('E_NOT_SUPPORTED', '请恢复组合配置并正常启动后重载开发插件');
       const link = this.devWatcher.get(id);
       if (!link) throw new PluginApiError('E_INVALID_INPUT', `插件 ${id} 未处于开发模式`);
       try {
@@ -1713,7 +1806,7 @@ export class PluginManager {
         if (fs.realpathSync(link.dirPath) !== link.dirPath) {
           throw new PluginApiError('E_CONFLICT', '开发目录已指向其他位置，请重新关联');
         }
-        const pack = readPluginPackage(link.dirPath);
+        const pack = readPluginPackage(link.dirPath, link.current?.digest);
         if (pack.manifest.id !== id) {
           throw new PluginApiError('E_CONFLICT', `开发目录清单 ID (${pack.manifest.id}) 与已关联 ID (${id}) 不一致`);
         }
@@ -1768,9 +1861,12 @@ export class PluginManager {
         throw new PluginApiError('E_INVALID_INPUT', `插件 ${id} 未处于开发模式`);
       }
       this.isolated?.clearCrashHistory(id);
-      const next = new Map(this.plugins);
-      next.delete(id);
-      await this.activate(next);
+      // Resolve through the same trust and digest checks used at startup, so
+      // a normal installation hidden under a dev link is restored immediately.
+      await this.loadRegistry();
+      if (!this.plugins.has(id) && !this.compositionError && !this.safeComposition) {
+        this.composition.removePlugin(id);
+      }
       await this.isolated?.awaitPendingDisposals();
       if (link) this.removeDevRevisions(link);
       this.appendHostLog(id, 'info', '已取消关联开发模式插件（源码目录已保留）');

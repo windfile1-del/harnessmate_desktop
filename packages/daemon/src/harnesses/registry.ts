@@ -5,6 +5,7 @@ import type {
   HarnessInfo,
   HarnessInstanceConfig,
 } from '@harnessmate/protocol';
+import { enrichHarnessModelsWithContext } from '../core/model-catalog-specs.js';
 import type { HarnessAdapter } from './types.js';
 
 export type HarnessDriverFactory = (instance: ResolvedHarnessInstance) => HarnessAdapter;
@@ -478,6 +479,19 @@ export class HarnessRegistry {
     return out;
   }
 
+  invalidateProbeCache(instanceId?: string): void {
+    if (!instanceId) {
+      this.cachedProbes.clear();
+      return;
+    }
+    this.cachedProbes.delete(instanceId);
+    for (const entry of this.entriesByKey.values()) {
+      if (entry.harnessId === instanceId || entry.providerInstanceId === instanceId) {
+        this.cachedProbes.delete(entry.key);
+      }
+    }
+  }
+
   async probeAll(forceRefresh = false): Promise<HarnessInfo[]> {
     const seenKeys = new Set<string>();
     const targets: Array<{ harnessId: string; providerInstanceId?: string }> = [];
@@ -524,10 +538,11 @@ export class HarnessRegistry {
       const raw = !forceRefresh && adapter.probePassive
         ? await adapter.probePassive()
         : await adapter.probe();
+      const effectiveDriverId = raw.driverId ?? resolvedDriverId;
       const info: HarnessInfo = {
         ...raw,
         id: entry?.harnessId ?? raw.id ?? adapter.id,
-        driverId: raw.driverId ?? resolvedDriverId,
+        driverId: effectiveDriverId,
         instanceId: entry?.harnessId ?? raw.instanceId ?? adapter.id,
         ...(resolvedProviderPluginId ? { providerPluginId: resolvedProviderPluginId } : {}),
         ...(resolvedProviderInstanceId ? { providerInstanceId: resolvedProviderInstanceId } : {}),
@@ -538,6 +553,7 @@ export class HarnessRegistry {
         description: override?.description ?? raw.description,
         capabilitiesV2: raw.capabilitiesV2 ?? adapter.capabilitiesV2,
         presentation: raw.presentation ?? adapter.presentation,
+        models: enrichHarnessModelsWithContext(raw.models, { driverId: effectiveDriverId }),
         ...(adapter.supportedCommands ? { supportedCommands: adapter.supportedCommands } : {}),
       };
       if ((entry ? this.getEntry(entry.harnessId, entry.providerInstanceId)?.adapter : this.get(adapter.id)) === adapter) {

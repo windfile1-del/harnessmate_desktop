@@ -15,6 +15,9 @@ main { display: grid; align-content: start; gap: 14px; max-width: 1300px; min-he
 h1, h2, h3, p, dd { margin: 0; }
 h2 { font-size: 15px; font-weight: 675; }
 h3 { font-size: 14px; }
+:root[data-hm-host-title="true"] main { max-width: none; padding: 14px 16px 20px; }
+:root[data-hm-host-title="true"] .usage-heading h1 { display: none; }
+:root[data-hm-host-title="true"] .usage-heading { padding: 12px 14px; background: var(--surface); }
 p, small { color: var(--secondary); }
 button, input, select { min-height: 34px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); color: inherit; font: inherit; }
 button { cursor: pointer; transition: background .16s, border-color .16s, color .16s; }

@@ -1,11 +1,37 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { TrustedModulePageBridge as Bridge } from '../../slots/TrustedPluginModuleHost';
 import type { MountedSurfaceHandle, PublicSlotItemSummary as Page } from '../../slots/surface-mounter';
 import type { DeskApp } from './desk-types';
+import type { InspectTab } from './RoomInspector';
 import { Icon } from './blue-ui';
+import { useInboxPage } from './inbox-page';
+import { listDataPanels } from './data-panels';
+import { DataPanel } from './DataPanel';
 
 const slot='workspace.pages';
-export function useWorkspacePages(bridge:Bridge|undefined,app:DeskApp){
+const PANEL_TAB_ALIASES: Readonly<Record<string, InspectTab>> = {
+  git: 'git',
+  diff: 'git',
+  checkpoints: 'git',
+  files: 'files',
+  terminal: 'terminal',
+  'terminal-workspace': 'terminal',
+  tasks: 'tasks',
+  ledger: 'tasks',
+  usage: 'usage',
+  overview: 'overview',
+  split: 'split',
+  'relay-marks': 'relay-marks',
+  'side-chat': 'side-chat',
+  rules: 'rules',
+  compression: 'compression',
+};
+
+export function useWorkspacePages(
+  bridge:Bridge|undefined,
+  app:DeskApp,
+  onOpenInspect?: (tab: InspectTab) => void,
+){
   const [revision,refresh]=useState(0);
   const [context,setContext]=useState<Record<string,unknown>>({});
   const hasSession=!!app.session;
@@ -13,7 +39,9 @@ export function useWorkspacePages(bridge:Bridge|undefined,app:DeskApp){
   const pages=useMemo(()=>bridge?.surfaces?.listSlots(slot,{hasSession})??[],[bridge,hasSession,revision]);
   const actions=useMemo(()=>bridge?.surfaces?.listSlots('composer.actions',{hasSession,harnessKind})??[],[bridge,hasSession,harnessKind,revision]);
   const tools=useMemo(()=>bridge?.surfaces?.listSlots('sidebar.tools',{hasSession})??[],[bridge,hasSession,revision]);
+  const inspectorTabs=useMemo(()=>bridge?.surfaces?.listSlots('inspector.tabs',{hasSession,harnessKind})??[],[bridge,hasSession,harnessKind,revision]);
   const current=useRef(app);current.current=app;
+  const inspectRef=useRef(onOpenInspect);inspectRef.current=onOpenInspect;
   useEffect(()=>bridge?.surfaces?.onSlotsChanged(()=>refresh(n=>n+1)),[bridge]);
   useEffect(()=>{
     if(!bridge?.navigation||!bridge.surfaces)return;
@@ -52,37 +80,77 @@ export function useWorkspacePages(bridge:Bridge|undefined,app:DeskApp){
         const page=choices[0];
         if(!page||(!instance&&choices.length!==1))return {requestId,status:'unavailable',code:'E_NOT_FOUND'};
         setContext(ctx);desk.go('plugin-pages',page.instanceId,page.id);
+      }else if(target.kind==='panel'){
+        const rawKey=typeof ctx.panelKey==='string'&&ctx.panelKey?ctx.panelKey:target.slotId;
+        const tabKey=typeof ctx.tab==='string'&&ctx.tab?ctx.tab:target.pageId;
+        if(rawKey){
+          const targetSessionId=typeof ctx.sessionId==='string'?ctx.sessionId:desk.session?.id;
+          const targetSession=targetSessionId?desk.sessions.find(s=>s.id===targetSessionId):desk.session;
+          const matchedInspector=bridge.surfaces.listSlots('inspector.tabs',{hasSession:!!targetSession,harnessKind:targetSession?.harnessKind})
+            .find(p=>p.registrationKey===rawKey||`${p.instanceId}:${p.id}`===rawKey||p.id===rawKey||(p.key&&p.key===rawKey));
+          if(matchedInspector&&targetSession){
+            desk.openSession(targetSession.id);
+            inspectRef.current?.(`slot:${matchedInspector.registrationKey}`);
+            return {requestId,status:'accepted',placement:'drawer'};
+          }
+          const panels=listDataPanels(desk.plugins);
+          const dataPanel=panels.find(p=>p.tab===rawKey||p.tab===`panel:${rawKey}`||`${p.instanceId}:${p.panel.id}`===rawKey||p.panel.id===rawKey);
+          if(dataPanel){
+            setContext(ctx);desk.go('plugin-pages',dataPanel.instanceId,dataPanel.tab);
+            return {requestId,status:'accepted',placement:'primary'};
+          }
+          const [rawInstance,rawSlotId]=rawKey.includes(':')?rawKey.split(':',2):[target.instanceId,rawKey];
+          const matchedPage=bridge.surfaces.listSlots(slot,{hasSession:!!desk.session})
+            .find(p=>(!rawInstance||p.instanceId===rawInstance)&&(!rawSlotId||p.id===rawSlotId));
+          if(matchedPage){
+            setContext(ctx);desk.go('plugin-pages',matchedPage.instanceId,matchedPage.id);
+            return {requestId,status:'accepted',placement:'primary'};
+          }
+        }
+        const mappedTab=tabKey?PANEL_TAB_ALIASES[tabKey]:undefined;
+        if(mappedTab){
+          const targetSessionId=typeof ctx.sessionId==='string'?ctx.sessionId:desk.session?.id;
+          if(!targetSessionId)return {requestId,status:'unavailable',code:'E_NO_SESSION'};
+          desk.openSession(targetSessionId);
+          inspectRef.current?.(mappedTab);
+          return {requestId,status:'accepted',placement:'drawer'};
+        }
+        return {requestId,status:'unavailable',code:'E_NOT_FOUND'};
       }else return {requestId,status:'unavailable',code:'E_NOT_SUPPORTED'};
       return {requestId,status:'accepted',placement:'primary'};
     });
   },[bridge]);
-  return {context,pages,actions,tools};
+  return {context,pages,actions,tools,inspectorTabs};
 }
 
-export function MountedPage({bridge,page,app,context}:{
-  bridge:Bridge;page:Page;app:DeskApp;context:Record<string,unknown>;
+export function MountedPage({bridge,page,app,context,minHeight}:{
+  bridge:Bridge;page:Page;app:DeskApp;context:Record<string,unknown>;minHeight?:number;
 }){
-  const projection='workpage-'+page.slot;
+  const slotUid=useId().replace(/[^a-zA-Z0-9_-]/g,'');
+  const projection=`workpage-${page.slot}-${slotUid}`;
   const ref=useRef<HTMLDivElement>(null);
   const handle=useRef<MountedSurfaceHandle|null>(null);
   const [error,fail]=useState('');
+  const inbox=useInboxPage(app,page);
   const props=useMemo(()=>({
-    ...context,reducedMotion:app.reducedMotion,initialQuery:context.query??'',initialTab:context.tab??'native',
+    ...context,hostPageTitle:page.slot==='workspace.pages'?page.title:undefined,reducedMotion:app.reducedMotion,initialQuery:context.query??'',initialTab:context.tab??'native',
     apiBase:window.harnessMateBridge?.daemonUrl||location.origin,selectedSessionId:app.session?.id,workspaceId:app.workspace?.id,
     workspaces:app.workspaces.map(({id,name,rootPath})=>({id,name,rootPath})),
     harnesses:app.harnesses.map(({id,kind,displayName,health,providerInstanceId,providerRunId})=>({id,kind,displayName,health,providerInstanceId,providerRunId})),
-    sessions:app.sessions.slice(0,200).map(({id,workspaceId,title,harnessId,harnessKind,nativeSessionId,status,permissionMode,updatedAt})=>
+    sessions:inbox?[]:app.sessions.slice(0,200).map(({id,workspaceId,title,harnessId,harnessKind,nativeSessionId,status,permissionMode,updatedAt})=>
       ({id,workspaceId,title,harnessId,harnessKind,nativeSessionId,status,permissionMode,updatedAt})),
+    entries:inbox?.entries,snoozeAvailable:inbox?.snoozeAvailable,hostSurfaceAction:inbox?.hostSurfaceAction,
     plugins:app.plugins.map(({id,instanceId,name,version,enabled,runtimeState,provides,providedContracts})=>
       ({id,instanceId:instanceId??id,name,version,enabled,runtimeState,provides,providedContracts}))
-  }),[context,app.reducedMotion,app.session?.id,app.workspace?.id,app.workspaces,app.sessions,app.harnesses,app.plugins]);
+  }),[context,page.slot,page.title,inbox,app.reducedMotion,app.session?.id,app.workspace?.id,app.workspaces,app.sessions,app.harnesses,app.plugins]);
   useEffect(()=>{
     const node=ref.current;
-    if(!node)return;
+    if(!node||inbox?.loading||inbox?.error)return;
+    fail('');
     // Project the child through a native slot so its own document styles remain available.
     const root=node.getRootNode();
     const container=document.createElement('div');
-    container.style.cssText='display:flex;flex-direction:column;width:100%;height:100%;min-height:0;overflow:auto';
+    container.style.cssText='display:flex;flex-direction:column;width:100%;flex:1 1 0%;min-height:0;max-height:100%;overflow:hidden';
     container.slot=projection;
     (root instanceof ShadowRoot?root.host:node).append(container);
     try{
@@ -90,17 +158,19 @@ export function MountedPage({bridge,page,app,context}:{
     }catch(e){fail(String(e));}
     const mounted=handle.current;
     return ()=>{handle.current=null;container.remove();queueMicrotask(()=>mounted?.dispose());};
-  },[bridge,page.registrationKey]);
+  },[bridge,page.registrationKey,inbox?.loading,inbox?.error]);
   useEffect(()=>{handle.current?.update({session:app.session,props});},[app.session,props]);
-  return <div ref={ref} className="workpage">{error?<p role="alert">{error}</p>:<slot name={projection}/>}</div>;
+  return <div ref={ref} className="workpage" style={minHeight?{minHeight:minHeight+'px'}:undefined}>{inbox?.loading?<p role="status">正在读取会话待办…</p>:
+    inbox?.error||error?<p role="alert">{inbox?.error||error}</p>:<slot name={projection}/>}</div>;
 }
 
 export function WorkspacePages({app,bridge,pages,context}:{
   app:DeskApp;bridge?:Bridge;pages:Page[];context:Record<string,unknown>;
 }){
   const [query,search]=useState('');
-  const visible=pages.filter(p=>[p.title,p.pluginName,p.instanceId].join(' ').toLowerCase().includes(query.trim().toLowerCase()));
-  const active=pages.find(p=>p.id===app.route.tab&&p.instanceId===app.route.id);
+  const entries=[...pages,...listDataPanels(app.plugins)];
+  const visible=entries.filter(p=>[p.title,p.pluginName,p.instanceId].join(' ').toLowerCase().includes(query.trim().toLowerCase()));
+  const active=entries.find(p=>('panel' in p?p.tab:p.id)===app.route.tab&&p.instanceId===app.route.id);
   async function open(page:Page){
     try{
       const result=await bridge?.navigation.navigate({target:{kind:'page',instanceId:page.instanceId,pageId:page.id},
@@ -112,15 +182,16 @@ export function WorkspacePages({app,bridge,pages,context}:{
     <header className="flex">
       {active&&<button className="btn" onClick={()=>app.go('plugin-pages')}><Icon name="back"/>全部工作页</button>}
       <h2>{active?.title??'插件工作页'}</h2>
-      {!active&&pages.length>0&&<input type="search" aria-label="筛选工作页" placeholder="搜索插件或页面" value={query} onChange={e=>search(e.target.value)}/>}
+      {!active&&entries.length>0&&<input type="search" aria-label="筛选工作页" placeholder="搜索插件或页面" value={query} onChange={e=>search(e.target.value)}/>}
       <button className="text-btn" onClick={()=>app.go('connect',undefined,'plugins')}>管理插件</button>
     </header>
-    {active&&bridge?<MountedPage key={active.registrationKey} app={app} page={active} bridge={bridge} context={context}/>:
+    {active&&'panel' in active?<div className="workpage"><DataPanel app={app} entry={active}/></div>:
+      active&&bridge?<MountedPage key={active.registrationKey} app={app} page={active} bridge={bridge} context={context}/>:
       <section className="page-index">
         {app.route.id&&<p role="status">原页面已不可用，请选择其他工作页。</p>}
-        {!pages.length&&<p>{bridge?'当前没有可用的插件工作页。':'请从桌面应用打开插件工作页。'}</p>}
-        {!!pages.length&&!visible.length&&<p>未找到匹配的工作页</p>}
-        {visible.map(p=><button key={p.registrationKey} className="desk-row" onClick={()=>void open(p)}>
+        {!entries.length&&<p>{bridge?'当前没有可用的插件工作页。':'请从桌面应用打开插件工作页。'}</p>}
+        {!!entries.length&&!visible.length&&<p>未找到匹配的工作页</p>}
+        {visible.map(p=><button key={p.registrationKey} className="desk-row" onClick={()=>'panel' in p?app.go('plugin-pages',p.instanceId,p.tab):void open(p)}>
           <span className="desk-engine"><Icon name="plugin"/></span><span className="desk-label" title={p.instanceId}><strong>{p.title}</strong>{p.title!==p.pluginName&&<small>{p.pluginName}</small>}</span><Icon name="chevron"/>
         </button>)}
       </section>}

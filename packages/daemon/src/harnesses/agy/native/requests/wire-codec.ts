@@ -66,9 +66,52 @@ function mapToolKind(rawKind: string | undefined): ToolKind {
   }
 }
 
-function classifyBaseRisk(toolKind: ToolKind, securityWarnings: readonly string[]): RiskLevel {
+const NATIVE_DESTRUCTIVE_SHELL_RE =
+  /(?:\b(?:rm\s+-(?:[a-zA-Z]*r[a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*r)|del\s+\/s|format\s+[a-zA-Z]:|shutdown|mkfs(?:\.[a-z0-9]+)?|git\s+push\b[^\n]*(?:--force\b|-f\b|--force-with-lease\b)|git\s+reset\s+--hard|git\s+clean\s+-[a-zA-Z]*f[a-zA-Z]*d|git\s+clean\s+-[a-zA-Z]*d[a-zA-Z]*f|drop\s+(?:table|database)|truncate\s+table|chmod\b[^\n]*777|(?:npm|pnpm|yarn|cargo)\s+publish|twine\s+upload)\b)|(?:Remove-Item\b[^\n]*-Recurse[^\n]*-Force)|(?:\bdd\b[^\n]*\bof=\/dev\/)|(?:\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|python|node|perl)\b)|(?:\b(?:iwr|Invoke-WebRequest|irm|Invoke-RestMethod)\b[^\n|]*\|\s*(?:iex|Invoke-Expression)\b)|(?:(?:^|[;&|]\s*)(?:sudo|su|runas)\s+)|(?:\bdocker\s+run\b[^\n]*(?:--privileged|-v\s+\/:\/|--pid=host))/i;
+
+const NATIVE_READONLY_SHELL_RE =
+  /^\s*(?:git\s+(?:status|diff|log|show|branch|rev-parse)\b|ls\b|dir\b|cat\b|type\b|head\b|tail\b|rg\b|grep\b|pwd\b|which\b|where\b|echo\b|Get-ChildItem\b|Get-Content\b|Select-String\b|Write-Output\b|Get-Process\b|node\s+--check\b)/i;
+
+function inferNativeToolKind(
+  toolCall: Record<string, unknown>,
+  rawInput: Record<string, unknown>,
+  title?: string,
+): ToolKind {
+  if (title && (/^mcp\s+tool\b/i.test(title) || /^mcp__/i.test(title))) {
+    return 'mcp';
+  }
+  const mapped = mapToolKind(asNonEmptyString(toolCall.kind));
+  if (mapped !== 'other') return mapped;
+  if (Array.isArray(toolCall.content) && toolCall.content.some((item) => isRecord(item) && item.type === 'diff')) {
+    return 'file_edit';
+  }
+  if (
+    'Content' in rawInput || 'Replacement' in rawInput || 'ReplacementContent' in rawInput ||
+    'Edits' in rawInput || 'CodeContent' in rawInput || 'new_string' in rawInput || 'content' in rawInput
+  ) {
+    return 'file_edit';
+  }
+  if ('CommandLine' in rawInput || 'commandLine' in rawInput || 'command' in rawInput || 'cmd' in rawInput) {
+    return 'shell';
+  }
+  if ('Path' in rawInput || 'AbsolutePath' in rawInput || 'TargetFile' in rawInput || 'file_path' in rawInput || 'path' in rawInput) {
+    return 'file_read';
+  }
+  return 'other';
+}
+
+function classifyBaseRisk(
+  toolKind: ToolKind,
+  securityWarnings: readonly string[],
+  commandOrSummary?: string,
+): RiskLevel {
   if (securityWarnings.length > 0) return 'high';
-  if (toolKind === 'shell') return 'high';
+  if (toolKind === 'shell') {
+    const text = (commandOrSummary ?? '').trim();
+    if (text && NATIVE_DESTRUCTIVE_SHELL_RE.test(text)) return 'high';
+    if (text && NATIVE_READONLY_SHELL_RE.test(text) && !/[|;&`]|\$\(|>\s*[^&]/.test(text)) return 'low';
+    return 'medium';
+  }
   if (toolKind === 'file_edit' || toolKind === 'mcp') return 'medium';
   return 'low';
 }
@@ -311,12 +354,18 @@ function parsePermissionRequest(params: Record<string, unknown>): ParseWireReque
     };
   }
 
-  const toolKind = mapToolKind(asNonEmptyString(toolCall.kind));
   const toolName =
     asNonEmptyString(toolCall.title) ??
     asNonEmptyString(params.title) ??
     asNonEmptyString(toolCall.kind) ??
     'Tool Permission';
+  const toolKind = inferNativeToolKind(toolCall, rawInput, toolName);
+  const commandText =
+    asNonEmptyString(rawInput.CommandLine) ??
+    asNonEmptyString(rawInput.commandLine) ??
+    asNonEmptyString(rawInput.command) ??
+    asNonEmptyString(rawInput.cmd) ??
+    toolName;
   const baseSummary =
     asNonEmptyString(params.description) ??
     asNonEmptyString(toolCall.title) ??
@@ -345,7 +394,7 @@ function parsePermissionRequest(params: Record<string, unknown>): ParseWireReque
       legacyRequestKind,
       summary,
       diffPreview,
-      riskLevel: classifyBaseRisk(toolKind, securityWarnings),
+      riskLevel: classifyBaseRisk(toolKind, securityWarnings, commandText),
       rawInput: Object.keys(rawInput).length > 0 ? rawInput : toolCall,
       options,
       securityWarnings,

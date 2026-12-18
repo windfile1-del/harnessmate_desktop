@@ -32,6 +32,7 @@ import { HarnessBadge } from '../../components/BrandMark';
 import { ModelPicker } from '../../components/ModelPicker';
 import { MetricMini, PillTab } from '../../components/StudioModalControls';
 import { LocalInstallForm } from './LocalInstallForm';
+import { approveInstall, catalogKey, catalogRequest, displaySource } from './install-review';
 
 import { PluginLogsPanel } from './PluginLogsPanel';
 import { PluginPermissionsEditor } from './PluginPermissionsEditor';
@@ -93,7 +94,8 @@ export function PluginStudioModal({ bridge }: { onClose: () => void; bridge: Tru
   } = useAppStore();
 
   const previewWorkspace = workspaces.find(({ id }) => id === selectedWorkspaceId) ?? workspaces[0];
-  const [tab, setTab] = useState<'installed' | 'catalog' | 'install' | 'dev' | 'logs' | 'composition'>('installed');
+  const [tab, setTab] = useState<'installed' | 'catalog' | 'install' | 'dev' | 'logs' | 'composition'>(
+    bridge.props.pluginTab === 'catalog' || bridge.props.pluginTab === 'install' ? bridge.props.pluginTab : 'installed');
   const [composition, setComposition] = useState<Awaited<ReturnType<typeof daemonApi.getPluginComposition>>>();
   const [registryState, setRegistryState] = useState<PluginRegistryStateDto>();
   const [registryUrlsInput, setRegistryUrlsInput] = useState('');
@@ -107,10 +109,25 @@ export function PluginStudioModal({ bridge }: { onClose: () => void; bridge: Tru
   const [editing, setEditing] = useState<{ manifest: PluginManifest; digest: string }>();
   const [permissionPluginId, setPermissionPluginId] = useState<string>();
   const permissionPlugin = plugins.find(p => (p.instanceId ?? p.id) === permissionPluginId);
-  const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('all');
+  const [query, setQuery] = useState(typeof bridge.props.pluginId === 'string' ? bridge.props.pluginId : '');
+  const [actionError, setActionError] = useState('');
+  useEffect(() => {
+    let previous = [bridge.props.pluginTab, bridge.props.pluginId];
+    return bridge.onContext?.((_session, props) => {
+      if (previous[0] === props.pluginTab && previous[1] === props.pluginId) return;
+      previous = [props.pluginTab, props.pluginId];
+      if (props.pluginTab !== 'installed' && props.pluginTab !== 'catalog' && props.pluginTab !== 'install') return;
+      setTab(props.pluginTab);
+      setFilter('all');
+      setQuery(typeof props.pluginId === 'string' ? props.pluginId : '');
+      setActionError('');
+    });
+  }, [bridge]);
+  const catalog = pluginCatalog.filter(p => [p.name, p.id, p.description, p.publisherName].join(' ').toLowerCase()
+    .includes(query.trim().toLowerCase()));
   const visible = plugins.filter(p => {
-    if (filter === 'attention' && !p.loadError && p.runtimeState !== 'FAILED' && p.runtimeState !== 'PENDING') return false;
+    if (filter === 'attention' && !p.requiresReconfirmation && !p.loadError && p.runtimeState !== 'FAILED' && p.runtimeState !== 'PENDING') return false;
     if (filter === 'disabled' && p.enabled) return false;
     if (filter === 'active' && !p.enabled) return false;
     return [p.name,p.id,p.instanceId,p.description,...(p.provides ?? [])].join(' ').toLowerCase().includes(query.trim().toLowerCase());
@@ -119,8 +136,13 @@ export function PluginStudioModal({ bridge }: { onClose: () => void; bridge: Tru
   useEffect(() => bridge.surfaces.onSlotsChanged(() => setRenderFailures(bridge.surfaces.getRenderFailures())), [bridge]);
   const runPluginAction = async (action: () => Promise<void>) => {
     setBusy(true);
+    setActionError('');
     try { await action(); }
-    catch (err) { pushToast({ kind: 'error', title: '插件操作失败', body: err instanceof Error ? err.message : String(err) }); }
+    catch (err) {
+      const body = err instanceof Error ? err.message : String(err);
+      setActionError(body);
+      pushToast({ kind: 'error', title: '插件操作失败', body });
+    }
     finally { setBusy(false); }
   };
 
@@ -136,8 +158,9 @@ export function PluginStudioModal({ bridge }: { onClose: () => void; bridge: Tru
   }, [plugins, pluginPermissionRevision, previewWorkspace?.id, pushToast]);
 
   useEffect(() => {
-    if (selectedSessionId) void refreshSessionBindings(selectedSessionId).catch(() => {});
-  }, [selectedSessionId, plugins, refreshSessionBindings]);
+    if (selectedSessionId) void refreshSessionBindings(selectedSessionId).catch((err: Error) =>
+      pushToast({ kind: 'error', title: '无法读取会话绑定', body: err.message }));
+  }, [selectedSessionId, plugins, refreshSessionBindings, pushToast]);
 
   useEffect(() => {
     if (tab !== 'catalog') return;
@@ -147,39 +170,30 @@ export function PluginStudioModal({ bridge }: { onClose: () => void; bridge: Tru
       setRegistryState(registry);
       setRegistryUrlsInput(registry.indexUrls.join('\n'));
       setRequireSigned(registry.requireSigned);
-    }).catch(() => {});
+    }).catch((err: Error) => { if (current) setActionError('无法读取远程索引：' + err.message); });
     return () => { current = false; };
   }, [tab]);
 
-  const handleInstallCatalog = async (item: PluginCatalogItem) => {
-    setBusy(true);
-    try {
-      const request = item.source === 'remote'
-        ? ({ mode: 'remote_index', pluginId: item.id, version: item.version } as const)
-        : ({ mode: 'catalog', catalogId: item.id } as const);
-      const preview = await daemonApi.previewPlugin(request);
-      if (preview.requiresTrust) {
-        const { harnesses, mcpPresets } = preview.manifest.contributes;
-        const targets = [
-          ...(preview.manifest.main ? [`隔离代码入口: ${preview.manifest.main}`] : []),
-          ...(harnesses ?? []).map(({ command, args }) => [command, ...args].join(' ')),
-          ...(mcpPresets ?? []).map(({ name, command, args, url }) =>
-            name + ' · ' + (command ? [command, ...(args ?? [])].join(' ') : url ?? '')),
-        ];
-        if (!window.confirm([`信任并安装 ${preview.manifest.name}？`, ...targets].join('\n'))) return;
-      }
-      await installPlugin({ ...request, expectedDigest: preview.digest, expectedInstalledDigest: preview.installedDigest,
-        trustCode: preview.requiresTrust });
-    } catch (err) {
-      pushToast({
-        kind: 'error',
-        title: '安装失败',
-        body: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setBusy(false);
-    }
-  };
+  const handleInstallCatalog = (item: PluginCatalogItem) => runPluginAction(async () => {
+    const request = catalogRequest(item);
+    const preview = await daemonApi.previewPlugin(request);
+    const approved = approveInstall(request, preview, msg => window.confirm(msg));
+    if (!approved) return;
+    await installPlugin(approved);
+    setQuery(item.id);
+    setFilter('all');
+    setTab('installed');
+  });
+
+  const handleReconfirm = (pluginId: string, digest?: string) => runPluginAction(async () => {
+    const request = { mode: 'installed', pluginId } as const;
+    const preview = await daemonApi.previewPlugin(request);
+    const approved = approveInstall(request, preview, msg => window.confirm(msg), digest);
+    if (!approved) return;
+    await installPlugin(approved);
+    setFilter('all');
+    pushToast({ kind: 'success', title: '已重新确认插件快照', body: pluginId });
+  });
 
   const handleSaveRegistry = async () => {
     setBusy(true);
@@ -283,6 +297,8 @@ export function PluginStudioModal({ bridge }: { onClose: () => void; bridge: Tru
       </div>
 
       <div className="min-w-0 py-4">
+        {actionError && <p role="alert" className="mb-3 break-words text-[var(--accent-rose)]">{actionError}
+          <button type="button" onClick={() => setActionError('')}>关闭</button></p>}
         {composition?.safeMode && (
           <p role="status" className="mb-3 text-[12px] text-[var(--text-secondary)]">
             安全模式正在使用内置组合。恢复完成后，可从托盘重新正常启动。
@@ -393,6 +409,9 @@ export function PluginStudioModal({ bridge }: { onClose: () => void; bridge: Tru
                   <p className="mt-1 text-[11.8px] leading-relaxed text-[var(--text-secondary)]">
                     {p.instanceId && p.instanceId !== p.id && <code>{p.instanceId} · </code>}{p.description}
                   </p>
+                  {p.requiresReconfirmation && <p className="mt-1 text-[11.8px] text-[var(--accent-star)]">
+                    已安装的快照缺少明确的信任记录。核对来源和执行入口后，可由你重新确认。
+                  </p>}
                   {p.loadError && <p className="mt-1 break-words text-[11.8px] text-[var(--accent-rose)]">{p.loadError}</p>}
                   {renderFailures.filter((f) => f.pluginId === p.id).map((failure) => (
                     <p key={failure.id} className="mt-1 break-words text-[11px] text-[var(--accent-rose)]">
@@ -468,6 +487,11 @@ export function PluginStudioModal({ bridge }: { onClose: () => void; bridge: Tru
                       日志
                     </button>
                   )}
+                  {p.requiresReconfirmation && !p.builtin && !p.devMode && (
+                    <button type="button" className="text-[11px] text-[var(--accent-indigo)]"
+                      disabled={busy || !!composition?.safeMode || !p.packageDigest}
+                      onClick={() => void handleReconfirm(p.id, p.packageDigest)}>重新确认信任</button>
+                  )}
                   {p.devMode && (
                     <button
                       type="button"
@@ -486,10 +510,15 @@ export function PluginStudioModal({ bridge }: { onClose: () => void; bridge: Tru
                       onClick={() => setPermissionPluginId(p.instanceId ?? p.id)}>工作区授权</button>}
                   {p.canRollback && <button type="button" disabled={busy} className="text-[11px] text-[var(--accent-indigo)]"
                     onClick={() => void runPluginAction(() => rollbackPlugin(p.id))}>回退</button>}
-                  {!p.builtin && !p.loadError && p.packageDigest && GeneratedPluginManifestSchema.safeParse(PluginManifestSchema.parse(p)).success && (
-                    <button type="button" disabled={busy} className="text-[11px] text-[var(--accent-indigo)]"
-                      onClick={() => void openDeveloperTools({ editing: { manifest: PluginManifestSchema.parse(p), digest: p.packageDigest! } })}>AI 改版</button>
-                  )}
+                  {(() => {
+                    if (p.builtin || p.loadError || !p.packageDigest) return null;
+                    const parsedManifest = PluginManifestSchema.safeParse(p);
+                    if (!parsedManifest.success || !GeneratedPluginManifestSchema.safeParse(parsedManifest.data).success) return null;
+                    return (
+                      <button type="button" disabled={busy} className="text-[11px] text-[var(--accent-indigo)]"
+                        onClick={() => void openDeveloperTools({ editing: { manifest: parsedManifest.data, digest: p.packageDigest! } })}>AI 改版</button>
+                    );
+                  })()}
                   {!p.builtin && (
                     <button
                       type="button"
@@ -650,13 +679,19 @@ export function PluginStudioModal({ bridge }: { onClose: () => void; bridge: Tru
               </div>
             )}
 
-            {pluginCatalog.map((item) => {
+            <div className="plugin-filter">
+              <input type="search" placeholder="搜索名称、插件 ID 或发布者" aria-label="筛选插件版本" value={query} onChange={e => setQuery(e.target.value)}/>
+              {query && <button type="button" onClick={() => setQuery('')}>显示全部</button>}
+            </div>
+            {!catalog.length && <p role="status">未找到匹配的版本。可刷新索引，或从本地目录导入。</p>}
+            {catalog.map((item) => {
+              const existing = plugins.find(p => p.id === item.id && !p.devMode);
               const incompatible = item.compatible === false;
               const invalidSig = item.signatureStatus === 'invalid';
               const blocked = incompatible || invalidSig;
               return (
                 <div
-                  key={`${item.source ?? 'builtin'}:${item.id}:${item.version}`}
+                  key={catalogKey(item)}
                   className="flex items-start justify-between gap-3 rounded-xl p-3.5"
                   style={{
                     backgroundColor: 'var(--bg-elevated)',
@@ -709,6 +744,11 @@ export function PluginStudioModal({ bridge }: { onClose: () => void; bridge: Tru
                     <p className="mt-1 text-[11.8px] leading-relaxed text-[var(--text-secondary)]">
                       {item.description}
                     </p>
+                    <p className="mt-1 break-all text-[11px] text-[var(--text-muted)]">
+                      {item.source === 'remote' ? displaySource(item.registryUrl ?? '') : '内置目录'} · {item.id}
+                      {existing && ' · 已装 v' + existing.version}
+                      {item.packageDigest && ' · SHA-256 ' + item.packageDigest}
+                    </p>
                     {incompatible && item.incompatibleReason && (
                       <p className="mt-1 text-[11px] text-[var(--accent-rose)]">{item.incompatibleReason}</p>
                     )}
@@ -716,7 +756,7 @@ export function PluginStudioModal({ bridge }: { onClose: () => void; bridge: Tru
 
                   <button
                     type="button"
-                    disabled={busy || item.installed || blocked}
+                    disabled={busy || item.installed || blocked || !!composition?.safeMode}
                     title={incompatible ? (item.incompatibleReason ?? '与当前插件 API 不兼容') : invalidSig ? '发布者签名校验失败' : undefined}
                     onClick={() => void handleInstallCatalog(item)}
                     className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-xl px-3 py-1.5 text-[12px] font-medium transition-opacity disabled:cursor-default disabled:opacity-55"
@@ -736,7 +776,7 @@ export function PluginStudioModal({ bridge }: { onClose: () => void; bridge: Tru
                       <>签名无效</>
                     ) : (
                       <>
-                        <Download size={12.5} /> 安装
+                        <Download size={12.5} /> {!existing ? '安装' : existing.version === item.version ? '重新安装' : '切换至 v' + item.version}
                       </>
                     )}
                   </button>
@@ -747,7 +787,7 @@ export function PluginStudioModal({ bridge }: { onClose: () => void; bridge: Tru
         )}
 
         {tab === 'install' && (
-          <LocalInstallForm initialManifest={editing ? JSON.stringify(editing.manifest, null, 2) : MANIFEST_TEMPLATE} onInstalled={() => { setEditing(undefined); setTab('installed'); }} />
+          <LocalInstallForm initialManifest={editing ? JSON.stringify(editing.manifest, null, 2) : MANIFEST_TEMPLATE} onInstalled={() => { setEditing(undefined); setQuery(''); setTab('installed'); }} />
         )}
         {tab === 'logs' && (
           <PluginLogsPanel plugins={plugins} initialPluginId={logTargetPluginId} />
@@ -867,7 +907,7 @@ export function PluginStudioModal({ bridge }: { onClose: () => void; bridge: Tru
               </p>
             </div>
             {composition.entries.map((entry) => {
-              const plugin = plugins.find(({ id }) => id === entry.name);
+              const plugin = plugins.find((x) => (x.instanceId ?? x.id) === entry.id) ?? plugins.find(({ id }) => id === entry.name);
               return <div key={entry.id} className="rounded-xl border border-[var(--border-hairline)] p-3">
                 <div className="flex flex-wrap justify-between gap-2 text-[var(--text-primary)]">
                   <span>{plugin?.name ?? entry.name} <span className="text-[var(--text-muted)]">· {entry.id}</span></span>

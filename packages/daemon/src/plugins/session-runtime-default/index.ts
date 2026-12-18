@@ -1840,6 +1840,23 @@ export function createDefaultSessionRuntimePlugin(
             throw new PluginApiError('E_CONFLICT', '请在可继续的会话中启动原生轮次');
           }
           const targetAdapter = resolveCurrentAdapter(sessionDto, effectiveHarnessId);
+          if (legacyOpts?.pairedOrigin) {
+            // Revalidate in the runtime lock: between a phone selecting a session
+            // and sending, a desktop may have switched engine, started a turn,
+            // or changed permissions. Duplicate receipts were returned above.
+            if (!req.requireCurrentHarness || sessionDto.status === 'running' ||
+                sessionDto.status === 'awaiting_approval' || sessionDto.pendingApprovalCount > 0) {
+              throw new PluginApiError('E_CONFLICT', '会话正在执行或等待审批，未插入新消息');
+            }
+            if (sessionDto.importMode === 'mirror') {
+              throw new PluginApiError('E_PERMISSION_DENIED', '只读镜像不接受远程任务');
+            }
+            if (legacyOpts.pairedOrigin === 'model' &&
+                (sessionDto.permissionMode !== 'manual' || !targetAdapter.capabilities.permissionModes.includes('manual') ||
+                  targetAdapter.kind === 'agy' || targetAdapter.driverId === 'agy' || legacyOpts.dispatchProvenance)) {
+              throw new PluginApiError('E_PERMISSION_DENIED', '模型委派需要支持手动审批的非 AGY 会话');
+            }
+          }
           if (req.driverProviderInstanceId && targetAdapter.providerInstanceId !== req.driverProviderInstanceId) {
             throw new PluginApiError('E_CONFLICT', '当前会话的驱动提供方已切换');
           }
@@ -2476,7 +2493,10 @@ export function createDefaultSessionRuntimePlugin(
           if (!active) {
             return peerErr('plugin_disabled', `默认会话运行插件 (${runtimeInstanceId}) 已停用`);
           }
-          await flushSessionDeltasAndWait(req.sessionId);
+          await Promise.race([
+            flushSessionDeltasAndWait(req.sessionId),
+            new Promise<void>((r) => { const t = setTimeout(r, 1000); t.unref?.(); }),
+          ]);
           const meta = activeTurnMeta.get(req.sessionId);
           const found = await findSessionWithProvider(pluginManager, req.sessionId, meta?.dataInstanceId);
           const targetHarnessId = meta?.harnessId ?? found?.session.harnessId;
@@ -2500,7 +2520,10 @@ export function createDefaultSessionRuntimePlugin(
                 deps.nativePort.notifyCancelRequested(entry.nativeBinding, cancelScope);
                 return peerOk({ interrupted: true });
               }
-              await entry.handle.interrupt().catch(() => {});
+              await Promise.race([
+                entry.handle.interrupt().catch(() => {}),
+                new Promise<void>((r) => { const t = setTimeout(r, 2000); t.unref?.(); }),
+              ]);
             }
           }
 
@@ -2547,7 +2570,7 @@ export function createDefaultSessionRuntimePlugin(
                 }).then(() => { meta.terminalStatus = 'cancelled'; }).catch(() => {});
               });
             }
-          } else if (found && found.session.status === 'running') {
+          } else if (found && (found.session.status === 'running' || found.session.status === 'awaiting_approval')) {
             await enqueueSessionCommit(req.sessionId, async () => {
               await commitToData(req.sessionId, found.provider.instanceId, {
                 sessionId: req.sessionId,
@@ -2685,6 +2708,10 @@ export function createDefaultSessionRuntimePlugin(
               note = '当前驱动不支持热切换配置，已释放旧句柄并在下次发送时应用';
             }
           } else {
+            if (req.patch.permissionMode !== undefined && live && !live.disposed) {
+              live.requestedPermissionMode = updated.permissionMode as PermissionMode;
+              live.handle.syncPermissionMode?.(updated.permissionMode as PermissionMode);
+            }
             const targetAdapter = deps.driverPort.getAdapter(updated.harnessId, {
               sessionId: req.sessionId,
               workspaceId: updated.workspaceId,

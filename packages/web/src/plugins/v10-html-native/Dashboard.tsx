@@ -1,7 +1,9 @@
 import { useState } from 'react';
 import type { Session } from '@harnessmate/protocol';
+import { getCliEngineVisual } from './engine-profiles';
 import { sceneFor } from './WorkSignal';
 import { Landscape } from './Landscape';
+import { AtelierSelect } from './AtelierSelect';
 import { Icon } from './blue-ui';
 import type { DeskApp } from './desk-types';
 
@@ -43,9 +45,9 @@ export function Dashboard({app, draftIds, open, onNew}: {
         </button>}
         <div className="desk-project">
           <Icon name="folder" size={15}/>
-          {app.workspaces.length>1?<select aria-label="切换项目" value={work?.id} onChange={e=>{
+          {app.workspaces.length>1?<AtelierSelect aria-label="切换项目" value={work?.id} onChange={e=>{
             app.chooseWorkspace(e.target.value);setFilter('最近');setLimit(6);
-          }}>{app.workspaces.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</select>:'当前项目'}
+          }}>{app.workspaces.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</AtelierSelect>:'当前项目'}
           {work&&<button type="button" className="iconbtn" aria-label="项目设置" title="项目设置"
             onClick={()=>app.go('project-detail',work.id)}><Icon name="settings"/></button>}
         </div>
@@ -99,12 +101,15 @@ export function Dashboard({app, draftIds, open, onNew}: {
           </section>
           <section className="desk-panel"><header><h2>引擎 <small>{app.connected?ready.length+' 个就绪':'离线'}</small></h2>
             <button className="text-btn" onClick={()=>app.go('connect')}>管理引擎 <Icon name="chevron" size={12}/></button></header>
-            {app.harnesses.map(h=><button key={h.id} className="desk-row" onClick={()=>app.go('engine-detail',h.id)}>
-              <Icon name={h.kind==='claude'?'sun':h.kind==='agy'?'spark':'terminal'}/>
-              <span className="desk-label"><strong>{h.displayName}</strong></span>
-              <small className={app.connected&&h.health==='ready'?'desk-good':''}>{!app.connected?'离线':h.health==='ready'?'已就绪':'查看状态'}</small>
-              <Icon name="chevron" size={12}/>
-            </button>)}
+            <div className="desk-engine-list">{[...app.harnesses].sort((a,b)=>Number(b.health==='ready')-Number(a.health==='ready')).map(h=>{
+              const visual = getCliEngineVisual(h.kind, h.id);
+              return <button key={h.id} className="desk-row" onClick={()=>app.go('engine-detail',h.id)}>
+                <span className={`eng-icon ${visual.toneClass}`} data-engine={h.kind}><Icon name={visual.icon} size={13}/></span>
+                <span className="desk-label"><strong>{h.displayName}</strong></span>
+                <small className={app.connected&&h.health==='ready'?'desk-good':''}>{!app.connected?'离线':h.health==='ready'?'已就绪':'查看状态'}</small>
+                <Icon name="chevron" size={12}/>
+              </button>;
+            })}</div>
             {!app.harnesses.length&&<p className="desk-clear">暂无已连接的引擎</p>}
           </section>
         </div>

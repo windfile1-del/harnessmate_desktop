@@ -372,8 +372,15 @@ export const InstallPluginRequestSchema = z.union([
     ...pluginInstallConfirmation,
   }),
   z.object({
+    mode: z.literal('installed'),
+    pluginId: z.string().min(1),
+    ...pluginInstallConfirmation,
+  }),
+  z.object({
     mode: z.literal('remote_index'),
     pluginId: z.string().min(1),
+    registryUrl: z.string().min(1).optional(),
+    packageDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     version: z.string().optional(),
     allowUntrusted: z.boolean().optional(),
     ...pluginInstallConfirmation,

@@ -50,6 +50,118 @@ import {
 } from './agy-turn-outcome.js';
 import { probeAgyUsageViaCli } from './agy-usage.js';
 
+const EFFORT_SORT_ORDER: readonly ReasoningEffort[] = [
+  'none',
+  'disabled',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+];
+const EFFORT_SUFFIX_RE = /^(.+)-(none|disabled|low|medium|high|xhigh|max|ultra)$/i;
+const DISPLAY_EFFORT_TAG_RE = /\s*\((?:none|off|disabled|low|medium|high|xhigh|max|ultra)\)\s*$/i;
+
+function splitAgyEffortVariantId(modelId: string): { baseId: string; effort: ReasoningEffort } | null {
+  const match = EFFORT_SUFFIX_RE.exec(modelId.trim());
+  if (!match) return null;
+  const baseId = match[1]?.trim();
+  const effort = match[2]?.toLowerCase() as ReasoningEffort;
+  if (!baseId || !EFFORT_SORT_ORDER.includes(effort)) return null;
+  return { baseId, effort };
+}
+
+/**
+ * Collapses flat AGY effort-suffixed model variants (e.g. `gemini-4-neon-low`,
+ * `gemini-4-neon-medium`, `gemini-4-neon-high`, `gemini-4-neon-xhigh`) into a
+ * single base model entry (`gemini-4-neon`) with `supportedEfforts` and
+ * `defaultEffort`. Singletons without sibling effort variants are left intact.
+ */
+export function collapseAgyEffortModels(models: readonly HarnessModelInfo[]): HarnessModelInfo[] {
+  const variantCounts = new Map<string, number>();
+  for (const m of models) {
+    const parsed = splitAgyEffortVariantId(m.id);
+    if (parsed) {
+      variantCounts.set(parsed.baseId, (variantCounts.get(parsed.baseId) ?? 0) + 1);
+    }
+  }
+
+  const collapsed: HarnessModelInfo[] = [];
+  const groupedByBase = new Map<
+    string,
+    {
+      index: number;
+      efforts: Set<ReasoningEffort>;
+      defaultEffort?: ReasoningEffort;
+      firstEffort?: ReasoningEffort;
+      isDefault: boolean;
+    }
+  >();
+
+  for (const m of models) {
+    const parsed = splitAgyEffortVariantId(m.id);
+    if (!parsed || (variantCounts.get(parsed.baseId) ?? 0) < 2) {
+      collapsed.push(m);
+      continue;
+    }
+
+    const existing = groupedByBase.get(parsed.baseId);
+    if (!existing) {
+      const cleanName = m.displayName.replace(DISPLAY_EFFORT_TAG_RE, '').trim() || parsed.baseId;
+      const entry: HarnessModelInfo = {
+        ...m,
+        id: parsed.baseId,
+        displayName: cleanName,
+        group: m.group ?? classifyAgyModelGroup(parsed.baseId),
+      };
+      const index = collapsed.push(entry) - 1;
+      groupedByBase.set(parsed.baseId, {
+        index,
+        efforts: new Set([parsed.effort]),
+        defaultEffort: m.isDefault ? parsed.effort : undefined,
+        firstEffort: parsed.effort,
+        isDefault: Boolean(m.isDefault),
+      });
+    } else {
+      existing.efforts.add(parsed.effort);
+      if (m.isDefault) {
+        existing.isDefault = true;
+        existing.defaultEffort = parsed.effort;
+      }
+      const target = collapsed[existing.index]!;
+      if (!target.contextWindow && m.contextWindow) {
+        collapsed[existing.index] = { ...target, contextWindow: m.contextWindow };
+      }
+    }
+  }
+
+  for (const group of groupedByBase.values()) {
+    const sortedEfforts = EFFORT_SORT_ORDER.filter((e) => group.efforts.has(e));
+    const current = collapsed[group.index]!;
+    const mergedEfforts = current.supportedEfforts?.length
+      ? EFFORT_SORT_ORDER.filter(
+          (e) => group.efforts.has(e) || current.supportedEfforts!.includes(e),
+        )
+      : sortedEfforts;
+    const preferredDefault =
+      group.defaultEffort ??
+      (mergedEfforts.includes('high')
+        ? 'high'
+        : mergedEfforts.includes('medium')
+          ? 'medium'
+          : group.firstEffort ?? mergedEfforts[0]);
+    collapsed[group.index] = {
+      ...current,
+      isDefault: group.isDefault,
+      supportedEfforts: mergedEfforts,
+      ...(preferredDefault ? { defaultEffort: preferredDefault } : {}),
+    };
+  }
+
+  return collapsed;
+}
+
 export function classifyAgyModelGroup(modelId: string): string {
   if (modelId.startsWith('gemini-pro-orchestrator')) return 'Orchestrator (Planner + Executor)';
   if (modelId.startsWith('gemini-')) return 'Google Gemini';
@@ -104,10 +216,11 @@ export async function probeAgyModelsCli(
           });
         }
       }
-      if (models.length > 0) {
-        agyModelsCache.set(cacheKey, { models, expiresAt: Date.now() + 5 * 60_000 });
+      const collapsedModels = collapseAgyEffortModels(models);
+      if (collapsedModels.length > 0) {
+        agyModelsCache.set(cacheKey, { models: collapsedModels, expiresAt: Date.now() + 5 * 60_000 });
       }
-      return models;
+      return collapsedModels;
     })
     .finally(() => {
       agyModelsInflight.delete(cacheKey);
@@ -489,7 +602,8 @@ export class AgyAdapter extends AcpAdapter {
   }
 
   private enrichModelsWithObservedEfforts(models: HarnessModelInfo[]): HarnessModelInfo[] {
-    return models.map((m) => {
+    const collapsed = collapseAgyEffortModels(models);
+    return collapsed.map((m) => {
       const cachedEfforts = this.effortCache.get(m.id);
       return {
         ...m,
@@ -497,6 +611,19 @@ export class AgyAdapter extends AcpAdapter {
         ...(cachedEfforts && cachedEfforts.length > 0 ? { supportedEfforts: cachedEfforts } : {}),
       };
     });
+  }
+
+  private resolveCollapsedDefaultModelId(
+    rawDefaultId: string | null | undefined,
+    models: readonly HarnessModelInfo[],
+  ): string | null {
+    if (!rawDefaultId) return models[0]?.id ?? null;
+    if (models.some((m) => m.id === rawDefaultId)) return rawDefaultId;
+    const parsed = splitAgyEffortVariantId(rawDefaultId);
+    if (parsed && models.some((m) => m.id === parsed.baseId)) {
+      return parsed.baseId;
+    }
+    return rawDefaultId;
   }
 
   getProfile(): AgyProfileConfig {
@@ -573,6 +700,7 @@ export class AgyAdapter extends AcpAdapter {
   override async probePassive() {
     const info = await super.probePassive();
     const enrichedModels = this.enrichModelsWithObservedEfforts(info.models);
+    const defaultModelId = this.resolveCollapsedDefaultModelId(info.defaultModelId, enrichedModels);
     if (
       info.health === 'ready' &&
       this.profileConfig.isolationMode === 'profile_isolated' &&
@@ -582,6 +710,7 @@ export class AgyAdapter extends AcpAdapter {
       return {
         ...info,
         models: enrichedModels,
+        defaultModelId,
         health: 'unauthenticated' as const,
         healthMessage: 'AGY 隔离账号尚未登录，请在设置中完成官方 Google 登录',
       };
@@ -589,6 +718,7 @@ export class AgyAdapter extends AcpAdapter {
     return {
       ...info,
       models: enrichedModels,
+      defaultModelId,
     };
   }
 
@@ -639,9 +769,11 @@ export class AgyAdapter extends AcpAdapter {
   override async probeAcpSessionMetadata(binaryPathOverride?: string, forceRefresh = false) {
     this.ensureProfilePrepared();
     const snap = await super.probeAcpSessionMetadata(binaryPathOverride, forceRefresh);
+    const models = this.enrichModelsWithObservedEfforts(snap.models);
     return {
       ...snap,
-      models: this.enrichModelsWithObservedEfforts(snap.models),
+      models,
+      defaultModelId: this.resolveCollapsedDefaultModelId(snap.defaultModelId, models),
     };
   }
 

@@ -1,0 +1,39 @@
+{
+  "id": "core.harness.kiro",
+  "name": "Kiro CLI 引擎插件",
+  "version": "1.0.0",
+  "description": "接入本机 AWS Kiro CLI (kiro-cli acp)，支持自定义 Agent 档案、引擎版本切换与 ACP 会话。",
+  "author": "HarnessMate Core",
+  "category": "harness",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "harness.driver.v1",
+    "harness.driver.kiro.v1",
+    "harness.kiro"
+  ],
+  "contributes": {
+    "settingsVersion": 1,
+    "settings": {
+      "binaryPath": {
+        "type": "string",
+        "description": "kiro-cli 可执行文件路径"
+      },
+      "agentEngine": {
+        "type": "string",
+        "description": "Agent 引擎版本（auto / v3 / v2）"
+      },
+      "agentName": {
+        "type": "string",
+        "description": "启动时指定的 --agent 档案名"
+      },
+      "homeDir": {
+        "type": "string",
+        "description": "KIRO_HOME 配置目录"
+      },
+      "instances": {
+        "type": "array"
+      }
+    }
+  }
+}

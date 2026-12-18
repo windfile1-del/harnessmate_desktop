@@ -357,7 +357,9 @@ describe('Real stdio Mock CLI Adapters + Daemon + HM-Remote v1', () => {
 
     // Turn completion can be observed in HTTP before later diagnostic/projection
     // events commit. The replay marker names the snapshot we should compare.
-    const persisted = await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/events?afterSeq=2`);
+    const persisted = await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/events?afterSeq=2`, {
+      headers: { Authorization: `Bearer ${mobileToken}` },
+    });
     expect(persisted.status).toBe(200);
     const page = await persisted.json();
     expect(page.hasMore).toBe(false);

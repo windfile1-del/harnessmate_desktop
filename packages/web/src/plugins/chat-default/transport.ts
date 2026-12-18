@@ -5,8 +5,6 @@ import { frontendPerfDiagnostics } from '../../lib/perf-diagnostics';
 import type { AppState } from '../../stores/app-store';
 import { createViewStatePersistence, type ViewStatePatch } from './view-state-persistence';
 import { restoreTimelinePosition, setTimelinePersistence } from './work-groups';
-import { readRuntimeContextSnapshot } from './blue-fold-context';
-import { isBlueFoldAppearance } from '../../lib/blue-fold-appearance';
 
 export interface PageBridge {
   instanceId: string;
@@ -383,7 +381,6 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
 
       let lastFrameCommitAt = 0;
       const seenAssistantTurns = new Set<string>();
-      let requestedContextIdentityRefresh: string | undefined;
 
       const commitReadyEvents = (ready: CanonicalEvent[]) => {
         if (!ready.length || !current()) return;
@@ -428,26 +425,7 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
               : { ...state.eventsBySession, [id]: nextFlat },
           };
         });
-        // Native readiness can update the session DTO without a status event. Resolve
-        // the claimed identity through the bound session read before the meter uses it.
-        const selected = store.getState().sessions.find((item) => item.id === id);
-        let contextIdentityToVerify: string | undefined;
-        if (selected && isBlueFoldAppearance(activeBridge.props.hmChatAppearance)) {
-          const latest = ready.findLast((event) =>
-            event.type === 'session.harness_switched' ||
-            (event.type === 'usage.updated' && event.payload.harnessId === selected.harnessId),
-          );
-          const snapshot = latest ? readRuntimeContextSnapshot(latest) : null;
-          if (snapshot && latest?.sessionId === id && snapshot.requestedModel === selected.model &&
-            (snapshot.nativeSessionId !== selected.nativeSessionId || snapshot.actualModel !== (selected.actualModel ?? null))) {
-            const key = JSON.stringify([snapshot.harnessId, snapshot.nativeSessionId, snapshot.requestedModel, snapshot.actualModel]);
-            if (key !== requestedContextIdentityRefresh) {
-              requestedContextIdentityRefresh = key;
-              contextIdentityToVerify = key;
-            }
-          }
-        }
-        const needsSessionRefresh = Boolean(contextIdentityToVerify) || ready.some(
+        const needsSessionRefresh = ready.some(
           (event) =>
             event.type === 'turn.completed' ||
             event.type === 'turn.failed' ||
@@ -466,9 +444,7 @@ export function startView(store: StoreApi<ChatPluginState>, bridgeOverride?: Pag
                 ),
               }));
             })
-            .catch(() => {
-              if (contextIdentityToVerify === requestedContextIdentityRefresh) requestedContextIdentityRefresh = undefined;
-            });
+            .catch(() => {});
         }
         if (ready.some(({ type }) => type === 'turn.completed' || type === 'turn.failed' || type === 'turn.cancelled')) {
           void store.getState().refreshTurnItems(id);

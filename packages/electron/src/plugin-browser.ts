@@ -11,6 +11,7 @@ export function registerPluginBrowser(
   trustedOwner: (event: IpcMainInvokeEvent) => boolean,
 ): (owner: WebContents) => void {
   const kernel = registerDesktopViewKernel(daemonPort, appUrl, trustedOwner);
+  ipcMain.removeHandler('plugin-browser:call');
   ipcMain.handle('plugin-browser:call', (event, viewId: string, method: string, data?: unknown) =>
     kernel.handleCall(event, viewId, method, data, 'plugin-browser:event'));
   return kernel.closeForOwner;

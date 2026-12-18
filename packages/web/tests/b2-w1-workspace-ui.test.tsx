@@ -26,7 +26,7 @@ import {
 } from '../src/slots';
 import { executeSandboxedBridgeMethod } from '../src/slots/sandbox-bridge-handler';
 import { navigationBus } from '../src/kernel/navigation-bus';
-import { createDefaultShellNavigationHandler } from '../src/plugins/shell-default/navigation';
+import { createTestShellNavigationHandler } from './support/test-shell-navigation';
 import { useAppStore } from '../src/stores/app-store';
 
 vi.mock('../src/stores/app-store', async (importOriginal) => {
@@ -202,8 +202,8 @@ describe('Batch 2 W1 · Frontend Navigation, Contract Gating & Custom Slot Overr
     // Windows drive path + Chinese + file:///#L syntax via sandbox bridge preserves selectedSessionId and closes activePluginPage
     useAppStore.setState({ activePluginPage: 'user.search:page' });
     const disposeNav = navigationBus.registerHandler(
-      { instanceId: 'hm.plugin.shell-default', runId: 'test-b2-w1' },
-      createDefaultShellNavigationHandler(),
+      { instanceId: 'hm.plugin.v10-html-native', runId: 'test-b2-w1' },
+      createTestShellNavigationHandler(),
     );
     const ac = new AbortController();
     const bridgeResult = (await executeSandboxedBridgeMethod(

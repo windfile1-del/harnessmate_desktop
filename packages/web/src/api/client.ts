@@ -50,6 +50,9 @@ import type {
   HarnessCommandInfo,
   HarnessCommandResult,
   HarnessInfo,
+  HarnessNativeConfigInspection,
+  UpdateHarnessNativeConfigRequest,
+  RollbackHarnessNativeConfigRequest,
   InstalledPluginInfo,
   InstallPluginRequest,
   GeneratePluginDraftRequest,
@@ -398,6 +401,30 @@ export const daemonApi = {
 
   listHarnesses: (refresh = false) =>
     apiFetch<{ harnesses: HarnessInfo[] }>(`/api/v1/harnesses${refresh ? '?refresh=1' : ''}`),
+
+  getHarnessNativeConfig: (harnessId: string) =>
+    apiFetch<{ inspection: HarnessNativeConfigInspection }>(
+      `/api/v1/harnesses/${encodeURIComponent(harnessId)}/native-config`,
+    ),
+
+  updateHarnessNativeConfig: (harnessId: string, body: UpdateHarnessNativeConfigRequest) =>
+    apiFetch<{
+      inspection: HarnessNativeConfigInspection;
+      appliedKeys: string[];
+      backupId: string | null;
+    }>(`/api/v1/harnesses/${encodeURIComponent(harnessId)}/native-config`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+
+  rollbackHarnessNativeConfig: (harnessId: string, body: RollbackHarnessNativeConfigRequest = {}) =>
+    apiFetch<{
+      inspection: HarnessNativeConfigInspection;
+      restoredBackupId: string;
+    }>(`/api/v1/harnesses/${encodeURIComponent(harnessId)}/native-config/rollback`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 
   registerCustomHarness: (config: CustomAcpHarnessConfig) =>
     apiFetch<{ harnesses: HarnessInfo[] }>('/api/v1/harnesses/custom', {

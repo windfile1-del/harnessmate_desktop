@@ -217,6 +217,8 @@ export interface AdapterSessionHandle {
   /** Optional structured answer delivery for user_question requests. */
   resolveQuestion?(nativeRequestId: string, answer: { selectedOptionIds?: string[]; freeText?: string }): Promise<void>;
   updateConfig?(patch: Partial<AdapterSessionConfig>): Promise<DriverConfigReceipt | void>;
+  /** Synchronize client-side permission mode immediately even while a turn is active (no blocking RPC). */
+  syncPermissionMode?(mode: PermissionMode): void;
   /** Mid-turn non-cancelling steering input (supported on versions advertising supportsActiveSteering). */
   steerTurn?(input: TurnInput): Promise<void>;
   /** True when non-daemon background processes or scheduled timers keep the native session alive. */

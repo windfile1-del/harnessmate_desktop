@@ -3,7 +3,10 @@ import type {
   PermissionMode,
   ReasoningEffort,
 } from '@harnessmate/protocol';
-import type { AcpConfigOption } from '../acp/strict-acp-adapter.js';
+import {
+  flattenAcpConfigOptionChoices,
+  type AcpConfigOption,
+} from '../acp/strict-acp-adapter.js';
 
 export interface AgyScopeLayerPatch {
   model?: string | null;
@@ -141,7 +144,7 @@ export function extractThoughtLevelsFromConfigOptions(
     return { currentLevel: null, availableLevels: [] };
   }
   const availableLevels: ReasoningEffort[] = [];
-  for (const choice of effortOpt.options ?? []) {
+  for (const choice of flattenAcpConfigOptionChoices(effortOpt.options)) {
     const val = choice.value as ReasoningEffort;
     if (KNOWN_EFFORTS.has(val) && !availableLevels.includes(val)) {
       availableLevels.push(val);

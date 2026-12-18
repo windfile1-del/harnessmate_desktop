@@ -10,6 +10,7 @@ const FORBIDDEN_HOST_MODULES = [
   '/components/CommandPalette.tsx',
   '/components/TriageInbox.tsx',
   '/plugins/shell-default/',
+  '/plugins/v10-html-native/',
   '/plugins/management/',
   '/plugins/developer-tools/',
   '/plugins/remote-mobile/',

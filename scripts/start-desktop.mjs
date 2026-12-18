@@ -11,25 +11,9 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const temp = path.join(root, '.tmp', 'desktop-launch');
 const electronDir = path.join(root, 'packages/electron');
-const liquidId = 'hm.plugin.liquid-studio';
-const liquidDir = path.join(root, 'plugins/external', liquidId);
 
 function readJson(file) {
   return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : undefined;
-}
-
-function newestFileTime(directory) {
-  let newest = 0;
-  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-    const file = path.join(directory, entry.name);
-    if (entry.isDirectory()) newest = Math.max(newest, newestFileTime(file));
-    if (entry.isFile()) newest = Math.max(newest, fs.statSync(file).mtimeMs);
-  }
-  return newest;
-}
-
-function isOlderThan(file, time) {
-  return !fs.existsSync(file) || fs.statSync(file).mtimeMs < time;
 }
 
 function build(command, env) {
@@ -82,7 +66,6 @@ try {
     HARNESSMATE_PORT: String(port),
     HARNESSMATE_DATA_DIR: dataDir,
     HARNESSMATE_BUNDLES_DIR: path.join(root, 'packages/daemon/src/plugin-host/composition'),
-    HM_LIQUID_STAGE_DIR: path.join(temp, 'liquid-studio'),
   };
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.HARNESSMATE_SOURCE_RELOAD_PLUGIN;
@@ -98,7 +81,6 @@ try {
     'plugins/bundled/hm.plugin.v10-html-native/ui/index.html',
     'plugins/bundled/hm.plugin.v10-html-native/ui/module.mjs',
     'packages/daemon/dist/index.js', 'packages/web/dist/index.html', 'packages/electron/dist/main.js',
-    'plugins/bundled/hm.plugin.shell-default/ui/module.mjs',
     'plugins/bundled/hm.plugin.chat-default/ui/module.mjs',
     'plugins/bundled/hm.plugin.requests-view-default/ui/module.mjs',
     'plugins/bundled/hm.plugin.agy-workbench-default/ui/index.html',
@@ -119,17 +101,6 @@ try {
   }
   env.HARNESSMATE_BUILD_ID = inputs.commit.slice(0, 12) + ' / ' + inputs.id.slice(0, 12);
   console.log('桌面构建 ' + env.HARNESSMATE_BUILD_ID + (shouldBuild ? ' · 已重新构建' : ' · 校验通过'));
-
-  const links = readJson(path.join(dataDir, 'dev-plugins.json'));
-  const linkedLiquid = Array.isArray(links) && links.some((entry) => entry?.id === liquidId &&
-    typeof entry.dirPath === 'string' && path.relative(liquidDir, entry.dirPath) === '');
-  if (linkedLiquid) {
-    const sourceTime = newestFileTime(path.join(root, 'packages/web/src'));
-    if (shouldBuild || ['chat-module.mjs', 'shell-module.mjs'].some((file) => isOlderThan(path.join(liquidDir, 'ui', file), sourceTime))) {
-      build('pnpm build:liquid-plugin', env);
-    }
-    env.HARNESSMATE_SOURCE_RELOAD_PLUGIN = liquidId;
-  }
 
   if (buildOnly) {
     console.log('构建检查通过，未启动桌面应用。');

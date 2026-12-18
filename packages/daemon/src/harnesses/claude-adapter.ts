@@ -261,7 +261,7 @@ export function classifyClaudeError(message: string): ClaudeErrorCode {
   if (/dangerously-skip-permissions.*root|cannot be used with root|root.*bypass/i.test(message)) {
     return 'root_bypass_refused';
   }
-  if (/rate.?limit|usage.?limit|quota|429|overloaded/i.test(message)) {
+  if (/rate.?limit|usage.?limit|quota|\b429\b|overloaded/i.test(message)) {
     return 'usage_limit';
   }
   if (/refused.?before.?prompt/i.test(message)) {
@@ -985,6 +985,9 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
   async updateConfig(
     patch: Partial<ClaudeSessionExtendedConfig>,
   ): Promise<void> {
+    const prevModel = this.config.model;
+    const prevEffort = this.config.reasoningEffort;
+    const prevPermissionMode = this.config.permissionMode;
     if (patch.contextWindow !== undefined) {
       this.contextWindowMode = patch.contextWindow;
     }
@@ -999,6 +1002,19 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
     }
     if (patch.permissionMode !== undefined) {
       this.config.permissionMode = patch.permissionMode;
+    }
+    const cliFlagsChanged =
+      (patch.permissionMode !== undefined && patch.permissionMode !== prevPermissionMode) ||
+      (patch.model !== undefined && patch.model !== prevModel) ||
+      (patch.reasoningEffort !== undefined && patch.reasoningEffort !== prevEffort);
+    if (cliFlagsChanged) {
+      // Claude CLI applies --permission-mode / --model / --effort at process spawn time.
+      // Signal E_PENDING_NEXT_SESSION so SessionRuntime disposes the idle handle and respawns
+      // with --resume and the updated CLI flags on the next turn.
+      throw Object.assign(
+        new Error('Claude CLI 权限/模型变更已生效，将在下一轮以新参数重启会话进程'),
+        { code: 'E_PENDING_NEXT_SESSION' },
+      );
     }
   }
 
@@ -1291,13 +1307,17 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
       case 'system': {
         if (typeof msg.model === 'string' && msg.model) {
           const requested = this.config.model;
+          const reqNorm = requested?.replace(/\[[^\]]+\]$/, '').toLowerCase() ?? '';
+          const reqTail = reqNorm.includes('/') ? reqNorm.slice(reqNorm.lastIndexOf('/') + 1) : reqNorm;
+          const actualNorm = msg.model.toLowerCase();
           const mismatch =
-            requested &&
-            !msg.model.toLowerCase().includes(requested.replace(/\[[^\]]+\]$/, '').toLowerCase());
+            Boolean(requested) &&
+            !actualNorm.includes(reqNorm) &&
+            !(reqTail && actualNorm.includes(reqTail));
           this.emit({
             type: 'model.confirmed',
             actualModel: msg.model,
-            ...(mismatch
+            ...(mismatch && requested
               ? { reroutedFrom: requested, reason: 'Claude CLI initialized with a different model' }
               : {}),
           });
@@ -1319,6 +1339,8 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
           : undefined;
 
         if (evType === 'message_start') {
+          this.streamedDeltaThisTurn = false;
+          this.streamedThinkingDeltaThisTurn = false;
           const msgObj = (event.message ?? {}) as { usage?: ClaudeRawUsage };
           if (msgObj.usage) {
             this.streamUsageAccum = mergeClaudeStreamUsage(this.streamUsageAccum, msgObj.usage);
@@ -1341,12 +1363,18 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
               }
             }
           } else if (delta.type === 'text_delta' && typeof delta.text === 'string') {
+            const needSep =
+              !this.streamedDeltaThisTurn &&
+              this.assistantAccum.length > 0 &&
+              !/\s$/.test(this.assistantAccum) &&
+              !/^\s/.test(delta.text);
+            const chunk = needSep ? `\n\n${delta.text}` : delta.text;
             this.streamedDeltaThisTurn = true;
-            this.assistantAccum += delta.text;
+            this.assistantAccum += chunk;
             this.emit({
               type: 'message.assistant.delta',
               turnId,
-              text: delta.text,
+              text: chunk,
               parentToolUseId,
             });
           } else if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
@@ -1429,11 +1457,16 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
               this.emit({ type: 'thinking.delta', turnId, text: block.thinking });
             }
           } else if (block.type === 'text' && typeof block.text === 'string' && !this.streamedDeltaThisTurn) {
-            this.assistantAccum += block.text;
+            const needSep =
+              this.assistantAccum.length > 0 &&
+              !/\s$/.test(this.assistantAccum) &&
+              !/^\s/.test(block.text);
+            const chunk = needSep ? `\n\n${block.text}` : block.text;
+            this.assistantAccum += chunk;
             this.emit({
               type: 'message.assistant.delta',
               turnId,
-              text: block.text,
+              text: chunk,
               parentToolUseId,
             });
           } else if (block.type === 'tool_use' && typeof block.id === 'string') {
@@ -1507,6 +1540,7 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
               type: 'approval.requested',
               turnId,
               nativeRequestId: requestId,
+              kind: 'user_question',
               toolName,
               toolKind: 'other',
               summary: firstPrompt,

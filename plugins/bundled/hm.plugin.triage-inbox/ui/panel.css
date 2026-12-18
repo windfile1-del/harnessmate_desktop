@@ -2,7 +2,9 @@
 body { color: var(--text-primary); margin: 0; }
 main { display: grid; gap: 12px; padding: clamp(12px, 2.4vw, 22px); max-width: 1000px; margin: auto; }
 main > h2 { padding: 16px; border: 1px solid var(--border-hairline); border-radius: 14px; background: radial-gradient(ellipse at 95% 0, var(--accent-indigo-soft), transparent 70%), var(--bg-surface); font-size: 22px; }
-main > section { display: grid; gap: 9px; }
+:root[data-hm-host-title="true"] main { max-width: none; padding: 14px 16px 20px; }
+:root[data-hm-host-title="true"] main > h2 { display: none; }
+main > section { display: grid; gap: 9px; min-width: 0; overflow-wrap: anywhere; }
 p, h2, h3, ul { margin: 0; }
 pre { margin: 0; max-height: 280px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 button, input, textarea, select { font: inherit; color: inherit; background: var(--bg-elevated); border: 1px solid var(--border-strong); border-radius: 6px; padding: 4px 6px; }

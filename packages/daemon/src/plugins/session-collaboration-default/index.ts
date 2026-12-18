@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
   SESSION_COLLABORATION_CONTRACT,
   SESSION_COLLABORATION_CONTRACT_VERSION,
@@ -135,6 +136,71 @@ export function createSessionCollaborationPlugin(params: {
         deleteSession: params.bridge?.deleteSession,
         getTaskLedger,
         onSessionImported: params.bridge?.onSessionImported,
+        askSideChatModel: async (session, prompt, harnessId, model) => {
+          const targetId = harnessId || session.harnessId;
+          const adapter = params.registry.get(targetId);
+          if (!adapter) {
+            throw new Error(`未找到可用引擎：${targetId}`);
+          }
+          const turnId = `scturn_${crypto.randomBytes(5).toString('hex')}`;
+          const handle = await adapter.createSession({
+            cwd: session.cwd,
+            model: model !== undefined ? model : session.model,
+            reasoningEffort: session.reasoningEffort ?? null,
+            permissionMode: 'plan',
+            strictReadOnly: true,
+          });
+          let accumulated = '';
+          let finalText = '';
+          try {
+            const reply = await new Promise<string>((resolve, reject) => {
+              let settled = false;
+              const finish = (fn: () => void) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                unsub();
+                fn();
+              };
+              const timer = setTimeout(() => {
+                void handle.interrupt().catch(() => {});
+                finish(() => {
+                  const partial = (finalText || accumulated).trim();
+                  if (partial) resolve(partial);
+                  else reject(new Error('侧聊请求超时（90s）'));
+                });
+              }, 90_000);
+              const unsub = handle.onEvent((ev) => {
+                if (ev.type === 'message.assistant.delta' && ev.text) {
+                  accumulated += ev.text;
+                } else if (ev.type === 'message.assistant.completed' && ev.text) {
+                  finalText = ev.text;
+                } else if (ev.type === 'approval.requested') {
+                  // Side chat is strictly read-only; never block on interactive approvals
+                  void handle.resolveApproval(ev.nativeRequestId, 'deny').catch(() => {});
+                } else if (ev.type === 'turn.completed') {
+                  finish(() => resolve((finalText || accumulated).trim()));
+                } else if (ev.type === 'turn.failed') {
+                  finish(() => reject(new Error(ev.message || '引擎执行失败')));
+                } else if (ev.type === 'turn.cancelled') {
+                  finish(() => reject(new Error('侧聊请求已取消')));
+                }
+              });
+              void handle.sendTurn({
+                turnId,
+                text: prompt,
+                model: model !== undefined ? model : session.model,
+                reasoningEffort: session.reasoningEffort ?? null,
+                permissionMode: 'plan',
+              }).catch((err) => {
+                finish(() => reject(err instanceof Error ? err : new Error(String(err))));
+              });
+            });
+            return reply || null;
+          } finally {
+            await handle.dispose().catch(() => {});
+          }
+        },
       });
 
       const mapSideChat = (sessionId: string, msg: ReturnType<SessionExplorerService['getSideChat']>[number]): SideChatMessageDto => ({

@@ -21,7 +21,7 @@ import { layoutBridge } from '../kernel/layout-bridge';
 import { useKernelStore } from '../stores/kernel-store';
 import { shouldUseTrustedModuleMount } from './BoundSessionSurface';
 import { useSlotRegistry } from './hooks';
-import { SandboxedPluginFrame } from './SandboxedPluginFrame';
+import { SandboxedPluginFrame, type SandboxedPluginFrameProps } from './SandboxedPluginFrame';
 import type { SlotRegistry } from './slot-registry';
 import { TrustedPluginModuleHost } from './TrustedPluginModuleHost';
 
@@ -105,7 +105,11 @@ export function registerDeclarativePluginSlots(
           harnessKinds: slotDef.when?.harnessKinds,
           sourceKind: 'iframe',
           render: (rawProps) => {
-            const recordProps = rawProps as Record<string, unknown>;
+            // Host callbacks stay in this process. Do not serialize them into iframe
+            // context or accept action names/targets supplied by navigation props.
+            const { hostSurfaceAction, ...recordProps } = rawProps as Record<string, unknown>;
+            const onAction = typeof hostSurfaceAction === 'function'
+              ? hostSurfaceAction as SandboxedPluginFrameProps['onAction'] : undefined;
             // A layout that already owns a dialog needs an inline frame.
             const compact = isCompactSlot && recordProps.slotPresentation !== 'inline';
             const session = (recordProps.session as Session | null | undefined) ?? null;
@@ -129,6 +133,7 @@ export function registerDeclarativePluginSlots(
                   modulePath={slotDef.module!}
                   session={session}
                   props={recordProps}
+                  onAction={onAction}
                   defaultHeight={slotDef.height}
                   compact={compact}
                 />
@@ -147,6 +152,7 @@ export function registerDeclarativePluginSlots(
                 ui={slotDef.ui}
                 session={session}
                 props={recordProps}
+                onAction={onAction}
                 defaultHeight={slotDef.height}
                 compact={compact}
               />

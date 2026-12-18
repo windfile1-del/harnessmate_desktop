@@ -232,6 +232,8 @@ export interface CollaborationBridgePort {
 }
 
 export interface LegacyRuntimeTurnOptions {
+  /** Checked under the session operation lock, after receipt replay. */
+  pairedOrigin?: 'model' | 'human';
   requestId?: string;
   harnessId?: string;
   model?: string | null;

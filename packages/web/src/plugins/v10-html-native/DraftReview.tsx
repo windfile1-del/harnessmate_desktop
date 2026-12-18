@@ -1,6 +1,7 @@
 import {useState} from 'react';
 import type {BuilderV2Result} from '@harnessmate/protocol';
 import type {DeskApp} from './desk-types';
+import {AtelierSelect} from './AtelierSelect';
 import {CodePanel} from './Answer';
 
 export function reviewedPackage(result:Partial<BuilderV2Result>){
@@ -46,8 +47,8 @@ export function DraftReview({app,result,completed,instance,verifyOwner}:{
     {result.steps?.map(s=><details key={s.step}><summary>{s.label} · {s.status==='passed'?'通过':s.status==='failed'?'失败':'已跳过'} · {s.durationMs} ms</summary>
       <p>{s.details}</p>{s.errors?.map((text,i)=><p key={i}>{text}</p>)}</details>)}
     {result.audit&&[...(result.audit.blockingIssues??[]),...(result.audit.warnings??[])].map((item,i)=><p role="alert" key={i}>{item.message}</p>)}
-    {selected&&<><label className="field">审阅文件 · {names.length}<select value={selected} onChange={e=>choose(e.target.value)}>
-      {names.map(n=><option key={n} value={n}>{n}</option>)}</select></label>
+    {selected&&<><label className="field">审阅文件 · {names.length}<AtelierSelect value={selected} onChange={e=>choose(e.target.value)}>
+      {names.map(n=><option key={n} value={n}>{n}</option>)}</AtelierSelect></label>
       <CodePanel key={selected} value={files[selected]??''} language={selected.split('.').at(-1)??'代码'}/></>}
     {error&&<p role="alert">{error}</p>}
     {pack&&<><p>{pack.name} · {pack.permissions.join('、')||'未声明权限'}</p>

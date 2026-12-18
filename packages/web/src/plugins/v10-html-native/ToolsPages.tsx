@@ -1,12 +1,24 @@
+import { AtelierSelect } from './AtelierSelect';
 import type {
-  AddMcpServerRequest, HarnessInfo, InstalledPluginInfo, McpServerEntry, PluginPermission, RemoteAccessStatus, Session, Workspace,
+  AddMcpServerRequest, HarnessInfo, InstalledPluginInfo, McpServerEntry, PluginPermission, PluginSettingsDescriptorV1, RemoteAccessStatus, Session, Workspace,
 } from '@harnessmate/protocol';
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import type { TrustedModulePageBridge } from '../../slots/TrustedPluginModuleHost';
+import { MountedPage } from './WorkspacePages';
+import {
+  formatCliModelFallbackLabel,
+  getCliEngineProfile,
+  getCliEngineVisual,
+  type V10CliEngineConfigField as CliEngineConfigField,
+} from './engine-profiles';
 import { DraftReview } from './DraftReview';
+import { QRCodeSVG } from 'qrcode.react';
+import { confirmedPairingQr } from './paired-qr';
 import { PolicyEditor } from './Failover';
 import { Worktrees, LocalUsage } from './SessionExtras';
 import { Icon, Page, Ribbon, Surface } from './blue-ui';
 import { NativeBrowserPanel } from './NativeBrowserPanel';
+import { formatContextTokensShort, NativeConfigSurface } from './NativeConfigSurface';
 import type { DeskApp, PageId } from './desk-types';
 import { readV10Preferences, saveV10Preferences, type V10Preferences } from './tools-preferences';
 import { isMcpConfigurableEngine, mcpEntryCanModify, mcpEntryCanToggle, supportsMcpTransport } from './tools-mcp-policy';
@@ -31,8 +43,8 @@ function Row({ title, detail, action }: { title:string; detail?:ReactNode; actio
 function Badge({children,style=''}:{children:ReactNode;style?:string}) {
   return <span className={'badge '+style}>{children}</span>;
 }
-function Tile({name,title,description,num,children}:{name:string;title:string;description:string;num:string;children:ReactNode}) {
-  return <article className="feature-card"><div className="feature-top"><span className="eng-icon"><Icon name={name}/></span><span className="feature-number">{num}</span></div>
+function Tile({name,tone,title,description,num,numTone,children}:{name:string;tone?:string;title:string;description:string;num:string;numTone?:'good'|'warn';children:ReactNode}) {
+  return <article className="feature-card"><div className="feature-top"><span className={tone?'eng-icon '+tone:'eng-icon'}><Icon name={name}/></span><span className={'feature-number'+(numTone?' is-'+numTone:'')}>{num}</span></div>
     <h3>{title}</h3><p>{description}</p>{children}</article>;
 }
 function Tabs({entries,value,onChange,label}:{entries:readonly (readonly [string,string])[]; value:string; onChange:(value:string)=>void;label:string}) {
@@ -53,15 +65,16 @@ function Tabs({entries,value,onChange,label}:{entries:readonly (readonly [string
       }}>{text}</button>)}
   </div>;
 }
+const WIDE_FACT_KEYS = new Set(['可用模型', '能力矩阵', 'CLI 文件', '原生命令', '登录凭据']);
 function Facts({ rows }: { rows: readonly (readonly [string,ReactNode])[] }) {
-  return <dl className="p6-facts">{rows.map(([name,text])=><div key={name}><dt>{name}</dt><dd>{text}</dd></div>)}</dl>;
+  return <dl className="p6-facts">{rows.map(([name,text])=><div key={name} className={WIDE_FACT_KEYS.has(name)?'is-wide':undefined}><dt>{name}</dt><dd>{text}</dd></div>)}</dl>;
 }
 function StepList({ steps, active, label }: { steps: readonly string[]; active:number; label:string }) {
   return <ol className="p6-steps" aria-label={label}>{steps.map((step,i)=><li key={step} className={i<=active?'was':''}
     aria-current={i===active?'step':undefined}><span>{i<active?<Icon name="check" size={12}/>:String(i+1).padStart(2,'0')}</span>{step}</li>)}</ol>;
 }
-function Pass({icon,kicker,title,description,state}:{icon:string;kicker:string;title:string;description:ReactNode;state?:ReactNode}) {
-  return <div className="p6-engine-pass p6-engine-profile"><span><Icon name={icon} size={23}/></span><div className="fit">
+function Pass({icon,tone,kicker,title,description,state}:{icon:string;tone?:string;kicker:string;title:string;description:ReactNode;state?:ReactNode}) {
+  return <div className="p6-engine-pass p6-engine-profile"><span className={tone?'eng-icon '+tone:undefined}><Icon name={icon} size={21}/></span><div className="fit">
     <div className="p6-annotation">{kicker}</div><strong>{title}</strong><p>{description}</p></div>{state}</div>;
 }
 function Empty({ title, children }: {title:string; children:ReactNode}) {
@@ -86,7 +99,10 @@ function useRecord<T>(get:(signal:AbortSignal)=>Promise<T>, key:string) {
 }
 function ready(h:HarnessInfo){return h.health==='ready';}
 function engineIcon(h:HarnessInfo) {
-  return h.kind==='claude'?'sun':h.kind==='agy'?'spark':/^(?:deepseek)(?:[-_:.]|$)/i.test(h.kind)||/^(?:deepseek)(?:[-_:.]|$)/i.test(h.id)?'wave':'terminal';
+  return getCliEngineVisual(h.kind, h.id).icon;
+}
+function engineTone(h:HarnessInfo) {
+  return getCliEngineVisual(h.kind, h.id).toneClass;
 }
 function engineStatus(h:HarnessInfo) {
   switch(h.health) {
@@ -97,9 +113,10 @@ function engineStatus(h:HarnessInfo) {
   }
 }
 function engineGuidance(h:HarnessInfo) {
+  const profile = getCliEngineProfile(h);
   if(h.health==='ready')return '已通过探测；无需在此登录。';
-  if(h.health==='unauthenticated')return '到对应 CLI 完成登录，再回这里重新检测。此页不读取或保存凭据。';
-  if(!h.binaryPath)return '请在本机安装此引擎的 CLI，并让桌面服务能找到它，再重新检测。此页不会自动安装。';
+  if(h.health==='unauthenticated')return (profile?.loginHint ?? '到对应 CLI 完成登录，再回这里重新检测。') + ' 此页不读取或保存凭据。';
+  if(!h.binaryPath)return (profile?.installHint ?? '请在本机安装此引擎的 CLI，并让桌面服务能找到它，再重新检测。') + ' 此页不会自动安装。';
   return '已找到 CLI。请用它自带的命令检查能否启动及版本，再回这里重新检测。';
 }
 /** Discard a forced observation only after the regular catalog catches up to it. */
@@ -109,8 +126,86 @@ export function probeCatalogMatches(force:HarnessInfo,catalog:HarnessInfo|null|u
     force.defaultModelId===catalog.defaultModelId&&force.models.length===catalog.models.length&&
     force.models.every((m,i)=>m.id===catalog.models[i]?.id&&m.displayName===catalog.models[i]?.displayName);
 }
-function engineDefault(h:HarnessInfo){return h.models.find((m)=>m.id===h.defaultModelId||m.isDefault)?.displayName ?? h.defaultModelId ?? '未提供';}
-function isActive(p:InstalledPluginInfo){return p.enabled&&p.runtimeState!=='FAILED'&&!p.loadError;}
+function engineDefault(h:HarnessInfo){
+  const matched = h.models.find((m)=>m.id===h.defaultModelId||m.isDefault)?.displayName;
+  if (matched) return matched;
+  return h.defaultModelId ? formatCliModelFallbackLabel(h.defaultModelId) : '未提供';
+}
+function engineCardSummary(h:HarnessInfo){
+  const profile = getCliEngineProfile(h);
+  if(ready(h)){
+    const ver = h.version ? `v${h.version}` : '';
+    const count = h.models.length > 0 ? `${h.models.length} 个模型` : '';
+    const def = engineDefault(h);
+    const parts = [ver, count, def !== '未提供' ? `默认 ${def}` : ''].filter(Boolean);
+    if (parts.length === 1 && profile?.protocolSummary) {
+      parts.push(profile.protocolSummary);
+    }
+    return parts.length > 0 ? parts.join(' · ') : (profile?.protocolSummary ?? '默认模型 · 未提供');
+  }
+  if(profile?.cliCommand) return `命令 ${profile.cliCommand}`;
+  return '默认模型 · '+engineDefault(h);
+}
+const PERM_MODE_LABEL: Record<string, string> = {
+  plan: '规划模式',
+  manual: '手动审批',
+  accept_edits: '接受编辑',
+  auto: '自动审批',
+};
+const EFFORT_LABEL: Record<string, string> = {
+  none: '无',
+  disabled: '关闭',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '极高',
+  max: '最高',
+  ultra: '超高',
+};
+const TRANSPORT_LABEL: Record<string, string> = {
+  acp_stdio: 'ACP stdio',
+  jsonrpc_stdio: 'JSON-RPC stdio',
+  stream_json: 'Stream JSON',
+  http_sse: 'HTTP SSE',
+  custom_stdio: 'Custom stdio',
+};
+function engineCapabilityPills(h: HarnessInfo): Array<{ label: string; active: boolean }> {
+  const c = h.capabilities;
+  const v2 = h.capabilitiesV2;
+  return [
+    { label: '流式输出', active: Boolean(c?.streaming) },
+    { label: '交互审批', active: Boolean(c?.interactiveApproval) },
+    { label: '会话恢复', active: Boolean(c?.sessionResume) },
+    { label: '图片输入', active: Boolean(c?.imageInput) },
+    { label: '子代理', active: Boolean(c?.subagents) },
+    { label: '动态配置', active: Boolean(v2?.supportsDynamicOptions) },
+  ];
+}
+function groupEngineModels(h: HarnessInfo): Array<{ group: string; items: HarnessInfo['models'] }> {
+  const groups = new Map<string, HarnessInfo['models']>();
+  for (const m of h.models) {
+    const key = m.group?.trim() || '可用模型';
+    const bucket = groups.get(key);
+    if (bucket) bucket.push(m);
+    else groups.set(key, [m]);
+  }
+  return [...groups.entries()].map(([group, items]) => ({ group, items }));
+}
+function isActive(p:InstalledPluginInfo){return p.enabled&&!p.requiresReconfirmation&&!p.loadError&&(!p.runtimeState||p.runtimeState==='ACTIVE');}
+export function pluginStatus(p:InstalledPluginInfo) {
+  if(p.requiresReconfirmation)return '待重新确认信任';
+  if(p.loadError||p.runtimeState==='FAILED')return '加载失败';
+  if(!p.enabled)return '已停用';
+  if(p.runtimeState==='PENDING')return '等待依赖';
+  if(p.runtimeState==='LOADING')return '加载中';
+  if(p.runtimeState==='UNLOADING')return '正在卸载';
+  if(p.runtimeState==='DISPOSED')return '已停止';
+  return '已启用';
+}
+function pluginSource(p:InstalledPluginInfo) {
+  return p.sourceKind==='kernel'?'内核':p.sourceKind==='bundled'||p.builtin?'内置':
+    p.devMode||p.sourceKind==='dev'?'开发链接':'外部导入';
+}
 const id = encodeURIComponent;
 
 function ToolsIndex({app}:{app:DeskApp}) {
@@ -139,8 +234,8 @@ function MessageTool() {
     const next=[{kind,body:body.trim(),at:Date.now()},...notes].slice(0,24);
     try{localStorage.setItem(key,JSON.stringify(next));setNotes(next);setBody('');setStatus('已保存本地记录，未发送。');}
     catch{setStatus('此窗口不能保存本地记录。');}
-  }}><label className="field">消息类型<select value={kind} onChange={(e)=>setKind(e.target.value)}>
-    {['变更通知','接力摘要','发布说明'].map((name)=><option key={name}>{name}</option>)}</select></label>
+  }}><label className="field">消息类型<AtelierSelect value={kind} onChange={(e)=>setKind(e.target.value)}>
+    {['变更通知','接力摘要','发布说明'].map((name)=><option key={name}>{name}</option>)}</AtelierSelect></label>
     <label className="field">消息正文<textarea value={body} onChange={(e)=>setBody(e.target.value)} maxLength={420} required/></label>
     <button className="btn primary" disabled={!body.trim()}>保存本地记录</button><p role="status">{status}</p>
   </form></Surface><Surface title="消息预览"><div className="p6-message-proof"><header><span><Icon name="paper"/></span><div>
@@ -212,9 +307,9 @@ function BrowserTool({app}:{app:DeskApp}) {
     });
   };
   return <div className="detail-cols p6-observe-grid"><Surface title="配置用例">
-    {candidates.length>1&&<label className="field">无头浏览器实例<select value={choice} disabled={busy} onChange={e=>{choose(e.target.value);setOutput(undefined);}}>
+    {candidates.length>1&&<label className="field">无头浏览器实例<AtelierSelect value={choice} disabled={busy} onChange={e=>{choose(e.target.value);setOutput(undefined);}}>
       <option value="">请选择提供者</option>{candidates.map(p=><option key={p.instanceId} value={p.instanceId}>{p.name} · {p.instanceId}</option>)}
-    </select></label>}
+    </AtelierSelect></label>}
     <form className="detail-form" onSubmit={open}><label className="field">访问地址
       <input value={url} onChange={(e)=>setUrl(e.target.value)} type="url" placeholder="https://…" required maxLength={8192}/></label>
       <button className="btn primary" disabled={!ready||busy}>用无头浏览器打开</button>
@@ -249,9 +344,29 @@ function ToolDetail({app}:{app:DeskApp}) {
   </Page>;
 }
 
-function Connections({app,forcedTab}:{app:DeskApp;forcedTab?:string}) {
+function Connections({app,bridge,forcedTab}:{app:DeskApp;bridge?:TrustedModulePageBridge;forcedTab?:string}) {
   const chosen=forcedTab??app.route.tab;
   const tab=CONNECT.some(([value])=>value===chosen)?chosen:'engines';
+  const [engineFilter,setEngineFilter]=useState<'all'|'ready'|'other'>('all');
+  const [pluginQuery,setPluginQuery]=useState('');
+  const [pluginFilter,setPluginFilter]=useState<'all'|'active'|'disabled'>('all');
+  const orderedEngines=[...app.harnesses].sort((a,b)=>Number(ready(b))-Number(ready(a)));
+  const readyCount=orderedEngines.filter(ready).length;
+  const otherCount=orderedEngines.length-readyCount;
+  const filteredEngines=engineFilter==='ready'
+    ? orderedEngines.filter(ready)
+    : engineFilter==='other'
+      ? orderedEngines.filter((h)=>!ready(h))
+      : orderedEngines;
+  const activePluginCount=app.plugins.filter((p)=>p.enabled!==false).length;
+  const disabledPluginCount=app.plugins.length-activePluginCount;
+  const normalizedPluginQ=pluginQuery.trim().toLowerCase();
+  const filteredPlugins=app.plugins.filter((p)=>{
+    if(pluginFilter==='active'&&p.enabled===false)return false;
+    if(pluginFilter==='disabled'&&p.enabled!==false)return false;
+    if(!normalizedPluginQ)return true;
+    return [p.name,p.id,p.instanceId,p.description].filter(Boolean).join(' ').toLowerCase().includes(normalizedPluginQ);
+  });
   return <Page page="connect" title="连接与扩展" description="在一个地方检查引擎、扩展和运行状态。"
     actions={tab==='mcp'&&<Btn style="primary" onClick={()=>app.go('mcp-detail','new')}><Icon name="plus" size={14}/>添加 MCP 服务</Btn>}>
     {!app.connected&&<Ribbon title="桌面服务未连接" description="列表可能来自上一次读取。"/>}
@@ -262,16 +377,37 @@ function Connections({app,forcedTab}:{app:DeskApp;forcedTab?:string}) {
       <Btn onClick={()=>void app.openManagement?.('engines')}>CLI 配置</Btn>
       <Btn onClick={()=>app.go('plugin-pages')}>插件工作页</Btn>
     </div>}
-    {tab==='engines'&&<div className="tile-grid">{app.harnesses.length?app.harnesses.map((h)=><Tile key={h.id} name={engineIcon(h)}
-      title={h.displayName} description={'默认模型 · '+engineDefault(h)} num={engineStatus(h)}>
-      <Btn onClick={()=>app.go('engine-detail',h.id)}>引擎设置</Btn></Tile>):
-      <Empty title="没有可列出的引擎">连接桌面服务并等待引擎探测。</Empty>}</div>}
-    {tab==='agy'&&<AgyPanel app={app}/>}
-    {tab==='plugins'&&<div className="tile-grid">{app.plugins.length?app.plugins.map((p,i)=><Tile key={p.instanceId??p.id} name="plugin"
-      title={p.name} description={p.description??p.id} num={String(i+1).padStart(2,'0')}>
-      <div className="flex"><Badge style={isActive(p)?'good':''}>{!p.enabled?'已停用':isActive(p)?'已启用':'加载未完成'}</Badge>
-        <Btn onClick={()=>app.go('plugin-detail',p.instanceId??p.id)}>打开插件</Btn></div></Tile>):
-      <Empty title="未发现已安装的插件">插件列表随桌面服务更新。</Empty>}</div>}
+    {tab==='engines'&&<>
+      {orderedEngines.length>6&&<div className="engine-filter-bar" role="group" aria-label="筛选引擎状态">
+        {([
+          ['all',`全部 ${orderedEngines.length}`],
+          ['ready',`已就绪 ${readyCount}`],
+          ['other',`未就绪 ${otherCount}`],
+        ] as const).map(([key,label])=><button key={key} type="button" aria-pressed={engineFilter===key} onClick={()=>setEngineFilter(key)}>{label}</button>)}
+      </div>}
+      <div className="tile-grid">{filteredEngines.length?filteredEngines.map((h)=><Tile key={h.id} name={engineIcon(h)} tone={engineTone(h)}
+        title={h.displayName} description={engineCardSummary(h)} num={engineStatus(h)} numTone={ready(h)?'good':'warn'}>
+        <Btn onClick={()=>app.go('engine-detail',h.id)}>引擎设置</Btn></Tile>):
+        <Empty title={orderedEngines.length?'当前筛选下没有引擎':'没有可列出的引擎'}>{orderedEngines.length?'切换上方筛选条件查看全部引擎。':'连接桌面服务并等待引擎探测。'}</Empty>}</div>
+    </>}
+    {tab==='agy'&&<AgyPanel app={app} bridge={bridge}/>}
+    {tab==='plugins'&&<>
+      {app.plugins.length>0&&<div className="filters" style={{marginBottom:12,gap:10}}>
+        <label className="search" style={{maxWidth:360}}><Icon name="search" size={14}/><input type="search" aria-label="搜索已安装插件" placeholder="搜索插件名称、ID 或说明…" value={pluginQuery} onChange={(e)=>setPluginQuery(e.target.value)}/></label>
+        <div className="engine-filter-bar" role="group" aria-label="筛选插件状态" style={{marginBottom:0}}>
+          {([
+            ['all',`全部 ${app.plugins.length}`],
+            ['active',`已启用 ${activePluginCount}`],
+            ['disabled',`已停用 ${disabledPluginCount}`],
+          ] as const).map(([key,label])=><button key={key} type="button" aria-pressed={pluginFilter===key} onClick={()=>setPluginFilter(key)}>{label}</button>)}
+        </div>
+      </div>}
+      <div className="tile-grid">{filteredPlugins.length?filteredPlugins.map((p,i)=><Tile key={p.instanceId??p.id} name="plugin"
+        title={p.name} description={p.description??p.id} num={String(i+1).padStart(2,'0')} numTone={isActive(p)?'good':'warn'}>
+        <div className="flex"><Badge style={isActive(p)?'good':''}>{pluginStatus(p)}</Badge><span className="meta">{pluginSource(p)} · v{p.version}</span>
+          <Btn onClick={()=>app.go('plugin-detail',p.instanceId??p.id)}>打开插件</Btn></div></Tile>):
+        <Empty title={app.plugins.length?'没有匹配的插件':'未发现已安装的插件'}>{app.plugins.length?'尝试清除关键词或切换上方筛选状态。':'插件列表随桌面服务更新。'}</Empty>}</div>
+    </>}
     {tab==='mcp'&&<McpIndex app={app}/>}
     {tab==='mobile'&&<MobileIndex app={app}/>}
     {tab==='builder'&&<BuilderPanel key={app.workspace?.id} app={app}/>}
@@ -285,7 +421,7 @@ export function agyPlanTarget(harness:HarnessInfo,model:string) {
   if(!ready(harness)||harness.kind!=='agy'||(model!==''&&!harness.models.some(m=>m.id===model)))return null;
   return {harnessId:harness.id,driverProviderInstanceId:harness.providerInstanceId,model:model||null as string|null};
 }
-function AgyPanel({app}:{app:DeskApp}) {
+function AgyPanel({app,bridge}:{app:DeskApp;bridge?:TrustedModulePageBridge}) {
   const [tab,setTab]=useState('plan');
   const groupId=useId();
   const profiles=app.harnesses.filter(h=>h.kind==='agy');
@@ -318,14 +454,25 @@ function AgyPanel({app}:{app:DeskApp}) {
   const accountTitle=agy?.accountSummary||agy?.displayName||'未提供账户名称';
   return <><Tabs entries={[['plan','任务编排'],['accounts','账户'],['runs','运行记录']]} value={tab} onChange={choose} label="AGY 工作台"/>
     {tab==='plan'&&<div className="detail-cols"><Surface title="编排参数">
-      <label className="field">运行模式<select aria-label="运行模式" disabled><option>标准</option></select></label>
-      <label className="field">编排模型<select aria-label="编排模型" value={modelIsStale?'':model} onChange={(e)=>setModel(e.target.value)} disabled={!agy}>
-        <option value="">引擎默认</option>{agy?.models.map((m)=><option key={m.id} value={m.id}>{m.displayName}</option>)}</select></label>
+      <label className="field">运行模式<AtelierSelect aria-label="运行模式" disabled><option>标准</option></AtelierSelect></label>
+      <label className="field">编排模型<AtelierSelect aria-label="编排模型" value={modelIsStale?'':model} onChange={(e)=>setModel(e.target.value)} disabled={!agy}>
+        <option value="">引擎默认</option>{agy?.models.map((m)=><option key={m.id} value={m.id}>{m.displayName}</option>)}</AtelierSelect></label>
       {modelIsStale&&<p role="status">当前模型目录已变化，请重新选择。<Btn style="subtle" onClick={()=>setModel('')}>使用引擎默认</Btn></p>}
       {selectedProfile&&!agy&&<p role="status">所选档案已不可用，请先重新选择，不会自动改用其他账户。</p>}
       <p className="p6-inline-note"><Icon name="nodes" size={15}/>只创建真实会话，不自动发送任务。专属编排档位未接入此页。</p>
-      <div className="side-footer"><Btn style="primary" disabled={!app.connected||!target||!app.workspace||busy} onClick={()=>void start()}>
-        启动 AGY 会话</Btn></div></Surface><Surface title="运行边界">
+      <div className="side-footer">
+        <Btn style="primary" disabled={!app.connected||!target||!app.workspace||busy} onClick={()=>void start()}>
+          启动 AGY 会话</Btn>
+        {bridge?.navigation&&<Btn style="subtle" disabled={!app.connected} onClick={()=>{
+          void bridge.navigation.navigate({
+            target:{kind:'page',contract:'agy.workbench.v1'},
+            placement:'primary',
+            context:{sessionId:app.session?.id,workspaceId:app.workspace?.id},
+          }).then((res)=>{
+            if(res.status!=='accepted')app.notify(res.message||'当前组合未启用 AGY 原生工作台插件。','error');
+          }).catch((err)=>app.notify(err instanceof Error?err.message:String(err),'error'));
+        }}>打开完整 AGY 原生工作台</Btn>}
+      </div></Surface><Surface title="运行边界">
         <Pass icon="spark" kicker="ACTIVE PROFILE / 当前账户" title={accountTitle} description={agy&&!ready(agy)?engineGuidance(agy):'模型与额度以实际 CLI 为准。'}/>
         <StepList steps={['设定任务参数','创建真实会话','回看运行记录']} active={0} label="编排步骤"/>
         <Btn style="subtle" onClick={()=>choose('accounts')}>查看账户</Btn></Surface></div>}
@@ -359,7 +506,200 @@ function AgyPanel({app}:{app:DeskApp}) {
   </>;
 }
 
-function EngineDetail({app}:{app:DeskApp}) {
+function EngineConfigSurface({
+  app,
+  harness,
+  fields,
+  configHint,
+  onSaved,
+}: {
+  app: DeskApp;
+  harness: HarnessInfo;
+  fields: readonly CliEngineConfigField[];
+  configHint: string;
+  onSaved: () => Promise<void>;
+}) {
+  const instanceId = harness.providerInstanceId;
+  const loaded = useRecord(
+    async (signal) => {
+      if (!app.connected || !instanceId) return null;
+      return app.api.get<PluginSettingsDescriptorV1>('/api/v1/plugins/' + id(instanceId) + '/settings', signal);
+    },
+    `engine-settings:${instanceId ?? ''}:${app.connected}`,
+  );
+  const [draft, setDraft] = useState<Record<string, string>>({});
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [statusMsg, setStatusMsg] = useState('');
+  const [saveError, setSaveError] = useState('');
+
+  useEffect(() => {
+    const cfg = loaded.value?.config;
+    if (!cfg || dirty) return;
+    const next: Record<string, string> = {};
+    for (const f of fields) {
+      const val = cfg[f.key];
+      if (f.kind === 'lines') {
+        next[f.key] = Array.isArray(val) ? val.filter((v): v is string => typeof v === 'string').join('\n') : '';
+      } else if (f.kind === 'select') {
+        next[f.key] = typeof val === 'string' && val ? val : (f.options?.[0]?.value ?? '');
+      } else {
+        next[f.key] = typeof val === 'string' ? val : '';
+      }
+    }
+    setDraft(next);
+  }, [loaded.value, fields, dirty]);
+
+  useEffect(() => {
+    setDirty(false);
+    setStatusMsg('');
+    setSaveError('');
+  }, [instanceId]);
+
+  if (!instanceId || fields.length === 0) return null;
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!app.connected || saving || !loaded.value) return;
+    setSaving(true);
+    setSaveError('');
+    setStatusMsg('');
+    try {
+      const nextConfig: Record<string, unknown> = { ...loaded.value.config };
+      for (const f of fields) {
+        const raw = draft[f.key] ?? '';
+        if (f.kind === 'lines') {
+          const lines = raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+          if (lines.length > 0) nextConfig[f.key] = lines;
+          else delete nextConfig[f.key];
+        } else {
+          const trimmed = raw.trim();
+          if (trimmed) nextConfig[f.key] = trimmed;
+          else delete nextConfig[f.key];
+        }
+      }
+      await app.api.request('/api/v1/plugins/' + id(instanceId) + '/settings', {
+        method: 'PUT',
+        body: {
+          config: nextConfig,
+          schemaVersion: loaded.value.schemaVersion,
+          expectedVersion: loaded.value.version,
+        },
+      });
+      setDirty(false);
+      setStatusMsg('CLI 参数已保存并应用，正在重新探测…');
+      loaded.refresh();
+      await onSaved();
+      setStatusMsg('CLI 参数已保存并完成探测。');
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : '保存引擎参数失败');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="engine-config-surface">
+      <Surface title="CLI 启动与目录配置">
+        <p className="p6-inline-note">{configHint}</p>
+        <form className="detail-form" data-form="engine-cli-config" onSubmit={(e) => void submit(e)}>
+        {fields.map((f) => (
+          <label className="field" key={f.key}>
+            {f.label}
+            {f.kind === 'select' ? (
+              <AtelierSelect
+                aria-label={f.label}
+                value={draft[f.key] ?? f.options?.[0]?.value ?? ''}
+                disabled={!app.connected || saving || !loaded.value}
+                onChange={(e) => {
+                  setDraft((prev) => ({ ...prev, [f.key]: e.target.value }));
+                  setDirty(true);
+                }}
+              >
+                {(f.options ?? []).map((opt) => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
+              </AtelierSelect>
+            ) : f.kind === 'lines' ? (
+              <textarea
+                aria-label={f.label}
+                rows={3}
+                placeholder={f.placeholder}
+                value={draft[f.key] ?? ''}
+                disabled={!app.connected || saving || !loaded.value}
+                onChange={(e) => {
+                  setDraft((prev) => ({ ...prev, [f.key]: e.target.value }));
+                  setDirty(true);
+                }}
+              />
+            ) : (
+              <input
+                aria-label={f.label}
+                placeholder={f.placeholder}
+                value={draft[f.key] ?? ''}
+                disabled={!app.connected || saving || !loaded.value}
+                onChange={(e) => {
+                  setDraft((prev) => ({ ...prev, [f.key]: e.target.value }));
+                  setDirty(true);
+                }}
+              />
+            )}
+          </label>
+        ))}
+        {saveError && <p className="p6-inline-note" role="alert">{saveError}</p>}
+        {statusMsg && <p className="p6-inline-note" role="status">{statusMsg}</p>}
+        <div className="side-footer">
+          <button
+            type="submit"
+            className="btn primary"
+            disabled={!app.connected || saving || !loaded.value}
+          >
+            {saving ? '正在应用…' : '保存参数并探测'}
+          </button>
+        </div>
+      </form>
+    </Surface>
+    </div>
+  );
+}
+
+function HarnessSettingsSlots({app,bridge,harness}:{app:DeskApp;bridge:TrustedModulePageBridge;harness:HarnessInfo}) {
+  const [rev,setRev]=useState(0);
+  useEffect(()=>bridge.surfaces.onSlotsChanged(()=>setRev(n=>n+1)),[bridge]);
+  const matchKey=harness.driverId??harness.kind;
+  const slots=useMemo(
+    ()=>bridge.surfaces.listSlots('harness.settings',{matchKey,hasSession:Boolean(app.session)}),
+    [bridge,matchKey,app.session,rev],
+  );
+  const ownerIds=useMemo(()=>new Set(slots.map(s=>s.instanceId)),[slots]);
+  const workbenches=useMemo(
+    ()=>bridge.surfaces.listSlots('workspace.pages',{hasSession:Boolean(app.session)})
+      .filter(p=>ownerIds.has(p.instanceId)),
+    [bridge,app.session,ownerIds,rev],
+  );
+  const slotContext=useMemo(()=>({harness,onRefresh:()=>{void app.refresh();}}),[harness,app]);
+  if(!slots.length&&!workbenches.length)return null;
+  return <>
+    {workbenches.length>0&&<Surface title="引擎专属工作台">
+      <div className="side-footer">
+        {workbenches.map((page)=><Btn key={page.registrationKey} style="primary" onClick={()=>{
+          void bridge.navigation.navigate({
+            target:{kind:'page',instanceId:page.instanceId,pageId:page.id},
+            placement:'primary',
+            context:{sessionId:app.session?.id,workspaceId:app.workspace?.id},
+          }).then((res)=>{
+            if(res.status!=='accepted')app.notify(res.message||'工作台暂不可用','error');
+          }).catch((err)=>app.notify(err instanceof Error?err.message:String(err),'error'));
+        }}>打开 {page.title}</Btn>)}
+      </div>
+    </Surface>}
+    {slots.map((slotItem)=><Surface key={slotItem.registrationKey} title={slotItem.title}>
+      <MountedPage bridge={bridge} page={slotItem} app={app} context={slotContext} minHeight={260}/>
+    </Surface>)}
+  </>;
+}
+
+function EngineDetail({app,bridge}:{app:DeskApp;bridge?:TrustedModulePageBridge}) {
   const catalog=app.harnesses.find((x)=>x.id===app.route.id);
   const [probe,setProbe]=useState<HarnessInfo>();
   const [busy,setBusy]=useState(false);
@@ -372,7 +712,8 @@ function EngineDetail({app}:{app:DeskApp}) {
   useEffect(()=>{
     if(probe&&probeCatalogMatches(probe,catalog))setProbe(undefined);
   },[probe,catalog]);
-  if(!h)return <Connections app={app} forcedTab="engines"/>;
+  if(!h)return <Connections app={app} bridge={bridge} forcedTab="engines"/>;
+  const profile = getCliEngineProfile(h);
   const detect=async()=>{
     if(!app.connected||flight.current)return;
     const controller=new AbortController();
@@ -393,21 +734,60 @@ function EngineDetail({app}:{app:DeskApp}) {
       if(flight.current===controller){flight.current=undefined;setBusy(false);}
     }
   };
+  const modelGroups = groupEngineModels(h);
+  const capPills = engineCapabilityPills(h);
+  const permModes = (h.capabilities?.permissionModes ?? []).map((m) => PERM_MODE_LABEL[m] ?? m);
+  const efforts = (h.capabilities?.reasoningEfforts ?? []).map((e) => EFFORT_LABEL[e] ?? e);
+  const nativeCmds = h.capabilitiesV2?.nativeCommands ?? [];
+  const transportLabel = h.capabilitiesV2?.transport ? (TRANSPORT_LABEL[h.capabilitiesV2.transport] ?? h.capabilitiesV2.transport) : undefined;
+  const defLabel = engineDefault(h);
+  const passLead = defLabel !== '未提供' ? defLabel : (h.version ? `v${h.version}` : '');
+  const passProto = h.protocolLabel || profile?.protocolSummary || '当前目录';
+  const passDesc = passLead ? `${passLead} · ${passProto}` : passProto;
   return <Page page="engine-detail" title={h.displayName+' 引擎设置'} description="查看本机已注册的启动档案和实际探测结果。"
     returnTo={{label:'返回引擎中心',onClick:()=>app.go('connect',undefined,'engines')}}>
-    <Pass icon={engineIcon(h)} kicker="ADAPTER PROFILE / 启动档案" title={h.displayName} description={engineDefault(h)+' · 当前目录'}
+    <Pass icon={engineIcon(h)} tone={engineTone(h)} kicker="ADAPTER PROFILE / 启动档案" title={h.displayName} description={passDesc}
       state={<Badge style={ready(h)?'good':'warn'}>{engineStatus(h)}</Badge>}/>
-    <div className="detail-cols"><Surface title="启动参数"><Facts rows={[['CLI 文件',h.binaryPath??'未检测到可运行文件'],['CLI 版本',h.version??'未提供'],['默认模型',engineDefault(h)],
-      ['可用模型',h.models.map((model)=>model.displayName||model.id).join('、')||'未报告']]}/>
+    <div className="detail-cols"><Surface title="启动参数"><Facts rows={[
+      ['协议与启动',(h.protocolLabel||profile?.protocolSummary||'未提供')+(transportLabel?` (${transportLabel})`:'')],
+      ...(profile?[['默认命令',<code>{profile.cliCommand}</code>] as const]:[]),
+      ['CLI 文件',h.binaryPath?<code>{h.binaryPath}</code>:'未检测到可运行文件'],
+      ['CLI 版本',h.version??'未提供'],
+      ['默认模型',engineDefault(h)],
+      ['可用模型',modelGroups.length>0?<div className="engine-model-chips">{modelGroups.map((g)=><div key={g.group} className="engine-model-group">
+        {modelGroups.length>1&&<span className="engine-model-group-label">{g.group}</span>}
+        <div className="engine-model-chip-row">{g.items.map((model)=>{
+          const isDef=model.id===h.defaultModelId||model.isDefault;
+          const ctxShort=formatContextTokensShort(model.contextWindow);
+          return <span key={model.id} className={'engine-model-chip'+(isDef?' is-default':'')} title={model.id+(model.contextWindow?` · 上下文 ${model.contextWindow.toLocaleString('zh-CN')} tokens`:'')}>{model.displayName||model.id}{ctxShort&&<small className="engine-model-ctx">{ctxShort}</small>}{isDef&&<small>默认</small>}</span>;
+        })}</div>
+      </div>)}</div>:'未报告'],
+    ]}/>
       <div className="side-footer"><Btn disabled={!app.connected||!ready(h)||busy} onClick={()=>{
         if(saveV10Preferences({...readV10Preferences(),defaultEngine:h.id}))app.notify('已设为新会话默认引擎','ok');
         else app.notify('此窗口无法保存默认引擎','error');
       }}>设为新会话默认引擎</Btn></div></Surface>
-      <Surface title="状态检测"><Facts rows={[[app.connected?'启动状态':'上次探测状态（离线）',engineStatus(h)],['探测说明',h.healthMessage??'未提供'],
+      <Surface title="状态检测与能力"><Facts rows={[[app.connected?'启动状态':'上次探测状态（离线）',engineStatus(h)],['探测说明',h.healthMessage??'未提供'],
+        ...(h.accountSummary?[['账号 / 套餐',h.accountSummary] as const]:[]),
+        ['能力矩阵',<div className="engine-cap-pills">{capPills.map((p)=><span key={p.label} className={'engine-cap-pill'+(p.active?' is-active':'')}>{p.label}</span>)}</div>],
+        ...(permModes.length>0?[['权限模式',permModes.join(' · ')] as const]:[]),
+        ...(efforts.length>0?[['推理强度',efforts.join(' · ')] as const]:[]),
+        ...(nativeCmds.length>0?[['原生命令',nativeCmds.map((c)=>`/${c.replace(/^\//,'')}`).join(' ')] as const]:[]),
         ['登录凭据','使用引擎自带工具，不在此界面管理']]}/>
         {!ready(h)&&<p className="p6-inline-note">{engineGuidance(h)}</p>}
         <div className="side-footer"><Btn style="primary" disabled={!app.connected||busy} onClick={()=>void detect()}>
           {busy?'正在探测…':'检测引擎'}</Btn></div></Surface></div>
+    <NativeConfigSurface app={app} harness={h} />
+    {profile && profile.configFields.length > 0 && h.providerInstanceId && (
+      <EngineConfigSurface
+        app={app}
+        harness={h}
+        fields={profile.configFields}
+        configHint={profile.configHint}
+        onSaved={detect}
+      />
+    )}
+    {bridge && <HarnessSettingsSlots app={app} bridge={bridge} harness={h} />}
   </Page>;
 }
 
@@ -437,11 +817,12 @@ function PluginDetail({app}:{app:DeskApp}) {
     returnTo={{label:'返回插件列表',onClick:()=>app.go('connect',undefined,'plugins')}}>
     <div className="p6-extension-pass"><span className="p6-extension-icon"><Icon name="plugin" size={25}/></span><div className="fit">
       <div className="p6-annotation">扩展通行证 / LOCAL PLUGIN</div><h2>{plugin.name}</h2><p>{plugin.description??plugin.id}</p>
-    </div><Badge style={isActive(plugin)?'good':''}>{plugin.enabled?'已启用':'已停用'}</Badge></div>
+    </div><Badge style={isActive(plugin)?'good':''}>{pluginStatus(plugin)}</Badge></div>
     <Tabs entries={[['readme','插件详情'],['instances','实例设置']]} value={tab} onChange={setTab} label="插件详情"/>
     <div className="detail-cols">{tab==='readme'?<>
       <Surface title="功能与权限"><Facts rows={[[ '声明的权限',plugin.permissions?.join('、')||'无显式声明'],
-        ['运行方式',plugin.runtimeMode??'未提供'],['实例',String(peers.length)],['版本',plugin.version]]}/>
+        ['运行方式',plugin.runtimeMode??'未提供'],['实例',String(peers.length)],['版本',plugin.version],
+        ['来源',pluginSource(plugin)],['目录',plugin.devSourceDir||plugin.sourcePath||'未提供'],['包摘要',plugin.packageDigest||'未提供']]}/>
         <p className="p6-inline-note"><Icon name="shield" size={13}/>声明不是实际授权；实际权限仍由工作区与后端校验。</p>
         <h3>当前工作区授权</h3>
         <p className="meta">{workspace?.name??'未选择工作区'}</p>
@@ -453,11 +834,21 @@ function PluginDetail({app}:{app:DeskApp}) {
             <p>此实例没有返回权限记录。权限仍由后端判定。</p>:
           !grants.error&&<p role="status">正在读取工作区授权…</p>}
       </Surface>
-      <Surface title="运行状态"><Row title={plugin.enabled?'扩展当前启用':'扩展当前停用'} detail={plugin.runtimeState??'未报告运行状态'}/>
+      <Surface title="运行状态"><Row title={pluginStatus(plugin)} detail={plugin.runtimeState??'未报告运行状态'}/>
+        {plugin.loadError&&<p role="alert" className="p6-inline-note">{plugin.loadError}</p>}
+        {!!plugin.missingServices?.length&&<p className="p6-inline-note">缺少服务：{plugin.missingServices.join('、')}</p>}
+        {app.openManagement&&!plugin.builtin&&<div className="side-footer">
+          {plugin.requiresReconfirmation&&<Btn disabled={!app.connected} onClick={()=>void app.openManagement?.('plugins',
+            {pluginId:plugin.id,pluginTab:'installed'})}>重新确认信任</Btn>}
+          {!plugin.devMode&&<Btn disabled={!app.connected} onClick={()=>void app.openManagement?.('plugins',
+            {pluginId:plugin.id,pluginTab:'catalog'})}>查看版本与更新</Btn>}
+          <Btn disabled={!app.connected} onClick={()=>void app.openManagement?.('plugins',
+            {pluginId:plugin.id,pluginTab:'installed'})}>日志与管理</Btn>
+        </div>}
         {plugin.builtin?<p className="p6-inline-note">此界面不修改内置插件运行状态。</p>:
           <div className="side-footer"><Btn disabled={busy||!app.connected} onClick={()=>void toggle(plugin)}>{plugin.enabled?'停用插件':'启用插件'}</Btn></div>}</Surface>
     </>:<><Surface title="实例列表">{peers.map((item)=><Row key={item.instanceId??item.id} title={item.instanceId??item.id}
-      detail={item.enabled?'已启用':'已停用'} action={!item.builtin&&<Btn disabled={busy||!app.connected}
+      detail={[pluginStatus(item),item.loadError,item.missingServices?.join('、')].filter(Boolean).join(' · ')} action={!item.builtin&&<Btn disabled={busy||!app.connected}
       onClick={()=>void toggle(item)}>{item.enabled?'停用':'启用'}</Btn>}/>)}</Surface>
       <Surface title="新建实例"><Empty title="需要对应的实例配置能力">这里不会复制插件代码、调整授权或擅自开启旧工作页。</Empty></Surface></>}</div>
   </Page>;
@@ -482,9 +873,9 @@ function McpIndex({app}:{app:DeskApp}) {
   const current=useMcp(app,active?.id);
   return <Surface title="已记录服务">
     {engines.length>1&&<div className="filters"><label className="field">按引擎筛选 MCP 服务
-      <select aria-label="按引擎筛选 MCP 服务" value={active?.id??''} onChange={(e)=>app.go('connect',e.target.value||undefined,'mcp')}>
+      <AtelierSelect aria-label="按引擎筛选 MCP 服务" value={active?.id??''} onChange={(e)=>app.go('connect',e.target.value||undefined,'mcp')}>
         <option value="">所有引擎</option>{engines.map((h)=><option key={h.id} value={h.id}>{h.displayName}</option>)}
-      </select></label></div>}
+      </AtelierSelect></label></div>}
     <ErrorNote error={current.error}/>
     {current.value?.length?current.value.map((m)=><Row key={m.harnessId+':'+m.id} title={m.name}
       detail={m.transport.toUpperCase()+' · '+(app.harnesses.find((h)=>h.id===m.harnessId)?.displayName??m.harnessId)}
@@ -552,17 +943,17 @@ function McpDetail({app}:{app:DeskApp}) {
     <div className="detail-cols"><Surface title="连接参数">
       {fresh?<form className="detail-form" onSubmit={(e)=>void add(e)}>
         <label className="field">服务名称<input required maxLength={64} value={name} title="英文、数字、下划线、点和连字符" onChange={(e)=>setName(e.target.value)}/></label>
-        <label className="field">目标引擎<select required value={harness} onChange={(e)=>{
+        <label className="field">目标引擎<AtelierSelect required value={harness} onChange={(e)=>{
           const next=targets.find((entry)=>entry.id===e.target.value);
           setHarness(e.target.value);
           if(transport==='sse'&&!supportsMcpTransport(next,'sse'))setTransport('http');
           setError(undefined);
         }}><option value="">请选择</option>
-          {targets.map((h)=><option key={h.id} value={h.id}>{h.displayName}</option>)}</select></label>
+          {targets.map((h)=><option key={h.id} value={h.id}>{h.displayName}</option>)}</AtelierSelect></label>
         {!targets.length&&<p className="p6-inline-note">当前没有支持写入 MCP 配置的已注册引擎。</p>}
-        <label className="field">传输方式<select value={transport} onChange={(e)=>setTransport(e.target.value as AddMcpServerRequest['transport'])}>
+        <label className="field">传输方式<AtelierSelect value={transport} onChange={(e)=>setTransport(e.target.value as AddMcpServerRequest['transport'])}>
           <option value="stdio">stdio</option><option value="http">HTTP</option>
-          <option value="sse" disabled={!sseAllowed}>{sseAllowed?'SSE':'SSE（仅 Claude Code）'}</option></select></label>
+          <option value="sse" disabled={!sseAllowed}>{sseAllowed?'SSE':'SSE（仅 Claude Code）'}</option></AtelierSelect></label>
         <label className="field">{transport==='stdio'?'可执行文件':'地址'}<input required type={transport==='stdio'?'text':'url'} value={endpoint}
           onChange={(e)=>setEndpoint(e.target.value)}/></label>
         {transport==='stdio'&&<label className="field">命令参数（JSON 字符串数组）<input value={args} placeholder='[]' onChange={(e)=>setArgs(e.target.value)}/></label>}
@@ -585,8 +976,8 @@ function McpDetail({app}:{app:DeskApp}) {
   </Page>;
 }
 
-type PairInfo=Pick<RemoteAccessStatus,'lanEnabled'|'remoteTlsConfigured'|'remoteUrl'|'tlsFingerprint256'|'tlsValidTo'|'tlsDiagnostic'|'restartRequired'|'pairedDevices'> & {
-  activePairing: Pick<NonNullable<RemoteAccessStatus['activePairing']>,'code'|'expiresAt'> | null;
+type PairInfo=Pick<RemoteAccessStatus,'lanEnabled'|'lanAddresses'|'tailscaleAddresses'|'remoteTlsConfigured'|'remoteUrl'|'tlsFingerprint256'|'tlsValidTo'|'tlsDiagnostic'|'restartRequired'|'pairedDevices'> & {
+  activePairing: Pick<NonNullable<RemoteAccessStatus['activePairing']>,'code'|'expiresAt'|'qrUri'> | null;
 };
 const REMOTE_HTTPS_TEMPLATE=[
   'tailscale cert <your-machine>.ts.net',
@@ -615,11 +1006,11 @@ function usePair(app:DeskApp){
     setData((old)=>({...old,loading:true}));
     void api.current.get<RemoteAccessStatus>('/api/v1/remote/status',ctrl.signal).then((result)=>{
       if(ctrl.signal.aborted)return;
-      const {lanEnabled,remoteTlsConfigured,tlsFingerprint256,tlsValidTo,tlsDiagnostic,restartRequired,pairedDevices,activePairing}=result;
+      const {lanEnabled,lanAddresses,tailscaleAddresses,remoteTlsConfigured,tlsFingerprint256,tlsValidTo,tlsDiagnostic,restartRequired,pairedDevices,activePairing}=result;
       const remoteUrl=safeRemoteUrl(result.remoteUrl);
-      setData({loading:false,value:{lanEnabled,remoteTlsConfigured,remoteUrl,tlsFingerprint256,tlsValidTo,tlsDiagnostic,restartRequired,pairedDevices,
+      setData({loading:false,value:{lanEnabled,lanAddresses:lanAddresses??[],tailscaleAddresses:tailscaleAddresses??[],remoteTlsConfigured,remoteUrl,tlsFingerprint256,tlsValidTo,tlsDiagnostic,restartRequired,pairedDevices,
         activePairing:remoteUrl&&lanEnabled&&remoteTlsConfigured&&activePairing?
-          {code:activePairing.code,expiresAt:activePairing.expiresAt}:null}});
+          {code:activePairing.code,expiresAt:activePairing.expiresAt,qrUri:activePairing.qrUri}:null}});
     },(error:unknown)=>{
       if(!ctrl.signal.aborted)setData({loading:false,error});
     });
@@ -638,8 +1029,16 @@ function MobileIndex({app}:{app:DeskApp}) {
   const [now,setNow]=useState(Date.now);
   const [error,setError]=useState<unknown>();
   const [working,setWorking]=useState(false);
+  const [setupOpen,setSetupOpen]=useState(false);
+  const [tlsHost,setTlsHost]=useState('');
+  const [tlsPort,setTlsPort]=useState('8443');
   const busy=useRef(false);
   const val=pair.value;
+  const detectedHosts=[...(val?.lanAddresses??[]),...(val?.tailscaleAddresses??[])];
+  useEffect(()=>{
+    if(!tlsHost&&detectedHosts.length>0)setTlsHost(detectedHosts[0]!);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  },[detectedHosts.join(',')]);
   const invitation=val?.activePairing;
   const live=invitation&&invitation.expiresAt>Math.max(now,Date.now())&&!working?invitation:null;
   useEffect(()=>{
@@ -651,15 +1050,26 @@ function MobileIndex({app}:{app:DeskApp}) {
   // Don't restart the interval when each poll returns a new object for the same invite.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   },[invitation?.code,invitation?.expiresAt,app.connected]);
-  const act=async(kind:'activate'|'issue')=>{
+  const act=async(kind:'activate'|'issue'|'setupTls')=>{
     if(!val||busy.current||!app.connected)return;
     busy.current=true;setError(undefined);setWorking(true);
     try {
-      if(kind==='activate'){
+      if(kind==='setupTls'){
+        const chosenHost=(tlsHost.trim()||detectedHosts[0]||'').trim();
+        const chosenPort=Number.parseInt(tlsPort.trim()||'8443',10);
+        if(!chosenHost)throw new Error('请填写本机局域网 IP 或域名（例如 192.168.x.x）。');
+        if(!Number.isInteger(chosenPort)||chosenPort<1024||chosenPort>65535)throw new Error('HTTPS 端口须在 1024 到 65535 之间。');
+        await app.api.request<RemoteAccessStatus>('/api/v1/remote/tls/setup',{
+          method:'POST',
+          body:{host:chosenHost,port:chosenPort,issuePairing:true},
+        });
+        setSetupOpen(false);
+        app.notify('已生成本机 HTTPS 证书并开启远程配对。','ok');
+      } else if(kind==='activate'){
         const enabling=!val.lanEnabled;
         if(enabling&&!val.remoteTlsConfigured)return;
         if(!await app.confirm(enabling?'启用局域网访问':'关闭局域网访问',enabling?
-          '此设置会开放已配置的 HTTPS 远程监听；需要重启桌面服务。':'关闭会中断现有手机连接并撤回尚未使用的配对码，不删除设备记录。'))return;
+          '此设置会立即开放已配置的 HTTPS 远程监听，供已配对手机连接。':'关闭会中断现有手机连接并撤回尚未使用的配对码，不删除设备记录。'))return;
         await app.api.request('/api/v1/remote/config',{method:'PATCH',body:{lanEnabled:enabling}});
       } else if(val.lanEnabled&&val.remoteUrl&&val.remoteTlsConfigured){
         const response=await app.api.request<RemoteAccessStatus>('/api/v1/pair/create',{method:'POST',body:{}});
@@ -669,9 +1079,11 @@ function MobileIndex({app}:{app:DeskApp}) {
     }catch(e){setError(e);pair.refresh();}finally{busy.current=false;setWorking(false);}
   };
   const canPair=!!(val?.lanEnabled&&val.remoteTlsConfigured&&val.remoteUrl);
-  const status=val?(!val.remoteTlsConfigured?(val.tlsDiagnostic?.hint??'未配置远程 TLS，不能通过局域网配对。'):
+  const qr=confirmedPairingQr(live,val?.remoteUrl,val?.tlsFingerprint256);
+  const showSetupForm=Boolean(val&&(!val.remoteTlsConfigured||setupOpen));
+  const status=val?(!val.remoteTlsConfigured?'点击下方按钮即可自动生成本机局域网 HTTPS 证书并开启手机扫码配对（无需额外工具或重启）。':
     !val.lanEnabled?'局域网访问已关闭。':
-    val.remoteUrl?'HTTPS 监听已就绪。':'局域网开关已启用；若是刚开启，重启桌面服务后生效。若已重启仍未就绪，请检查 HTTPS 监听配置。'):
+    val.remoteUrl?'HTTPS 监听已就绪。':'局域网开关已启用；若监听未启动，请尝试重新生成证书或检查端口占用。'):
     pair.loading?'正在读取桌面端配对状态…':undefined;
   const expiry=val?.tlsValidTo&&Number.isFinite(Date.parse(val.tlsValidTo))
     ?new Date(Date.parse(val.tlsValidTo)).toLocaleDateString('zh-CN'):undefined;
@@ -685,13 +1097,39 @@ function MobileIndex({app}:{app:DeskApp}) {
     {status&&<p role="status">{status}</p>}
     {canPair&&<><p>桌面服务地址：<code>{val?.remoteUrl}</code></p>
       {val?.tlsFingerprint256&&<p className="p6-inline-note">TLS 证书指纹 (SHA-256){expiry?` · 有效期至 ${expiry}`:''}：<code>{val.tlsFingerprint256}</code></p>}
-      <p className="p6-inline-note">在支持桌面 HTTPS 配对的手机端手动输入地址和配对码，并核对证书指纹。这里不生成旧版二维码，也不是手机 Device Server 的配对入口。</p></>}
-    {val&&!val.remoteTlsConfigured&&<details className="p6-inline-note"><summary>查看 HTTPS / Tailscale 证书配置步骤</summary>
-      <p>桌面端仅允许通过受信任 HTTPS/WSS 远程连接。请配置以下环境变量并重启桌面端：</p>
+      {qr&&<div style={{display:'flex',justifyContent:'center',margin:'12px 0'}}>
+        <QRCodeSVG value={qr} size={208} marginSize={4} level="M" title="手机扫码配对桌面端" />
+      </div>}
+      <p className="p6-inline-note">{qr?'打开手机端桌面配对，扫码后核对上方地址与证书指纹，再确认连接。':'在手机端桌面配对页输入上方 HTTPS 地址和配对码，并核对证书指纹。'} 配对码仅供自己的设备使用。</p></>}
+    {showSetupForm&&<div className="stack" style={{gap:10,margin:'10px 0'}}>
+      {detectedHosts.length>0&&<div className="flex" style={{flexWrap:'wrap',gap:6,alignItems:'center'}}>
+        <span className="meta">检测到本机地址：</span>
+        {detectedHosts.map((ip)=><button key={ip} type="button" className={tlsHost===ip?'btn primary':'btn subtle'}
+          style={{minHeight:26,padding:'2px 10px',fontSize:12}} disabled={working} onClick={()=>setTlsHost(ip)}>{ip}</button>)}
+      </div>}
+      <div className="flex" style={{gap:8,flexWrap:'wrap',alignItems:'flex-end'}}>
+        <label className="field" style={{flex:'2 1 180px',minWidth:0}}>局域网 IP 或域名
+          <input style={{width:'100%',minWidth:0}} value={tlsHost} placeholder="例如 192.168.1.10" disabled={working} onChange={(e)=>setTlsHost(e.target.value)}/>
+        </label>
+        <label className="field" style={{flex:'0 1 112px',minWidth:88}}>HTTPS 端口
+          <input style={{width:'100%',minWidth:0}} value={tlsPort} inputMode="numeric" placeholder="8443" disabled={working} onChange={(e)=>setTlsPort(e.target.value)}/>
+        </label>
+      </div>
+      {val?.tlsDiagnostic?.hint&&<p className="p6-inline-note" role="status"><Icon name="alert" size={13}/>{val.tlsDiagnostic.hint}</p>}
+      <div className="flex" style={{gap:8,flexWrap:'wrap'}}>
+        <Btn style="primary" disabled={working||pair.loading||!app.connected||!(tlsHost.trim()||detectedHosts[0])} onClick={()=>void act('setupTls')}>
+          {working?'正在生成证书并启动…':val?.remoteTlsConfigured?'更新地址并重签证书':'一键生成证书并开启远程配对'}
+        </Btn>
+        {val?.remoteTlsConfigured&&<Btn disabled={working} onClick={()=>setSetupOpen(false)}>取消</Btn>}
+      </div>
+    </div>}
+    {val&&!val.remoteTlsConfigured&&<details className="p6-inline-note"><summary>高级：手动配置 Tailscale / 自定义 CA 证书环境变量</summary>
+      <p>如希望使用 Tailscale 或自有受信任证书，也可设置以下环境变量并重启桌面端：</p>
       <pre>{REMOTE_HTTPS_TEMPLATE}</pre></details>}
     <div className="side-footer">
       {val?.remoteTlsConfigured&&<Btn style="primary" disabled={working||pair.loading||!canPair} onClick={()=>void act('issue')}>
         {live?'更换配对码':'生成配对码'}</Btn>}
+      {val?.remoteTlsConfigured&&!setupOpen&&<Btn disabled={working||pair.loading} onClick={()=>setSetupOpen(true)}>更换地址/重签证书</Btn>}
       {val&&(val.remoteTlsConfigured||val.lanEnabled)&&<Btn disabled={working||pair.loading} onClick={()=>void act('activate')}>{val.lanEnabled?'关闭局域网访问':'启用局域网访问'}</Btn>}
       <Btn disabled={working||pair.loading||!app.connected} onClick={pair.refresh}>刷新设备列表</Btn>
     </div>
@@ -834,27 +1272,28 @@ function BuilderPanel({app}:{app:DeskApp}) {
       <div className="side-footer"><Btn disabled={!app.connected} onClick={resolved.refresh}>重新检查绑定</Btn></div></>:
       <form className="detail-form" onSubmit={(e)=>void submit(e)}><label className="field">工作区
         <input value={app.workspace?.name??'未选择工作区'} readOnly/></label>
-        <label className="field">生成引擎<select required value={harness} onChange={(e)=>{setHarness(e.target.value);setModel('');}}>
-          <option value="">请选择已就绪引擎</option>{app.harnesses.filter(ready).map((engine)=><option key={engine.id} value={engine.id}>{engine.displayName}</option>)}</select></label>
-        {engine&&<label className="field">生成模型<select value={model} onChange={e=>setModel(e.target.value)}>
-          <option value="">引擎默认</option>{engine.models.map(m=><option key={m.id} value={m.id}>{m.displayName||m.id}</option>)}</select></label>}
-        <label className="field">插件需求<textarea required value={description} minLength={3} maxLength={8000} onChange={(e)=>setDescription(e.target.value)}/></label>
+        <label className="field">生成引擎<AtelierSelect required value={harness} onChange={(e)=>{setHarness(e.target.value);setModel('');}}>
+          <option value="">请选择已就绪引擎</option>{app.harnesses.filter(ready).map((engine)=><option key={engine.id} value={engine.id}>{engine.displayName}</option>)}</AtelierSelect>
+          {!harness&&<small className="meta">请先选择一个已就绪引擎以生成草稿。</small>}</label>
+        {engine&&<label className="field">生成模型<AtelierSelect value={model} onChange={e=>setModel(e.target.value)}>
+          <option value="">引擎默认</option>{engine.models.map(m=><option key={m.id} value={m.id}>{m.displayName||m.id}</option>)}</AtelierSelect></label>}
+        <label className="field">插件需求<textarea required value={description} minLength={3} maxLength={8000} placeholder="描述你想制作的插件功能、界面和交互方式（至少 3 个字符）…" onChange={(e)=>setDescription(e.target.value)}/></label>
         <label className="task-item"><input type="checkbox" checked={background} disabled={busy||active||backgroundActive}
           onChange={e=>setBackground(e.currentTarget.checked)}/>离开工坊后继续在后台生成</label>
-        <button className="btn primary" disabled={!app.connected||busy||active||backgroundActive||!app.workspace}>生成插件草稿</button>
+        <button className="btn primary" disabled={!app.connected||busy||active||backgroundActive||!app.workspace||!engine||description.trim().length<3}>生成插件草稿</button>
       </form>}
   </Surface><Surface title="生成与验证">
     {route&&<div className="side-footer"><Btn disabled={!app.connected||busy} onClick={reports.refresh}>刷新任务状态</Btn></div>}
     <ErrorNote error={reports.error}/>
     {backgroundActive&&!active&&<p role="status">有任务正在执行，状态将自动刷新。</p>}
     {route&&!!reports.value?.length&&<label className="field">找回生成记录
-      <select disabled={busy||!!(active&&taskOwner&&owner.current.pending.size)} value={taskOwner===route?taskId:''} onChange={e=>{
+      <AtelierSelect disabled={busy||!!(active&&taskOwner&&owner.current.pending.size)} value={taskOwner===route?taskId:''} onChange={e=>{
         const item=reports.value?.find(t=>t.taskId===e.target.value);
         if(item){setTask(item);setTaskId(item.taskId);setTaskOwner(route);setProblem(undefined);}
       }}>
         <option value="" disabled>选择历史或后台任务</option>
         {[...reports.value].reverse().map(t=><option key={t.taskId} value={t.taskId}>{t.status} · {t.result?.prompt?.slice(0,44)||t.taskId}</option>)}
-      </select></label>}
+      </AtelierSelect></label>}
     <StepList steps={['填写需求','生成草稿','查看验证结果']} active={trackedTask?.status==='completed'?2:trackedTask?1:0} label="插件工坊进度"/>
     <ErrorNote error={problem}/>
     {trackedTask?<><Row title={trackedTask.status==='completed'?'任务已完成':trackedTask.status==='failed'?'任务未通过':trackedTask.status==='cancelled'?'任务已取消':'任务执行中'}
@@ -886,7 +1325,7 @@ function Settings({app}:{app:DeskApp}) {
       e.preventDefault();if(saveV10Preferences(prefs)){app.setReducedMotion(!prefs.motion);setFeedback('偏好已保存在此桌面。');}
       else setFeedback('当前窗口不能保存偏好。');
     }}>
-      <fieldset className="p7-control"><legend>外观</legend><div className="p7-pill-grid">
+      <fieldset className="p7-control"><legend>外观（即时生效）</legend><div className="p7-pill-grid">
         {(['light','dark'] as const).map((mode)=><label key={mode}><input type="radio" name="theme" checked={app.tone===mode}
           onChange={()=>app.setTone(mode)}/><span>{mode==='light'?'亮色':'深色'}</span></label>)}
       </div></fieldset>
@@ -894,7 +1333,7 @@ function Settings({app}:{app:DeskApp}) {
         {app.harnesses.map((h)=><label className="p7-engine-card" data-engine={h.kind} key={h.id}>
           <input type="radio" name="defaultEngine" checked={prefs.defaultEngine===h.id} disabled={!ready(h)} onChange={()=>{
             setPrefs((p)=>({...p,defaultEngine:h.id}));setFeedback('');
-          }}/><span className="p7-card-main"><span className="eng-icon"><Icon name={engineIcon(h)} size={14}/></span>
+          }}/><span className="p7-card-main"><span className={`eng-icon ${engineTone(h)}`}><Icon name={engineIcon(h)} size={14}/></span>
             <span><strong>{h.displayName}</strong><small>{engineStatus(h)}</small></span>
             <span className="p7-engine-seal"><Icon name="check" size={11}/></span></span></label>)}
       </div><button type="button" className="text-btn" onClick={()=>{setPrefs((p)=>({...p,defaultEngine:null}));setFeedback('');}}>
@@ -903,7 +1342,7 @@ function Settings({app}:{app:DeskApp}) {
       {field('motion','状态动效（遵循系统的减少动效设置）')}
       <div className="side-footer"><button className="btn primary">保存偏好</button><span role="status">{feedback}</span></div>
     </form></Surface><Surface title="快捷键与服务状态">
-      <Row title="搜索与指令" detail="Ctrl / ⌘ + K"/><Row title="发送消息" detail="Ctrl / ⌘ + Enter"/><Row title="输入换行" detail="Shift + Enter"/><Row title="关闭浮层" detail="Esc"/>
+      <Row title="搜索与指令" detail="Ctrl / ⌘ + K"/><Row title="发送消息" detail={prefs.enterSend?'Enter（Shift + Enter 换行）':'Ctrl / ⌘ + Enter'}/><Row title="输入换行" detail="Shift + Enter"/><Row title="关闭浮层" detail="Esc"/>
       <Row title="本地服务" detail={app.connected?'已连接':'未连接'}/>
       <div className="side-footer"><Btn onClick={()=>void app.refresh()}>刷新服务状态</Btn></div>
     </Surface></div>
@@ -975,12 +1414,12 @@ function ProjectDetail({app}:{app:DeskApp}) {
   </Page>;
 }
 
-export function ToolsPages({app}:{app:DeskApp}) {
+export function ToolsPages({app,bridge}:{app:DeskApp;bridge?:TrustedModulePageBridge}) {
   switch(app.route.page){
     case 'tools':return <ToolsIndex app={app}/>;
     case 'tool-detail':return <ToolDetail app={app}/>;
-    case 'connect':return <Connections app={app}/>;
-    case 'engine-detail':return <EngineDetail app={app}/>;
+    case 'connect':return <Connections app={app} bridge={bridge}/>;
+    case 'engine-detail':return <EngineDetail app={app} bridge={bridge}/>;
     case 'plugin-detail':return <PluginDetail key={app.route.id} app={app}/>;
     case 'mcp-detail':return <McpDetail key={app.route.id} app={app}/>;
     case 'device-detail':return <DeviceDetail key={app.route.id} app={app}/>;

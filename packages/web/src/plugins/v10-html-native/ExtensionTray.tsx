@@ -5,6 +5,8 @@ import type {DeskApp} from './desk-types';
 import {legacyDraft} from './use-desk-app';
 import {MountedPage} from './WorkspacePages';
 import {Icon} from './blue-ui';
+import {listDataPanels} from './data-panels';
+import {DataPanel} from './DataPanel';
 
 const inline={slotPresentation:'inline'};
 export function addedDraftContent(before:unknown,after:unknown){
@@ -88,7 +90,9 @@ function ExtensionBody({app,bridge,item,sidebar}:{app:DeskApp;bridge:Bridge;item
 
 export function ExtensionTray({app,bridge,items,sidebar=false}:{app:DeskApp;bridge:Bridge;items:Item[];sidebar?:boolean}){
   const [selected,select]=useState('');
-  const active=items.find(i=>i.registrationKey===selected);
+  const panels=listDataPanels(app.plugins).filter(p=>p.panel.placements?.includes(sidebar?'sidebar_tool':'composer_action'));
+  const all=[...items,...panels];
+  const active=all.find(i=>i.registrationKey===selected);
   const dialog=useRef<HTMLDialogElement>(null);
   const button=useRef<HTMLButtonElement>(null);
   useEffect(()=>{
@@ -98,18 +102,19 @@ export function ExtensionTray({app,bridge,items,sidebar=false}:{app:DeskApp;brid
     return ()=>d.close();
   },[!!active]);
   useEffect(()=>{select('');},[app.route.page,app.session?.id]);
-  if(!items.length)return null;
-  const label=items.length===1?items[0]!.title:sidebar?'侧栏扩展':'输入扩展';
+  if(!all.length)return null;
+  const label=all.length===1?all[0]!.title:sidebar?'侧栏扩展':'输入扩展';
   function close(){select('');button.current?.focus();}
   return <>
     <button ref={button} type="button" className={sidebar?'navitem extension-launch':'btn subtle extension-launch'} title={label}
-      aria-label={label} onClick={()=>select(items[0]!.registrationKey)}><Icon name="plugin" size={15}/>{sidebar&&label}</button>
+      aria-label={label} onClick={()=>select(all[0]!.registrationKey)}><Icon name="plugin" size={15}/>{sidebar&&label}</button>
     {active&&<dialog ref={dialog} className="extension-tray" aria-label={label} onCancel={e=>{e.preventDefault();close();}}>
       <header><strong>{active.title}</strong><span>{active.pluginName}</span>
         <button type="button" className="iconbtn" aria-label="关闭扩展" onClick={close}><Icon name="close"/></button></header>
-      {items.length>1&&<div className="trace-tabs">{items.map(item=><button type="button" key={item.registrationKey}
+      {all.length>1&&<div className="trace-tabs">{all.map(item=><button type="button" key={item.registrationKey}
         aria-pressed={item===active} onClick={()=>select(item.registrationKey)}>{item.title}</button>)}</div>}
-      <ExtensionBody key={active.registrationKey} app={app} bridge={bridge} item={active} sidebar={sidebar}/>
+      {'panel' in active?<DataPanel app={app} entry={active} onOpen={close}/>:
+        <ExtensionBody key={active.registrationKey} app={app} bridge={bridge} item={active} sidebar={sidebar}/>}
     </dialog>}
   </>;
 }

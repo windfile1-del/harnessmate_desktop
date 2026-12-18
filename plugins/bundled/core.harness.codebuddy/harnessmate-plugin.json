@@ -1,0 +1,31 @@
+{
+  "id": "core.harness.codebuddy",
+  "name": "CodeBuddy Code CLI 引擎插件",
+  "version": "1.0.0",
+  "description": "接入本机 Tencent CodeBuddy Code CLI (codebuddy --acp)，支持 ACP v1 多模型切换、权限模式与会话恢复。",
+  "author": "HarnessMate Core",
+  "category": "harness",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": [
+    "harness.driver.v1",
+    "harness.driver.codebuddy.v1",
+    "harness.codebuddy"
+  ],
+  "contributes": {
+    "settingsVersion": 1,
+    "settings": {
+      "binaryPath": {
+        "type": "string",
+        "description": "codebuddy 可执行文件路径"
+      },
+      "homeDir": {
+        "type": "string",
+        "description": "CODEBUDDY_CONFIG_DIR 目录"
+      },
+      "instances": {
+        "type": "array"
+      }
+    }
+  }
+}

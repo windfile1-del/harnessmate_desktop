@@ -75,7 +75,8 @@ it('authorizes V3 actions and model tools by workspace and revision, and rebinds
     expect((await mcp('incorrect', 'tools/list')).statusCode).toBe(403);
     expect((await mcp(token, 'tools/list', {}, 'https://example.com')).statusCode).toBe(403);
     expect((await mcp(token, 'initialize', { protocolVersion: '2025-06-18' })).json().result.protocolVersion).toBe('2025-06-18');
-    const { tools } = (await mcp(token, 'tools/list')).json().result;
+    const allTools = (await mcp(token, 'tools/list')).json().result.tools as Array<{ name: string }>;
+    const tools = allTools.filter((t) => t.name !== 'hm_browser_open');
     expect(tools).toHaveLength(1);
     expect((await status(session)).modelTools).toEqual({ count: 1, status: 'connected' });
     const request = { name: tools[0].name, arguments: { text: 'b\na\nb' } };

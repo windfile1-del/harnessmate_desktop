@@ -3,7 +3,6 @@ import { Children, isValidElement, type ReactElement, type ReactNode } from 'rea
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ModalHost } from '../src/components/Modals';
-import { MissionControlView } from '../src/components/spatial/MissionControlView';
 import { canStartHarness, describeHarnessAvailability } from '../src/lib/harness-availability';
 import { useAppStore } from '../src/stores/app-store';
 
@@ -58,27 +57,6 @@ describe('CLI availability', () => {
     expect([missing, signedOut, broken, ready].map((h) => describeHarnessAvailability(h).label))
       .toEqual(['未检测到', '需要登录', '探测异常', '就绪']);
     expect([missing, signedOut, broken, ready].map(canStartHarness)).toEqual([false, false, false, true]);
-  });
-
-  it('opens configuration, not a new session, for an unavailable mission control card', () => {
-    const onNewSession = vi.fn();
-    const onOpenHarnessSettings = vi.fn();
-    const panel = MissionControlView({
-      sessions: [], workspaces: [], harnesses: [missing, ready, signedOut],
-      onNewSession, onOpenHarnessSettings, onSelectSession: vi.fn(), onForkSession: vi.fn(), onOpenWorkbench: vi.fn(),
-    });
-    const buttons = descendants(panel).filter((node) => node.type === 'button');
-    for (const harness of [missing, signedOut]) {
-      const button = buttons.find((node) => node.props['aria-label']?.startsWith(harness.displayName + '：'));
-      expect(button?.props['aria-label']).toContain('打开 CLI 引擎设置');
-      button?.props.onClick();
-    }
-    expect(onOpenHarnessSettings).toHaveBeenCalledTimes(2);
-    expect(onNewSession).not.toHaveBeenCalled();
-    const launch = buttons.find((node) => node.props['aria-label'] === '启动 Ready CLI');
-    expect(launch).toBeTruthy();
-    launch?.props.onClick();
-    expect(onNewSession).toHaveBeenCalledExactlyOnceWith(ready.id);
   });
 
   it('disables new-session submission with no ready engine or an unavailable explicit preset', () => {

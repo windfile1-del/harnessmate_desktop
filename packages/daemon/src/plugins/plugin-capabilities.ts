@@ -113,8 +113,17 @@ export class PluginCapabilities {
     };
   }
 
+  private packageContributions(activeOnly: boolean) {
+    const packages = new Map<string, InstalledPluginInfo>();
+    for (const plugin of this.plugins.listInstalled()) {
+      if (activeOnly && !this.plugins.isInstanceEnabled(plugin.instanceId ?? plugin.id)) continue;
+      if (!packages.has(plugin.id)) packages.set(plugin.id, plugin);
+    }
+    return [...packages.values()];
+  }
+
   listPermissions(workspaceId: string, pluginId?: string): PluginPermission[] {
-    return this.plugins.listInstalled()
+    return this.packageContributions(false)
       .filter((plugin) => !pluginId || plugin.id === pluginId)
       .flatMap((plugin) => this.permissions.resolveForPlugin(plugin, workspaceId));
   }
@@ -146,7 +155,7 @@ export class PluginCapabilities {
   }
 
   listActions(session: Pick<Session, 'workspaceId'>) {
-    return this.plugins.listInstalled().filter((plugin) => this.plugins.isPluginEnabled(plugin.id) && plugin.packageDigest)
+    return this.packageContributions(true).filter((plugin) => plugin.packageDigest)
       .flatMap((plugin) => (plugin.contributes.actions ?? []).map((action) => ({
         plugin,
         action,
@@ -164,8 +173,7 @@ export class PluginCapabilities {
     const descriptors: ToolDescriptor[] = [];
     const approved = this.listPermissions(session.workspaceId);
 
-    for (const plugin of this.plugins.listInstalled()) {
-      if (!this.plugins.isPluginEnabled(plugin.id)) continue;
+    for (const plugin of this.packageContributions(true)) {
       for (const program of plugin.contributes.programs ?? []) {
         const permission = approved.find(
           (item) => item.granted && item.pluginId === plugin.id && item.capability === `tool:${program.id}`,
