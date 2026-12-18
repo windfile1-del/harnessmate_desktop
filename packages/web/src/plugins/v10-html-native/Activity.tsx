@@ -40,6 +40,10 @@ export function RecordIndex({rows,jump,locate}:{rows:TimelineRecord[];jump:(id:s
       match:!!query&&[step.title,step.path,step.command,step.input,step.output,step.diff].some(v=>v?.toLowerCase().includes(query)),
       open:()=>jump(step.id)
     }));
+    if(row.kind==='user')return [{
+      key:'user:'+row.id,label:row.text,match:false,icon:'focus',
+      kind:'提问',open:()=>locate('user:'+row.id)
+    }];
     if(row.kind!=='assistant'||!row.key)return [];
     return [{key:row.key,label:row.text,match:false,icon:row.interim?'wave':'paper',
       kind:row.text.includes('\x60\x60\x60')?'代码':row.interim?'进度':'回复',open:()=>locate(row.key!)}];
@@ -49,14 +53,14 @@ export function RecordIndex({rows,jump,locate}:{rows:TimelineRecord[];jump:(id:s
   return <div className="trace-index" onKeyDown={e=>{
     if(e.key==='Escape'&&!e.nativeEvent.isComposing){e.stopPropagation();toggle(false);}
   }}>
-    <button type="button" aria-expanded={active} aria-label="记录导航" title="定位回复、代码或工具" onClick={()=>toggle(!active)}>
+    <button type="button" aria-expanded={active} aria-label="记录导航" title="定位提问、回复、代码或工具" onClick={()=>toggle(!active)}>
       <span className="trace-bars" aria-hidden>{entries.slice(-18).map(e=><i data-kind={e.kind} key={e.key}/>)}</span>
       <Icon name="stack" size={15}/><span>记录</span>
     </button>
     {active&&<><button type="button" className="trace-shade" aria-label="关闭记录导航" onClick={()=>toggle(false)}/>
       <section className="trace-fly" aria-label="本次已加载的记录">
-        <input autoFocus type="search" aria-label="查找记录" placeholder="查找回复、命令、输出或改动" value={term} onChange={e=>search(e.target.value)}/>
-        <div className="trace-tabs">{['全部','进度','回复','代码','工具','改动','异常'].map(k=>
+        <input autoFocus type="search" aria-label="查找记录" placeholder="查找提问、回复、命令、输出或改动" value={term} onChange={e=>search(e.target.value)}/>
+        <div className="trace-tabs">{['全部','提问','进度','回复','代码','工具','改动','异常'].map(k=>
           <button type="button" key={k} aria-pressed={filter===k} onClick={()=>select(k)}>{k}</button>)}</div>
         <div className="trace-results">{visible.length?visible.map(e=>
           <button type="button" key={e.key} onClick={()=>{toggle(false);e.open();}}>

@@ -203,6 +203,29 @@ export function Worktrees({app,path}:Props) {
   </Surface>;
 }
 
+function formatCompactTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+function downloadBlob(filename: string, content: string, mime: string) {
+  try {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function LocalUsage({app}:{app:DeskApp}) {
   const [accounts,setAccounts]=useState<HarnessAccountUsage[]>();
   const [error,setError]=useState('');
@@ -217,17 +240,128 @@ export function LocalUsage({app}:{app:DeskApp}) {
       .finally(()=>{if(!ctl.signal.aborted)setBusy(false);});
     return ()=>ctl.abort();
   },[app.api,revision]);
-  return <Surface title="本地用量" icon="wave">
-    <div className="extra-status">
-      {error&&<p role="alert">{error}</p>}
-      <button className="text-btn" disabled={busy} onClick={()=>setRevision(n=>n+1)}>{busy?'处理中…':'刷新'}</button>
+
+  const list = accounts ?? [];
+  const totalSessions = list.reduce((sum, a) => sum + (a.localSessionCount || 0), 0);
+  const totalInput = list.reduce((sum, a) => sum + (a.localInputTokens || 0), 0);
+  const totalOutput = list.reduce((sum, a) => sum + (a.localOutputTokens || 0), 0);
+  const totalCached = list.reduce((sum, a) => sum + (a.localCachedTokens || 0), 0);
+  const totalEffectivePromptInput = list.reduce((sum, a) => {
+    const inp = a.localInputTokens || 0;
+    const cached = a.localCachedTokens || 0;
+    // Anthropic reports uncached input separately from cache-read tokens (cached > inp),
+    // whereas OpenAI/Codex reports total input tokens including cached tokens.
+    return sum + (cached > inp ? inp + cached : inp);
+  }, 0);
+  const totalTokens = totalInput + totalOutput;
+  const cacheHitRate = totalEffectivePromptInput > 0 ? Math.min(100, Math.round((totalCached / totalEffectivePromptInput) * 100)) : 0;
+  const activeEngines = list.filter((a) => a.localSessionCount > 0 || a.localInputTokens + a.localOutputTokens > 0).length;
+
+  const ranked = [...list]
+    .map((a) => ({ account: a, tokens: (a.localInputTokens || 0) + (a.localOutputTokens || 0) }))
+    .sort((a, b) => b.tokens - a.tokens || b.account.localSessionCount - a.account.localSessionCount);
+  const maxEngineTokens = Math.max(1, ...ranked.map((r) => r.tokens));
+
+  const dailyMap = new Map<string, number>();
+  for (const a of list) {
+    for (const b of a.dailyBuckets ?? []) {
+      dailyMap.set(b.date, (dailyMap.get(b.date) ?? 0) + (b.tokens || 0));
+    }
+  }
+  const dailySeries = [...dailyMap.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .slice(-14);
+  const maxDaily = Math.max(1, ...dailySeries.map(([, v]) => v));
+
+  const exportCsv = () => {
+    const header = ['engine', 'harnessId', 'sessions', 'inputTokens', 'outputTokens', 'cachedTokens', 'cacheHitPct'];
+    const rows = list.map((a) => {
+      const hit = a.localInputTokens > 0 ? Math.min(100, Math.round((a.localCachedTokens / a.localInputTokens) * 100)) : 0;
+      const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
+      return [esc(a.displayName), esc(a.harnessId), a.localSessionCount, a.localInputTokens, a.localOutputTokens, a.localCachedTokens, `${hit}%`].join(',');
+    });
+    const ok = downloadBlob(`harnessmate-local-usage-${new Date().toISOString().slice(0, 10)}.csv`, [header.join(','), ...rows].join('\n'), 'text/csv;charset=utf-8');
+    app.notify(ok ? '已导出 CSV 用量报表' : '导出失败', ok ? 'ok' : 'error');
+  };
+
+  const exportJson = () => {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      summary: { totalSessions, totalInput, totalOutput, totalCached, totalTokens, cacheHitRatePct: cacheHitRate, activeEngines },
+      engines: list.map((a) => ({
+        displayName: a.displayName,
+        harnessId: a.harnessId,
+        sessions: a.localSessionCount,
+        inputTokens: a.localInputTokens,
+        outputTokens: a.localOutputTokens,
+        cachedTokens: a.localCachedTokens,
+      })),
+    };
+    const ok = downloadBlob(`harnessmate-local-usage-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(payload, null, 2), 'application/json;charset=utf-8');
+    app.notify(ok ? '已导出 JSON 用量报表' : '导出失败', ok ? 'ok' : 'error');
+  };
+
+  return <div className="hm-usage-view">
+    <div className="hm-kpi-strip" aria-label="本地用量总览">
+      <div className="hm-kpi-card">
+        <span className="hm-kpi-label">累计会话</span>
+        <strong className="hm-kpi-val">{totalSessions.toLocaleString()}</strong>
+        <small>{activeEngines} 个活跃引擎</small>
+      </div>
+      <div className="hm-kpi-card">
+        <span className="hm-kpi-label">累计 Token</span>
+        <strong className="hm-kpi-val">{formatCompactTokens(totalTokens)}</strong>
+        <small>输入 {formatCompactTokens(totalInput)} · 输出 {formatCompactTokens(totalOutput)}</small>
+      </div>
+      <div className="hm-kpi-card">
+        <span className="hm-kpi-label">缓存命中率</span>
+        <strong className="hm-kpi-val">{cacheHitRate}%</strong>
+        <small>缓存读取 {formatCompactTokens(totalCached)}</small>
+      </div>
+      <div className="hm-kpi-card">
+        <span className="hm-kpi-label">统计来源</span>
+        <strong className="hm-kpi-val">纯本地</strong>
+        <small>不主动探测远端额度</small>
+      </div>
     </div>
-    <p>仅展示已记录的本地用量。账号额度请在对应引擎的官方客户端查看。</p>
-    {accounts&&!accounts.length&&<p>尚无用量记录。</p>}
-    {accounts?.map((a,i)=><div className="route-row" key={a.instanceId??a.harnessId+i}>
-      <div className="fit"><strong>{a.displayName}</strong>
-      <p>{a.localSessionCount} 条会话 · 输入 {a.localInputTokens.toLocaleString()} · 输出 {a.localOutputTokens.toLocaleString()} · 缓存 {a.localCachedTokens.toLocaleString()} Token</p>
-      {a.error&&<small>{a.error}</small>}</div>
-    </div>)}
-  </Surface>;
+
+    <Surface title="本地用量明细与分布" icon="wave">
+      <div className="extra-status">
+        {error&&<p role="alert">{error}</p>}
+        <div className="flex" style={{gap:8,flexWrap:'wrap'}}>
+          <button type="button" className="btn subtle" disabled={!list.length} onClick={exportCsv}><Icon name="download" size={13}/> 导出 CSV</button>
+          <button type="button" className="btn subtle" disabled={!list.length} onClick={exportJson}><Icon name="download" size={13}/> 导出 JSON</button>
+          <button type="button" className="text-btn" disabled={busy} onClick={()=>setRevision(n=>n+1)}>{busy?'处理中…':'刷新'}</button>
+        </div>
+      </div>
+      <p className="meta">仅汇总本机数据库已记录的会话与 Token 用量。账号配额与账单请在对应引擎的官方客户端查看。</p>
+      {accounts&&!accounts.length&&<p>尚无用量记录。</p>}
+      {ranked.length>0&&<div className="hm-usage-bars" aria-label="引擎 Token 占比">
+        {ranked.map(({account: a, tokens}, i)=>{
+          const pct = totalTokens > 0 ? Math.round((tokens / totalTokens) * 100) : 0;
+          const barW = tokens > 0 ? Math.max(4, Math.round((tokens / maxEngineTokens) * 100)) : 0;
+          return <div className="hm-usage-bar-row" key={a.instanceId??a.harnessId+i}>
+            <div className="hm-usage-bar-head">
+              <strong>{a.displayName}</strong>
+              <span className="meta">{a.localSessionCount} 条会话 · {tokens.toLocaleString()} Token ({pct}%)</span>
+            </div>
+            <div className="hm-usage-bar-track" aria-hidden="true">
+              <div className="hm-usage-bar-fill" style={{width:`${barW}%`}}/>
+            </div>
+            <small className="meta">输入 {a.localInputTokens.toLocaleString()} · 输出 {a.localOutputTokens.toLocaleString()} · 缓存 {a.localCachedTokens.toLocaleString()}</small>
+            {a.error&&<small className="meta">{a.error}</small>}
+          </div>;
+        })}
+      </div>}
+      {dailySeries.length>0&&<div className="hm-usage-daily" aria-label="近 14 天用量趋势">
+        <h4>近 {dailySeries.length} 天用量趋势</h4>
+        <div className="hm-sparkline">
+          {dailySeries.map(([date, tokens])=><div key={date} className="hm-spark-col" title={`${date}: ${tokens.toLocaleString()} Token`}>
+            <div className="hm-spark-bar" style={{height:`${Math.max(8, Math.round((tokens / maxDaily) * 100))}%`}}/>
+            <span>{date.slice(5)}</span>
+          </div>)}
+        </div>
+      </div>}
+    </Surface>
+  </div>;
 }

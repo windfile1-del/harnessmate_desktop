@@ -126,7 +126,7 @@
 .desk-hero .btn { min-height: 36px; font-size: 13px; padding-inline: 15px }
 .desk-project { color: var(--mast-muted); font-size: 12px; font-weight: 600 }
 .desk-project select { max-width: 70%; background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 4px }
-.desk-actions { display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); gap: 8px }
+.desk-actions { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 8px }
 .desk-actions button, .desk-panel { background: var(--card); border: 1px solid var(--line); border-radius: 12px }
 .desk-actions button { justify-content: center; padding: 12px 4px; font-size: 13px; font-weight: 570 }
 .desk-actions svg, .desk-engine { color: var(--accent-ink) }
@@ -477,7 +477,7 @@
   gap: 8px;
   border-radius: 9px;
   border: 1px solid color-mix(in srgb, var(--line) 88%, transparent);
-  background: var(--panel);
+  background: var(--card);
   color: var(--ink);
   font: 500 12.5px/1.3 var(--ui);
   text-align: left;
@@ -488,12 +488,12 @@
   min-height: 30px;
   padding: 4px 10px;
   border-radius: 8px;
-  background: color-mix(in srgb, var(--soft) 60%, var(--panel));
+  background: color-mix(in srgb, var(--soft) 60%, var(--card));
   font-size: 12px;
 }
 .v10-root .atelier-select-trigger:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
-  background: color-mix(in srgb, var(--hover) 45%, var(--panel));
+  background: color-mix(in srgb, var(--hover) 45%, var(--card));
 }
 .v10-root .atelier-select.is-open .atelier-select-trigger,
 .v10-root .atelier-select-trigger:focus-visible {
@@ -526,9 +526,8 @@
   padding: 5px;
   border-radius: 12px;
   border: 1px solid color-mix(in srgb, var(--line) 90%, transparent);
-  background: color-mix(in srgb, var(--panel) 96%, var(--bg));
-  backdrop-filter: blur(16px);
-  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
+  background: var(--card);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.18), 0 2px 6px rgba(15, 23, 42, 0.08);
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -584,4 +583,351 @@
 .v10-root * {
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--muted) 32%, transparent) transparent;
+}
+
+/* ── Phase 2 Desktop Features: Arena, Templates, Diagnostics, Usage Analytics, Tags, Rail Filter ── */
+.v10-root .hm-rail-filter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 10px 8px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+  background: color-mix(in srgb, var(--card) 85%, transparent);
+  color: var(--muted);
+}
+.v10-root .hm-rail-filter:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.v10-root .hm-rail-filter input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: 400 12px/1.3 var(--ui);
+  outline: none;
+}
+.v10-root .hm-rail-tag,
+.v10-root .hm-inline-tag {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  background: color-mix(in srgb, var(--accent-soft) 80%, transparent);
+  color: var(--accent-ink);
+  white-space: nowrap;
+}
+.v10-root .hm-tag-editor {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.v10-root .hm-tag-chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--ink);
+  font: 500 12px/1.3 var(--ui);
+  cursor: pointer;
+  transition: border-color .15s ease, background-color .15s ease, color .15s ease;
+}
+.v10-root .hm-tag-chip:hover {
+  border-color: var(--accent);
+}
+.v10-root .hm-tag-chip.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 620;
+}
+.v10-root .hm-tag-add-form {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+.v10-root .hm-tag-add-form input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--ink);
+  font: 400 12.5px/1.3 var(--ui);
+}
+
+/* KPI Strip (Diagnostics + Local Usage) */
+.v10-root .hm-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.v10-root .hm-kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--card);
+}
+.v10-root .hm-kpi-label,
+.v10-root .hm-kpi-card > span {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+}
+.v10-root .hm-kpi-val,
+.v10-root .hm-kpi-card > strong {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.2;
+}
+.v10-root .hm-kpi-val.is-good,
+.v10-root .hm-kpi-card > strong.good { color: var(--good); }
+.v10-root .hm-kpi-val.is-warn,
+.v10-root .hm-kpi-card > strong.warn { color: var(--warning); }
+.v10-root .hm-kpi-card > strong.bad { color: var(--bad); }
+.v10-root .hm-kpi-card small {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+/* Usage Analytics Bar Chart & Sparkline */
+.v10-root .hm-usage-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 12px;
+}
+.v10-root .hm-usage-bar-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
+  background: color-mix(in srgb, var(--soft) 45%, var(--card));
+}
+.v10-root .hm-usage-bar-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.v10-root .hm-usage-bar-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--line) 65%, transparent);
+  overflow: hidden;
+}
+.v10-root .hm-usage-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 70%, var(--good)));
+  transition: width .25s ease;
+}
+.v10-root .hm-usage-daily {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.v10-root .hm-usage-daily h4 {
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.v10-root .hm-sparkline {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  height: 92px;
+  padding: 8px 6px 2px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--soft) 50%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+}
+.v10-root .hm-spark-col {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.v10-root .hm-spark-bar {
+  width: 100%;
+  max-width: 24px;
+  border-radius: 4px 4px 2px 2px;
+  background: var(--accent);
+  opacity: 0.85;
+}
+.v10-root .hm-spark-col span {
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* Multi-Engine Arena */
+.v10-root .hm-arena-view,
+.v10-root .hm-tpl-view,
+.v10-root .hm-diag-view,
+.v10-root .hm-usage-view {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.v10-root .hm-arena-pickers {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.v10-root .hm-arena-pick-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--soft) 35%, var(--card));
+  transition: border-color .15s ease, background-color .15s ease;
+}
+.v10-root .hm-arena-pick-card.is-selected,
+.v10-root .hm-arena-pick-card.is-checked {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent-soft) 45%, var(--card));
+}
+.v10-root .hm-arena-lane-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--muted);
+}
+.v10-root .hm-arena-pick-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.v10-root .hm-arena-board {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+.v10-root .hm-arena-lane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 13px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  min-width: 0;
+}
+.v10-root .hm-arena-lane-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+}
+.v10-root .hm-arena-lane-body {
+  min-height: 140px;
+  max-height: 460px;
+  overflow-y: auto;
+  font-size: 13.5px;
+  line-height: 1.6;
+}
+.v10-root .hm-arena-lane-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+  flex-wrap: wrap;
+}
+
+/* Prompt Library */
+.v10-root .hm-tpl-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 12px;
+}
+.v10-root .hm-tpl-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 13px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  min-width: 0;
+}
+.v10-root .hm-tpl-card h4 {
+  margin: 0;
+  font-size: 14px;
+  color: var(--ink);
+}
+.v10-root .hm-tpl-preview {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--soft) 65%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  font: 400 12px/1.45 var(--mono);
+  color: var(--muted);
+  white-space: pre-wrap;
+  max-height: 110px;
+  overflow: hidden;
+}
+.v10-root #v10-room-templates {
+  max-width: min(860px, 94vw);
+  width: min(860px, 94vw);
+  max-height: 86vh;
+}
+.v10-root .hm-diag-matrix {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+}
+.v10-root .hm-diag-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+  background: color-mix(in srgb, var(--soft) 40%, var(--card));
+}
+
+@media (max-width: 960px) {
+  .v10-root .hm-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .v10-root .hm-arena-board {
+    grid-template-columns: 1fr;
+  }
 }

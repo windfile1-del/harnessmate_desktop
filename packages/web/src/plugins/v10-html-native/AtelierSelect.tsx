@@ -11,6 +11,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react';
+import { createPortal } from 'react-dom';
 import { Icon } from './blue-ui';
 
 export interface SelectOptionItem {
@@ -120,19 +121,23 @@ export function AtelierSelect({
       const rect = triggerRef.current.getBoundingClientRect();
       const vw = window.innerWidth;
       const vh = window.innerHeight;
-      const maxH = Math.min(280, Math.max(140, vh - 32));
-      const spaceBelow = vh - rect.bottom - 12;
-      const spaceAbove = rect.top - 12;
+      const topSafe = 54;
+      const maxH = Math.min(280, Math.max(140, vh - topSafe - 24));
+      const spaceBelow = Math.max(0, vh - rect.bottom - 12);
+      const spaceAbove = Math.max(0, rect.top - topSafe - 8);
       const openUp = spaceBelow < Math.min(200, items.length * 36 + 14) && spaceAbove > spaceBelow;
-      const width = Math.max(rect.width, 148);
+      const width = Math.min(Math.max(rect.width, 160), vw - 16);
       const left = Math.max(8, Math.min(rect.left, vw - width - 8));
+      const availH = Math.max(96, Math.min(maxH, openUp ? spaceAbove : spaceBelow));
       setMenuStyle({
         position: 'fixed',
-        left: `${left}px`,
-        minWidth: `${width}px`,
+        left: `${Math.round(left)}px`,
+        minWidth: `${Math.round(width)}px`,
         maxWidth: `${Math.min(420, vw - 16)}px`,
-        maxHeight: `${Math.min(maxH, openUp ? spaceAbove : spaceBelow)}px`,
-        ...(openUp ? { bottom: `${vh - rect.top + 5}px` } : { top: `${rect.bottom + 5}px` }),
+        maxHeight: `${Math.round(availH)}px`,
+        ...(openUp
+          ? { bottom: `${Math.max(8, Math.round(vh - rect.top + 5))}px`, top: 'auto' }
+          : { top: `${Math.max(topSafe, Math.round(rect.bottom + 5))}px`, bottom: 'auto' }),
         zIndex: 2400,
       });
     };
@@ -236,33 +241,38 @@ export function AtelierSelect({
           <Icon name="down" size={12} />
         </span>
       </button>
-      {open && (
-        <div ref={menuRef} id={listId} role="listbox" className="atelier-select-menu" style={menuStyle} aria-label={ariaLabel}>
-          {items.map((item, idx) => {
-            const isSelected = item.value === currentValue;
-            const isActive = idx === activeIndex;
-            return (
-              <button
-                key={`${item.value}::${idx}`}
-                type="button"
-                role="option"
-                aria-selected={isSelected}
-                disabled={item.disabled}
-                className={`atelier-select-option${isSelected ? ' is-selected' : ''}${isActive ? ' is-active' : ''}`}
-                onMouseEnter={() => setActiveIndex(idx)}
-                onClick={() => !item.disabled && commit(item.value)}
-              >
-                <span className="atelier-select-option-label">{item.label}</span>
-                {isSelected && (
-                  <span className="atelier-select-check" aria-hidden="true">
-                    <Icon name="check" size={13} />
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      )}
+      {open && (() => {
+        const listbox = (
+          <div ref={menuRef} id={listId} role="listbox" className="atelier-select-menu" style={menuStyle} aria-label={ariaLabel}>
+            {items.map((item, idx) => {
+              const isSelected = item.value === currentValue;
+              const isActive = idx === activeIndex;
+              return (
+                <button
+                  key={`${item.value}::${idx}`}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  disabled={item.disabled}
+                  className={`atelier-select-option${isSelected ? ' is-selected' : ''}${isActive ? ' is-active' : ''}`}
+                  onMouseEnter={() => setActiveIndex(idx)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => !item.disabled && commit(item.value)}
+                >
+                  <span className="atelier-select-option-label">{item.label}</span>
+                  {isSelected && (
+                    <span className="atelier-select-check" aria-hidden="true">
+                      <Icon name="check" size={13} />
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        );
+        const portalHost = rootRef.current?.closest('.v10-root') ?? (typeof document !== 'undefined' ? document.body : null);
+        return portalHost ? createPortal(listbox, portalHost) : listbox;
+      })()}
     </div>
   );
 }

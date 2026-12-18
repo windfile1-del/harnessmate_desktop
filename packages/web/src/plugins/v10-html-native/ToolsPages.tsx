@@ -16,6 +16,9 @@ import { QRCodeSVG } from 'qrcode.react';
 import { confirmedPairingQr } from './paired-qr';
 import { PolicyEditor } from './Failover';
 import { Worktrees, LocalUsage } from './SessionExtras';
+import { ArenaPage } from './ArenaPage';
+import { PromptLibrary } from './PromptLibrary';
+import { DiagnosticsPanel } from './DiagnosticsPanel';
 import { Icon, Page, Ribbon, Surface } from './blue-ui';
 import { NativeBrowserPanel } from './NativeBrowserPanel';
 import { formatContextTokensShort, NativeConfigSurface } from './NativeConfigSurface';
@@ -31,7 +34,10 @@ const TOOL = {
   headless: { icon:'terminal', title:'无头浏览器', num:'02', desc:'把自动检查与人工观察分开。' },
   messages: { icon:'paper', title:'消息工作室', num:'03', desc:'撰写接力摘要、变更通知与发布说明。' },
   worktrees: { icon:'git', title:'Git 工作树', num:'04', desc:'查看项目分支、关联会话，创建独立工作树。' },
-  usage: { icon:'wave', title:'本地用量', num:'05', desc:'按引擎查看会话数与输入、输出及缓存用量。' },
+  usage: { icon:'wave', title:'本地用量', num:'05', desc:'按引擎查看会话数、缓存命中率与趋势分布，支持导出报表。' },
+  arena: { icon:'switch', title:'多引擎对比', num:'06', desc:'同一需求并发交给 2–3 个就绪引擎，实时对比结果与步骤。' },
+  templates: { icon:'paper', title:'提示词模板库', num:'07', desc:'沉淀可复用的工程提示词与变量插槽，一键填入会话草稿。' },
+  diagnostics: { icon:'shield', title:'系统健康体检', num:'08', desc:'检查微内核纯度、插件运行态与全引擎矩阵，一键复制诊断报告。' },
 };
 
 function Btn({ children, onClick, style='', disabled=false }: { children: ReactNode; onClick: () => void; style?: string; disabled?: boolean }) {
@@ -328,6 +334,13 @@ function BrowserTool({app}:{app:DeskApp}) {
 
 function ToolDetail({app}:{app:DeskApp}) {
   const name=app.route.id;
+  if(name==='arena'||name==='templates'||name==='diagnostics'){
+    const t=TOOL[name];
+    return <Page page="tool-detail" title={t.title} description={t.desc}
+      returnTo={{label:'返回工作工具',onClick:()=>app.go('tools')}}>
+      {name==='arena'?<ArenaPage app={app}/>:name==='templates'?<PromptLibrary app={app} mode="page"/>:<DiagnosticsPanel app={app}/>}
+    </Page>;
+  }
   if(name==='worktrees'||name==='usage'){
     const workspace=app.workspace;
     return <Page page="tool-detail" title={TOOL[name].title} description={name==='worktrees'?workspace?.name:TOOL[name].desc}
@@ -1342,9 +1355,19 @@ function Settings({app}:{app:DeskApp}) {
       {field('motion','状态动效（遵循系统的减少动效设置）')}
       <div className="side-footer"><button className="btn primary">保存偏好</button><span role="status">{feedback}</span></div>
     </form></Surface><Surface title="快捷键与服务状态">
-      <Row title="搜索与指令" detail="Ctrl / ⌘ + K"/><Row title="发送消息" detail={prefs.enterSend?'Enter（Shift + Enter 换行）':'Ctrl / ⌘ + Enter'}/><Row title="输入换行" detail="Shift + Enter"/><Row title="关闭浮层" detail="Esc"/>
+      <Row title="快速查找 / 命令面板" detail="Ctrl / ⌘ + K"/>
+      <Row title="收起 / 展开左侧栏" detail="Ctrl / ⌘ + B"/>
+      <Row title="切换右侧检查器" detail="Ctrl / ⌘ + ."/>
+      <Row title="插入提示词模板" detail="Ctrl / ⌘ + /"/>
+      <Row title="新建会话" detail="Alt + N"/>
+      <Row title="输入框历史翻阅" detail="Alt + ↑ / ↓"/>
+      <Row title="发送消息" detail={prefs.enterSend?'Enter（Shift + Enter 换行）':'Ctrl / ⌘ + Enter'}/>
+      <Row title="关闭浮层" detail="Esc"/>
       <Row title="本地服务" detail={app.connected?'已连接':'未连接'}/>
-      <div className="side-footer"><Btn onClick={()=>void app.refresh()}>刷新服务状态</Btn></div>
+      <div className="side-footer">
+        <Btn onClick={()=>void app.refresh()}>刷新服务状态</Btn>
+        <Btn style="subtle" onClick={()=>app.go('tool-detail','diagnostics')}><Icon name="shield" size={13}/> 系统健康体检</Btn>
+      </div>
     </Surface></div>
     <PolicyEditor app={app}/>
   </Page>;

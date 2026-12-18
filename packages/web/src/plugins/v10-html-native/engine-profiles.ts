@@ -329,3 +329,28 @@ export function formatCliModelFallbackLabel(modelId: string | null | undefined):
   }
   return raw;
 }
+
+export function ready(h: Pick<HarnessInfo, 'health'>): boolean {
+  return h.health === 'ready';
+}
+
+export function engineIcon(h: Pick<HarnessInfo, 'kind' | 'id'>): string {
+  return getCliEngineVisual(h.kind, h.id).icon;
+}
+
+export function engineTone(h: Pick<HarnessInfo, 'kind' | 'id'>): string {
+  return getCliEngineVisual(h.kind, h.id).toneClass;
+}
+
+export function engineStatus(h: Pick<HarnessInfo, 'health' | 'binaryPath'>): string {
+  switch (h.health) {
+    case 'ready':
+      return '就绪';
+    case 'unauthenticated':
+      return '需要登录';
+    case 'degraded':
+      return '探测异常';
+    case 'unavailable':
+      return h.binaryPath ? '暂不可用' : '未检测到 CLI';
+  }
+}

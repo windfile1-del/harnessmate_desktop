@@ -12,6 +12,7 @@ import { layoutSnapshot, useExternalChat } from './chat-peer';
 import { Dashboard } from './Dashboard';
 import { QuickFind } from './QuickFind';
 import { SailMark,sceneFor } from './WorkSignal';
+import { loadSessionTags } from './session-tags';
 import tideCss from './tide.css?inline';
 import readingCss from './reading.css?inline';
 import studioCss from './studio.css?inline';
@@ -106,6 +107,13 @@ export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBr
     window.addEventListener('pointercancel',onUp);
   };
   const [folded,setFolded]=useState(new Set<string>());
+  const [railQuery,setRailQuery]=useState('');
+  const [sessionTags,setSessionTags]=useState(()=>loadSessionTags());
+  useEffect(()=>{
+    const sync=()=>setSessionTags(loadSessionTags());
+    window.addEventListener('hm-v10-tags-changed',sync);
+    return()=>window.removeEventListener('hm-v10-tags-changed',sync);
+  },[]);
   const [compact,setCompact]=useState(()=>window.innerWidth<=790);
   const [previous,setPrevious]=useState<string>();
   const lastSession=useRef<string|undefined>(undefined);
@@ -131,12 +139,33 @@ export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBr
     });
     return()=>window.cancelAnimationFrame(tick);
   },[shell.focusTurn,app.events]);
+  const toggleRailRef=useRef<()=>void>(() => {});
+  const openNewRef=useRef<(id?:string)=>void>(() => {});
   useEffect(()=>{
+    const isEditable=(target:EventTarget|null)=>{
+      if(!(target instanceof HTMLElement))return false;
+      const tag=target.tagName;
+      return tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT'||target.isContentEditable;
+    };
     const listener=(event:KeyboardEvent)=>{
       if(event.defaultPrevented||event.isComposing||event.keyCode===229)return;
-      if((event.ctrlKey||event.metaKey)&&!event.altKey&&!event.shiftKey&&event.key.toLowerCase()==='k'){
-        if(appRef.current.dialog||host.current?.querySelector('dialog[open]'))return;
+      const hasDialog=Boolean(appRef.current.dialog||host.current?.querySelector('dialog[open]'));
+      const key=event.key.toLowerCase();
+      if((event.ctrlKey||event.metaKey)&&!event.altKey&&!event.shiftKey&&key==='k'){
+        if(hasDialog)return;
         event.preventDefault();appRef.current.openDialog('palette');
+      }else if((event.ctrlKey||event.metaKey)&&!event.altKey&&!event.shiftKey&&key==='b'){
+        if(hasDialog||isEditable(event.target))return;
+        event.preventDefault();toggleRailRef.current();
+      }else if((event.ctrlKey||event.metaKey)&&!event.altKey&&!event.shiftKey&&event.key==='.'){
+        if(hasDialog)return;
+        event.preventDefault();window.dispatchEvent(new CustomEvent('hm-v10-toggle-inspector'));
+      }else if((event.ctrlKey||event.metaKey)&&!event.altKey&&!event.shiftKey&&event.key==='/'){
+        if(hasDialog)return;
+        event.preventDefault();window.dispatchEvent(new CustomEvent('hm-v10-open-templates'));
+      }else if(event.altKey&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&key==='n'){
+        if(hasDialog||isEditable(event.target))return;
+        event.preventDefault();openNewRef.current();
       }else if(event.key==='Escape'&&rail&&!appRef.current.dialog){
         setRail(false);
         host.current?.querySelector<HTMLElement>('[data-act="shell-sidebar"]')?.focus();
@@ -146,6 +175,7 @@ export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBr
     return()=>window.removeEventListener('keydown',listener);
   },[rail]);
   const toggleRail=()=>compact?setRail((x)=>!x):setRailHidden((x)=>!x);
+  toggleRailRef.current=toggleRail;
   const visibleRail=compact?rail:!railHidden;
   const go=(page:PageId,id?:string,tab?:string)=>{app.go(page,id,tab);setRail(false);};
   const open=(s:Session)=>{app.chooseWorkspace(s.workspaceId);app.openSession(s.id);setRail(false);};
@@ -153,6 +183,7 @@ export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBr
     if(!app.workspaces.length){app.openDialog('workspace-add');return;}
     if(id)app.chooseWorkspace(id);app.openDialog('new',{workspaceId:id??app.workspace?.id});setRail(false);
   };
+  openNewRef.current=openNew;
   useEffect(()=>{if(app.dialog)setRail(false);},[app.dialog]);
   const pending=countPending(app.sessions);
   const connectionLabel=app.connected?'本地在线':shell.loadError?'本地离线':'连接中';
@@ -208,33 +239,51 @@ export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBr
               <button type="button" className="iconbtn" data-act="workspace-add" aria-label="添加项目" onClick={()=>app.openDialog('workspace-add')}><Icon name="plus"/></button>
               <button type="button" className="iconbtn close-rail" aria-label="关闭项目抽屉" onClick={()=>setRail(false)}><Icon name="close"/></button>
             </div></div>
+            {app.sessions.length>0&&<div className="hm-rail-filter">
+              <Icon name="search" size={12}/>
+              <input type="search" aria-label="筛选侧栏会话" placeholder="筛选会话、引擎或标签…" value={railQuery} onChange={(e)=>setRailQuery(e.target.value)}/>
+              {railQuery&&<button type="button" className="iconbtn" aria-label="清空侧栏筛选" onClick={()=>setRailQuery('')}><Icon name="close" size={11}/></button>}
+            </div>}
             <div className="rail-list">
-              {app.workspaces.map((w:Workspace)=>{
-                const show=!folded.has(w.id);
-                const sessions=activeSessions(app.sessions).filter((s)=>s.workspaceId===w.id).sort((a,b)=>Number(app.pinned.has(b.id))-Number(app.pinned.has(a.id))||b.updatedAt-a.updatedAt);
-                return <section key={w.id} className="project-group"><div className="group-head">
-                  <button type="button" className={`group-toggle${show?' open':''}`} data-act="project-fold" data-id={w.id}
-                    aria-label={`${show?'收起':'展开'} ${w.name}`} aria-controls={`project-${w.id}`} aria-expanded={show}
-                    onClick={()=>setFolded((previous)=>{const next=new Set(previous);if(!next.delete(w.id))next.add(w.id);return next;})}>
-                    <span className="caret"><Icon name="chevron" size={10}/></span><Icon name="folder" size={14}/><span>{w.name}</span>
-                  </button>
-                  <button type="button" className="iconbtn" data-act="new-from" data-id={w.id} aria-label={`在 ${w.name} 新建会话`}
-                    onClick={()=>openNew(w.id)}><Icon name="plus" size={14}/></button>
-                </div>{show&&<div id={`project-${w.id}`} className="project-list">
-                  {sessions.length?sessions.map((s)=>{
-                    const on=app.route.page==='work'&&app.session?.id===s.id;
-                    const hasDraft=shell.draftIds.has(s.id);
-                    const state=s.pendingApprovalCount||s.status==='awaiting_approval'?'待审批':s.status==='running'?'运行中':hasDraft?'草稿':s.importMode==='mirror'?'镜像':'';
-                    const visual=getCliEngineVisual(s.harnessKind,s.harnessId);
-                    return <button key={s.id} type="button" data-act="session" data-id={s.id} className={`session-item${on?' current':''}`}
-                      aria-current={on?'true':undefined} aria-label={[s.title,state,hasDraft&&state!=='草稿'?'有草稿':''].filter(Boolean).join('，')} onClick={()=>open(s)}
-                      title={`${s.title} · ${app.harnesses.find((h)=>h.id===s.harnessId)?.displayName??s.harnessId}`}>
-                      <span className={`eng-icon ${visual.toneClass}`} data-engine={s.harnessKind}><Icon name={visual.icon} size={13}/></span>
-                      <span className="sess-title">{s.title}</span><span className={`sess-state${hasDraft?' draft':''}`}>
-                      {app.pinned.has(s.id)&&<Icon name="pin" size={11}/>} <span data-status={s.status}>{state}</span></span></button>;
-                  }):<p className="no-data">暂无会话</p>}
-                </div>}</section>;
-              })}
+              {(()=>{
+                const q=railQuery.trim().toLowerCase();
+                let renderedGroups=0;
+                const nodes=app.workspaces.map((w:Workspace)=>{
+                  const allWsSessions=activeSessions(app.sessions).filter((s)=>s.workspaceId===w.id).sort((a,b)=>Number(app.pinned.has(b.id))-Number(app.pinned.has(a.id))||b.updatedAt-a.updatedAt);
+                  const sessions=q?allWsSessions.filter((s)=>{
+                    const tags=sessionTags[s.id]??[];
+                    const engName=app.harnesses.find((h)=>h.id===s.harnessId)?.displayName??s.harnessId;
+                    return [s.title,engName,s.harnessId,w.name,...tags].join(' ').toLowerCase().includes(q);
+                  }):allWsSessions;
+                  if(q&&!sessions.length&&!w.name.toLowerCase().includes(q))return null;
+                  renderedGroups++;
+                  const show=q?true:!folded.has(w.id);
+                  return <section key={w.id} className="project-group"><div className="group-head">
+                    <button type="button" className={`group-toggle${show?' open':''}`} data-act="project-fold" data-id={w.id}
+                      aria-label={`${show?'收起':'展开'} ${w.name}`} aria-controls={`project-${w.id}`} aria-expanded={show}
+                      onClick={()=>setFolded((previous)=>{const next=new Set(previous);if(!next.delete(w.id))next.add(w.id);return next;})}>
+                      <span className="caret"><Icon name="chevron" size={10}/></span><Icon name="folder" size={14}/><span>{w.name}</span>
+                    </button>
+                    <button type="button" className="iconbtn" data-act="new-from" data-id={w.id} aria-label={`在 ${w.name} 新建会话`}
+                      onClick={()=>openNew(w.id)}><Icon name="plus" size={14}/></button>
+                  </div>{show&&<div id={`project-${w.id}`} className="project-list">
+                    {sessions.length?sessions.map((s)=>{
+                      const on=app.route.page==='work'&&app.session?.id===s.id;
+                      const hasDraft=shell.draftIds.has(s.id);
+                      const tags=sessionTags[s.id]??[];
+                      const state=s.pendingApprovalCount||s.status==='awaiting_approval'?'待审批':s.status==='running'?'运行中':hasDraft?'草稿':s.importMode==='mirror'?'镜像':'';
+                      const visual=getCliEngineVisual(s.harnessKind,s.harnessId);
+                      return <button key={s.id} type="button" data-act="session" data-id={s.id} className={`session-item${on?' current':''}`}
+                        aria-current={on?'true':undefined} aria-label={[s.title,state,hasDraft&&state!=='草稿'?'有草稿':'',tags.length?'标签 '+tags.join(' '):''].filter(Boolean).join('，')} onClick={()=>open(s)}
+                        title={`${s.title} · ${app.harnesses.find((h)=>h.id===s.harnessId)?.displayName??s.harnessId}${tags.length?' · #'+tags.join(' #'):''}`}>
+                        <span className={`eng-icon ${visual.toneClass}`} data-engine={s.harnessKind}><Icon name={visual.icon} size={13}/></span>
+                        <span className="sess-title">{s.title}{tags.length>0&&<span className="hm-rail-tag">#{tags[0]}</span>}</span><span className={`sess-state${hasDraft?' draft':''}`}>
+                        {app.pinned.has(s.id)&&<Icon name="pin" size={11}/>} <span data-status={s.status}>{state}</span></span></button>;
+                    }):<p className="no-data">{q?'无匹配会话':'暂无会话'}</p>}
+                  </div>}</section>;
+                });
+                return <>{nodes}{q&&renderedGroups===0&&<p className="no-data">未找到匹配「{railQuery}」的会话</p>}</>;
+              })()}
               {!app.workspaces.length&&<p className="no-data">暂无项目</p>}
             </div>
             {bridge&&<ExtensionTray app={app} bridge={bridge} items={pages.tools} sidebar/>}
@@ -364,7 +413,9 @@ function ShellDialogs({app,onRetry,issue}:{app:DeskApp;onRetry:()=>void;issue:st
       {buildId&&<p className="notice">桌面构建 <code>{buildId}</code></p>}
       <p className="notice">{kind==='about'?'基于微内核与对等插件架构运行，统一管理多 CLI 引擎、会话审批、代码检查点与扩展工作页。'
         : app.connected?'本地守护进程已连接。':issue||'正在连接本地守护进程。草稿仍可编辑。'}</p>
-      <div className="modal-actions">{kind==='connection'&&<button className="btn" type="button" onClick={onRetry}>重试连接</button>}
+      <div className="modal-actions">
+        {kind==='connection'&&<button className="btn subtle" type="button" onClick={()=>{app.closeDialog();app.go('tool-detail','diagnostics');}}><Icon name="shield" size={13}/> 系统健康体检</button>}
+        {kind==='connection'&&<button className="btn" type="button" onClick={onRetry}>重试连接</button>}
         <button type="button" className="btn primary" data-initial onClick={app.closeDialog}>关闭</button></div>
     </ManagedDialog>;
   if(kind==='attach'){

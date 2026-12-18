@@ -1,17 +1,24 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { Session } from '@harnessmate/protocol';
 import { getCliEngineVisual } from './engine-profiles';
 import { sceneFor } from './WorkSignal';
 import { Landscape } from './Landscape';
 import { AtelierSelect } from './AtelierSelect';
 import { Icon } from './blue-ui';
-import type { DeskApp } from './desk-types';
+import type { DeskApp, PageId } from './desk-types';
+import { loadSessionTags } from './session-tags';
 
 const filters = ['最近', '运行中', '草稿', '置顶'] as const;
-const actions = [
-  ['import', 'download', '导入会话'], ['parallel', 'git', '并行工作台'], ['ledger', 'paper', '任务账本'],
-  ['tools', 'plugin', '工作工具'], ['connect', 'nodes', 'MCP 服务', 'mcp'], ['connect', 'phone', '移动配对', 'mobile'],
-] as const;
+const actions: ReadonlyArray<readonly [PageId, string, string, string?, string?]> = [
+  ['tool-detail', 'switch', '多引擎对比', 'arena'],
+  ['tool-detail', 'paper', '提示词模板', 'templates'],
+  ['import', 'download', '导入会话'],
+  ['parallel', 'git', '并行工作台'],
+  ['ledger', 'paper', '任务账本'],
+  ['tools', 'plugin', '工作工具'],
+  ['connect', 'nodes', 'MCP 服务', undefined, 'mcp'],
+  ['connect', 'phone', '移动配对', undefined, 'mobile'],
+];
 const needsReview = (s: Session) => s.pendingApprovalCount > 0 || s.status === 'awaiting_approval';
 const time = new Intl.DateTimeFormat('zh-CN', {month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
 
@@ -22,6 +29,12 @@ export function Dashboard({app, draftIds, open, onNew}: {
   const {state,label,focus}=sceneFor(app);
   const [filter, setFilter] = useState<typeof filters[number]>('最近');
   const [limit, setLimit] = useState(6);
+  const [sessionTags, setSessionTags] = useState(() => loadSessionTags());
+  useEffect(() => {
+    const sync = () => setSessionTags(loadSessionTags());
+    window.addEventListener('hm-v10-tags-changed', sync);
+    return () => window.removeEventListener('hm-v10-tags-changed', sync);
+  }, []);
   const active = app.sessions.filter(s=>s.status!=='archived').sort((a,b)=>b.updatedAt-a.updatedAt);
   const sessions = active.filter(s=>s.workspaceId===work?.id);
   const latest = sessions[0];
@@ -59,8 +72,8 @@ export function Dashboard({app, draftIds, open, onNew}: {
             <Icon name="play" size={14}/>继续最近会话</button>}
         </div>
       </section>
-      <nav className="desk-actions" aria-label="常用工具">{actions.map(([page,icon,label,tab])=>
-        <button type="button" key={label} onClick={()=>app.go(page,undefined,tab)}><Icon name={icon} size={17}/>{label}</button>
+      <nav className="desk-actions" aria-label="常用工具">{actions.map(([page,icon,label,id,tab])=>
+        <button type="button" key={label} onClick={()=>app.go(page,id,tab)}><Icon name={icon} size={17}/>{label}</button>
       )}</nav>
       <div className="desk-columns">
         <section className="desk-panel">
@@ -80,7 +93,9 @@ export function Dashboard({app, draftIds, open, onNew}: {
                 </svg>}
             </span>
             <span className="desk-label"><strong>{s.title}</strong>
-              <small>{app.harnesses.find(h=>h.id===s.harnessId)?.displayName??s.harnessId} · {time.format(s.updatedAt)}</small>
+              <small>{app.harnesses.find(h=>h.id===s.harnessId)?.displayName??s.harnessId} · {time.format(s.updatedAt)}
+                {(sessionTags[s.id]??[]).map(tag=><span key={tag} className="hm-inline-tag">#{tag}</span>)}
+              </small>
             </span>
             {draftIds.has(s.id)&&<small>草稿</small>}
             {needsReview(s)?<small className="desk-wait">待审批</small>:s.status==='running'?<small className="desk-good">运行中</small>:

@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import type { DeskApp, PageId } from './desk-types';
 import { Icon } from './blue-ui';
+import { loadSessionTags } from './session-tags';
+import { listAllPromptTemplates } from './prompt-templates';
 
 type Entry = { id:string; icon:string; title:string; group:string; run:()=>void };
 type Navigation = readonly (readonly [PageId,string,string])[];
@@ -9,10 +11,14 @@ export function findEntries(app:DeskApp, navigation:Navigation, query:string):En
   const terms=query.trim().toLowerCase().split(/\s+/);
   const match=(...parts:string[])=>terms.every(t=>parts.join(' ').toLowerCase().includes(t));
   const projects=new Map(app.workspaces.map(w=>[w.id,w.name]));
+  const tagsMap=loadSessionTags();
   const commands:Entry[]=[
     {id:'new',title:'新建会话',group:'操作',icon:'plus',run:()=>app.openDialog(app.workspace?'new':'workspace-add',{workspaceId:app.workspace?.id})},
     {id:'workspace-add',title:'添加项目',group:'操作',icon:'folder',run:()=>app.openDialog('workspace-add')},
     {id:'import',title:'导入会话',group:'操作',icon:'download',run:()=>app.go('import')},
+    {id:'arena',title:'多引擎对比',group:'工具',icon:'switch',run:()=>app.go('tool-detail','arena')},
+    {id:'templates',title:'提示词模板库',group:'工具',icon:'paper',run:()=>app.go('tool-detail','templates')},
+    {id:'diagnostics',title:'系统健康体检',group:'工具',icon:'shield',run:()=>app.go('tool-detail','diagnostics')},
     {id:'worktrees',title:'Git 工作树',group:'工具',icon:'git',run:()=>app.go('tool-detail','worktrees')},
     {id:'usage',title:'本地用量',group:'工具',icon:'wave',run:()=>app.go('tool-detail','usage')},
     ...navigation.map(([id,title,icon])=>({id,title,icon,group:'导航',run:()=>app.go(id)})),
@@ -20,14 +26,32 @@ export function findEntries(app:DeskApp, navigation:Navigation, query:string):En
       .map(([tab,title])=>({id:tab,title,icon:'nodes',group:'连接与扩展',run:()=>app.go('connect',undefined,tab)})),
     ...app.harnesses.map(h=>({id:'engine-'+h.id,title:h.displayName,group:'引擎',icon:'terminal',run:()=>app.go('engine-detail',h.id)})),
   ];
-  const sessions=app.sessions.filter(s=>s.status!=='archived'&&match(s.title,projects.get(s.workspaceId)??'',s.harnessId))
+  const sessions=app.sessions.filter(s=>{
+    if(s.status==='archived')return false;
+    const tags=tagsMap[s.id]??[];
+    return match(s.title,projects.get(s.workspaceId)??'',s.harnessId,...tags);
+  })
     .sort((a,b)=>b.updatedAt-a.updatedAt).slice(0,30)
-    .map(s=>({id:'session-'+s.id,title:s.title,icon:'terminal',group:projects.get(s.workspaceId)??'会话',run:()=>app.openSession(s.id)}));
+    .map(s=>{
+      const tags=tagsMap[s.id]??[];
+      const wsName=projects.get(s.workspaceId)??'会话';
+      return {id:'session-'+s.id,title:s.title,icon:'terminal',group:tags.length?`${wsName} · #${tags.join(' #')}`:wsName,run:()=>app.openSession(s.id)};
+    });
   const workspaces=app.workspaces.filter(w=>match(w.name,w.rootPath))
     .map(w=>({id:'workspace-'+w.id,title:w.name,icon:'folder',group:'项目',run:()=>{app.chooseWorkspace(w.id);app.go('home');}}));
+  const templates=query.trim()?listAllPromptTemplates()
+    .filter(t=>match(t.title,t.description,t.body,'模板'))
+    .slice(0,6)
+    .map(t=>({
+      id:'tpl-'+t.id,
+      title:`模板 · ${t.title}`,
+      icon:'paper',
+      group:'提示词模板',
+      run:()=>{app.closeDialog();app.go('tool-detail','templates');},
+    })):[];
   const filtered=commands.filter(c=>match(c.title,c.group));
-  return query.trim()?[...workspaces,...sessions,...filtered]:
-    [...commands.slice(0,3),...sessions.slice(0,5),...workspaces,...commands.slice(3)];
+  return query.trim()?[...workspaces,...sessions,...templates,...filtered]:
+    [...commands.slice(0,5),...sessions.slice(0,5),...workspaces,...commands.slice(5)];
 }
 
 export function QuickFind({app,navigation}:{app:DeskApp;navigation:Navigation}) {

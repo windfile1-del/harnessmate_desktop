@@ -115,16 +115,67 @@
 
 ## 五、基准点（Baseline）建立
 
-*(即将提交第一阶段优化基线并打标签 `baseline/phase1-qa-2026-12-19`)*
+第一阶段全栈测试、优化与四轮实机浏览器复验全部通过后，已于 `main` 分支建立干净的基线提交与附注标签，确保第二阶段全部新功能可通过 Git 清晰追踪与独立回溯：
+
+- **基线提交（Commit）**：`7c3d470` — `chore(baseline): complete Phase 1 full-stack QA fixes and optimization baseline`
+- **基线标签（Tag）**：`baseline/phase1-qa-2026-12-19`
+- **基线质量水位**：`pnpm contracts:check` 通过、`pnpm build` 零错误、`@harnessmate/web` 74/74 文件（351/351 用例）通过、4 轮浏览器全窗口 + 3 引擎真实模型实测 11/11 全通。
 
 ---
 
 ## 六、第二阶段：新功能设计与开发
 
-*(待补充)*
+围绕 HarnessMate Desktop「多 CLI 引擎统一协同工作台」的核心定位，在不破坏微内核隔离边界（零引入 `stores/app-store.ts`，零修改微内核表结构，严格遵守 AGY 合规零主动额度探测原则）的前提下，在默认原生对等布局插件 `packages/web/src/plugins/v10-html-native/` 内完整设计并交付了 **6 大类桌面端高价值新功能**：
+
+| # | 功能模块 | 核心文件 | 功能亮点 |
+| --- | --- | --- | --- |
+| 1 | **多引擎并行对比竞技场（Multi-Engine Comparison Arena）** | `ArenaPage.tsx`、`ToolsPages.tsx`、`Dashboard.tsx`、`QuickFind.tsx` | 同一项代码审查、架构设计或排错需求，一键并发派发给 2–3 个就绪 CLI 引擎（可分别指定模型与权限模式，推荐只读规划模式）；多栏实时对比各引擎耗时、工具步数、Token/上下文用量与 Markdown 正文；支持独立停止、单路复制、打开原会话、导出完整 Markdown 对比报告，并通过 `sessionStorage` 跨页持久保留上次对比结果与准确耗时。 |
+| 2 | **提示词模板库与动态变量插槽（Prompt Templates Library）** | `prompt-templates.ts`、`PromptLibrary.tsx`、`Room.tsx`、`ToolsPages.tsx` | 内置 6 套高频工程提示词模板（风险优先代码审查、根因排错、单测补齐、安全重构规划、变更发布说明、架构权衡分析），支持 `{{workspace}}`、`{{branch}}`、`{{engine}}`、`{{target}}` 等动态变量自动预填与实时预览；支持在完整工具页新建/编辑/复制改写/删除/导出自定义模板（持久化至 `localStorage`），并在聊天室输入框新增 `模板` 按钮与 `Ctrl / ⌘ + /` 快捷键弹层一键带入草稿（完整支持「撤回带入」）。 |
+| 3 | **会话标签体系 + 侧栏实时筛选 + 输入历史 + 一键复制 Markdown 对话** | `session-tags.ts`、`NativeDesk.tsx`、`Room.tsx`、`Dashboard.tsx`、`QuickFind.tsx`、`Activity.tsx` | 为会话提供预设标签（`#功能开发`、`#缺陷排查`、`#代码审查`、`#架构设计`、`#待跟进`、`#重要`）与自定义标签，同步展示于聊天室顶栏、左侧项目栏与首页总览；左侧项目栏新增实时筛选框（按标题、引擎名或标签过滤并自动展开匹配项目）；`Ctrl + K` 快速查找同步支持按标签搜会话与直接搜索提示词模板；输入框支持按工作区记忆历史（最多 50 条）并用 `Alt + ↑ / ↓` 快速翻阅；会话菜单新增「复制对话 MD」一键导出完整 Markdown 记录；聊天室「记录导航」新增 `提问` 筛选标签快速定位历史用户提问。 |
+| 4 | **桌面端全局快捷键体系（IME 与编辑焦点安全）** | `NativeDesk.tsx`、`Room.tsx`、`ToolsPages.tsx` | 新增 `Ctrl / ⌘ + B`（收起/展开左侧项目栏）、`Ctrl / ⌘ + .`（切换右侧检查器）、`Ctrl / ⌘ + /`（打开模板选择器）、`Alt + N`（新建会话）、`Alt + ↑ / ↓`（输入框历史翻阅），严格遵守 IME 组合输入保护与编辑框焦点守卫，并在「偏好与运行时 → 快捷键与服务状态」提供完整对照表。 |
+| 5 | **系统健康体检与脱敏诊断报告（System Health Diagnostics）** | `DiagnosticsPanel.tsx`、`NativeDesk.tsx`、`ToolsPages.tsx` | 聚合 `/api/v1/health` 与 `/api/v1/diagnostics/kernel` 实时指标，4 项 KPI 卡片直观展示桌面服务版本/端口/运行时长、就绪 CLI 引擎占比、插件健康度（正常/停用/等待/异常）与内核表/注册路由/内置与隔离实例数；提供 13 引擎全量就绪矩阵、一键强制全量重新探测、一键复制不含任何密钥或本地令牌的脱敏 Markdown 诊断报告，并在顶部「本地在线」弹窗直达入口。 |
+| 6 | **本地用量可视化分析与报表导出（Local Usage Analytics）** | `SessionExtras.tsx`、`desk.css` | 严格基于本地持久化统计（零远端 AGY 主动探测），新增 4 项 KPI 卡片（累计会话、累计 Token、兼容 OpenAI/Anthropic 双口径的真实缓存命中率、纯本地来源标识）、纯 CSS 引擎 Token 分布横向柱状图、近 14 天每日用量柱状趋势图，以及一键导出 CSV / JSON 本地用量报表。 |
+
+同时，在首页总览将快捷操作栏升级为对称整齐的 **4 × 2 网格**（直达「多引擎对比」「提示词模板」等 8 项高频入口），并在 `AtelierSelect.tsx` 修复了全局下拉组件在复杂嵌套布局中的 Portal 顶层渲染与实色背景问题，惠及全应用所有下拉菜单。
 
 ---
 
 ## 七、第二阶段全量测试、浏览器实测与明日总览
 
-*(待补充)*
+### 7.1 第五轮实机全功能测试（含三引擎真实并发对比）与缺陷即时闭环
+
+在隔离环境 `http://127.0.0.1:4799/`（`QA Sandbox`）对全部 6 大新功能进行了真机浏览器实测，其中在「多引擎对比」中并发调度了 **Codex CLI (`auto/gpt-6-luna`)**、**Claude Code (`codex/gpt-6-luna`)** 与 **Antigravity CLI (`引擎默认`)** 执行真实只读任务：
+- **Codex CLI (`auto/gpt-6-luna`)**：**已完成 (`67s` / 稳定 `69s`)**，`1` 步工具，`25,818 / 258,400 Token`，精准总结 `src/math.mjs` 的 3 个函数并给出 `subtract(0, 5) === -5` 边界单测建议。
+- **Claude Code (`codex/gpt-6-luna`)**：**已完成 (`~145s` / 稳定 `159s`)**，`14` 步工具，`输入 40,072 · 输出 3,788`，输出完整函数总结并提出浮点精度 `add(0.1, 0.2)` 边界测试建议。
+- **Antigravity CLI**：**已完成 (`38s` / 稳定 `43s`)**，`3` 步工具，`14,653 / 1,048,576 Token`（在规划模式只读拦截下结束，点击「打开原会话」可完整查看步骤详情）。
+- 成功导出 `harnessmate-arena-2026-12-18.md` 对比报告，并验证了 `sessionStorage` 跨页恢复与深/浅双色主题渲染。
+
+**第五轮实测精准暴露的 6 处细节问题及立即修复：**
+1. **`AtelierSelect` 下拉弹层定位偏移与文字透底**：位于 `.surface` 等嵌套层内时 `position: fixed` 被祖先层拦截导致偏移与被顶栏遮挡，且未定义变量 `--panel` 导致背景半透明透字 → 改为 `createPortal` 挂载至 `.v10-root` 顶层、安全钳制 `top >= 54px` 并将背景统一为实色 `var(--card)`。
+2. **多引擎对比返回后耗时膨胀**：`sessionStorage` 未保存 `finishedAt` 且恢复时使用 `Date.now()` → 改为读取真实事件时间戳 `ev.createdAt` / `session.updatedAt` 并持久化 `finishedAt`。
+3. **Antigravity 卡片下半区留白 & 无正文完成态提示不准确**：动态模型目录引擎显示「模型：引擎默认（运行时动态解析）」；已完成但无最终正文时给出清晰的只读/规划拦截说明而非「正在等待引擎返回回复…」。
+4. **多引擎对比长回复可读性**：在出现多段非临时回复时仅主显最终结论、将较早过程说明收入可折叠 `<details>`。
+5. **系统健康体检字段对齐**：对齐真实 `/api/v1/health`（`daemonVersion`、`port`、`uptimeSec`）与 `/api/v1/diagnostics/kernel`（`tables`、`httpRoutes`、`loadedInProcessEntries`、`activeIsolatedInstances`）字段，动态模型引擎标注「动态模型目录」。
+6. **本地用量缓存命中率口径修正**：针对 Anthropic 单独上报未缓存输入与缓存读取（`cached > input`）的场景，按引擎自动采用 `cached / (input + cached)`，避免误算为 `100%`。
+
+### 7.2 第六轮浏览器精准复验结果（全部 PASS，0 控制台/网络报错）
+
+| # | 复验项 | 状态 | 实机验证数据 |
+| --- | --- | --- | --- |
+| 1 | `AtelierSelect` Portal 定位、实色背景、零遮挡点击 | **PASS** | Claude Code 下拉 `y=463..743`、Codex CLI 下拉 `y=568..848`，均完全位于 `1440×900` 视口内、背景不透明、零文字透底、选项点击精准生效 |
+| 2 | 多引擎对比：AGY 卡片、空正文诚实提示、跨页耗时稳定 | **PASS** | AGY 显示「引擎默认（运行时动态解析）」与诚实结束提示；往返「系统健康体检」后 3 路耗时严格稳定在 `43s` / `159s` / `69s` |
+| 3 | 系统健康体检 4 项实时 KPI 与 13 引擎矩阵 | **PASS** | `桌面服务: 运行正常 (v0.6.0 · :4799 · 已运行 18m)`、`就绪 CLI 引擎: 4 / 13`、`插件健康度: 56 项正常`、`内核表 / 路由: 43 / 167 (内置 38 · 隔离 17)`、AGY 显示 `动态模型目录` |
+| 4 | 本地用量真实缓存命中率 & 亮/暗双主题巡检 | **PASS** | `累计会话: 6`、`累计 Token: 288.6k`、**`缓存命中率: 70%`**（修正前为 `100%`）；亮/暗主题均零视觉瑕疵、0 控制台错误、0 失败请求 |
+
+### 7.3 最终自动化构建与全量回归验证
+
+- `pnpm contracts:check`：**通过 (0)**
+- `pnpm build`（含 39 个内置插件运行时构建与审计 + 11 个 Vite Web 模块包 + 微内核所有权静态检查 + Electron tsc）：**通过 (0)**
+- `@harnessmate/web` 全量测试：**75/75 文件，356/356 用例全部通过**（含新增 `tests/v10-phase2-features.test.tsx` 5 项测试及所有微内核隔离守卫测试）
+- `@harnessmate/protocol` 全量测试：**2/2 文件，6/6 用例全部通过**
+- `@harnessmate/electron` 全量测试：**3/3 文件，15/15 用例全部通过**
+- `@harnessmate/daemon` 针对性回归（Phase 1 验证）：**4/4 文件，15/15 用例全部通过**（注：`phase3-external-adapters.test.ts` 中存在本轮任务开始前 Wave-2 适配 `deepseekharness`/`opencode` 遗留的 vendor 守卫断言，本次未改动用户既有 Wave-2 适配器）
+
+### 7.4 隔离测试数据留存说明
+- 所有临时与实机测试数据均隔离存放于 D 盘 `D:\HarnessMate\overnight-qa\`（`data/` 含 6 条真实三引擎测试会话与记录，`sandbox-repo/` 为独立 Git 演练仓，`tmp/` 已清理临时探测脚本），未污染系统盘或用户正式配置目录。
+- 隔离测试守护进程已于验收后干净关闭。
