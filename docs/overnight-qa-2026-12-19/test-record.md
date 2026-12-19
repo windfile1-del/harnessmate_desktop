@@ -177,5 +177,44 @@
 - `@harnessmate/daemon` 针对性回归（Phase 1 验证）：**4/4 文件，15/15 用例全部通过**（注：`phase3-external-adapters.test.ts` 中存在本轮任务开始前 Wave-2 适配 `deepseekharness`/`opencode` 遗留的 vendor 守卫断言，本次未改动用户既有 Wave-2 适配器）
 
 ### 7.4 隔离测试数据留存说明
-- 所有临时与实机测试数据均隔离存放于 D 盘 `D:\HarnessMate\overnight-qa\`（`data/` 含 6 条真实三引擎测试会话与记录，`sandbox-repo/` 为独立 Git 演练仓，`tmp/` 已清理临时探测脚本），未污染系统盘或用户正式配置目录。
+- 所有临时与实机测试数据均隔离存放于 D 盘 `D:\HarnessMate\overnight-qa\`（`data/` 含真实多引擎测试会话与记录，`sandbox-repo/` 为独立 Git 演练仓，`tmp/` 已清理临时探测脚本），未污染系统盘或用户正式配置目录。
 - 隔离测试守护进程已于验收后干净关闭。
+
+---
+
+## 八、真人点击全页面巡检、四引擎真实任务执行评估与问题闭环（2026-12-19 专项）
+
+在第二阶段交付完成后，进一步以**完全模拟真实人类操作（纯点击可见 UI 控件、表单、弹窗、页签与抽屉）**的方式，对 HarnessMate Desktop 全部页面与 4 个就绪 CLI 引擎（Codex CLI、Claude Code、Antigravity CLI、DeepSeek Harness）进行了 5 轮端到端实测、深度根因排查与闭环修复。
+
+### 8.1 全页面真人点击巡检范围（Sweeps 1–2）
+- **核心工作区页面与弹窗**：顶部栏（侧栏收展、返回上一会话、快速查找 `Ctrl+K`、本地连接、亮/暗主题、工作台说明）、`项目总览`（4×2 快捷工具、会话筛选、项目设置、添加项目）、`全局会话搜索`、`会话档案` & `会话档案详情`、`导入会话`（实测发现 50+ 本机 Codex 历史）、`审批中心`（待处理/审批历史/审批详情/批准规则/新增规则）、`任务账本`、`通知与分诊`、`并行工作台`（含新建并行任务表单）。
+- **聊天室全控件与全部 11+ 检查器页签**：模型选择、推理强度、引擎切换、权限模式下拉、上下文环、`添加上下文` 预览、`/` 命令菜单、`模板` 选择器、`记录` 导航、专注阅读、会话操作菜单、`分叉会话`、`脱敏导出`；检查器 `概览`、`审查 (Git + 检查点)`、`文件`、`终端`、`任务`、`用量`、`步骤标记`、`侧聊`、`规则与技能`、`上下文压缩`、`对照 (分屏)`、`扩展 (Codex / 任务账本)`。
+- **全部工作工具 (`01`–`08`)、连接与扩展 (6 页签 + 详情页)、偏好与运行时 (含故障转移策略)、以及全部 14 个对等插件工作页**（含 `设置与插件中心` 全部子页签与弹窗）。
+
+### 8.2 四大就绪 CLI 引擎真实任务执行评估（Sweep 3）
+
+在独立 Git 仓库 `D:\HarnessMate\overnight-qa\sandbox-repo` 上通过真实点击 `+ 新建会话` 依次测试了 4 个就绪引擎：
+
+| 引擎 | 测试场景 | 执行效果 | 发现的关键问题 |
+| --- | --- | --- | --- |
+| **Codex CLI** (`auto/gpt-6-luna`) | `接受编辑` 实现 `divide(a,b)` + 单测 + `npm test` + Git 审查差异 + 创建检查点 + 中途切换引擎接力 | **优秀（PASS）** — 3 步快速完成（853ms / 1.9s / 4.7s），`npm test` 通过，差异与输出清晰 | 检查点创建无自定义备注名；发送栏引擎名截断；`接力 · codex → claude` 显示原始 ID |
+| **Claude Code** (`codex/gpt-6-luna`) | ① 接力 `HumanQA-Codex` 实现 `clamp` + 单测；② `手动审批` 拦截 `PowerShell: npm test` 并人工批准；③ 长任务中途点击 `停止本轮` | **优秀（PASS）** — 跨引擎接力保留上下文成功；审批拦截与放行流畅；中途停止 ~15s 内干净恢复就绪 | **最终回复重复拼接 `进度更新` 段落**（已彻底修复并在 Sweep 4 真机复验通过） |
+| **Antigravity CLI** (`Gemini Helium`) | `接受编辑` 实现 `average(nums)` + 单测 + `node tests/math.test.mjs` / `npm test` + 侧聊 | **主任务通过 / 输出与侧聊有改进点** — 自动完成文件读写并暂停请求命令审批，`node tests/math.test.mjs` 全通；并发高峰期 `npm test` / 侧聊受本机虚拟内存吃紧触发 OOM/code=2 | 原生审批按钮显示英文 `Allow`/`Deny`；终端步骤输出未解包原始 JSON `{"output":"..."}`；进程退出错误未附带 `stderr` 根因；侧聊失败消息显示原始 `agy` 及 `带到主草稿` |
+| **DeepSeek Harness** (`deepseek-v4-flash`) | `规划模式` 读取 `src/math.mjs` 列出导出函数 | **环境报错（OOM + API 401）** — 并发压力下进程 OOM 且 API 返回 401 后关闭 `stdin` | 原错误仅报 `CLI stdin is closed` 未透出 `stderr` 根因；顶栏模型名显示原始 JSON 数组 `["deepseek-official","deepseek-v4-flash"]` |
+
+### 8.3 专项发现问题与完整修复清单（已全部复验 PASS）
+
+1. **后端与引擎修复**：
+   - `packages/daemon/src/harnesses/claude-adapter.ts`：新增按 `message_start` 重置的 `latestMessageAccum`，`message.assistant.completed` 仅输出最终段落，根治最终回复重复拼接 `进度更新` 文案的问题。
+   - `packages/daemon/src/harnesses/jsonrpc.ts`：保留最近 6 行 `stderr` 滚动缓存，进程异常退出或 `stdin` 关闭时自动附带真实 `stderr` 诊断摘要。
+   - `packages/daemon/src/core/session-explorer-service.ts`：`脱敏导出`（JSON 与 Markdown）补齐工作区路径（含 `/D:/...` Markdown 链接路径）与斜杠前缀用户目录脱敏为 `<WORKSPACE>` / `<USER_HOME>`。
+   - `packages/daemon/src/core/usage-service.ts`：中文化 5s 用量探测超时提示。
+2. **前端桥接、弹层与布局修复**：
+   - `AtelierSelect.tsx`：弹窗内下拉优先 `createPortal` 至所属 `<dialog>` 的 CSS Top Layer，彻底修复 `新建会话` 中 `权限策略` 列表被弹窗遮挡的问题。
+   - `WorkspacePages.tsx`：为 `core.task-ledger` 检视页补齐 `hostSurfaceAction`（对接公开服务 `session.ledger.v1`），根治检查器 `扩展 → 任务账本` 报错 `不支持的 UI 桥接方法: surface.action`。
+   - `desk.css` & `room.css`：根容器与布局锁定 `100dvh` 防止 `900px` 高度溢出与检查器切页导致整页左移；所有 `<dialog[open]>` 启用纵向 Flex 滚动与底部粘性 `.modal-actions`（`取消`/`创建会话`/`确认切换` 无需滚动即完整可见）；修复 `添加上下文` 代码预览 `<i>` 绝对定位脱流导致的 32px 窄条与暗底暗字；为 `.thread` 预留右侧 80px 通道使浮动 `记录` 按钮在任意滚动位置均与消息时间戳/步骤按钮保持 `~39px` 安全间距；修正引擎卡片断词、步骤胶囊末尾单字换行、发送栏引擎按钮截断及暗色主题太阳图标、`恢复` 角标对比度。
+   - `RoomProjection.ts` / `Room.tsx` / `RoomInspector.tsx` / `WorkPages.tsx` / `SessionExtras.tsx` / `ToolsPages.tsx` / `ParallelPages.tsx` / `Activity.tsx`：解包 AGY 原始 JSON 终端输出（显示清洁正文 + `[exit_code]`）；新增检查点自定义备注名输入；全面中文化 `Allow`/`Deny`、`acknowledged`/`once`、`critical`/`high`/`medium`、`ACTIVE`/`DISPOSED`、友好引擎名（搜索/接力/分屏对照/侧聊）与 DeepSeek 数组模型名；修复检查器刷新图标与 `打开 Git 工作树` 空格、边框按钮与任务占位符。
+
+### 8.4 终验结果（Sweeps 4–5 + 自动化全绿）
+- **浏览器真人点击终验**：视口锁定 (`1440×900`)、检查器零左移、`扩展 → 任务账本`、`新建会话` 权限策略 Top-Layer 弹层、`新建会话`/`切换引擎` 粘性底部按钮、`添加上下文` 预览（行号 `32px` + `8px` 间距 + 代码列 `237.2px`）、滚动时 `记录` 零重叠（`38.8px`–`39.8px` 间距）、`脱敏导出 <WORKSPACE>`、AGY 终端输出解包、DeepSeek 模型名格式化、Claude Code 真实单轮零重复 `进度更新`、全站中文化与暗色太阳图标全部 **PASS**。
+- **自动化验证**：`pnpm contracts:check` 通过、`pnpm build`（含 39 个内置插件 + 11 个 Web 包 + Electron）零错、`@harnessmate/web` **75/75 文件（356/356 用例）**通过、`@harnessmate/daemon` 核心集成测试（`daemon.test.ts` **6/6**）通过。

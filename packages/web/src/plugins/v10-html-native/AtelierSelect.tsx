@@ -121,7 +121,8 @@ export function AtelierSelect({
       const rect = triggerRef.current.getBoundingClientRect();
       const vw = window.innerWidth;
       const vh = window.innerHeight;
-      const topSafe = 54;
+      const inDialog = Boolean(rootRef.current?.closest('dialog'));
+      const topSafe = inDialog ? 8 : 54;
       const maxH = Math.min(280, Math.max(140, vh - topSafe - 24));
       const spaceBelow = Math.max(0, vh - rect.bottom - 12);
       const spaceAbove = Math.max(0, rect.top - topSafe - 8);
@@ -270,7 +271,10 @@ export function AtelierSelect({
             })}
           </div>
         );
-        const portalHost = rootRef.current?.closest('.v10-root') ?? (typeof document !== 'undefined' ? document.body : null);
+        const portalHost =
+          rootRef.current?.closest('dialog') ??
+          rootRef.current?.closest('.v10-root') ??
+          (typeof document !== 'undefined' ? document.body : null);
         return portalHost ? createPortal(listbox, portalHost) : listbox;
       })()}
     </div>

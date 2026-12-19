@@ -302,7 +302,7 @@ export class UsageService {
           adapter.readUsageLimits!(),
           new Promise<never>((_, reject) => {
             timeoutHandle = setTimeout(() => {
-              reject(new Error(`Usage probe timed out after 5000ms (${adapter.id})`));
+              reject(new Error(`用量探测超时（5s），仅显示本地已记录用量（${adapter.displayName || adapter.id}）`));
             }, 5_000);
           }),
         ]).finally(() => {

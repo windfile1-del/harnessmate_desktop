@@ -931,3 +931,81 @@
     grid-template-columns: 1fr;
   }
 }
+
+/* ── Human UI QA Polish: Viewport Lock, Dialog Clamping, Engine Card Wrap, Step Pills & Contrast ── */
+.v10-root {
+  height: 100dvh;
+  max-height: 100dvh;
+  overflow: hidden;
+}
+.v10-root #app {
+  height: 100%;
+  max-height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+.v10-root .layout {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+.v10-root .rail {
+  min-height: 0;
+  max-height: 100%;
+  overflow: hidden;
+}
+.v10-root .main {
+  min-width: 0;
+  min-height: 0;
+  max-width: 100%;
+  overflow-x: hidden;
+}
+.v10-root dialog[open] {
+  display: flex;
+  flex-direction: column;
+  margin: auto;
+  max-height: min(84dvh, 680px);
+  overflow: hidden;
+}
+.v10-root dialog[open] > .modal-head {
+  flex-shrink: 0;
+}
+.v10-root dialog[open] > .modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+.v10-root dialog[open] .modal-actions {
+  position: sticky;
+  bottom: 0;
+  background: var(--card);
+  padding: 10px 0 2px;
+  margin-top: 8px;
+  border-top: 1px solid var(--hair);
+  z-index: 2;
+}
+.v10-root .p7-engine-cards {
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+}
+.v10-root .p7-engine-card .p7-card-main strong {
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+.v10-root .p6-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.v10-root .p6-steps li {
+  white-space: nowrap;
+  flex: 1 0 auto;
+}
+.v10-root .p6-facts dd {
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+.v10-root[data-theme=dark] .appbar .iconbtn[data-act=theme] {
+  color: #fde68a;
+}

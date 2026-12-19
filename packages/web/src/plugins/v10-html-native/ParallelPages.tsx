@@ -143,9 +143,9 @@ function ParallelWorkspace({app}:{app:DeskApp}) {
   if(route.page==='batch-new')return <Page page="batch-new" title="新建并行任务" description="预先安排两条隔离任务。本页不会启动任何进程。" returnTo={{label:'返回并行工作台',onClick:()=>app.go('parallel')}}>
     <div className="detail-cols"><Surface title="任务分工"><form className="detail-form" data-form="batch-new" onSubmit={plan}>
       <label className="field">批次名称<input name="title" placeholder="例如：重连修复与验证" required maxLength={150} value={titles.title} onChange={e=>setTitles({...titles,title:e.target.value})}/></label>
-      <div className="p7-batch-inputs"><section><label className="field">任务 A<input name="taskA" required maxLength={4000} value={titles.taskA} onChange={e=>setTitles({...titles,taskA:e.target.value})}/></label>
+      <div className="p7-batch-inputs"><section><label className="field">任务 A<input name="taskA" placeholder="描述分支 A 的实现或排查目标…" required maxLength={4000} value={titles.taskA} onChange={e=>setTitles({...titles,taskA:e.target.value})}/></label>
         <EngineRows caption="引擎 A" engines={app.harnesses} value={a} onChange={setPickA}/></section>
-        <section><label className="field">任务 B<input name="taskB" required maxLength={4000} value={titles.taskB} onChange={e=>setTitles({...titles,taskB:e.target.value})}/></label>
+        <section><label className="field">任务 B<input name="taskB" placeholder="描述分支 B 的实现或验证目标…" required maxLength={4000} value={titles.taskB} onChange={e=>setTitles({...titles,taskB:e.target.value})}/></label>
         <EngineRows caption="引擎 B" engines={app.harnesses} value={b} onChange={setPickB}/></section></div>
       <div className="form-foot"><button type="submit" className="btn primary" disabled={!parentBoard?.enabled||!a||!b}>准备两条工作树</button></div>
       {!parentBoard?.enabled&&<p role="status">{boardError||(!parent?'请先打开主会话。':'并行编排尚未就绪。')}</p>}

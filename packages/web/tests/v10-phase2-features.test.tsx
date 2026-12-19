@@ -19,7 +19,7 @@ import {
 import { ToolsPages } from '../src/plugins/v10-html-native/ToolsPages';
 import { findEntries } from '../src/plugins/v10-html-native/QuickFind';
 import { RecordIndex } from '../src/plugins/v10-html-native/Activity';
-import type { TimelineRecord } from '../src/plugins/v10-html-native/RoomProjection';
+import { buildTimeline, type TimelineRecord } from '../src/plugins/v10-html-native/RoomProjection';
 
 function stubStorage() {
   const store = new Map<string, string>();
@@ -234,13 +234,43 @@ describe('Phase 2 desktop features', () => {
     expect(byTemplate.some((e) => e.id.startsWith('tpl-'))).toBe(true);
   });
 
-  it('includes user prompt turns in RecordIndex', () => {
+  it('includes user prompt turns in RecordIndex and unwraps structured shell JSON output in RoomProjection', () => {
     const rows: TimelineRecord[] = [
-      { kind: 'user', id: 'u1', at: Date.now(), text: '检查 math.mjs 边界条件' },
+      { kind: 'user', id: 'u1', at: Date.now(), text: '检查 [math.mjs](file:///D:/repo/math.mjs) 边界条件' },
       { kind: 'assistant', id: 'a1', key: 'reply-1', at: Date.now(), text: '已完成检查' },
     ];
     const html = renderToStaticMarkup(<RecordIndex rows={rows} jump={() => {}} locate={() => {}} />);
     expect(html).toContain('data-kind="提问"');
     expect(html).toContain('data-kind="回复"');
+
+    const timeline = buildTimeline(
+      [
+        {
+          seq: 1,
+          sessionId: 'sess-1',
+          turnId: 't1',
+          type: 'tool.call.started',
+          createdAt: 1000,
+          payload: { toolCallId: 'c1', toolName: 'run_command', toolKind: 'command', input: { command: 'npm test' } },
+        },
+        {
+          seq: 2,
+          sessionId: 'sess-1',
+          turnId: 't1',
+          type: 'tool.call.completed',
+          createdAt: 1200,
+          payload: {
+            toolCallId: 'c1',
+            status: 'completed',
+            output: '{"output":"ALL_TESTS_PASSED\\n","exit_code":0}',
+          },
+        },
+      ] as unknown as Parameters<typeof buildTimeline>[0],
+      'sess-1',
+    );
+    const run = timeline.find((r) => r.kind === 'run');
+    expect(run && run.kind === 'run' ? run.steps[0]?.output : '').toContain('ALL_TESTS_PASSED');
+    expect(run && run.kind === 'run' ? run.steps[0]?.output : '').toContain('[exit_code: 0]');
+    expect(run && run.kind === 'run' ? run.steps[0]?.output : '').not.toContain('{"output"');
   });
 });

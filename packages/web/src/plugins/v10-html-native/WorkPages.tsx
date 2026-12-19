@@ -130,7 +130,8 @@ function Archive({app}: Props) {
     <div className="list-card">
       {result ? (result.hits.length ? result.hits.map(h => {
         const key=h.sessionId+':'+h.itemId;
-        return <Row key={key} title={h.sessionTitle} detail={workspaceName(app,h.workspaceId)+' · '+h.driverId}
+        const hitEngine=app.harnesses.find(x=>x.id===h.driverId||x.kind===h.driverId)?.displayName ?? getCliEngineVisual(h.driverId).displayNameFallback;
+        return <Row key={key} title={h.sessionTitle} detail={workspaceName(app,h.workspaceId)+' · '+hitEngine}
           action={<div className="flex"><B run={()=>setPreview(preview===key?null:key)}>预览</B><B primary run={()=>app.openSession(h.sessionId,h.turnId)}>打开</B></div>}>
           <p>{h.snippetText}</p>{preview===key && <div className="subsurface"><small>轮次 #{h.turnSeq} · {dateText(h.createdAt)}</small><p>{h.snippetText}</p></div>}
         </Row>;
@@ -246,7 +247,7 @@ function Approval({app}:Props){
     <Tabs entries={ [['queue','待处理 '+(data.data?rows.filter(isActionablePending).length:'')],['past','审批历史'],['rules','批准规则']] } selected={tab} change={v=>app.go('approval',v==='rules'?undefined:scopedSession,v)}/>
     {tab==='rules'?<Surface title="规则清单">
       {rules.error&&<p role="alert">{rules.error}</p>}
-      {rules.data?.rules.map(rule=><Row key={rule.id} title={rule.name} detail={rule.severity+' · '+rule.reason} action={<div className="flex"><B run={()=>app.go('rule',rule.id,'read')}>详情</B>{!rule.builtin&&<B run={()=>app.go('rule',rule.id)}>编辑</B>}
+      {rules.data?.rules.map(rule=><Row key={rule.id} title={rule.name} detail={(({critical:'严重',high:'高',medium:'中',info:'提示',low:'低'} as Record<string,string>)[rule.severity]??rule.severity)+' · '+rule.reason} action={<div className="flex"><B run={()=>app.go('rule',rule.id,'read')}>详情</B>{!rule.builtin&&<B run={()=>app.go('rule',rule.id)}>编辑</B>}
         {!rule.builtin&&<B run={()=>void (async()=>{if(!await app.confirm('删除审批规则',rule.name))return;try{await app.api.invoke(requests,'deleteRule',[{id:rule.id}]);rules.refresh();}catch(e){app.notify(errorText(e),'error');}})()}>删除</B>}</div>}/>)}
       {rules.data?.rules.length===0&&<Empty title="暂无自定义规则"/>}
     </Surface>:<Surface title={tab==='queue'?'待你决定':'审阅记录'}>
@@ -288,13 +289,24 @@ export function ReviewCard({app,value:r,refresh}:Props&{value:RuntimeRequestDto;
       if(out.conflict||!out.accepted)setFailure('请求状态已经改变；没有重放决定。'); refresh(); void app.refresh();}
     catch(e){setFailure(input.secretValue ? '未能交付凭据，请检查当前引擎连接。' : errorText(e));}finally{input.secretValue=undefined;setBusy(false);}
   };
+  const localizeOptionLabel=(rawName:string,kind:string)=>{
+    const key=rawName.trim().toLowerCase();
+    if(key==='allow'||key==='allow once'||key==='approve')return '仅本次允许';
+    if(key==='allow always'||key==='always allow')return '始终允许';
+    if(key==='deny'||key==='reject'||key==='decline')return '拒绝';
+    if(key==='cancel')return '取消';
+    if(!rawName.trim())return kind==='allow_once'?'仅本次允许':(['reject_once','decline'].includes(kind)?'拒绝':rawName);
+    return rawName;
+  };
+  const deliveryLabel=(d?:string)=>({acknowledged:'已确认送达',pending:'待送达',delivered:'已送达',failed:'送达失败',expired:'已过期',cancelled:'已取消'} as Record<string,string>)[d??'']??(d||'未知');
+  const scopeLabel=(sc?:string)=>({once:'仅本次',session:'当前会话',always:'始终允许',workspace:'当前项目'} as Record<string,string>)[sc??'']??sc;
   const titleText=requestName(r);
   const rawSummary=String(r.approval.summary??'').trim();
   const distinctSummary=rawSummary&&rawSummary!==titleText?rawSummary:'';
   return <article className="p6-request">
     <header className="p6-request-top"><span className="p6-request-icon"><Icon name="shield" size={18}/></span><div className="fit"><div className="p6-annotation">操作单 · {r.requestId}</div><h2>{titleText}</h2></div><span className={'badge '+(pending?'warn':'good')}>{requestStatus(r)}</span></header>
     <div className="p6-request-body">{distinctSummary&&<p className="p6-full-summary">{distinctSummary}</p>}<div className="p6-facts"><div><span>操作与引擎</span><strong>{s?engineName(app,s):r.origin.providerInstanceId}</strong></div><div><span>来源会话</span><strong>{s?.title??r.sessionId}</strong></div></div></div>
-    {!pending&&<div className="p6-verdict" role="status"><span>送达状态：{r.delivery}</span><span aria-hidden="true">·</span><span>{r.decisionReceipt?.scope?'授权范围：'+r.decisionReceipt.scope:'未提供授权范围'}</span></div>}
+    {!pending&&<div className="p6-verdict" role="status"><span>送达状态：{deliveryLabel(r.delivery)}</span><span aria-hidden="true">·</span><span>{r.decisionReceipt?.scope?'授权范围：'+scopeLabel(r.decisionReceipt.scope):'未提供授权范围'}</span></div>}
     {(pending&&critical)&&<label className="p6-review-actions"><input type="checkbox" checked={armed} onChange={e=>setArmed(e.target.checked)}/>我已审阅上述高风险操作</label>}
     {pending&&userQuestion&&<form className="detail-form p6-request-body" onSubmit={e=>{
       e.preventDefault();
@@ -322,7 +334,7 @@ export function ReviewCard({app,value:r,refresh}:Props&{value:RuntimeRequestDto;
     {pending&&!userQuestion&&!secretRequest&&<div className="p6-review-actions"><div><strong>是否允许这一次？</strong><p>单次允许不会建立长期规则。</p></div><div className="flex">
       {command&&allowed.includes('deny')&&<B disabled={busy} run={()=>void submit({decision:'deny'})}>拒绝</B>}
       {command&&allowed.includes('allow_once')&&<B primary disabled={busy||critical&&!armed} run={()=>void submit({decision:'allow_once'})}>仅本次允许</B>}
-      {nativeOptions.map(o=><B key={o.optionId} primary={o.kind==='allow_once'} disabled={busy||!['reject_once','decline'].includes(o.kind)&&critical&&!armed} run={()=>void submit({native:{generation:r.origin.driverGeneration,outcome:'selected',optionId:o.optionId}})}>{o.name}</B>)}
+      {nativeOptions.map(o=><B key={o.optionId} primary={o.kind==='allow_once'} disabled={busy||!['reject_once','decline'].includes(o.kind)&&critical&&!armed} run={()=>void submit({native:{generation:r.origin.driverGeneration,outcome:'selected',optionId:o.optionId}})}>{localizeOptionLabel(o.name,o.kind)}</B>)}
       {canCancel&&<B disabled={busy} run={()=>void submit({native:{generation:r.origin.driverGeneration,outcome:'cancelled'}})}>取消请求</B>}
       {(!command&&!nativeOptions.length&&!nativeForm&&!canCancel||command&&!allowed.some(x=>x==='deny'||x==='allow_once'))&&<p>此请求没有可用的单次决定。不会推断或扩大权限。</p>}
     </div></div>}

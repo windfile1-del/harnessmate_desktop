@@ -801,6 +801,7 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
   private _nativeSessionId: string | null = null;
   private currentTurnId: string | null = null;
   private assistantAccum = '';
+  private latestMessageAccum = '';
   private thinkingAccum = '';
   private streamedDeltaThisTurn = false;
   private streamedThinkingDeltaThisTurn = false;
@@ -1046,6 +1047,7 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
     this.pendingToolInputs.clear();
     this.currentTurnId = input.turnId;
     this.assistantAccum = '';
+    this.latestMessageAccum = '';
     this.thinkingAccum = '';
     this.streamedDeltaThisTurn = false;
     this.streamedThinkingDeltaThisTurn = false;
@@ -1341,6 +1343,7 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
         if (evType === 'message_start') {
           this.streamedDeltaThisTurn = false;
           this.streamedThinkingDeltaThisTurn = false;
+          this.latestMessageAccum = '';
           const msgObj = (event.message ?? {}) as { usage?: ClaudeRawUsage };
           if (msgObj.usage) {
             this.streamUsageAccum = mergeClaudeStreamUsage(this.streamUsageAccum, msgObj.usage);
@@ -1371,6 +1374,7 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
             const chunk = needSep ? `\n\n${delta.text}` : delta.text;
             this.streamedDeltaThisTurn = true;
             this.assistantAccum += chunk;
+            this.latestMessageAccum += delta.text;
             this.emit({
               type: 'message.assistant.delta',
               turnId,
@@ -1463,6 +1467,7 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
               !/^\s/.test(block.text);
             const chunk = needSep ? `\n\n${block.text}` : block.text;
             this.assistantAccum += chunk;
+            this.latestMessageAccum += block.text;
             this.emit({
               type: 'message.assistant.delta',
               turnId,
@@ -1672,10 +1677,13 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
           this.emit({ type: 'thinking.completed', turnId: activeTurnId, text: this.thinkingAccum });
         }
         if (this.assistantAccum || (!msg.is_error && typeof msg.result === 'string')) {
+          const finalText = this.latestMessageAccum.trim()
+            ? this.latestMessageAccum
+            : (this.assistantAccum || String(msg.result ?? ''));
           this.emit({
             type: 'message.assistant.completed',
             turnId: activeTurnId,
-            text: this.assistantAccum || String(msg.result ?? ''),
+            text: finalText,
           });
         }
 

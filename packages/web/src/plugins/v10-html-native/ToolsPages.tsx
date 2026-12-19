@@ -218,7 +218,7 @@ function ToolsIndex({app}:{app:DeskApp}) {
   return <Page page="tools" title="工作工具" description="管理工作树，查看用量，打开浏览器或撰写消息。">
     
     <div className="tile-grid three">{Object.entries(TOOL).map(([key,t])=><Tile key={key} name={t.icon} title={t.title} description={t.desc} num={t.num}>
-      <Btn onClick={()=>app.go('tool-detail',key)}>打开{t.title}<Icon name="chevron" size={12}/></Btn>
+      <Btn onClick={()=>app.go('tool-detail',key)}>打开 {t.title}<Icon name="chevron" size={12}/></Btn>
     </Tile>)}</div>
   </Page>;
 }
@@ -847,7 +847,7 @@ function PluginDetail({app}:{app:DeskApp}) {
             <p>此实例没有返回权限记录。权限仍由后端判定。</p>:
           !grants.error&&<p role="status">正在读取工作区授权…</p>}
       </Surface>
-      <Surface title="运行状态"><Row title={pluginStatus(plugin)} detail={plugin.runtimeState??'未报告运行状态'}/>
+      <Surface title="运行状态"><Row title={pluginStatus(plugin)} detail={(({ACTIVE:'运行中',DISPOSED:'已停止',FAILED:'加载失败',PENDING:'等待依赖',LOADING:'加载中',UNLOADING:'正在卸载'} as Record<string,string>)[plugin.runtimeState??'']??plugin.runtimeState??'未报告运行状态')}/>
         {plugin.loadError&&<p role="alert" className="p6-inline-note">{plugin.loadError}</p>}
         {!!plugin.missingServices?.length&&<p className="p6-inline-note">缺少服务：{plugin.missingServices.join('、')}</p>}
         {app.openManagement&&!plugin.builtin&&<div className="side-footer">

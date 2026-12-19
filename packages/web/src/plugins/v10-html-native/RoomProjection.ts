@@ -58,9 +58,46 @@ const toolFile=(kind:string,name:string,input:Record<string,unknown>,cwd?:string
   return path?{path}:edit?{gitReview:true}:{};
 };
 const info = (kind: string) => /shell|command/.test(kind) ? 'terminal' : /write|edit/.test(kind) ? 'git' : /read|file/.test(kind) ? 'paper' : /search|grep/.test(kind) ? 'search' : 'nodes';
+const formatStructuredOutput = (obj: Record<string, unknown>): string | null => {
+  const textField =
+    typeof obj.output === 'string'
+      ? obj.output
+      : typeof obj.stdout === 'string'
+        ? obj.stdout
+        : null;
+  if (textField === null) return null;
+  const stderr = typeof obj.stderr === 'string' && obj.stderr.trim() ? obj.stderr : '';
+  const exit =
+    typeof obj.exit_code === 'number'
+      ? obj.exit_code
+      : typeof obj.exitCode === 'number'
+        ? obj.exitCode
+        : undefined;
+  const parts = [textField, stderr].filter((part) => part.length > 0);
+  if (exit !== undefined) parts.push(`[exit_code: ${exit}]`);
+  return parts.join('\n').slice(0, 16000);
+};
 const preview = (x: unknown) => {
-  if (typeof x === 'string') return x.slice(0, 16000);
+  if (typeof x === 'string') {
+    const trimmed = x.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const formatted = formatStructuredOutput(parsed as Record<string, unknown>);
+          if (formatted !== null) return formatted;
+        }
+      } catch {
+        // Keep raw string when not JSON
+      }
+    }
+    return x.slice(0, 16000);
+  }
   if (x === undefined || x === null) return '';
+  if (typeof x === 'object' && !Array.isArray(x)) {
+    const formatted = formatStructuredOutput(x as Record<string, unknown>);
+    if (formatted !== null) return formatted;
+  }
   // Cap all presentation text; paths and arguments are plain text, never HTML.
   return JSON.stringify(x, null, 2)?.slice(0, 16000) ?? '';
 };

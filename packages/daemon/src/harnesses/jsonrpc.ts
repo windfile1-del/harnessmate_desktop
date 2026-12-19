@@ -56,6 +56,13 @@ export class StdioJsonRpcClient {
   private readonly parser: ResilientJsonLineParser;
   private disposed = false;
   private _lastIncomingMessageAt = Date.now();
+  private readonly recentStderr: string[] = [];
+
+  private formatStderrHint(): string {
+    if (this.recentStderr.length === 0) return '';
+    const summary = this.recentStderr.join(' | ').slice(0, 360);
+    return summary ? ` — ${summary}` : '';
+  }
 
   constructor(
     private readonly child: ChildProcess,
@@ -88,13 +95,16 @@ export class StdioJsonRpcClient {
       if (text) {
         for (const line of text.split(/\r?\n/)) {
           if (line.trim()) {
+            const trimmed = line.trim();
+            this.recentStderr.push(trimmed);
+            if (this.recentStderr.length > 6) this.recentStderr.shift();
             this.emitTransportFrame({
               direction: 'in',
               ordinal: ++this.ingressOrdinal,
               messageKind: 'stderr',
-              diagnosticText: line.trim(),
+              diagnosticText: trimmed,
             });
-            this.handlers.onDiagnostic('stderr', line.trim());
+            this.handlers.onDiagnostic('stderr', trimmed);
           }
         }
       }
@@ -114,7 +124,7 @@ export class StdioJsonRpcClient {
         exitCode: code,
         exitSignal: signal,
       });
-      this.rejectAllPending(new Error(`CLI process exited (code=${code}, signal=${signal})`));
+      this.rejectAllPending(new Error(`CLI process exited (code=${code}, signal=${signal})${this.formatStderrHint()}`));
       this.handlers.onExit(code, signal);
     });
   }
@@ -175,7 +185,7 @@ export class StdioJsonRpcClient {
       if (!ok) {
         clearTimeout(timer);
         this.pending.delete(key);
-        reject(new Error(`Cannot send JSON-RPC request "${method}": CLI stdin is closed`));
+        reject(new Error(`Cannot send JSON-RPC request "${method}": CLI stdin is closed${this.formatStderrHint()}`));
       }
     });
     return { rpcId: id, requestOrdinal, promise };

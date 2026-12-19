@@ -28,6 +28,14 @@ export function StepReader({step}:{step:Step}){
   </div>;
 }
 
+function plainSnippet(raw: string): string {
+  return raw
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[*_`#]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function RecordIndex({rows,jump,locate}:{rows:TimelineRecord[];jump:(id:string)=>void;locate:(key:string)=>void}){
   const [active,toggle]=useState(false);
   const [term,search]=useState('');
@@ -41,11 +49,11 @@ export function RecordIndex({rows,jump,locate}:{rows:TimelineRecord[];jump:(id:s
       open:()=>jump(step.id)
     }));
     if(row.kind==='user')return [{
-      key:'user:'+row.id,label:row.text,match:false,icon:'focus',
+      key:'user:'+row.id,label:plainSnippet(row.text),match:false,icon:'focus',
       kind:'提问',open:()=>locate('user:'+row.id)
     }];
     if(row.kind!=='assistant'||!row.key)return [];
-    return [{key:row.key,label:row.text,match:false,icon:row.interim?'wave':'paper',
+    return [{key:row.key,label:plainSnippet(row.text),match:false,icon:row.interim?'wave':'paper',
       kind:row.text.includes('\x60\x60\x60')?'代码':row.interim?'进度':'回复',open:()=>locate(row.key!)}];
   });
   if(!entries.length)return null;

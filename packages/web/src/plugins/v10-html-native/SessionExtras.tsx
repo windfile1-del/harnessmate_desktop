@@ -40,7 +40,7 @@ function usePanel<T>({app,path}:Props) {
   }
   const controls=<div className="extra-status">
     {error&&<p role="alert">{error}</p>}
-    <button className="text-btn" disabled={busy} onClick={()=>setRevision(n=>n+1)}>{busy?'处理中…':'刷新'}</button>
+    <button type="button" className="btn subtle" disabled={busy} onClick={()=>setRevision(n=>n+1)}>{busy?'处理中…':'刷新'}</button>
   </div>;
   return {data,setData,controls,busy,run,reload:()=>setRevision(n=>n+1)};
 }
@@ -93,12 +93,18 @@ export function SideChat({app,path}:Props) {
     <p>结合主会话近期上下文单独讨论，不污染主时间线；每次提问都会实际调用所选模型（只读模式）。</p>
     {controls}
     <div className="side-messages" ref={list}>
-      {entries.map(m=><article key={m.id}>
-        <strong>{m.role==='user'?'你':m.harnessId||'助手'}</strong>
-        {m.role==='user'?<p className="turn-text">{m.text}</p>:<Answer text={m.text}/>}
-        <CopyButton text={m.text} label="复制"/>
-        <button type="button" className="text-btn" disabled={locked} onClick={()=>app.appendDraft(m.text)}>带到主草稿</button>
-      </article>)}
+      {entries.map(m=>{
+        const isFailureStub=m.role==='assistant'&&m.text.startsWith('（侧聊未能从模型获取回答');
+        const actorName=m.role==='user'?'你':(app.harnesses.find(h=>h.id===m.harnessId||h.kind===m.harnessId)?.displayName??m.harnessId??'助手');
+        return <article key={m.id}>
+          <strong>{actorName}</strong>
+          {m.role==='user'?<p className="turn-text">{m.text}</p>:<Answer text={m.text}/>}
+          {!isFailureStub&&<>
+            <CopyButton text={m.text} label="复制"/>
+            <button type="button" className="text-btn" disabled={locked} onClick={()=>app.appendDraft(m.text)}>带到主草稿</button>
+          </>}
+        </article>;
+      })}
       {pendingPrompt&&<>
         <article>
           <strong>你</strong>
@@ -331,7 +337,7 @@ export function LocalUsage({app}:{app:DeskApp}) {
         <div className="flex" style={{gap:8,flexWrap:'wrap'}}>
           <button type="button" className="btn subtle" disabled={!list.length} onClick={exportCsv}><Icon name="download" size={13}/> 导出 CSV</button>
           <button type="button" className="btn subtle" disabled={!list.length} onClick={exportJson}><Icon name="download" size={13}/> 导出 JSON</button>
-          <button type="button" className="text-btn" disabled={busy} onClick={()=>setRevision(n=>n+1)}>{busy?'处理中…':'刷新'}</button>
+          <button type="button" className="btn subtle" disabled={busy} onClick={()=>setRevision(n=>n+1)}>{busy?'处理中…':'刷新'}</button>
         </div>
       </div>
       <p className="meta">仅汇总本机数据库已记录的会话与 Token 用量。账号配额与账单请在对应引擎的官方客户端查看。</p>

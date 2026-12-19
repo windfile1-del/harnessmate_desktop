@@ -132,6 +132,28 @@ export function MountedPage({bridge,page,app,context,minHeight}:{
   const handle=useRef<MountedSurfaceHandle|null>(null);
   const [error,fail]=useState('');
   const inbox=useInboxPage(app,page);
+  const isLedgerSurface=page.instanceId==='core.task-ledger'||page.id==='task-ledger'||page.id==='ledger';
+  const ledgerAction=useMemo(()=>{
+    if(!isLedgerSurface)return undefined;
+    return async (action:string,params:Record<string,unknown>,signal:AbortSignal)=>{
+      const sid=app.session?.id;
+      if(!sid)throw new Error('请先打开一个会话');
+      const scope={sessionId:sid,workspaceId:app.session?.workspaceId,signal};
+      if(action==='get'){
+        const taskState=await app.api.invoke('session.ledger.v1','get',[sid],scope);
+        return {taskState};
+      }
+      if(action==='save'){
+        const taskState=await app.api.invoke('session.ledger.v1','update',[sid,params.patch??{}],scope);
+        return {taskState};
+      }
+      if(action==='summarize'){
+        const taskState=await app.api.invoke('session.ledger.v1','summarize',[sid],scope);
+        return {taskState};
+      }
+      throw new Error(`不支持的任务账本操作：${action}`);
+    };
+  },[isLedgerSurface,app.api,app.session?.id,app.session?.workspaceId]);
   const props=useMemo(()=>({
     ...context,hostPageTitle:page.slot==='workspace.pages'?page.title:undefined,reducedMotion:app.reducedMotion,initialQuery:context.query??'',initialTab:context.tab??'native',
     apiBase:window.harnessMateBridge?.daemonUrl||location.origin,selectedSessionId:app.session?.id,workspaceId:app.workspace?.id,
@@ -139,10 +161,10 @@ export function MountedPage({bridge,page,app,context,minHeight}:{
     harnesses:app.harnesses.map(({id,kind,displayName,health,providerInstanceId,providerRunId})=>({id,kind,displayName,health,providerInstanceId,providerRunId})),
     sessions:inbox?[]:app.sessions.slice(0,200).map(({id,workspaceId,title,harnessId,harnessKind,nativeSessionId,status,permissionMode,updatedAt})=>
       ({id,workspaceId,title,harnessId,harnessKind,nativeSessionId,status,permissionMode,updatedAt})),
-    entries:inbox?.entries,snoozeAvailable:inbox?.snoozeAvailable,hostSurfaceAction:inbox?.hostSurfaceAction,
+    entries:inbox?.entries,snoozeAvailable:inbox?.snoozeAvailable,hostSurfaceAction:inbox?.hostSurfaceAction??ledgerAction,
     plugins:app.plugins.map(({id,instanceId,name,version,enabled,runtimeState,provides,providedContracts})=>
       ({id,instanceId:instanceId??id,name,version,enabled,runtimeState,provides,providedContracts}))
-  }),[context,page.slot,page.title,inbox,app.reducedMotion,app.session?.id,app.workspace?.id,app.workspaces,app.sessions,app.harnesses,app.plugins]);
+  }),[context,page.slot,page.title,inbox,ledgerAction,app.reducedMotion,app.session?.id,app.workspace?.id,app.workspaces,app.sessions,app.harnesses,app.plugins]);
   useEffect(()=>{
     const node=ref.current;
     if(!node||inbox?.loading||inbox?.error)return;

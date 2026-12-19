@@ -503,7 +503,7 @@
   transition: background-color .14s ease, color .14s ease;
 }
 .v10-root .p6-preview-seg button[aria-pressed="true"] {
-  background: var(--panel);
+  background: var(--card);
   color: var(--ink);
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
@@ -529,4 +529,124 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+/* ── Human UI QA Polish: Inspector Containment, Attach Dialog, RecordIndex Clearance & Composer Engine ── */
+.v10-root .inspector {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 0;
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.v10-root .inspect-head {
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+.v10-root .inspect-tabs {
+  min-width: 0;
+  max-width: calc(100% + 32px);
+  overflow: hidden;
+}
+.v10-root .inspect-tabs-row {
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.v10-root .inspect-body {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.v10-root #v10-room-attach[open] {
+  width: min(740px, calc(100vw - 24px));
+  max-height: min(84dvh, 680px);
+}
+.v10-root #v10-room-attach .p6-attachment {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 100%;
+}
+.v10-root #v10-room-attach .p6-attach-grid {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: min(46dvh, 360px);
+  overflow: hidden;
+  align-items: stretch;
+}
+.v10-root #v10-room-attach #p6-attach-list,
+.v10-root #v10-room-attach #p6-attach-preview {
+  max-height: min(46dvh, 360px);
+  overflow-y: auto;
+  min-height: 0;
+}
+.v10-root #v10-room-attach .p6-attach-foot {
+  flex-shrink: 0;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hair);
+}
+.v10-root #v10-room-attach .p6-attach-preview-file,
+.v10-root #v10-room-attach .p6-attach-preview-file .p6-code-pad {
+  background: var(--card);
+  color: var(--ink);
+  width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+}
+.v10-root #v10-room-attach .p6-attach-preview-file .p6-code-line {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  gap: 8px;
+  padding: 2px 8px;
+  width: 100%;
+  min-width: 0;
+  background: transparent;
+  color: var(--ink);
+}
+.v10-root #v10-room-attach .p6-attach-preview-file .p6-code-line > i {
+  position: static;
+  left: auto;
+  font-style: normal;
+  color: var(--muted2);
+  text-align: right;
+  user-select: none;
+}
+.v10-root #v10-room-attach .p6-attach-preview-file .p6-code-line > code {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  background: transparent;
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+.v10-root .thread-stack > .thread {
+  padding-inline-end: 80px;
+}
+.v10-root .thread-inner {
+  padding-right: 12px;
+}
+@media (max-width: 600px) {
+  .v10-root .thread-stack > .thread {
+    padding-inline-end: 0;
+  }
+  .v10-root .thread-inner {
+    padding-right: 16px;
+    padding-top: 44px;
+  }
+}
+.v10-root .compose-bar [data-act=engine] {
+  flex-shrink: 0;
+  white-space: nowrap;
+  min-width: fit-content;
+  max-width: 165px;
 }

@@ -488,7 +488,10 @@ const SECRET_RECEIPT_TEXT = '已安全提供凭据（内容已隐藏）';
  * Redacts personal home paths (Windows `C:\Users\<user>\...`, macOS `/Users/<user>/...`, Linux `/home/<user>/...`)
  * in addition to secret tokens via `redactHandoffTextSync`.
  */
-export function redactExportText(text: string): {
+export function redactExportText(
+  text: string,
+  extraRoots?: readonly string[],
+): {
   text: string;
   redactedCount: number;
   categories: string[];
@@ -499,16 +502,48 @@ export function redactExportText(text: string): {
   let count = secretPass.redactedCount;
   const categories = new Set<string>(secretPass.categories);
 
+  const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  if (extraRoots && extraRoots.length > 0) {
+    for (const rawRoot of extraRoots) {
+      const normalized = rawRoot.trim().replace(/[\\/]+$/, '');
+      if (normalized.length < 4) continue;
+      const forward = normalized.replace(/\\/g, '/');
+      const backward = normalized.replace(/\//g, '\\');
+      const variants = [...new Set([
+        `/${forward}`,
+        forward,
+        backward,
+      ])].sort((a, b) => b.length - a.length);
+      for (const variant of variants) {
+        const re = new RegExp(escapeRe(variant), 'gi');
+        let matched = 0;
+        out = out.replace(re, () => {
+          matched += 1;
+          return '<WORKSPACE>';
+        });
+        if (matched > 0) {
+          count += matched;
+          categories.add('workspace_path');
+        }
+      }
+    }
+  }
+
   const pathPatterns: RegExp[] = [
-    /[A-Za-z]:\\Users\\[^\\/\s"'`<>|]+/g,
-    /[A-Za-z]:\/Users\/[^\\/\s"'`<>|]+/g,
+    /\/?[A-Za-z]:\\Users\\[^\\/\s"'`<>|]+/g,
+    /\/?[A-Za-z]:\/Users\/[^\\/\s"'`<>|]+/g,
     /\/Users\/[^/\s"'`<>|]+/g,
     /\/home\/[^/\s"'`<>|]+/g,
   ];
   const homeDir = os.homedir();
   if (homeDir && homeDir.length >= 4) {
-    const escapedHome = homeDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    pathPatterns.unshift(new RegExp(escapedHome, 'gi'));
+    const fwdHome = homeDir.replace(/\\/g, '/');
+    pathPatterns.unshift(
+      new RegExp(escapeRe(`/${fwdHome}`), 'gi'),
+      new RegExp(escapeRe(fwdHome), 'gi'),
+      new RegExp(escapeRe(homeDir), 'gi'),
+    );
   }
 
   for (const pattern of pathPatterns) {
@@ -530,15 +565,16 @@ export function redactExportText(text: string): {
 function redactUnknownDeep(
   value: unknown,
   stats: { count: number; categories: Set<string> },
+  extraRoots?: readonly string[],
 ): unknown {
   if (typeof value === 'string') {
-    const res = redactExportText(value);
+    const res = redactExportText(value, extraRoots);
     stats.count += res.redactedCount;
     for (const c of res.categories) stats.categories.add(c);
     return res.text;
   }
   if (Array.isArray(value)) {
-    return value.map((item) => redactUnknownDeep(item, stats));
+    return value.map((item) => redactUnknownDeep(item, stats, extraRoots));
   }
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
@@ -550,7 +586,7 @@ function redactUnknownDeep(
         stats.categories.add('secret_request');
         continue;
       }
-      out[k] = redactUnknownDeep(v, stats);
+      out[k] = redactUnknownDeep(v, stats, extraRoots);
     }
     return out;
   }
@@ -1750,6 +1786,7 @@ export class SessionExplorerService {
     if (!session) throw new Error(`Session not found: ${sessionId}`);
 
     const redact = Boolean(opts?.redact);
+    const redactRoots = session.cwd ? [session.cwd] : [];
     const safeTitle = session.title.replace(/[^a-zA-Z0-9\u4e00-\u9fff_-]/g, '_').slice(0, 48) || session.id;
     const events = await this.readEventsThrough(sessionId, session.lastSeq);
     const ledger = await this.data.getTaskState(sessionId);
@@ -1758,7 +1795,7 @@ export class SessionExplorerService {
       const stats = { count: 0, categories: new Set<string>() };
       const maybeRedact = (s: string) => {
         if (!redact) return s;
-        const r = redactExportText(s);
+        const r = redactExportText(s, redactRoots);
         stats.count += r.redactedCount;
         for (const c of r.categories) stats.categories.add(c);
         return r.text;
@@ -1837,7 +1874,7 @@ export class SessionExplorerService {
     const stats = { count: 0, categories: new Set<string>() };
     const cleanText = (s: string) => {
       if (!redact) return s;
-      const r = redactExportText(s);
+      const r = redactExportText(s, redactRoots);
       stats.count += r.redactedCount;
       for (const c of r.categories) stats.categories.add(c);
       return r.text;
@@ -1850,7 +1887,7 @@ export class SessionExplorerService {
         type: ev.type,
         turnId: ev.turnId,
         createdAt: ev.createdAt,
-        payload: (redact ? redactUnknownDeep(scrubbed, stats) : scrubbed) as Record<string, unknown>,
+        payload: (redact ? redactUnknownDeep(scrubbed, stats, redactRoots) : scrubbed) as Record<string, unknown>,
       };
     });
 
@@ -1864,7 +1901,7 @@ export class SessionExplorerService {
         ...item,
         title: cleanText(item.title),
         textBody: cleanText(baseText),
-        payload: (redact ? redactUnknownDeep(basePayload, stats) : basePayload) as Record<string, unknown>,
+        payload: (redact ? redactUnknownDeep(basePayload, stats, redactRoots) : basePayload) as Record<string, unknown>,
       };
     });
 
