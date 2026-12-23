@@ -16,6 +16,7 @@ export type AgyDispatchChannel =
   | 'manual_user_switch'
   | 'agy_native_internal'
   | 'hm_orchestrator_delegation'
+  | 'hm_official_acp_worker'
   | 'hm_orchestrator_wakeup'
   | 'auto_failover'
   | 'plugin_automated';
@@ -26,6 +27,7 @@ export interface AgyDispatchProvenance {
   readonly actor: 'desktop' | 'mobile' | 'system' | 'plugin';
   readonly issuedAt: number;
   readonly reason?: string;
+  readonly targetInstanceId?: string;
 }
 
 export interface AgyTargetDescriptor {
@@ -70,17 +72,19 @@ export class AgyConsumerProvenanceError extends Error {
  * (REST human turn/command handlers, manual switch handlers, orchestrator/failover guards)
  * may call this helper; plain objects crafted by callers or plugins fail verification.
  */
-export function mintAgyDispatchProvenance(
-  channel: AgyDispatchChannel,
+export function mintAgyDispatchProvenance<T extends AgyDispatchChannel>(
+  channel: T,
   actor: AgyDispatchProvenance['actor'],
   reason?: string,
-): AgyDispatchProvenance {
-  const proof: AgyDispatchProvenance = Object.freeze({
+  targetInstanceId?: string,
+): AgyDispatchProvenance & { readonly channel: T } {
+  const proof: AgyDispatchProvenance & { readonly channel: T } = Object.freeze({
     [PROVENANCE_SEAL]: true as const,
     channel,
     actor,
     issuedAt: Date.now(),
     ...(reason ? { reason } : {}),
+    ...(targetInstanceId ? { targetInstanceId } : {}),
   });
   validProofs.add(proof);
   return proof;
@@ -143,6 +147,10 @@ export function evaluateAgyConsumerProvenance(
     };
   }
 
+  if (provenance.channel === 'hm_official_acp_worker' &&
+      provenance.actor === 'system' && provenance.targetInstanceId === target.instanceId) {
+    return { allowed: true, channel: provenance.channel };
+  }
   if (ALLOWED_CONSUMER_CHANNELS.has(provenance.channel)) {
     return { allowed: true, channel: provenance.channel };
   }

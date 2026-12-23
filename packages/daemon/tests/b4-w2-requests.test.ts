@@ -14,10 +14,10 @@ import { createTestDaemon as createDaemon } from './support/test-daemon.js';
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
 const delay = (ms = 20) => new Promise(resolve => setTimeout(resolve, ms));
-function fixture(manager?: PluginManager) {
+function fixture(manager?: PluginManager,cwd=os.tmpdir()) {
   const store = new HarnessMateStore(':memory:');
   store.createWorkspace({ id: 'w', name: 'W', rootPath: os.tmpdir(), isGitRepo: false, gitBranch: null, createdAt: 1 });
-  store.createSession({ id: 's', workspaceId: 'w', harnessId: 'test', harnessKind: 'acp', nativeSessionId: 'native', cwd: os.tmpdir(),
+  store.createSession({ id: 's', workspaceId: 'w', harnessId: 'test', harnessKind: 'acp', nativeSessionId: 'native', cwd,
     worktreeBranch: null, title: 'S', status: 'idle', model: null, reasoningEffort: null, permissionMode: 'manual', lastSeq: 0, createdAt: 1, updatedAt: 1 });
   const deps = { store, eventBus: new DaemonEventBus(), getPluginManager: () => manager ?? ({ resolveCapabilityBinding: () => ({ instanceId: null }) }) as unknown as PluginManager };
   const broker = new RequestBroker(deps, 'requests');
@@ -103,9 +103,14 @@ describe('B4-W2 request facts, decision CAS and execution outbox', () => {
 });
 
 it('records actual driver acceptance, rejection and deferred mode changes through the runtime config path', async () => {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'b4w2-modes-'));
+  const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'b4w2-modes-'));
+  const dataDir=path.join(fixtureDir,'data');
+  const workspaceDir=path.join(fixtureDir,'workspace');
+  fs.mkdirSync(workspaceDir);
   const daemon = createDaemon({ dataDir, port: 0, webDistDir: null });
-  cleanup.push(() => fs.rmSync(dataDir, { recursive: true, force: true })); cleanup.push(() => daemon.stop());
+  // Let pending Windows process and filesystem callbacks release the session cwd.
+  cleanup.push(() => fs.promises.rm(fixtureDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  cleanup.push(() => daemon.stop());
   await daemon.start();
   let emit: ((event: NormalizedAdapterEvent) => void) | undefined;
   let outcome: 'silent' | 'rejected' | 'deferred' | 'accepted' = 'silent';
@@ -122,7 +127,7 @@ it('records actual driver acceptance, rejection and deferred mode changes throug
         if (outcome === 'accepted') return {status:'applied' as const, confirmed:{permissionMode:patch.permissionMode}};
       } };
   };
-  const ws = await daemon.sessionManager.addWorkspace(dataDir, 'mode path');
+  const ws = await daemon.sessionManager.addWorkspace(workspaceDir, 'mode path');
   const session = await daemon.sessionManager.createSession({workspaceId:ws.id,harnessId:'codex',permissionMode:'manual'});
   const open = async () => { await daemon.sessionManager.sendTurn(session.id,'config fixture'); await expect.poll(()=>daemon.store.getSession(session.id)?.status).toBe('idle'); };
   const receipt = async () => { const r = await daemon.sessionManager.getRequestBroker(session.id).service.getMode({sessionId:session.id}); return r.ok ? r.value : null; };
@@ -241,7 +246,7 @@ describe('B4-W2 policy modes and independent lifecycle', () => {
     expect(broker.get('annotated')?.approval.riskLevel).toBe('high');
     expect(broker.get('annotated')?.approval.annotations).toEqual(expect.arrayContaining([expect.objectContaining({pluginId:'annotator',label:'External risk'})]));
   });
-  async function policyEnv(mode: string) {
+  async function policyEnv(mode: string,cwd?:string) {
     let service: any;
     const { apply } = await import('../../../plugins/bundled/hm.plugin.approval-policy-default/index.mjs');
     apply({ provide: (_name: string, value: unknown) => { service = value; } });
@@ -251,7 +256,7 @@ describe('B4-W2 policy modes and independent lifecycle', () => {
       listServiceProviders: () => alive ? [{ instanceId: 'policy-instance', version: 'test-revision-2' }] : [],
       onServicesChanged: (fn: () => void) => { listener = fn; return () => { listener = undefined; }; },
     } } as unknown as PluginManager;
-    const env = fixture(pm); env.store.updateSession('s', { permissionMode: mode as any });
+    const env = fixture(pm,cwd); env.store.updateSession('s', { permissionMode: mode as any });
     return { ...env, disable: () => { alive = false; listener?.(); } };
   }
   it.each([
@@ -264,6 +269,30 @@ describe('B4-W2 policy modes and independent lifecycle', () => {
     await delay(); expect(broker.get('mode')?.status).toBe(status);
     expect(writes).toBe(status === 'pending' ? 0 : 1);
     expect(broker.get('mode')?.policyRevision).toBe('test-revision-2');
+  });
+  it('allows only the directory risk on ordinary file edits and honors immediate revocation',async()=>{
+    const root=fs.mkdtempSync(path.join(os.tmpdir(),'hm-grants-'));
+    cleanup.push(()=>fs.rmSync(root,{recursive:true,force:true}));
+    const outside=path.join(root,'other');
+    fs.mkdirSync(outside);
+    const cwd=path.join(root,'workspace');
+    fs.mkdirSync(cwd);
+    const {broker}=await policyEnv('auto',cwd);
+    const request=async(id:string,riskLevel='medium')=>{
+      broker.register({approval:{id,sessionId:'s',nativeRequestId:id,kind:'file_change_approval',toolName:'edit_file',
+        toolKind:'file_edit',summary:'Edit file',input:{path:path.join(outside,'example.ts')},riskLevel,
+        supportedDecisions:['allow_once','deny'],status:'pending',decision:null,createdAt:Date.now()},
+        workspaceId:'w',origin:{providerInstanceId:'driver-a',driverGeneration:'g',nativeRequestId:id,turnId:'turn',connectionId:'x'},
+        deadlineAtMs:Date.now()+30000,idempotencyKey:id},{deliver:async()=>'acknowledged'});
+      await delay();
+      return broker.get(id)?.status;
+    };
+    expect(await request('base')).toBe('pending');
+    broker.rules.editGrants.change('s',cwd,outside,false);
+    expect(await request('edit')).toBe('approved');
+    expect(await request('flagged','high')).toBe('pending');
+    broker.rules.editGrants.change('s',cwd,outside,true);
+    expect(await request('revoked')).toBe('pending');
   });
   it('stops only the pinned policy requests and retains truthful driver receipts', async () => {
     const { register, broker, disable, store } = await policyEnv('manual');

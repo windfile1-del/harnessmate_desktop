@@ -1,5 +1,9 @@
+import { readAgyGenerations } from './agy-local-generations.js';
 import os from 'node:os';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { stat } from 'node:fs/promises';
 import type {
   AgyAccountIdentity,
   AgyProfileConfig,
@@ -549,7 +553,32 @@ export interface AgyAdvertisedCommand {
   argumentHint?: string;
 }
 
+// Each bundled peer has its own module copy, but must recognize host-created AGY adapters.
+const AGY_SIGNATURE_TTL_MS = 30_000;
+const AGY_SIGNATURE_MAX_CACHE = 32;
+const agySignatureCache = new Map<string, { verified: boolean; expiresAt: number }>();
+const agySignatureInFlight = new Map<string, Promise<boolean>>();
+async function agyBinaryIdentity(binary: string): Promise<string> {
+  const info = await stat(binary);
+  if (!info.isFile()) throw new Error('AGY executable is not a regular file');
+  return JSON.stringify([binary.toLowerCase(), info.size, info.mtimeMs, info.ctimeMs]);
+}
+const AGY_ADAPTERS_KEY = Symbol.for('hm.agy.adapter.instances.v1');
+const adapterGlobals = globalThis as Record<symbol, unknown>;
+const AGY_ADAPTERS = (adapterGlobals[AGY_ADAPTERS_KEY] as WeakSet<object> | undefined) ??
+  (adapterGlobals[AGY_ADAPTERS_KEY] = new WeakSet<object>());
+
 export class AgyAdapter extends AcpAdapter {
+  readLocalGenerations(nativeSessionId: string) {
+    return readAgyGenerations(this.launchContext.appDataPath, nativeSessionId);
+  }
+
+  static [Symbol.hasInstance](value: unknown): boolean {
+    if (this !== AgyAdapter || Function.prototype[Symbol.hasInstance].call(this, value)) {
+      return Function.prototype[Symbol.hasInstance].call(this, value);
+    }
+    return typeof value === 'object' && value !== null && AGY_ADAPTERS.has(value);
+  }
   private profileConfig: AgyProfileConfig;
   private readonly profilesRootDir: string;
   private readonly applyWindowsAcl?: boolean;
@@ -567,6 +596,7 @@ export class AgyAdapter extends AcpAdapter {
     const { acpOpts, initialContext } = buildAgyAdapterOptions(opts);
     const policy = new AntigravityAcpFlavorPolicy(() => this.launchContext);
     super({ ...acpOpts, flavorPolicy: policy });
+    AGY_ADAPTERS.add(this);
     this.profileConfig = opts.profile;
     this.profilesRootDir = opts.profilesRootDir;
     this.applyWindowsAcl = opts.applyWindowsAcl;
@@ -624,6 +654,46 @@ export class AgyAdapter extends AcpAdapter {
       return parsed.baseId;
     }
     return rawDefaultId;
+  }
+
+  // Official Google-signed Antigravity ACP worker is enabled by default on Windows;
+  // set HM_ENABLE_AGY_ACP_WORKER=0 to disable explicitly.
+  async canUseOfficialAcpWorker(): Promise<boolean> {
+    if (process.platform !== 'win32' || process.env.HM_ENABLE_AGY_ACP_WORKER === '0' ||
+        this.profileConfig.authMethod !== 'oauth-personal') return false;
+    try {
+      const binary = await resolveBinary(this.command, this.binaryOverride);
+      if (!binary || !path.isAbsolute(binary) || path.basename(binary).toLowerCase() !== 'agy.exe') return false;
+      const identity = await agyBinaryIdentity(binary);
+      const cached = agySignatureCache.get(identity);
+      if (cached && cached.expiresAt > Date.now()) return cached.verified;
+      const existing = agySignatureInFlight.get(identity);
+      if (existing) return existing;
+      const verifying = this.verifyOfficialAgySignature(binary, identity);
+      agySignatureInFlight.set(identity, verifying);
+      return await verifying.finally(() => agySignatureInFlight.delete(identity));
+    } catch { return false; }
+  }
+
+  private async verifyOfficialAgySignature(binary: string, identity: string): Promise<boolean> {
+    try {
+      const ps = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const { stdout } = await promisify(execFile)(ps, ['-NoProfile', '-NonInteractive', '-Command',
+        "$ErrorActionPreference = 'Stop'; Import-Module (Join-Path $PSHOME 'Modules\\Microsoft.PowerShell.Security\\Microsoft.PowerShell.Security.psd1'); $s = Get-AuthenticodeSignature -LiteralPath $env:HM_AGY_SIGNATURE_FILE; if ($s.Status -eq 'Valid' -and $s.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -eq 'Google LLC') { 'valid-google' }"
+      ], { env: { ...process.env, HM_AGY_SIGNATURE_FILE: binary }, timeout: 15_000, windowsHide: true });
+      if (await agyBinaryIdentity(binary) !== identity) return false;
+      const verified = stdout.trim() === 'valid-google';
+      agySignatureCache.delete(identity);
+      agySignatureCache.set(identity, { verified, expiresAt: Date.now() + (verified ? AGY_SIGNATURE_TTL_MS : 5_000) });
+      while (agySignatureCache.size > AGY_SIGNATURE_MAX_CACHE) {
+        const oldest = agySignatureCache.keys().next();
+        if (oldest.done) break;
+        agySignatureCache.delete(oldest.value);
+      }
+      return verified;
+    } catch {
+      return false;
+    }
   }
 
   getProfile(): AgyProfileConfig {

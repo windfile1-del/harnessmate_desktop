@@ -1,10 +1,11 @@
 import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties, type FormEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import type { Session, Workspace, WorkspaceFileEntry } from '@harnessmate/protocol';
+import { SessionBarHandle } from './SessionBarHandle';
 import { Icon } from './blue-ui';
 import { useDeskApp } from './use-desk-app';
 import type { DeskApi, DeskApp, PageId } from './desk-types';
 import type { TrustedModulePageBridge } from '../../slots/TrustedPluginModuleHost';
-import { getCliEngineVisual } from './engine-profiles';
+import { EngineLogo } from './brand-icons';
 import { ExtensionTray } from './ExtensionTray';
 import { MountedPage, useWorkspacePages, WorkspacePages } from './WorkspacePages';
 import type { InspectTab } from './RoomInspector';
@@ -14,11 +15,13 @@ import { QuickFind } from './QuickFind';
 import { SailMark,sceneFor } from './WorkSignal';
 import { loadSessionTags } from './session-tags';
 import tideCss from './tide.css?inline';
+import constellationCss from './constellation.css?inline';
 import readingCss from './reading.css?inline';
 import studioCss from './studio.css?inline';
 import deskCss from './desk.css?inline';
 import approvedCss from './approved-v10.css?inline';
 import { readV10Preferences, V10_PREFERENCES_CHANGE } from './tools-preferences';
+import { useAttentionNotifier } from './attention-notifier';
 
 const chatContext={slotPresentation:'inline'};
 const ComposerDialogs=lazy(()=>import('./Controls').then((m)=>({default:m.ComposerDialogs})));
@@ -76,6 +79,15 @@ export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBr
     bridge?.application?.publishState(layoutSnapshot(app,shell.focusTurn));
   },[bridge,app.session,app.workspace?.id,app.workspaces,app.harnesses,app.slashCommands,shell.focusTurn]);
   const appRef=useRef(app);appRef.current=app;
+  useAttentionNotifier(app.connected);
+  useEffect(()=>{
+    const subscribe=typeof window==='undefined'?undefined:window.harnessMateBridge?.onNotificationClick;
+    if(!subscribe)return;
+    return subscribe(({sessionId,approvalId})=>{
+      if(approvalId)appRef.current.go('approval',sessionId);
+      else appRef.current.openSession(sessionId);
+    });
+  },[]);
   const [rail,setRail]=useState(false);
   const [railHidden,setRailHidden]=useState(false);
   const [railWidth,setRailWidth]=useState<number>(()=>{
@@ -189,21 +201,28 @@ export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBr
   const connectionLabel=app.connected?'本地在线':shell.loadError?'本地离线':'连接中';
   const nav=(entry:(typeof NAV)[number])=>{
     const [page,label,icon]=entry;
-    const current=app.route.page===page;
+    const current=page==='connect'
+      ? app.route.page==='connect'&&app.route.tab!=='plugins'
+      : app.route.page===page;
     return <button key={page} type="button" className={'navitem'+(current?' current':'')} aria-current={current?'page':undefined}
       data-act="nav" data-id={page} onClick={()=>go(page)}><Icon name={icon} size={15}/>{label}
       {page==='approval'&&pending>0&&<span className="navnum" aria-label={`${pending} 条待审批`}>{pending}</span>}</button>;
   };
+  const shortcutNav=(key:string,label:string,icon:string,active:boolean,onClick:()=>void)=>(
+    <button key={key} type="button" className={'navitem'+(active?' current':'')} aria-current={active?'page':undefined}
+      data-act="nav" data-id={key} onClick={onClick}><Icon name={icon} size={15}/>{label}</button>
+  );
   const onBack=()=>{
     if(app.route.page!=='work'&&app.session){app.openSession(app.session.id);return;}
     if(previous)app.openSession(previous);
   };
   return <div ref={host} className="v10-root" data-hm-renderer="blue-v10-html-native" data-v10-ui-sha="75dc956c3a65fc329114888fc162af68085b46c1a5f12e0f96e638b3b12c1750"
     data-theme={app.tone} data-motion={app.reducedMotion||!pref.motion?'off':'on'} data-density={pref.compact?'compact':'normal'}>
-    <style>{approvedCss}</style><style>{deskCss}</style><style>{studioCss}</style><style>{readingCss}</style><style>{tideCss}</style>
+    <style>{approvedCss}</style><style>{deskCss}</style><style>{studioCss}</style><style>{readingCss}</style><style>{tideCss}</style><style>{constellationCss}</style>
     <a className="skip" href="#main" onClick={(e)=>{e.preventDefault();host.current?.querySelector<HTMLElement>('#main')?.focus();}}>跳到主内容</a>
     <div id="app">
-      <header className="appbar" data-v10-surface="header">
+      {app.route.page==='work'&&app.session&&!chatPage&&<SessionBarHandle key={app.session.id} attention={!!pending||!app.connected}/>}
+      <header id="global-tools" className="appbar" data-v10-surface="header">
         <div className="app-left">
           <button type="button" className="iconbtn shell-sidebar" data-act="shell-sidebar" title={visibleRail?'收起项目栏':'打开项目栏'}
             aria-label={visibleRail?'收起项目栏':'打开项目栏'} aria-controls="workspace-rail" aria-expanded={visibleRail} onClick={toggleRail}><Icon name="rail" size={15}/></button>
@@ -272,11 +291,10 @@ export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBr
                       const hasDraft=shell.draftIds.has(s.id);
                       const tags=sessionTags[s.id]??[];
                       const state=s.pendingApprovalCount||s.status==='awaiting_approval'?'待审批':s.status==='running'?'运行中':hasDraft?'草稿':s.importMode==='mirror'?'镜像':'';
-                      const visual=getCliEngineVisual(s.harnessKind,s.harnessId);
                       return <button key={s.id} type="button" data-act="session" data-id={s.id} className={`session-item${on?' current':''}`}
                         aria-current={on?'true':undefined} aria-label={[s.title,state,hasDraft&&state!=='草稿'?'有草稿':'',tags.length?'标签 '+tags.join(' '):''].filter(Boolean).join('，')} onClick={()=>open(s)}
                         title={`${s.title} · ${app.harnesses.find((h)=>h.id===s.harnessId)?.displayName??s.harnessId}${tags.length?' · #'+tags.join(' #'):''}`}>
-                        <span className={`eng-icon ${visual.toneClass}`} data-engine={s.harnessKind}><Icon name={visual.icon} size={13}/></span>
+                        <EngineLogo kind={s.harnessKind} id={s.harnessId} size={13}/>
                         <span className="sess-title">{s.title}{tags.length>0&&<span className="hm-rail-tag">#{tags[0]}</span>}</span><span className={`sess-state${hasDraft?' draft':''}`}>
                         {app.pinned.has(s.id)&&<Icon name="pin" size={11}/>} <span data-status={s.status}>{state}</span></span></button>;
                     }):<p className="no-data">{q?'无匹配会话':'暂无会话'}</p>}
@@ -287,7 +305,13 @@ export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBr
               {!app.workspaces.length&&<p className="no-data">暂无项目</p>}
             </div>
             {bridge&&<ExtensionTray app={app} bridge={bridge} items={pages.tools} sidebar/>}
-            <nav className="rail-utility" aria-label="辅助视图">{NAV.slice(4,8).map(nav)}{nav(NAV[10])}</nav>
+            <nav className="rail-utility" aria-label="辅助视图">
+              {NAV.slice(4,7).map(nav)}
+              {shortcutNav('usage','账号与用量','wave',app.route.page==='tool-detail'&&app.route.id==='usage',()=>go('tool-detail','usage'))}
+              {nav(NAV[7])}
+              {shortcutNav('plugins','插件管理','plugin',app.route.page==='connect'&&app.route.tab==='plugins',()=>go('connect',undefined,'plugins'))}
+              {nav(NAV[10])}
+            </nav>
             <footer className="rail-foot">
               {nav(NAV[8])}
               <button type="button" className="iconbtn" data-act="nav" data-id="settings" aria-label="偏好与运行时" onClick={()=>go('settings')}><Icon name="settings" size={15}/></button>
@@ -311,7 +335,7 @@ export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBr
               <header className="flex"><h2>{chatPage.title}</h2><button type="button" className="text-btn" onClick={()=>void app.openManagement?.('instances')}>实例与绑定</button></header>
               <MountedPage key={chatPage.registrationKey} app={app} bridge={bridge} page={chatPage} context={chatContext}/>
             </main>:
-            app.route.page==='work'?<Room app={{...app,composerActions:bridge&&<ExtensionTray key={app.session?.id} app={app} bridge={bridge} items={pages.actions}/>}} bridge={bridge} inspectorSlots={pages.inspectorTabs} focusTurn={shell.focusTurn} onFocused={shell.clearFocusedTurn} requestedInspect={requestedInspect} onInspectHandled={()=>setRequestedInspect(undefined)}/>:
+            app.route.page==='work'?<Room app={{...app,composerActions:bridge&&<ExtensionTray key={app.session?.id} app={app} bridge={bridge} items={pages.actions}/>}} bridge={bridge} inspectorSlots={pages.inspectorTabs} chatBlockSlots={pages.chatBlocks} focusTurn={shell.focusTurn} onFocused={shell.clearFocusedTurn} requestedInspect={requestedInspect} onInspectHandled={()=>setRequestedInspect(undefined)}/>:
             app.route.page==='plugin-pages'?<WorkspacePages app={app} bridge={bridge} {...pages}/>:WORK.has(app.route.page)?<WorkPage app={app}/>:
             TOOLS.has(app.route.page)?<ToolsPages app={app} bridge={bridge}/>:
             PARALLEL.has(app.route.page)?<ParallelPages app={app}/>:

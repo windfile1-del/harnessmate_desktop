@@ -1,3 +1,4 @@
+import { requireAgyProfileLogin } from '../harnesses/agy-commands.js';
 import type {
   AddMcpServerRequest,
   McpServerEntry,
@@ -6,7 +7,7 @@ import type {
 import { existsSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { AgyAdapter } from '../harnesses/agy/agy-driver.js';
+import type { AgyAdapter } from '../harnesses/agy/agy-driver.js';
 import { PluginApiError } from '@harnessmate/plugin-api';
 import { CodexAppServerAdapter } from '../harnesses/codex-adapter.js';
 import { execCliQuick, resolveBinary } from '../harnesses/process.js';
@@ -47,7 +48,9 @@ export class McpService {
     const kind = adapter?.kind ?? instanceId;
     if (!mcpClis.some((cli) => cli === kind)) throw new Error('Unsupported harness for MCP configuration');
     const cli = kind as McpCli;
-    const agy = adapter instanceof AgyAdapter ? await adapter.getLaunchContext() : undefined;
+    const agy = adapter?.kind==='agy' && 'getLaunchContext' in adapter && typeof adapter.getLaunchContext==='function'
+      ? await (adapter as AgyAdapter).getLaunchContext() : undefined;
+    requireAgyProfileLogin(agy);
     const opts = agy?.buildEnv() ?? { env: { ...instance?.sanitizedEnv }, unsetEnv: [] };
     const env = opts.env;
     let file: string;
@@ -62,7 +65,7 @@ export class McpService {
       else if (instanceId !== cli) throw new Error('该 Claude 实例没有独立配置目录');
       file = env.CLAUDE_CONFIG_DIR ? path.join(env.CLAUDE_CONFIG_DIR, '.claude.json') : path.join(os.homedir(), '.claude.json');
     } else {
-      if (!agy && instanceId !== cli) throw new Error('该 AGY 实例没有可用的配置目录');
+      if (!agy && (adapter || instanceId !== cli)) throw new Error('该 AGY 实例没有可用的配置目录');
       file = path.join(agy?.appDataPath || path.join(process.env.GEMINI_HOME || path.join(os.homedir(), '.gemini'), 'antigravity-cli'), 'mcp_config.json');
     }
     const key = canonicalConfigPath(path.resolve(file));

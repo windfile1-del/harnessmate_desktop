@@ -145,6 +145,9 @@ export type NormalizedAdapterEvent =
       toolCallId: string;
       outputDelta: string;
       diffDelta?: string;
+      summary?: string;
+      command?: string;
+      status?: string;
     }
   | {
       type: 'tool.call.completed';
@@ -289,6 +292,10 @@ export interface HarnessAdapter {
   probePassive?(): Promise<HarnessInfo>;
   probe(): Promise<HarnessInfo>;
   /** Optional standard driver hook for reading account auth & rate-limit windows on demand. */
+  /** Passive local generation counts only. Input includes cache reads. */
+  readLocalGenerations?(nativeSessionId: string): readonly {
+    timestamp: number; inputTokens: number; outputTokens: number; cachedTokens: number;
+  }[];
   readUsageLimits?(): Promise<AdapterUsageLimitResult>;
   createSession(config: AdapterSessionConfig): Promise<AdapterSessionHandle>;
 }

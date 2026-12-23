@@ -190,7 +190,56 @@ afterEach(async () => {
 });
 
 describe('Handoff Protocol v2 & Task Ledger Enhancements', () => {
-  describe('1. HandoffRedactor, Snapshot, Compiler & Fail-Closed Hooks', () => {
+  it('packs complete recent Chinese turns and applies confirmed receipts across the watermark',async()=>{
+  const dir=makeTempDir('hm-handoff-struct-');
+  const store=createTestStore(dir);
+  const session=seedWorkspaceAndSession(store,dir);
+  const {compiler}=makeCompiler(store);
+  const user='用户原话'.repeat(750);
+  for(let n=1;n<=6;n++)session.lastSeq=appendTurnEvents(store,session.id,'turn'+n,'codex',user+n,'完整回答'.repeat(800)+'结论'+n);
+  const opts={session,targetHarnessId:'agy',targetHarnessKind:'agy' as const,binding:null,budgetTokens:12000};
+  const first=await compiler.compile(opts);
+  expect(first.preview.estimatedTokens).toBeLessThanOrEqual(12000);
+  expect(first.deltaMarkdown).toContain(user+'5');
+  expect(first.deltaMarkdown).toContain(user+'6');
+  expect(first.deltaMarkdown).toContain('结论6');
+  expect(first.deltaMarkdown).toContain('hm_session_read');
+  expect(first.deltaMarkdown).not.toContain('chars omitted');
+  const receipt=store.appendEvent(session.id,'handoff.snapshot_delivered',{snapshotId:first.snapshot.snapshotId,sectionHashes:first.snapshot.sectionHashes,targetHarnessId:'agy',nativeSessionId:'n1'},'sent',Date.now());
+  session.lastSeq=appendTurnEvents(store,session.id,'next','codex','继续修改','完成');
+  const binding={nativeSessionId:'n1',syncedUpToSeq:receipt.seq} as NonNullable<Parameters<ContextCompiler['compile']>[0]['binding']>;
+  const next=await compiler.compile({...opts,binding,syncMode:'delta_only'});
+  expect(next.snapshot.previousSnapshotId).toBe(first.snapshot.snapshotId);
+  expect(next.deltaMarkdown).not.toContain('Workspace Truth Anchor');
+  expect(next.deltaMarkdown).toContain('继续修改');
+  const tiny=await compiler.compile({...opts,budgetTokens:2000});
+  expect(tiny.preview.estimatedTokens).toBeLessThanOrEqual(2000);
+});
+
+it('corrects ACP success on nonzero exit, deduplicates drive paths and ignores copied checklists',()=>{
+  const dir=makeTempDir('hm-ledger-outcome-');
+  const store=createTestStore(dir);
+  const session=seedWorkspaceAndSession(store,dir);
+  const {ledger}=makeCompiler(store);
+  const ev=(type:string,payload:Record<string,unknown>)=>({type,payload,turnId:'t',createdAt:Date.now()} as CanonicalEvent);
+  const state=ledger.applyTurnEvents({...session,cwd:'D:\\HarnessMate'},'t','agy',[
+    ev('message.user',{text:'打包测试'}),
+    ev('tool.call.started',{toolKind:'shell',toolCallId:'x',input:{command:'pnpm build'}}),
+    ev('tool.call.completed',{toolCallId:'x',status:'success',output:'Command exited with code 1.'}),
+    ev('tool.call.started',{toolKind:'file_edit',input:{path:'/D:/HarnessMate/src/a.ts'}}),
+    ev('message.assistant.completed',{text:'- [x] 原有步骤 _(by codex)_\n- [ ] 新步骤'}),
+    ev('turn.failed',{message:'timed out'}),
+  ],['src/a.ts'],false);
+  expect(state.verifications[0]?.status).toBe('fail');
+  expect(state.touchedFiles).toEqual(['src/a.ts']);
+  expect(state.steps.map(s=>s.title)).toEqual(['新步骤']);
+  const updated=ledger.applyTurnEvents(session,'t','agy',[ev('message.user',{text:'定位根因'}),ev('turn.completed',{})],[],false);
+  expect(updated.objective).toBe('定位根因');
+  expect(updated.blockers.join(' ')).not.toContain('轮次中断');
+  expect(updated.blockers.join(' ')).toContain('验证失败');
+});
+
+describe('1. HandoffRedactor, Snapshot, Compiler & Fail-Closed Hooks', () => {
     it('redacts all built-in secret patterns without false positives on normal IDs or double-redaction', () => {
       const sample = [
         'Normal token ID: STAR-LOOM-77',

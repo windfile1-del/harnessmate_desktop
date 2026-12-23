@@ -807,7 +807,7 @@ dialog{border:1px solid var(--line);box-shadow:var(--shadow)}
 .relay-preference input{accent-color:var(--accent)}
 @keyframes rSheetIn{0%{opacity:0;transform:translateY(5px)}100%{opacity:1;transform:translateY(0)}}
 @keyframes rPaneIn{0%{opacity:0;transform:translateX(9px)}100%{opacity:1;transform:translateX(0)}}
-@keyframes rReveal{0%{opacity:0;transform:translateY(-3px) scaleY(.95)}100%{opacity:1;transform:translateY(0) scaleY(1)}}
+@keyframes rReveal{0%{opacity:0;transform:translateY(-3px) scaleY(.95)}100%{opacity:1;transform:none}}
 @keyframes rDraw{0%{stroke-dasharray:520;stroke-dashoffset:520;opacity:.22}100%{stroke-dasharray:520;stroke-dashoffset:0;opacity:.65}}
 @keyframes rWire{0%{stroke-dashoffset:28;opacity:.52}50%{opacity:1}100%{stroke-dashoffset:0;opacity:.55}}
 @keyframes rJump{0%{opacity:.72;transform:translateX(-3px)}100%{opacity:1;transform:none}}
@@ -1884,8 +1884,8 @@ dialog[data-picker=engine] .modal-actions .btn{min-height:31px}
 .p6-code-head{color:var(--ink);background:var(--soft);border-color:var(--line)}
 .p6-code-head .badge:not(.good,.bad){color:var(--muted);background:var(--card);border-color:var(--line)}
 .p6-code-pad.diff-view{scrollbar-color:var(--line) var(--console)}
-.p6-code-pad .p6-code-line i,.p6-code-pad .p6-code-line .p6-code-comment{color:var(--muted2)}
-.p6-code-pad .p6-code-line b,.p6-target span{color:var(--accent-ink)}
+.p6-code-pad .p6-code-line i,.p6-code-pad .p6-code-line .p6-code-comment{color:color-mix(in srgb,var(--console-ink) 68%,transparent)}
+.p6-code-pad .p6-code-line b,.p6-target span{color:var(--console-ink)}
 .p6-code-pad .p6-code-line.del{background:var(--bad-bg);color:var(--bad)}
 .p6-code-pad .p6-code-line.add{background:var(--good-bg);color:var(--good)}
 .p6-device-profile,.p6-ticket{background:var(--p9-mast-bg);color:var(--ink);border-color:var(--line);box-shadow:none}
@@ -1896,8 +1896,8 @@ dialog[data-picker=engine] .modal-actions .btn{min-height:31px}
 .p6-ticket-glyph,.p6-ticket .pairing-code{color:var(--accent-ink);background:var(--soft);border-color:var(--line)}
 .manifest-monitor,.change-console{color:var(--console-ink);background:var(--console);box-shadow:none}
 .manifest-monitor :is(figcaption,footer),.change-console header{background:var(--soft);color:var(--ink);border-color:var(--line)}
-.manifest-monitor .manifest-key,.change-console .change-row{color:var(--accent-ink)}
-.manifest-monitor .manifest-val,.manifest-monitor .manifest-no{color:var(--muted)}
+.manifest-monitor .manifest-key,.change-console .change-row{color:var(--console-ink)}
+.manifest-monitor .manifest-val,.manifest-monitor .manifest-no{color:color-mix(in srgb,var(--console-ink) 74%,transparent)}
 .change-console .change-row.added,.change-console .chip-add{color:var(--good);background:var(--good-bg)}
 .change-console .change-row.removed,.change-console .chip-del{color:var(--bad);background:var(--bad-bg)}
 @media(max-width:1150px){
@@ -1982,9 +1982,9 @@ dialog[data-picker=engine] .modal-actions .btn{min-height:31px}
 
 /* BLUE 10 / Blue Fold: small, legible controls on a stable blue-white shell. */
 .compose-bar .p7-enginebar #live-model{
- flex:0 0 auto;max-width:none;min-width:0;min-height:28px;height:28px;gap:4px;padding:0 5px;position:relative;
+ flex:0 1 auto;max-width:clamp(88px,18vw,180px);min-width:0;min-height:28px;height:28px;gap:4px;padding:0 5px;position:relative;
  isolation:isolate;border:1px solid transparent;border-radius:5px;background:transparent;color:var(--accent-ink);
- font-size:11.5px;font-weight:750;line-height:1.18;
+ font-size:11.5px;font-weight:750;line-height:1.18;overflow:hidden;
 }
 .compose-bar .p7-enginebar #live-model:before{
  content:"";position:absolute;z-index:-1;inset:3px 0;border:1px solid transparent;border-radius:5px;pointer-events:none;
@@ -1992,7 +1992,7 @@ dialog[data-picker=engine] .modal-actions .btn{min-height:31px}
 .compose-bar .p7-enginebar #live-model:hover:before,.compose-bar .p7-enginebar #live-model[aria-expanded=true]:before{
  background:var(--accent-soft);border-color:color-mix(in srgb,var(--accent) 44%,var(--line));
 }
-.compose-bar .p7-enginebar #live-model .p9-full-model{display:inline;overflow:visible;text-overflow:clip;white-space:nowrap;max-width:none}
+.compose-bar .p7-enginebar #live-model .p9-full-model{display:inline-block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
 .compose-bar .p7-enginebar #live-model .p9-short-model{display:none}
 .compose-bar .p7-enginebar #live-model svg.p10-model-chevron{width:9px;height:9px;flex:0 0 9px;color:var(--accent-ink);opacity:.8}
 .p10-model-chevron path{stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;fill:none}

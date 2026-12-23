@@ -30,7 +30,11 @@ import type {
   TurnBlockStatus,
   Workspace,
 } from '@harnessmate/protocol';
+import type { UsageHistoryHint } from '@harnessmate/plugin-api';
+import { usageDelta, hasCounters, readUsageLog } from './usage-log.js';
 import { sessionDataMigration } from './persistence.js';
+
+import { localUsageDay } from '../../core/usage-day.js';
 
 export interface SessionTurnReceiptRecord {
   sessionId: string;
@@ -998,24 +1002,21 @@ export class SessionDataRepository {
     });
   }
 
-  getUsageAggregatesByInstance(): Map<string, DetailedInstanceUsageAggregate> {
+  getUsageAggregatesByInstance(hints?: UsageHistoryHint[]): Map<string, DetailedInstanceUsageAggregate> {
     return this.db.runRead((tx) => {
       const result = new Map<string, DetailedInstanceUsageAggregate>();
       if (!tx.tableExists('sessions')) return result;
-      const runRows = tx.tableExists('session_runs')
-        ? tx.query<{
-            session_id: string;
-            instance_id: string;
-            usage_json: string | null;
-            started_at: number;
-          }>('SELECT session_id, instance_id, usage_json, started_at FROM session_runs')
-        : [];
-
+      const runRows = tx.query<{
+        run_id:string; session_id:string; turn_id:string; instance_id:string; native_session_id:string|null;
+        usage_json:string|null; started_at:number; ended_at:number|null;
+      }>(`SELECT r.run_id,r.session_id,r.turn_id,r.instance_id,r.usage_json,r.started_at,r.ended_at,b.native_session_id
+          FROM session_runs r LEFT JOIN session_harness_bindings b
+            ON b.session_id=r.session_id AND b.harness_id=r.instance_id`);
       const map = new Map<
         string,
         LocalHarnessUsageAggregate & { _sessions: Set<string>; _daily: Map<string, DailyUsage> }
       >();
-      const sessionsCoveredByRuns = new Set<string>();
+      const covered = new Set<string>();
 
       const ensure = (instanceId: string) => {
         let agg = map.get(instanceId);
@@ -1035,20 +1036,22 @@ export class SessionDataRepository {
         return agg;
       };
 
-      const today = Math.floor(Date.now() / 86_400_000) * 86_400_000;
-      const cutoffMs = today - 370 * 86_400_000;
+      const cutoff = new Date();
+      cutoff.setHours(0,0,0,0);
+      cutoff.setDate(cutoff.getDate()-370);
+      const cutoffMs = +cutoff;
       function recordUsage(agg: ReturnType<typeof ensure>, usage: TokenUsage, timestamp: number) {
         const rawInput = usage.inputTokens ?? 0;
         const outputTokens = usage.outputTokens ?? 0;
         const costUsd = usage.costUsd ?? 0;
-        const inputTokens = rawInput > 0 ? rawInput : (outputTokens === 0 && (usage.contextTokens ?? 0) > 0 ? usage.contextTokens! : 0);
+        const inputTokens = rawInput;
         const cachedTokens = usage.cachedTokens || usage.cacheReadTokens || 0;
         agg.inputTokens += inputTokens;
         agg.outputTokens += outputTokens;
         agg.cachedTokens += cachedTokens;
         agg.costUsd += costUsd;
         if (timestamp < cutoffMs) return;
-        const date = new Date(timestamp).toISOString().slice(0, 10);
+        const date = localUsageDay(timestamp);
         const bucket = agg._daily.get(date) ?? { date, inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUsd: 0 };
         bucket.inputTokens += inputTokens;
         bucket.outputTokens += outputTokens;
@@ -1056,40 +1059,69 @@ export class SessionDataRepository {
         bucket.costUsd += costUsd;
         agg._daily.set(date, bucket);
       }
+      // A session can switch engines and span many days. Its final snapshot
+      // cannot be charged to its last instance or its last edit date.
+      const runs = new Map<string, (typeof runRows)[number]>();
+      const withEvents = new Set<string>();
+      const measured = new Set<string>();
+      const contextOnly = new Map<string, UsageHistoryHint>();
       for (const row of runRows) {
+        runs.set(row.session_id + ':' + row.turn_id, row);
         const agg = ensure(row.instance_id);
         agg._sessions.add(row.session_id);
         const usage = safeJsonParse<TokenUsage | null>(row.usage_json, null);
-        if (
-          usage &&
-          ((usage.inputTokens ?? 0) > 0 ||
-            (usage.outputTokens ?? 0) > 0 ||
-            (usage.cachedTokens ?? usage.cacheReadTokens ?? 0) > 0 ||
-            (usage.costUsd ?? 0) > 0)
-        ) {
-          sessionsCoveredByRuns.add(`${row.instance_id}::${row.session_id}`);
+        if (usage && hasCounters(usage)) {
+          measured.add(row.run_id);
+          covered.add(row.session_id);
           recordUsage(agg, usage, row.started_at);
         }
       }
+      let previous: {session_id:string;payload_json:string} | undefined;
+      for (const event of tx.query<{
+        session_id:string;turn_id:string|null;payload_json:string;created_at:number;harness_id:string;
+      }>(`SELECT e.session_id,e.turn_id,e.payload_json,e.created_at,s.harness_id
+          FROM session_events e JOIN sessions s ON s.id=e.session_id
+          WHERE e.type='usage.updated' ORDER BY e.session_id,e.seq`)) {
+        const reading = usageDelta(event.payload_json,
+          previous?.session_id === event.session_id ? previous.payload_json : undefined);
+        previous = event;
+        const run = event.turn_id ? runs.get(event.session_id + ':' + event.turn_id) : undefined;
+        if (run && measured.has(run.run_id)) continue;
+        const reported = safeJsonParse<{harnessId?:string}>(event.payload_json, {})?.harnessId;
+        const instanceId = run?.instance_id ?? (typeof reported === 'string' && reported || event.harness_id);
+        const agg = ensure(instanceId);
+        agg._sessions.add(event.session_id);
+        if (reading.delta && hasCounters(reading.delta)) {
+          covered.add(event.session_id);
+          recordUsage(agg, reading.delta, event.created_at);
+          if (run) {
+            contextOnly.delete(run.run_id);
+            withEvents.add(run.run_id);
+          }
+        } else if (run?.native_session_id && !withEvents.has(run.run_id) && reading.snapshot?.contextTokens) {
+          const hint = contextOnly.get(run.run_id) ?? {
+            instanceId,runId:run.run_id,nativeSessionId:run.native_session_id,
+            startedAt:run.started_at,endedAt:run.ended_at,contextSizes:[] as number[],
+          };
+          hint.contextSizes.push(reading.snapshot.contextTokens);
+          contextOnly.set(run.run_id,hint);
+        }
+      }
+      if (hints) for (const hint of contextOnly.values()) hints.push(hint);
 
-      const sessionRows = tx.query<{
-        id: string;
-        harness_id: string;
-        usage_json: string | null;
-        updated_at: number;
-      }>('SELECT id, harness_id, usage_json, updated_at FROM sessions');
-
-      for (const row of sessionRows) {
+      for (const row of tx.query<{id:string;harness_id:string;usage_json:string|null}>(
+        'SELECT id,harness_id,usage_json FROM sessions')) {
         const agg = ensure(row.harness_id);
         agg._sessions.add(row.id);
-        if (sessionsCoveredByRuns.has(`${row.harness_id}::${row.id}`)) continue;
+        if (covered.has(row.id)) continue;
         const usage = safeJsonParse<TokenUsage | null>(row.usage_json, null);
-        if (usage) recordUsage(agg, usage, row.updated_at);
+        // Unattributed legacy snapshots contribute to lifetime counts only.
+        if (usage && hasCounters(usage)) recordUsage(agg, usage, 0);
       }
 
       for (const [instanceId, agg] of map.entries()) {
         const dailyUsage = [...agg._daily.values()].sort((a, b) => a.date.localeCompare(b.date));
-        const recent = new Date(Date.now() - 14 * 86_400_000).toISOString().slice(0, 10);
+        const recent = localUsageDay(Date.now() - 13 * 86_400_000);
         const dailyBuckets = dailyUsage.filter((day) => day.date >= recent).slice(-14)
           .map(({ date, inputTokens, outputTokens }) => ({ date, tokens: inputTokens + outputTokens }));
         result.set(instanceId, {
@@ -2060,6 +2092,10 @@ export class SessionDataRepository {
         ],
       );
     });
+  }
+
+  listUsageLog(req: { before?: number; limit: number }) {
+    return this.db.runRead(tx => readUsageLog(tx, req));
   }
 
   listSessionRuns(sessionId: string, limit = 100): SessionRunRecord[] {

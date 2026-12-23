@@ -8,6 +8,7 @@ import type { HostPluginContext } from '../../plugin-host/runtime/lifecycle.js';
 import { createDynamicFastifyAdapter } from '../../server/kernel-http-router.js';
 import type { PluginToolLease } from '../plugin-capabilities.js';
 import { registerPluginMcp } from '../plugin-mcp.js';
+import { createInteractionRouter } from '../interaction/tools.js';
 import type { PluginManager } from '../plugin-manager.js';
 import { requireKernelRuntime } from './_kernel-runtime.js';
 
@@ -141,17 +142,69 @@ export function apply(ctx: HostPluginContext): void {
     },
   });
 
-  ctx.provide(modelToolsContract, router);
+  const interactions = createInteractionRouter(kernel.pluginManager, dataClient);
+  ctx.provide(modelToolsContract, Object.assign(router, { interactions }));
   ctx.effect(() => () => router.stop());
 
   if (ctx.http) {
     // MCP endpoint authenticates via its own per-turn lease bearer token and loopback check
     const dynamicApp = createDynamicFastifyAdapter(ctx.http, 'public');
     registerPluginMcp(dynamicApp, capabilities, {
+      interactions,
       dataClient,
       pluginManager: kernel.pluginManager,
+      registry: kernel.registry,
       getOrchestrator: () => ctx.host?.get<SessionManager>('session.manager.internal')?.getOrchestratorIfEnabled(),
       isOrchestratorEnabled: () => kernel.pluginManager.isPluginEnabled(ORCHESTRATOR_PLUGIN_ID),
+      requestInteractionGrant: async ({ descriptor, sessionId, args }) => {
+        const session = await dataClient.getSession(sessionId).catch(() => null);
+        if (!session || session.status === 'archived' || session.permissionMode === 'plan' || session.importMode === 'mirror') {
+          return false;
+        }
+        const broker = resolveRequestBroker(kernel.pluginManager, session.id);
+        const label = descriptor.kind === 'windows' ? '电脑操作（选择并绑定单个 Windows 窗口）' : '侧栏浏览器（自动打开并操作网页）';
+        const urlHint = descriptor.kind === 'web' && typeof args.url === 'string' ? `，目标：${args.url.slice(0, 160)}` : '';
+        return await new Promise<boolean>((resolve) => {
+          const id = `appr_inter_${randomBytes(8).toString('hex')}`;
+          broker.register({
+            workspaceId: session.workspaceId,
+            approval: {
+              id,
+              sessionId: session.id,
+              nativeRequestId: id,
+              kind: 'mcp_tool_approval',
+              toolName: descriptor.name,
+              toolKind: 'mcp',
+              summary: `申请启用${label}${urlHint}（仅需审批一次，最长 15 分钟内常规步骤免逐次审批；随时按 F8 或停止按钮撤销）`,
+              input: args,
+              riskLevel: 'medium',
+              supportedDecisions: ['allow_once', 'deny'],
+              status: 'pending',
+              createdAt: Date.now(),
+              resolvedAt: null,
+              decision: null,
+              resolvedBy: null,
+              comment: null,
+            },
+            origin: {
+              providerInstanceId: session.harnessId,
+              driverGeneration: 'interaction-grant',
+              nativeRequestId: id,
+              turnId: null,
+              connectionId: 'model_tool',
+            },
+            deadlineAtMs: Date.now() + 120_000,
+            idempotencyKey: id,
+          }, {
+            deliver: async (input) => {
+              broker.recordExecution(id, input.decision === 'deny' ? 'failed' : 'succeeded');
+              resolve(input.decision !== 'deny');
+              return 'acknowledged';
+            },
+            release: () => resolve(false),
+          });
+        });
+      },
     });
   }
 }

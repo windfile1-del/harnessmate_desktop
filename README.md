@@ -9,14 +9,14 @@
 - `packages/protocol`: 统一规范事件模型（`CanonicalEvent`、`TurnBlock`）、原生上下文占用快照（`contextSnapshot`）、运行中追加回执（`steeringTarget` / `checkSendReceipt`）与 `HM-Remote v1` 协议定义。
 - `packages/plugin-api` & `packages/plugin-sdk`: Plugin SDK V4/V5 公共契约、`@harnessmate/plugin-sdk/testing` 离线测试夹具库与脚手架模板。契约变更需通过 `pnpm contracts:generate` 与 `pnpm contracts:check`。
 - `packages/daemon`: 极简 Node.js 22+ 守护进程内核（仅初始化 `KernelDatabase` 6 张内核表、`KernelAuthRegistry`、`KernelHttpRouter`、`WsGateway` 与 `PluginManager`），各领域插件在 `apply(ctx)` 中按 `ctx.db` 独立管理自身 SQL 表与启动恢复。内核与全部预装插件均受构建期静态可达图与 SQL/符号审计保护（`daemon-kernel-metafile.json` / `bundled-plugins-metafile.json`）。
-- `packages/web`: React 19 + Tailwind v4 极简应用入口宿主（`ApplicationEntryHost`）与独立恢复页（`#kernel-recovery`）；内置 **Blue V10 原样工作台**（`hm.plugin.v10-html-native`）、默认布局（`hm.plugin.shell-default`）、管理页、插件工坊与远程访问 UI 插件。
+- `packages/web`: React 19 + Tailwind v4 极简应用入口宿主（`ApplicationEntryHost`）与独立恢复页（`#kernel-recovery`）；默认桌面布局为 **Blue V10 原样工作台**（`hm.plugin.v10-html-native`），并内置管理页、插件工坊与远程访问 UI 插件。
 - `packages/electron`: 轻量桌面壳（自动托管本地 Daemon、安全模式 `--safe-mode`、系统托盘保活、原生桌面视图与本地目录桥接，以及 Windows 便携 `.exe` 隔离打包）。
 - `plugins/bundled/`: 49 个平级预装插件（涵盖 Codex / AGY / Claude / ACP 驱动、`hm.plugin.codex-workbench`、`hm.plugin.agy-workbench-default`、`hm.plugin.v10-html-native`、`hm.plugin.approval-center`、`hm.plugin.multi-harness-orchestrator`、`hm.plugin.context-compression`、`hm.plugin.terminal-workspace`、`hm.plugin.triage-inbox`、`hm.plugin.legacy-compat` 等）。
 
 ## 核心特性
 
 - **统一多实例 Harness 架构**：通过 `HarnessDriverV2` 能力声明、环境变量/目录隔离（`CODEX_HOME` / `CLAUDE_CONFIG_DIR` / AGY 独立 profile）与运行中追加（Codex / 满足版本与生命周期条件的 AGY），支持原生上下文窗口占用计量（[docs/native-context-occupancy.md](docs/native-context-occupancy.md)）。
-- **Blue V10 原样工作台 & 可替换应用壳**：支持通过 `application.view.v1` 显式绑定桌面布局（如 `hm.plugin.v10-html-native`、`hm.plugin.shell-default` 或外部 `hm.plugin.liquid-studio`）；任何布局异常或空组合均回落到独立 `KernelRecoveryView` 恢复组合。
+- **Blue V10 原样工作台 & 可替换应用壳**：默认通过 `application.view.v1` 绑定 **Blue V10 原样工作台**（`hm.plugin.v10-html-native`），也支持按组合替换为外部布局插件（如 `hm.plugin.liquid-studio`）；任何布局异常或空组合均回落到独立 `KernelRecoveryView` 恢复组合。
 - **Context Handoff Protocol v2 & 结构化任务账本**：自动沉淀任务目标、步骤清单、修改文件与验证结果（同步落盘 `.harnessmate/task-ledger.md`），支持敏感信息出站脱敏与跨引擎续接。
 - **Git 检查点、Worktree 与安全回滚**：隐藏 Git Ref 每轮零污染快照、回滚前重新校验文件树、基于 Git 2.38+ 预检结果的 Worktree 合并与非强制删除保护。
 - **HTTPS/WSS 移动远程控制（`core.remote-mobile`）**：默认桌面仅监听 loopback，远程访问强制使用 HTTPS/WSS 并校验服务端证书，禁止明文 HTTP/WS 局域网监听（详见 [docs/remote-https.md](docs/remote-https.md)）。

@@ -47,6 +47,7 @@ const directServices:Readonly<Record<string,readonly string[]>> = {
   'chat.view.v1':['readViewState'],
   'history.import.v1':['preview','import'],
   'browser.v1':['getInfo','getState','open'],
+  'interaction.web.v1':['pendingLaunch'],
   'session.inbox.v1':['list','update','markViewed'],
   'session.ledger.v1':['get','update'],
   'harness.usage.v1':['listAccounts'],
@@ -78,7 +79,7 @@ export function createDeskApi(bridge?:PublicTransportBridge):DeskApi {
     const data: unknown=await response.json().catch(()=>null);
     if (!response.ok) {
       const error=data && typeof data==='object'?data as Record<string,unknown>:{};
-      throw new DeskHttpError(typeof error.error==='string'?error.error:`HTTP ${response.status}`,response.status,
+      throw new DeskHttpError(typeof error.error==='string'?error.error:typeof object(error.error).message==='string'?String(object(error.error).message):`HTTP ${response.status}`,response.status,
         typeof error.code==='string'?error.code:undefined);
     }
     if (data===null) throw new DeskHttpError('本机 API 返回了非预期响应',502);

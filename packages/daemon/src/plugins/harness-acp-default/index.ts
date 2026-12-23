@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   HARNESS_DRIVER_ACP_CONTRACT,
   HARNESS_DRIVER_CONTRACT,
@@ -36,8 +37,6 @@ export function createAcpDriverPlugin(params: {
   registry: HarnessRegistry;
   config: DaemonPersistedConfig;
 }): Omit<HostPlugin, 'id' | 'enabled' | 'revision'> {
-  let runSeq = 0;
-
   return {
     provides: [HARNESS_DRIVER_CONTRACT, HARNESS_DRIVER_ACP_CONTRACT, 'harness.acp'],
     apply(ctx, settings) {
@@ -45,7 +44,7 @@ export function createAcpDriverPlugin(params: {
       const providerInstanceId = ctx.instanceId ?? HARNESS_ACP_DEFAULT_INSTANCE_ID;
       const isPrimaryInstance =
         providerInstanceId === HARNESS_ACP_DEFAULT_INSTANCE_ID || providerInstanceId === HARNESS_ACP_PLUGIN_ID;
-      const runId = `acp-run-${++runSeq}`;
+      const runId = ctx.runId ?? `acp-run-${randomUUID()}`;
       const activeHandles = new Set<AdapterSessionHandle>();
       const ownedCustomIds = new Set<string>();
       const trackedAdapters = new Map<string, HarnessAdapter>();

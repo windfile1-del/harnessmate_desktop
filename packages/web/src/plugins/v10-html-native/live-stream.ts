@@ -5,6 +5,7 @@ export interface SessionStreamCallbacks {
   getAfterSeq: () => number;
   onEvents: (events: readonly CanonicalEvent[], highPriority: boolean) => void;
   onConnectionChange?: (live: boolean) => void;
+  onStreamReset?: () => void;
 }
 
 export interface SessionStreamHandle {
@@ -173,11 +174,22 @@ export function subscribeSessionStream(
                 afterSeq: callbacks.getAfterSeq(),
               }),
             );
-            callbacks.onConnectionChange?.(true);
           } catch {
             // Reconnect handler will recover
           }
         }
+        return;
+      }
+      if (frame.op === 'replay_complete') {
+        if (frame.streamMismatch === true) {
+          queued.length = 0;
+          callbacks.onStreamReset?.();
+        }
+        callbacks.onConnectionChange?.(true);
+        return;
+      }
+      if (frame.op === 'error') {
+        callbacks.onConnectionChange?.(false);
         return;
       }
       if (frame.op === 'event' && frame.event && typeof frame.event === 'object') {

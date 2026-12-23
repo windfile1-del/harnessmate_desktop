@@ -311,6 +311,8 @@ export function createHostRuntimePorts(deps: HostRuntimePortDeps): {
         : undefined;
       const validRouter = typeof router?.generation === 'string' ? router : undefined;
       const tools = validRouter?.list(session) ?? [];
+      const interactions = session.permissionMode === 'plan' || session.importMode === 'mirror'
+        ? [] : validRouter?.interactions?.list(session.id) ?? [];
       const pluginToolKey = validRouter
         ? `${validRouter.instanceId}:${validRouter.generation}:${tools.map((t) =>
             t.kind === 'isolated' ? `${t.name}:${t.permission.digest}:${t.runId}` : `${t.name}:${t.permission.digest}`,
@@ -318,7 +320,7 @@ export function createHostRuntimePorts(deps: HostRuntimePortDeps): {
         : '';
       const shouldAttach =
         Boolean(adapter.pluginMcpTransport) &&
-        (tools.length > 0 || pluginManager.isPluginEnabled(ORCHESTRATOR_PLUGIN_ID));
+        (tools.length > 0 || interactions.length > 0 || pluginManager.isPluginEnabled(ORCHESTRATOR_PLUGIN_ID));
       const lease = shouldAttach
         ? validRouter?.prepareLease(session, harnessId, tools, () => {
             try {
@@ -330,8 +332,9 @@ export function createHostRuntimePorts(deps: HostRuntimePortDeps): {
             }
           })
         : undefined;
+      if (lease && interactions.length) lease.interactions = interactions;
       return {
-        pluginToolKey,
+        pluginToolKey: pluginToolKey + interactions.map(tool => ':' + tool.generation).join(''),
         lease,
         isLeaseActive: (l: PluginToolLease) => Boolean(caps?.isLeaseActive(l)),
       };
@@ -548,6 +551,20 @@ export function createHostRuntimePorts(deps: HostRuntimePortDeps): {
         return;
       }
       deps.getOrchestrator?.()?.onParentSessionIdle(sessionId);
+    },
+    notifyOrchestratorTurnFailed(sessionId, message) {
+      const peer = resolveOptionalSessionOrchestrationProvider(deps.getPluginManager(), {
+        sessionId,
+        allowSingleCandidate: true,
+      });
+      if (peer?.service.notifyChildTurnFailed) {
+        void peer.service.notifyChildTurnFailed(sessionId, message ?? 'Subagent turn failed').catch(() => {});
+        return;
+      }
+      const orch = deps.getOrchestrator?.();
+      if (orch) {
+        void orch.handleChildTurnFailed(sessionId, message ?? 'Subagent turn failed').catch(() => {});
+      }
     },
     notifyOrchestratorTurnCancelled(sessionId) {
       const peer = resolveOptionalSessionOrchestrationProvider(deps.getPluginManager(), {

@@ -67,7 +67,7 @@ export function parseAgyUsageUpdate(
     type: 'usage.updated',
     turnId,
     usage: {
-      inputTokens: inputTokens ?? (used ?? 0),
+      inputTokens: inputTokens ?? 0,
       outputTokens: outputTokens ?? 0,
       ...(cachedTokens !== undefined ? { cachedTokens } : {}),
       ...(costUsd !== undefined ? { costUsd } : {}),

@@ -215,6 +215,7 @@ export interface CollaborationBridgePort {
   syncTaskLedger(session: Session): void;
   notifyOrchestratorTurnCompleted(sessionId: string): void;
   notifyOrchestratorParentIdle(sessionId: string): void;
+  notifyOrchestratorTurnFailed?(sessionId: string, message?: string | null): void;
   notifyOrchestratorTurnCancelled(sessionId: string): void;
   notifyOrchestratorChildApproval(sessionId: string, approvalId: string, toolName: string): void;
   recordFailoverFailure(sessionId: string, harnessId: string, failureClass: string, resetAt?: number): number | null;

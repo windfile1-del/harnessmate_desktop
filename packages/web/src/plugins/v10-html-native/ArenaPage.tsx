@@ -4,8 +4,9 @@ import type { DeskApp } from './desk-types';
 import { Icon, Surface } from './blue-ui';
 import { Answer } from './Answer';
 import { AtelierSelect } from './AtelierSelect';
-import { engineIcon, engineTone, ready } from './engine-profiles';
-import { buildTimeline } from './RoomProjection';
+import { ready } from './engine-profiles';
+import { EngineLogo } from './brand-icons';
+import { buildTimeline, extractLiveActivity } from './RoomProjection';
 
 interface ArenaLane {
   harnessId: string;
@@ -15,10 +16,11 @@ interface ArenaLane {
   sessionId: string;
   startedAt: number;
   finishedAt?: number;
-  status: 'starting' | 'running' | 'awaiting_approval' | 'completed' | 'error';
+  status: 'starting' | 'running' | 'awaiting_approval' | 'completed' | 'stopped' | 'error';
   answerText: string;
   earlierDrafts?: string[];
   stepCount: number;
+  liveHint?: string;
   errorText?: string;
   contextLabel?: string;
 }
@@ -125,16 +127,23 @@ export function ArenaPage({ app }: { app: DeskApp }) {
                 ),
               ]);
               const timeline = buildTimeline(events, lane.sessionId);
+              const live = extractLiveActivity(events, lane.sessionId);
               const assistantTexts = timeline
                 .filter((r) => r.kind === 'assistant' && !r.interim)
                 .map((r) => (r.kind === 'assistant' ? r.text : ''))
                 .filter(Boolean);
               const stepCount = timeline.reduce((acc, r) => acc + (r.kind === 'run' ? r.steps.length : 0), 0);
               const failedEv = [...events].reverse().find((e) => e.type === 'turn.failed');
+              const cancelledEv = [...events].reverse().find((e) => e.type === 'turn.cancelled');
+              const failedPayload = failedEv?.payload as Record<string, unknown> | undefined;
               const failedMsg =
-                failedEv && typeof (failedEv.payload as Record<string, unknown>)?.message === 'string'
-                  ? String((failedEv.payload as Record<string, unknown>).message)
-                  : undefined;
+                typeof failedPayload?.message === 'string' && failedPayload.message
+                  ? failedPayload.message
+                  : typeof failedPayload?.errorMessage === 'string' && failedPayload.errorMessage
+                    ? failedPayload.errorMessage
+                    : typeof failedPayload?.code === 'string' && failedPayload.code
+                      ? `执行失败 (${failedPayload.code})`
+                      : undefined;
 
               let status: ArenaLane['status'] = lane.status;
               if (session.status === 'awaiting_approval' || session.pendingApprovalCount > 0) {
@@ -143,9 +152,23 @@ export function ArenaPage({ app }: { app: DeskApp }) {
                 status = 'running';
               } else if (session.status === 'error' || (failedEv && assistantTexts.length === 0)) {
                 status = 'error';
+              } else if (cancelledEv && !events.some((e) => e.type === 'turn.completed' && e.seq > cancelledEv.seq)) {
+                status = 'stopped';
               } else if (session.status === 'idle' && (assistantTexts.length > 0 || events.some((e) => e.type === 'turn.completed'))) {
                 status = 'completed';
+              } else if (session.status === 'idle' && lane.status === 'running' && events.length > 0) {
+                status = 'stopped';
               }
+              const activeTool = live.activeTools.at(-1);
+              const liveHint = status === 'running'
+                ? activeTool
+                  ? `${activeTool.kindLabel}：${(activeTool.command || activeTool.path || activeTool.title).replace(/\s+/g, ' ').trim().slice(0, 96)}`
+                  : live.phase === 'thinking'
+                    ? '模型思考中…'
+                    : live.phase === 'responding'
+                      ? '正在输出回复…'
+                      : '等待引擎响应…'
+                : undefined;
 
               const usageEv = [...events].reverse().find((e) => e.type === 'usage.updated');
               const snap = (usageEv?.payload as Record<string, unknown> | undefined)?.contextSnapshot as
@@ -183,6 +206,7 @@ export function ArenaPage({ app }: { app: DeskApp }) {
               return {
                 ...lane,
                 status,
+                liveHint,
                 answerText: finalAnswer,
                 earlierDrafts,
                 stepCount,
@@ -260,7 +284,7 @@ export function ArenaPage({ app }: { app: DeskApp }) {
     const startedAt = Date.now();
     const titlePrefix = `对比 · ${trimmed.slice(0, 26)}`;
     try {
-      const createdLanes: ArenaLane[] = await Promise.all(
+      const settled = await Promise.allSettled(
         targetEngines.map(async (h): Promise<ArenaLane> => {
           const chosenModel = modelByHarness[h.id] || h.defaultModelId || undefined;
           const { session } = await app.api.request<{ session: Session }>('/api/v1/sessions', {
@@ -291,7 +315,28 @@ export function ArenaPage({ app }: { app: DeskApp }) {
           };
         }),
       );
+      const createdLanes: ArenaLane[] = settled.map((res, idx) => {
+        if (res.status === 'fulfilled') return res.value;
+        const h = targetEngines[idx]!;
+        return {
+          harnessId: h.id,
+          displayName: h.displayName,
+          harnessKind: h.kind,
+          model: modelByHarness[h.id] || h.defaultModelId || '引擎默认',
+          sessionId: '',
+          startedAt,
+          finishedAt: Date.now(),
+          status: 'error',
+          answerText: '',
+          stepCount: 0,
+          errorText: res.reason instanceof Error ? res.reason.message : '启动该引擎对比失败',
+        };
+      });
       setLanes(createdLanes);
+      const launchedLanes = createdLanes.filter((l) => Boolean(l.sessionId));
+      if (launchedLanes.length < createdLanes.length) {
+        setLaunchError(`部分引擎启动失败（成功 ${launchedLanes.length}/${createdLanes.length}），已在对应卡片显示原因。`);
+      }
       try {
         sessionStorage.setItem(
           ARENA_STORAGE_KEY,
@@ -349,7 +394,10 @@ export function ArenaPage({ app }: { app: DeskApp }) {
         `## ${lane.displayName} (${lane.model})`,
         `- 状态：${lane.status} · 工具步数：${lane.stepCount}${lane.contextLabel ? ` · 用量：${lane.contextLabel}` : ''}`,
         '',
-        lane.answerText || lane.errorText || '（暂无正文输出）',
+        ...[
+          lane.errorText ? `> 错误：${lane.errorText}` : '',
+          lane.answerText || (!lane.errorText ? '（暂无正文输出）' : ''),
+        ].filter(Boolean),
         '',
       ]),
     ].join('\n');
@@ -366,6 +414,7 @@ export function ArenaPage({ app }: { app: DeskApp }) {
   const statusText = (lane: ArenaLane) => {
     const sec = Math.max(1, Math.round(((lane.finishedAt ?? now) - lane.startedAt) / 1000));
     if (lane.status === 'completed') return `已完成 (${sec}s)`;
+    if (lane.status === 'stopped') return `已停止 (${sec}s)`;
     if (lane.status === 'error') return `失败 (${sec}s)`;
     if (lane.status === 'awaiting_approval') return `等待审批 (${sec}s)`;
     return `执行中 (${sec}s)`;
@@ -420,9 +469,7 @@ export function ArenaPage({ app }: { app: DeskApp }) {
                           disabled={launching}
                           onChange={() => toggleEngine(h.id)}
                         />
-                        <span className={`eng-icon ${engineTone(h)}`}>
-                          <Icon name={engineIcon(h)} size={14} />
-                        </span>
+                        <EngineLogo kind={h.kind} id={h.id} size={16} />
                         <strong style={{ fontSize: 13 }}>{h.displayName}</strong>
                       </label>
                       {checked && (h.models.length > 0 ? (
@@ -554,9 +601,13 @@ export function ArenaPage({ app }: { app: DeskApp }) {
                   <p className="aside-note" role="status">
                     {lane.status === 'awaiting_approval'
                       ? '该引擎正在等待审批，请打开原会话或前往审批中心处理。'
-                      : lane.status === 'completed'
-                        ? '本轮已结束，但引擎未输出最终正文（可能因只读/规划模式拦截了工具调用，可打开原会话查看步骤详情）。'
-                        : '正在等待引擎返回回复…'}
+                      : lane.status === 'stopped'
+                        ? '本轮已手动停止。'
+                        : lane.status === 'error'
+                          ? '本轮执行异常结束，请打开原会话查看日志详情。'
+                          : lane.status === 'completed'
+                            ? '本轮已结束，但引擎未输出最终正文（可能因只读/规划模式拦截了工具调用，可打开原会话查看步骤详情）。'
+                            : lane.liveHint || '正在等待引擎返回回复…'}
                   </p>
                 ) : null}
               </div>

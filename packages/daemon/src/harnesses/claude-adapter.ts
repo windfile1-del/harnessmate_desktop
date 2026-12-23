@@ -880,7 +880,7 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
         this.currentTurnId = null;
         const stderrText = this.recentStderr.join('\n');
         const message = stderrText
-          ? `Claude CLI exited unexpectedly (code=${code}, signal=${signal}): ${stderrText.slice(0, 300)}`
+          ? `Claude CLI exited unexpectedly (code=${code}, signal=${signal}): ${stderrText.slice(-300)}`
           : `Claude CLI exited unexpectedly (code=${code}, signal=${signal})`;
         let errorCode = classifyClaudeError(message);
         if (errorCode === 'provider_error' && this.lastRateLimitRejected) {
@@ -1125,6 +1125,9 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
   async interrupt(): Promise<void> {
     if (this.disposed) return;
     this.clearMcpRegistrationTimer();
+    for (const reqId of [...this.pendingApprovals.keys()]) {
+      await this.resolveApproval(reqId, 'deny', 'Turn cancelled by user').catch(() => {});
+    }
     this.writeJson({
       type: 'control_request',
       request_id: `int_${crypto.randomBytes(6).toString('hex')}`,
@@ -1133,8 +1136,50 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
     if (this.currentTurnId) {
       const turnId = this.currentTurnId;
       this.currentTurnId = null;
+      if (this.thinkingAccum) {
+        const text = this.thinkingAccum;
+        this.thinkingAccum = '';
+        this.emit({ type: 'thinking.completed', turnId, text });
+      }
+      if (this.assistantAccum) {
+        const text = this.latestMessageAccum.trim() ? this.latestMessageAccum : this.assistantAccum;
+        this.assistantAccum = '';
+        this.latestMessageAccum = '';
+        this.emit({ type: 'message.assistant.completed', turnId, text });
+      }
       this.emit({ type: 'turn.cancelled', turnId });
     }
+  }
+
+  async resolveQuestion(
+    nativeRequestId: string,
+    answer: { selectedOptionIds?: string[]; freeText?: string },
+  ): Promise<void> {
+    const pending = this.pendingApprovals.get(nativeRequestId);
+    const baseInput =
+      pending?.toolInput && typeof pending.toolInput === 'object'
+        ? (pending.toolInput as { questions?: Array<{ question?: string; options?: Array<{ label?: string }> }> })
+        : {};
+    const questions = Array.isArray(baseInput.questions) ? baseInput.questions : [];
+    const firstQ = questions[0];
+    const selectedLabels = (answer.selectedOptionIds ?? [])
+      .map((optId) => {
+        const idx = Number.parseInt(optId.replace(/^opt_/, ''), 10);
+        return Number.isFinite(idx) && firstQ?.options?.[idx]?.label ? firstQ.options[idx]!.label : optId;
+      })
+      .filter(Boolean);
+    const combined = [selectedLabels.join(', '), answer.freeText?.trim() ?? ''].filter(Boolean).join(' — ');
+    const mapped: Record<string, string> = {};
+    if (firstQ?.question && combined) {
+      mapped[firstQ.question] = combined;
+    } else if (combined) {
+      mapped.answer = combined;
+    }
+    await this.resolveApproval(
+      nativeRequestId,
+      'allow_once',
+      Object.keys(mapped).length > 0 ? JSON.stringify({ answers: mapped }) : answer.freeText,
+    );
   }
 
   async resolveApproval(
@@ -1541,6 +1586,34 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
               status: 'pending',
               payload: { requestId, questions },
             });
+            const firstQ = questions[0] as { question?: string; multiSelect?: boolean; options?: unknown[] } | undefined;
+            const firstOpts = Array.isArray(firstQ?.options)
+              ? firstQ.options
+                  .map((o, oi) => {
+                    if (!o || typeof o !== 'object') return null;
+                    const rec = o as { label?: unknown; description?: unknown };
+                    const label = typeof rec.label === 'string' ? rec.label.trim() : '';
+                    if (!label) return null;
+                    return {
+                      id: `opt_${oi}`,
+                      label,
+                      ...(typeof rec.description === 'string' && rec.description.trim()
+                        ? { description: rec.description.trim() }
+                        : {}),
+                    };
+                  })
+                  .filter((x): x is { id: string; label: string; description?: string } => x !== null)
+              : [];
+            const questionSpec = {
+              question: firstPrompt,
+              selectionMode: (firstOpts.length === 0
+                ? 'free_text'
+                : firstQ?.multiSelect
+                  ? 'multiple'
+                  : 'single') as 'single' | 'multiple' | 'free_text',
+              ...(firstOpts.length > 0 ? { options: firstOpts } : {}),
+              allowFreeText: true,
+            };
             this.emit({
               type: 'approval.requested',
               turnId,
@@ -1550,6 +1623,7 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
               toolKind: 'other',
               summary: firstPrompt,
               input: toolInput,
+              questionSpec,
               riskLevel: 'low',
             });
           } else {
@@ -1564,6 +1638,15 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
               riskLevel: classifyClaudeRisk(toolName, toolInput),
             });
           }
+        } else {
+          this.writeJson({
+            type: 'control_response',
+            response: {
+              subtype: 'error',
+              request_id: requestId,
+              error: `Unsupported control_request subtype: ${String(request.subtype ?? 'unknown')}`,
+            },
+          });
         }
         break;
       }
@@ -1595,6 +1678,30 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
             fallbackSummary: `Rate limit status: ${status}`,
             status: status === 'rejected' ? 'failed' : 'completed',
             payload: { ...info, status },
+          });
+        }
+        break;
+      }
+
+      case 'tool_progress': {
+        this.markPromptAccepted();
+        const toolCallId =
+          typeof msg.tool_use_id === 'string'
+            ? msg.tool_use_id
+            : typeof msg.toolCallId === 'string'
+              ? msg.toolCallId
+              : '';
+        if (toolCallId) {
+          const toolName = typeof msg.tool_name === 'string' ? msg.tool_name : '';
+          const elapsed = typeof msg.elapsed_time_seconds === 'number' ? Math.round(msg.elapsed_time_seconds) : undefined;
+          const outputDelta = typeof msg.output === 'string' ? msg.output : '';
+          this.emit({
+            type: 'tool.call.delta',
+            turnId,
+            toolCallId,
+            outputDelta,
+            ...(toolName ? { summary: elapsed != null ? `${toolName} (${elapsed}s)` : toolName } : {}),
+            status: 'in_progress',
           });
         }
         break;
@@ -1677,9 +1784,10 @@ export class ClaudeSessionHandle implements AdapterSessionHandle {
           this.emit({ type: 'thinking.completed', turnId: activeTurnId, text: this.thinkingAccum });
         }
         if (this.assistantAccum || (!msg.is_error && typeof msg.result === 'string')) {
+          const resultStr = !msg.is_error && typeof msg.result === 'string' && msg.result.trim() ? msg.result : '';
           const finalText = this.latestMessageAccum.trim()
             ? this.latestMessageAccum
-            : (this.assistantAccum || String(msg.result ?? ''));
+            : (resultStr || this.assistantAccum);
           this.emit({
             type: 'message.assistant.completed',
             turnId: activeTurnId,

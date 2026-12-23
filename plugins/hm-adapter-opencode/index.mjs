@@ -398,12 +398,11 @@ export async function apply(ctx, initialConfig) {
           const reconcileOnSilence = async () => {
             if (turnState.settled || turnState.reconciling) return;
             turnState.reconciling = true;
-            turnState.cleanup();
             emit({
               type: 'diagnostic.log',
               level: 'warn',
               stream: 'protocol',
-              message: `OpenCode SSE stream exceeded ${silentTimeoutMs}ms silent threshold; polling terminal state.`,
+              message: `OpenCode SSE stream exceeded ${silentTimeoutMs}ms silent threshold; polling turn state.`,
             });
             try {
               const pollRes = await owner.fetchJson(
@@ -415,7 +414,13 @@ export async function apply(ctx, initialConfig) {
               if (turnState.settled) return;
               if (pollRes.ok) {
                 const statusBody = JSON.parse(pollRes.body || '{}');
+                if (statusBody.status === 'running' || statusBody.status === 'awaiting_approval') {
+                  turnState.reconciling = false;
+                  armSilenceTimer();
+                  return;
+                }
                 if (statusBody.status === 'completed' || statusBody.status === 'succeeded') {
+                  turnState.cleanup();
                   if (typeof statusBody.text === 'string' && statusBody.text && !turnState.completedEmitted) {
                     turnState.completedEmitted = true;
                     emit({ type: 'message.assistant.completed', turnId: input.turnId, text: statusBody.text });
@@ -431,10 +436,12 @@ export async function apply(ctx, initialConfig) {
                   return;
                 }
                 if (statusBody.status === 'cancelled' || statusBody.status === 'interrupted') {
+                  turnState.cleanup();
                   settleTerminal({ type: 'turn.cancelled', turnId: input.turnId });
                   return;
                 }
                 if (statusBody.status === 'failed') {
+                  turnState.cleanup();
                   settleTerminal({
                     type: 'turn.failed',
                     turnId: input.turnId,
@@ -448,6 +455,7 @@ export async function apply(ctx, initialConfig) {
             } catch {
               // Fall through to silent_stream failure below
             }
+            turnState.cleanup();
             settleTerminal({
               type: 'turn.failed',
               turnId: input.turnId,
@@ -623,6 +631,9 @@ export async function apply(ctx, initialConfig) {
                   toolCallId: String(data.toolCallId || ''),
                   outputDelta: String(data.outputDelta ?? ''),
                   diffDelta: data.diffDelta,
+                  ...(typeof data.summary === 'string' && data.summary ? { summary: data.summary } : {}),
+                  ...(typeof data.command === 'string' && data.command ? { command: data.command } : {}),
+                  ...(typeof data.status === 'string' && data.status ? { status: data.status } : {}),
                 });
                 break;
               case 'tool.call.completed':
@@ -797,12 +808,13 @@ export async function apply(ctx, initialConfig) {
                 message: 'The OpenCode server rejected the server password.',
               });
             } else if (!postRes.ok) {
+              const detail = typeof postRes.body === 'string' && postRes.body.trim() ? `: ${postRes.body.trim().slice(0, 300)}` : '';
               settleTerminal({
                 type: 'turn.failed',
                 turnId: input.turnId,
                 code: 'provider_error',
                 failureClass: 'provider_error',
-                message: sanitizeOpenCodeError(`OpenCode POST turn failed (HTTP ${postRes.status})`, turnSecrets),
+                message: sanitizeOpenCodeError(`OpenCode POST turn failed (HTTP ${postRes.status})${detail}`, turnSecrets),
               });
             }
           } catch (err) {
@@ -838,7 +850,7 @@ export async function apply(ctx, initialConfig) {
         },
         async resolveApproval(nativeRequestId, decision, comment) {
           const conn = await owner.ensureConnection();
-          await owner.fetchJson(
+          const res = await owner.fetchJson(
             conn,
             `/sessions/${encodeURIComponent(nativeSessionId)}/permissions/${encodeURIComponent(nativeRequestId)}`,
             {
@@ -848,6 +860,9 @@ export async function apply(ctx, initialConfig) {
             },
             5_000,
           );
+          if (!res.ok) {
+            throw new Error(`OpenCode approval delivery failed (HTTP ${res.status})`);
+          }
         },
         async updateConfig(patch) {
           if (patch.model !== undefined && patch.model) currentModel = patch.model;

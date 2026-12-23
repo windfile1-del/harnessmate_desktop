@@ -608,18 +608,9 @@ function buildLocalChunkSummary(
     `#### Turns ${first.turnIndex}–${last.turnIndex} (seq ${first.startSeq}–${last.endSeq}, ${harnesses.join('/')})`,
   ];
 
-  const intentCount = Math.min(3, turns.length);
-  const pickedIntents =
-    turns.length <= 3
-      ? turns
-      : [turns[0]!, turns[Math.floor(turns.length / 2)]!, turns[turns.length - 1]!];
-  const intentNotes = pickedIntents
-    .slice(0, intentCount)
-    .filter((t) => t.userText)
-    .map((t) => `T${t.turnIndex}: ${compactText(t.userText, 72)}`);
-  if (intentNotes.length > 0) {
-    lines.push(`- **Intents**: ${intentNotes.join(' | ')}`);
-  }
+  const intentNotes=turns.filter(t=>t.userText).map(t=>
+    'T'+t.turnIndex+': '+compactText(t.userText,Math.max(24,Math.min(100,Math.floor(budgetChars*.45/turns.length)))));
+  if (intentNotes.length)lines.push('- **Intents**: '+intentNotes.join(' | '));
 
   if (touchedFiles.length > 0) {
     const filePreview = touchedFiles.slice(0, 8).map((f) => `\`${f}\``).join(', ');
@@ -637,7 +628,7 @@ function buildLocalChunkSummary(
   }
 
   const recentConclusions = turns
-    .slice(-2)
+    .slice(-4)
     .filter((t) => t.assistantText)
     .map((t) => `T${t.turnIndex}: ${compactText(t.assistantText, 120)}`);
   if (recentConclusions.length > 0) {
@@ -655,7 +646,9 @@ function buildLocalChunkSummary(
 
   const joined = lines.join('\n');
   if (joined.length <= budgetChars) return joined;
-  return compactText(joined, Math.max(120, budgetChars));
+  const kept:string[]=[];
+  for(const line of lines){if(line.length+1<=budgetChars){kept.push(line);budgetChars-=line.length+1;}}
+  return kept.join('\n');
 }
 
 export class ContextCompressionService implements ContextCompressorProvider {
@@ -1097,7 +1090,7 @@ export class ContextCompressionService implements ContextCompressorProvider {
     const summarizerId = opts.forceLocal ? null : config.summarizerInstanceId;
     const modeTag = summarizerId
       ? `llm:${summarizerId}:${config.summarizerModel ?? ''}`
-      : 'local:deterministic';
+      : 'local:deterministic-v2:'+perChunkBudget;
 
     const chunks: CompressedTurnChunk[] = [];
     let llmCallsMade = 0;

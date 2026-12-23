@@ -13,11 +13,20 @@ export function registerUsagePage(
   plugins?: () => PluginManager,
 ): void {
   ctx.routes?.register('/', async (request) => {
+    if (request.path === '/log' && request.method === 'GET') {
+      if (request.principal?.kind !== 'local') return { status: 403, body: { error: '用量日志仅在本机可用' } };
+      const source = Number(request.query.source ?? 0);
+      const before = request.query.before == null ? undefined : Number(request.query.before);
+      if (!Number.isSafeInteger(source) || source < 0 || (before != null && (!Number.isSafeInteger(before) || before < 1))) {
+        return { status: 400, body: { error: '无效的用量游标' } };
+      }
+      return { headers: { 'Cache-Control': 'no-store' }, body: await usage.readLog(source, before) };
+    }
     if (request.path === '/local-usage' && request.method === 'GET') {
       return { body: await usage.readLocalUsage() };
     }
     if (request.path === '/accounts' && request.method === 'GET') {
-      return { body: { accounts: await usage.collectAccountUsage({ forceRefresh: request.query.refresh === 'true' }) } };
+      return { body: { accounts: await usage.collectAccountUsage({ forceRefresh: request.query.refresh === 'true', localOnly: request.query.local === 'true', preview: request.query.wait !== 'true' }) } };
     }
     if (request.path === '/policy' && ['GET', 'PUT'].includes(request.method)) {
       const manager = plugins?.();

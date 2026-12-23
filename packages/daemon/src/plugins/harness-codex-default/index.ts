@@ -1,3 +1,5 @@
+import { mkdirSync } from 'node:fs';
+import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
   HARNESS_DRIVER_CODEX_CONTRACT,
@@ -182,14 +184,21 @@ export function createCodexDriverPlugin(params: {
         for (const inst of cfg.instances ?? params.config.harnessInstances ?? []) {
           if (inst.driverId !== 'codex' || !inst.enabled) continue;
           if (inst.instanceId === primaryWrapped.id) continue;
+          let homeDir = inst.homeDir;
+          const managed = 'managedHome' in inst && inst.managedHome === true;
+          if (managed) {
+            if (!/^codex-[a-f0-9-]{36}$/.test(inst.instanceId)) continue;
+            homeDir = path.join(params.dataDir, 'codex-profiles', inst.instanceId);
+            mkdirSync(homeDir, { recursive: true, mode: 0o700 });
+          }
           const base = new CodexAppServerAdapter(
-            inst.binaryPath ?? params.config.binaryOverrides.codex,
+            inst.binaryPath ?? (managed ? cfg.binaryPath : undefined) ?? params.config.binaryOverrides.codex,
             inst.extraArgs ?? ['app-server', '--stdio'],
             {
               instanceId: inst.instanceId,
               displayName: inst.displayName,
               description: inst.description,
-              codexHome: inst.homeDir,
+              codexHome: homeDir,
               continuationKey: inst.continuationKey,
               envWhitelist: inst.envWhitelist,
               defaultServiceTier: inst.defaultServiceTier,
@@ -216,6 +225,7 @@ export function createCodexDriverPlugin(params: {
             adapter,
             instanceConfig: {
               ...inst,
+              homeDir,
               continuationKey: adapter.continuationKey ?? `${inst.driverId}:instance:${inst.instanceId}`,
               sanitizedEnv: sanitizeInstanceEnv(inst.envWhitelist),
             },

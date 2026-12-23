@@ -278,6 +278,7 @@ export class RequestBroker {
     if (approval.status !== 'pending') throw new PluginApiError('E_INVALID_INPUT', '新请求必须处于待处理状态');
     const session = sessionHint ?? this.syncSessionData?.getSession(approval.sessionId) ?? this.sessionCache.get(approval.sessionId) ?? null;
     if (session) this.sessionCache.set(session.id, session);
+    const initialRisk = approval.riskLevel;
     if (session && approval.kind !== 'secret_request') {
       const notes = this.rules.evaluateLocalRules({
         approvalId: approval.id,
@@ -350,8 +351,12 @@ export class RequestBroker {
       this.terminate(approval.id, 'expired', 'deadline_expired');
     } else {
       queueMicrotask(() => {
-        void this.applyPolicy(approval.id).catch(() => {
+        void this.applyPolicy(approval.id, initialRisk).catch((err) => {
           /* unavailable policy leaves visible pending; no fallback */
+          console.warn(
+            `[requests-default] 审批策略评估失败 (${approval.id}):`,
+            err instanceof Error ? err.message : String(err),
+          );
         });
       });
     }
@@ -671,7 +676,23 @@ export class RequestBroker {
     return { ...result, policyInstanceId: binding.instanceId, policyRevision };
   }
 
-  private async applyPolicy(id: string) {
+  private findInteractionProvider(toolName: string | undefined) {
+    if (!toolName) return undefined;
+    const match = /\b(hm_web_use|hm_computer_use)\b/.exec(toolName);
+    if (!match) return undefined;
+    const normalized = match[1]!;
+    const pm = this.deps.getPluginManager();
+    for (const { instanceId } of pm.host.listServiceProviders('session.interaction.internal')) {
+      const svc = pm.host.getServiceByInstance<import('../interaction/tools.js').InteractionProvider>(
+        instanceId,
+        'session.interaction.internal',
+      );
+      if (svc?.describeDescriptor?.().name === normalized) return { name: normalized, service: svc };
+    }
+    return undefined;
+  }
+
+  private async applyPolicy(id: string, initialRisk: ApprovalRequest['riskLevel']) {
     let fact = this.get(id);
     if (!fact || fact.status !== 'pending') return;
     const external = this.legacyAnnotators(fact.workspaceId);
@@ -684,23 +705,34 @@ export class RequestBroker {
     const a = fact.approval as unknown as ApprovalRequest;
     const s = await this.readSession(a.sessionId);
     if (!s) return;
-    const result = await this.evaluate(
-      {
-        requestId: id,
-        sessionId: a.sessionId,
-        workspaceId: s.workspaceId,
-        mode: s.permissionMode,
-        kind: a.kind ?? 'command_approval',
-        toolName: a.toolName,
-        toolKind: a.toolKind,
-        readOnly: a.toolKind === 'file_read' || a.toolKind === 'search',
-        riskLevel: a.riskLevel,
-        supportedDecisions: a.supportedDecisions ?? ['allow_once', 'deny'],
-        source: fact.origin.runtimeId ? 'native' : fact.origin.connectionId === 'model_tool' ? 'model_tool' : 'cli',
-        args: a.kind === 'secret_request' ? undefined : (a.input as Record<string, unknown>),
-      },
-      fact.policyInstanceId,
-    );
+    const interactionMatch = this.findInteractionProvider(a.toolName);
+    const interactionGrantActive = interactionMatch
+      ? Boolean(interactionMatch.service.hasActiveGrant?.(a.sessionId))
+      : undefined;
+    // A directory grant only removes the workspace-boundary escalation. All other
+    // annotations, native warnings, permission modes and policy denials still apply.
+    const scopedEdit = (s.permissionMode==='auto' || s.permissionMode==='accept_edits')
+      && (initialRisk==='low'||initialRisk==='medium') && a.riskLevel==='high'
+      && a.annotations?.some(n=>n.label==='越界路径访问 (工作区外部)' && n.pluginId===REQUESTS_PLUGIN_ID)
+      && a.annotations.every(n=> (n.pluginId===REQUESTS_PLUGIN_ID && n.label==='越界路径访问 (工作区外部)')
+        || ![n.risk,n.severity].some(level=>level==='high'||level==='critical'))
+      && this.rules.editGrants.covers(a);
+    const policyInput = {
+      requestId: id,
+      sessionId: a.sessionId,
+      workspaceId: s.workspaceId,
+      mode: s.permissionMode,
+      kind: a.kind ?? 'command_approval',
+      toolName: a.toolName,
+      toolKind: a.toolKind,
+      readOnly: a.toolKind === 'file_read' || a.toolKind === 'search',
+      riskLevel: scopedEdit ? initialRisk : a.riskLevel,
+      supportedDecisions: a.supportedDecisions ?? ['allow_once', 'deny'],
+      source: fact.origin.runtimeId ? 'native' : fact.origin.connectionId === 'model_tool' ? 'model_tool' : 'cli',
+      args: a.kind === 'secret_request' ? undefined : (a.input as Record<string, unknown>),
+      ...(interactionGrantActive !== undefined ? { interactionGrantActive } : {}),
+    } as import('@harnessmate/plugin-api').RequestPolicyInputDto;
+    const result = await this.evaluate(policyInput, fact.policyInstanceId);
     const current = this.get(id);
     if (!current || current.status !== 'pending' || current.version !== fact.version) return;
     this.transaction(() => {
@@ -708,7 +740,7 @@ export class RequestBroker {
       this.commit(id);
     });
     this.changed(id);
-    if (result.decision === 'ask') return;
+    if (result.decision === 'ask' || (scopedEdit && result.decision==='allow' && !this.rules.editGrants.covers(a))) return;
     const decision = result.decision === 'deny' ? 'deny' : result.scope === 'session' ? 'allow_session' : 'allow_once';
     if (!(a.supportedDecisions ?? ['allow_once', 'deny']).includes(decision)) return;
     await this.resolve({
@@ -800,6 +832,19 @@ export class RequestBroker {
       this.project(a.sessionId);
     });
     if (!accepted) return { accepted: false, conflict: true, request: this.get(a.id)! };
+    if (decision && decision !== 'deny' && input.actor !== 'auto') {
+      const interactionMatch = this.findInteractionProvider(a.toolName);
+      if (interactionMatch && !interactionMatch.service.hasActiveGrant?.(a.sessionId)) {
+        try {
+          interactionMatch.service.grantFromApproval?.(a.sessionId, a.input as Record<string, unknown> | undefined);
+        } catch (err) {
+          console.warn(
+            `[requests-default] 创建交互授权失败 (${interactionMatch.name}):`,
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      }
+    }
     this.clearTimer(a.id);
     this.changed(a.id);
     await this.deliver(a.id, { ...input, decision: decision ?? undefined });

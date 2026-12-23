@@ -52,6 +52,7 @@ export function invalidateAccountUsage(plugins: PluginManager, instanceId: strin
 }
 
 export interface ModelToolRouter {
+  readonly interactions?: import('../../plugins/interaction/tools.js').InteractionRouter;
   readonly instanceId: string;
   readonly generation: string;
   list(session: Session): ToolDescriptor[];

@@ -34,7 +34,15 @@ export function registerPluginSettings(app: FastifyInstance, manager: PluginMana
       }
       const owned = config.pluginConfig ??= {};
       const previous = owned[id];
-      owned[id] = body.config;
+      const nextConfig: Record<string, unknown> = { ...body.config };
+      // Protect account/custom-engine collections from accidental wholesale replacement when omitted.
+      if (descriptor.pluginId === 'core.harness.agy' && nextConfig.profiles === undefined && previous?.profiles !== undefined) {
+        nextConfig.profiles = previous.profiles;
+      }
+      if (descriptor.pluginId === 'core.harness.acp' && nextConfig.customHarnesses === undefined && previous?.customHarnesses !== undefined) {
+        nextConfig.customHarnesses = previous.customHarnesses;
+      }
+      owned[id] = nextConfig;
       const existing = manager.getComposition().entries.find(e => e.id === id);
       try { await manager.upsertCompositionInstance({ id, name: descriptor.pluginId, disabled: existing?.disabled, bindings: existing?.bindings, config: {} }); }
       catch (error) { if (previous === undefined) delete owned[id]; else owned[id] = previous; throw error; }

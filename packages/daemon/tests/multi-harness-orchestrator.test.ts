@@ -58,7 +58,7 @@ function initTempGitRepo(prefix = 'hm-orch-repo-'): string {
 
 async function waitForCondition(
   predicate: () => boolean,
-  timeoutMs = 12_000,
+  timeoutMs = process.env.HM_ORCHESTRATION_TEST_BUNDLE_ROOT ? 45_000 : 12_000,
   intervalMs = 25,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -219,7 +219,7 @@ async function createTestDaemon(
   opts?: { dataDir?: string; enableOrchestrator?: boolean },
 ): Promise<DaemonInstance> {
   const dataDir = opts?.dataDir ?? makeTempDir('hm-orch-data-');
-  const daemon = createDaemon({ dataDir, port: 0, customAdapters: adapters, webDistDir: null });
+  const daemon = createDaemon({ dataDir, port: 0, customAdapters: adapters, webDistDir: null, bundledPluginsDir: process.env.HM_ORCHESTRATION_TEST_BUNDLE_ROOT });
   await daemon.pluginManager.reloadAll();
   await daemon.app.ready();
   if (opts?.enableOrchestrator !== false) {
@@ -361,6 +361,22 @@ describe('Phase 3.2 · Multi-Harness Parallel Orchestrator (Scenario D)', { time
     expect(parsed.ok).toBe(true);
     expect(parsed.subagent.isolation).toBe('read_only');
     expect(parsed.subagent.worktreePath).toBeNull();
+
+    // 3. The coordinator can deliberately choose direct editing without a worktree.
+    const sharedArgs = { targetInstanceId: 'orch-reviewer', roleTitle: 'Shared Writer', prompt: '__HOLD__ write later', isolation: 'shared_write', requestedApprovalPolicy: 'manual' };
+    const sharedRes = await callMcp(daemon, mcpToken, 'tools/call', { name: 'hm_delegate_task', arguments: sharedArgs });
+    expect(sharedRes.body.result.isError).toBeUndefined();
+    const shared = JSON.parse(sharedRes.body.result.content[0].text).subagent;
+    expect(shared.isolation).toBe('shared_write');
+    expect(shared.worktreePath).toBeNull();
+    expect(workerAdapter.sessions.at(-1)?.config.cwd).toBe(nonGitDir);
+    const duplicate = await callMcp(daemon, mcpToken, 'tools/call', { name: 'hm_delegate_task', arguments: sharedArgs });
+    expect(duplicate.body.result.isError).toBe(true);
+    expect(duplicate.body.result.content[0].text).toContain('Another worker is writing');
+    const listed = await callMcp(daemon, mcpToken, 'tools/call', { name: 'hm_list_subagents', arguments: {} });
+    const board = JSON.parse(listed.body.result.content[0].text);
+    expect(board.cohorts.find((c: { cohortId: string }) => c.cohortId === shared.cohortId).continuation).toBe('waiting_for_workers');
+    await daemon.sessionManager.getOrchestratorService(parent.id).stopSubagent(shared.subagentId);
   });
 
   it('routes a same-name harness switch to a distinct provider without reusing the old native thread', async () => {
@@ -542,7 +558,9 @@ describe('Phase 3.2 · Multi-Harness Parallel Orchestrator (Scenario D)', { time
     });
     parentAdapter.sessions[0]!.emit({ type: 'turn.completed', turnId: parentTurn.turnId });
 
-    await waitForCondition(() => parentAdapter.sessions[0]!.turns.length === 2);
+    await waitForCondition(() => parentAdapter.sessions[0]!.turns.length === 2).catch((error) => {
+      throw new Error(JSON.stringify({ status: daemon.store.getSession(parent.id)?.status, wakeups: orch.getWakeupCount(parent.id), turnCounts: parentAdapter.sessions.map((item) => item.turns.length) }), { cause: error });
+    });
     // Give any stray microtasks a moment to prove no duplicate wakeup occurs
     await new Promise((r) => setTimeout(r, 80));
 
@@ -624,7 +642,10 @@ describe('Phase 3.2 · Multi-Harness Parallel Orchestrator (Scenario D)', { time
         daemon.store.getSubagentRun(subBackend.subagentId)!.status === 'completed' &&
         daemon.store.getSubagentRun(subTests.subagentId)!.status === 'completed' &&
         daemon.store.getSubagentRun(subConflict.subagentId)!.status === 'completed',
-    );
+    ).catch((error) => {
+      const runs = [subBackend, subTests, subConflict].map((item) => daemon.store.getSubagentRun(item.subagentId));
+      throw new Error(JSON.stringify(runs.map((run) => ({ status: run?.status, error: run?.error }))), { cause: error });
+    });
 
     // Physical Worktree isolation verification: main repo untouched, children don't cross-contaminate
     expect(fs.existsSync(path.join(repo, 'backend.ts'))).toBe(false);

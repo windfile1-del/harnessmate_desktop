@@ -1197,7 +1197,7 @@ export type PortableSessionBundleV2 = z.infer<typeof PortableSessionBundleV2Sche
 
 // ── Multi-Harness Parallel Orchestrator (Scenario D) ───────────────────
 
-export const SubagentIsolationSchema = z.enum(['read_only', 'worktree_write']);
+export const SubagentIsolationSchema = z.enum(['read_only', 'worktree_write', 'shared_write']);
 export type SubagentIsolation = z.infer<typeof SubagentIsolationSchema>;
 
 export const SubagentStatusSchema = z.enum([

@@ -1,7 +1,8 @@
 import { AtelierSelect } from './AtelierSelect';
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import type { ForkSessionResult, GitDryRunMergeResult, GitFileDiffResult, HarnessInfo, OrchestratorBoardResponse, PortableSessionBundleV2, Session, SubagentMergeBackResult, SubagentRunRecord } from '@harnessmate/protocol';
-import { getCliEngineVisual } from './engine-profiles';
+import type { ForkSessionResult, GitDryRunMergeResult, GitFileDiffResult, HarnessInfo, OrchestratorBoardResponse, PortableSessionBundleV2, Session, SubagentIsolation, SubagentMergeBackResult, SubagentRunRecord } from '@harnessmate/protocol';
+import type { RuntimeRequestDto } from '@harnessmate/plugin-api';
+import { EngineLogo } from './brand-icons';
 import { disabledProvider, ServiceNotice } from './OptionalService';
 import { Empty, Icon, Page, Ribbon, Surface } from './blue-ui';
 import type { DeskApp } from './desk-types';
@@ -12,12 +13,113 @@ const problem = (e: unknown) => e instanceof Error ? e.message : '请求未能�
 const status: Record<SubagentRunRecord['status'],string> = {
   queued:'尚未启动',running:'执行中',awaiting_approval:'等待审批',completed:'待审查',failed:'失败',stopped:'已停止',
 };
+const permissionLabel: Record<string, string> = {
+  plan: '只读规划', manual: '受控审批', accept_edits: '自动编辑', auto: '全自动',
+};
+const isolationLabel = (mode?: SubagentIsolation) => mode === 'shared_write' ? '共享工作区写入' : mode === 'read_only' ? '只读调研' : 'Worktree 写入';
+const isActiveStatus = (s?: SubagentRunRecord['status']) => s === 'queued' || s === 'running' || s === 'awaiting_approval';
 const label = (h: HarnessInfo | undefined) => h?.displayName ?? '引擎未提供';
 const ready = (h: HarnessInfo) => h.health==='ready';
 const idOf = (h: HarnessInfo) => h.instanceId ?? h.id;
-type LocalBatch = {id:string;parent:string;title:string;lanes:{engine:string;prompt:string}[]};
+type LocalBatch = {id:string;parent:string;title:string;lanes:{engine:string;model?:string;prompt:string}[]};
 type DryRun = {dryRun:GitDryRunMergeResult};
 type DiffLine = {n:string;text:string;kind?:string};
+const CUSTOM_MODEL_VALUE = '__custom__';
+
+function ModelPickerField({
+  label: fieldLabel,
+  harness,
+  value,
+  onChange,
+  disabled,
+  name,
+}: {
+  label: string;
+  harness?: HarnessInfo;
+  value: string;
+  onChange: (model: string) => void;
+  disabled?: boolean;
+  name?: string;
+}) {
+  const models = harness?.models ?? [];
+  const inCatalog = !value || models.some((m) => m.id === value);
+  const [customMode, setCustomMode] = useState(false);
+  const showCustom = customMode || (!inCatalog && Boolean(value));
+  const selectValue = showCustom ? CUSTOM_MODEL_VALUE : value;
+  const defaultHint = harness?.defaultModelId ? `引擎默认 (${harness.defaultModelId})` : '引擎默认模型';
+
+  return (
+    <div className="field" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+      <span>{fieldLabel}</span>
+      <AtelierSelect
+        name={name}
+        aria-label={fieldLabel}
+        value={selectValue}
+        disabled={disabled}
+        onChange={(e) => {
+          const next = e.target.value;
+          if (next === CUSTOM_MODEL_VALUE) {
+            setCustomMode(true);
+            return;
+          }
+          setCustomMode(false);
+          onChange(next);
+        }}
+      >
+        <option value="">{defaultHint}</option>
+        {models.map((m) => {
+          const groupTag = m.group ? ` · ${m.group}` : '';
+          const titleText = m.displayName && m.displayName !== m.id
+            ? `${m.displayName} (${m.id})${groupTag}`
+            : `${m.id}${groupTag}`;
+          return (
+            <option key={m.id} value={m.id}>
+              {titleText}
+            </option>
+          );
+        })}
+        <option value={CUSTOM_MODEL_VALUE}>手动输入其他模型 ID…</option>
+      </AtelierSelect>
+      {showCustom && (
+        <input
+          type="text"
+          maxLength={120}
+          disabled={disabled}
+          aria-label={`${fieldLabel}（自定义 ID）`}
+          placeholder="输入精确模型 ID，留空则使用引擎默认"
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+        />
+      )}
+    </div>
+  );
+}
+
+async function openChildApproval(app: DeskApp, childSessionId: string) {
+  const child = app.sessions.find((s) => s.id === childSessionId);
+  try {
+    const res = await app.api.invoke<{ requests: RuntimeRequestDto[] }>(
+      'runtime.requests.v1',
+      'snapshot',
+      [{ sessionId: childSessionId, includeHistory: false }],
+      { sessionId: childSessionId, workspaceId: child?.workspaceId ?? app.workspace?.id },
+    );
+    const pending = res.requests.filter(
+      (r) => r.sessionId === childSessionId && r.status === 'pending' && !r.closed && r.deadlineAtMs > Date.now(),
+    );
+    if (pending.length === 1 && pending[0]) {
+      app.go('approval-detail', pending[0].requestId, 'parallel:' + childSessionId);
+      return;
+    }
+    if (pending.length > 1) {
+      app.go('approval', childSessionId, 'queue');
+      return;
+    }
+  } catch {
+    // Fall back to approval queue or child session
+  }
+  app.go('approval', childSessionId, 'queue');
+}
 
 function Row({title,detail,action}:{title:ReactNode;detail?:ReactNode;action?:ReactNode}) {
   return <div className="route-row"><div className="fit"><strong>{title}</strong>{detail&&<p>{detail}</p>}</div>{action}</div>;
@@ -29,8 +131,7 @@ function EngineRows({engines,caption,value,onChange}:{engines:readonly HarnessIn
   const name=useId();
   return <fieldset className="p7-control p7-engine-control"><legend>{caption}</legend><div className="p7-engine-cards">
     {engines.map(h=>{
-      const visual = getCliEngineVisual(h.kind, h.id);
-      return <label className="p7-engine-card" data-engine={h.kind} key={h.id}><input type="radio" name={name} aria-label={label(h)} checked={value===idOf(h)} disabled={!ready(h)} onChange={()=>onChange(idOf(h))}/><span className="p7-card-main"><span className={`eng-icon ${visual.toneClass}`}><Icon name={visual.icon} size={14}/></span><span><strong>{label(h)}</strong><small>{ready(h)?'本机已就绪':'不可用'}</small></span><span className="p7-engine-seal" aria-hidden="true"><Icon name="check" size={13}/></span></span></label>;
+      return <label className="p7-engine-card" data-engine={h.kind} key={h.id}><input type="radio" name={name} aria-label={`${label(h)} (${idOf(h)})`} checked={value===idOf(h)} disabled={!ready(h)} onChange={()=>onChange(idOf(h))}/><span className="p7-card-main"><EngineLogo kind={h.kind} id={h.id} size={16}/><span><strong>{label(h)}</strong><small><code>{idOf(h)}</code> · {ready(h)?'本机已就绪':'不可用'}</small></span><span className="p7-engine-seal" aria-hidden="true"><Icon name="check" size={13}/></span></span></label>;
     })}
   </div>{!engines.length&&<p className="no-data">没有配置本机引擎。</p>}</fieldset>;
 }
@@ -67,6 +168,14 @@ function ParallelWorkspace({app}:{app:DeskApp}) {
   const [titles,setTitles]=useState({title:'',taskA:'',taskB:''});
   const [pickA,setPickA]=useState('');
   const [pickB,setPickB]=useState('');
+  const [modelA,setModelA]=useState('');
+  const [modelB,setModelB]=useState('');
+  const [showSingleForm,setShowSingleForm]=useState(false);
+  const [singleTarget,setSingleTarget]=useState('');
+  const [singleIsolation,setSingleIsolation]=useState<SubagentIsolation>('worktree_write');
+  const [singleRole,setSingleRole]=useState('');
+  const [singleModel,setSingleModel]=useState('');
+  const [singlePrompt,setSinglePrompt]=useState('');
   const running=useRef(false);
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
@@ -100,6 +209,61 @@ function ParallelWorkspace({app}:{app:DeskApp}) {
   const primaryEngine=app.harnesses.find(h=>ready(h)&&idOf(h)===app.session?.harnessId)??app.harnesses.find(ready);
   const a=pickA|| (primaryEngine?idOf(primaryEngine):'');
   const b=pickB|| (primaryEngine?idOf(primaryEngine):'');
+  const singleEngine=singleTarget||(primaryEngine?idOf(primaryEngine):'');
+  const harnessA=app.harnesses.find(h=>idOf(h)===a||h.id===a);
+  const harnessB=app.harnesses.find(h=>idOf(h)===b||h.id===b);
+  const singleHarness=app.harnesses.find(h=>idOf(h)===singleEngine||h.id===singleEngine);
+  const quotaReached=Boolean(parentBoard&&parentBoard.activeCount>=parentBoard.maxConcurrent);
+  const depthReached=Boolean(parentBoard&&parentBoard.currentDepth>=parentBoard.maxDepth);
+
+  async function runSingle(e:FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if(!parentId||!parentBoard?.enabled||!singleEngine||!singleRole.trim()||!singlePrompt.trim())return;
+    if(quotaReached||depthReached)return;
+    const modeDesc=singleIsolation==='read_only'
+      ?'将在只读隔离模式下运行（不创建独立工作树，不可写入文件）。'
+      :'将在独立 Git 工作树中运行，改动需经审查后才能合回。';
+    if(!await app.confirm('派发单路子任务？',`目标实例：${singleEngine}。${modeDesc}将启动真实引擎并消耗额度。`))return;
+    await handle(async()=>{
+      const {subagent}=await api.request<{subagent:SubagentRunRecord}>(endpoint(parentId)+'/subagents',{
+        method:'POST',
+        body:{
+          targetInstanceId:singleEngine,
+          roleTitle:singleRole.trim(),
+          prompt:singlePrompt.trim(),
+          isolation:singleIsolation,
+          ...(singleModel.trim()?{model:singleModel.trim()}:{}),
+        },
+      });
+      setSingleRole('');
+      setSingleModel('');
+      setSinglePrompt('');
+      setShowSingleForm(false);
+      app.notify(`子任务已派发（${subagent.targetInstanceId}）`,'ok');
+      setBoard(null);
+      restart();
+      opens('batch-view',subagent.cohortId);
+    });
+  }
+
+  async function stopRun(run:SubagentRunRecord) {
+    if(!await app.confirm('停止运行中的子任务？',`将中断「${run.roleTitle}」（${run.targetInstanceId}），已创建的工作树和分支会保留以便核查。`))return;
+    await handle(async()=>{
+      await api.request(subEndpoint(run.subagentId)+'/stop',{method:'POST',body:{reason:'用户在并行工作台手动停止'}});
+      app.notify('已停止子任务','ok');
+      restart();
+    });
+  }
+  async function deleteRun(run:SubagentRunRecord) {
+    const canDelete=!isActiveStatus(run.status)&&(!run.worktreePath||run.worktreeCleaned||Boolean(run.mergedAt));
+    if(!canDelete)return;
+    if(!await app.confirm('删除子任务历史记录？',`将移除「${run.roleTitle}」（${run.subagentId}）的历史记录，不影响已合并的代码或仍保留的子会话。`))return;
+    await handle(async()=>{
+      await api.request(subEndpoint(run.subagentId),{method:'DELETE'});
+      app.notify('已删除子任务记录','ok');
+      restart();
+    });
+  }
   async function runBatch() {
     if(!planned||!parentId||!parentBoard?.enabled)return;
     const launch=planned.lanes.filter((_lane,index)=>!selected?.subagents.some(child=>child.roleTitle===laneTitle(planned,index)));
@@ -109,7 +273,7 @@ function ParallelWorkspace({app}:{app:DeskApp}) {
     try{
       for(const [i,lane] of planned.lanes.entries()){
         if(!launch.includes(lane))continue;
-        const {subagent}=await api.request<{subagent:SubagentRunRecord}>(endpoint(parentId)+'/subagents/manual-review',{method:'POST',body:{targetInstanceId:lane.engine,roleTitle:laneTitle(planned,i),prompt:lane.prompt,isolation:'worktree_write',cohortId:planned.id,requestedApprovalPolicy:'manual'}});
+        const {subagent}=await api.request<{subagent:SubagentRunRecord}>(endpoint(parentId)+'/subagents/manual-review',{method:'POST',body:{targetInstanceId:lane.engine,roleTitle:laneTitle(planned,i),prompt:lane.prompt,isolation:'worktree_write',cohortId:planned.id,requestedApprovalPolicy:'manual',...(lane.model?.trim()?{model:lane.model.trim()}:{})}});
         if(subagent?.parentContinuation!=='manual')throw Error('后端没有确认手动继续模式，已停止派发。请检查已创建分支。');
       }
       app.notify('并行分支已派发','ok');
@@ -119,7 +283,7 @@ function ParallelWorkspace({app}:{app:DeskApp}) {
     e.preventDefault();
     if(!parentId||!parentBoard?.enabled||!a||!b||!titles.title.trim()||!titles.taskA.trim()||!titles.taskB.trim())return;
     if(!app.harnesses.some(h=>ready(h)&&idOf(h)===a)||!app.harnesses.some(h=>ready(h)&&idOf(h)===b))return;
-    const draft={id:crypto.randomUUID(),parent:parentId,title:titles.title.trim(),lanes:[{engine:a,prompt:titles.taskA.trim()},{engine:b,prompt:titles.taskB.trim()}]};
+    const draft={id:crypto.randomUUID(),parent:parentId,title:titles.title.trim(),lanes:[{engine:a,...(modelA.trim()?{model:modelA.trim()}:{}),prompt:titles.taskA.trim()},{engine:b,...(modelB.trim()?{model:modelB.trim()}:{}),prompt:titles.taskB.trim()}]};
     setBatch(draft);setError('');opens('batch-view',draft.id);
   }
   if(route.page==='work-fork'||route.page==='work-export'){
@@ -127,53 +291,110 @@ function ParallelWorkspace({app}:{app:DeskApp}) {
     if(!session)return <Page page={route.page} title="会话不可用"><Empty title="找不到该会话"/></Page>;
     return route.page==='work-fork'?<ForkPage key={session.id} app={app} session={session}/>:<ExportPage key={session.id} app={app} session={session}/>;
   }
-  if(route.page==='parallel')return <Page page="parallel" title="并行工作台" description="给相互独立的任务各开一份工作树；逐路审查，再合回主会话。" actions={<Button icon="plus" primary onClick={()=>app.go('batch-new')}>新建并行任务</Button>}>
-    <Ribbon title="先分开跑，再集中审查" description="逐路核对真实变更。启动和合回都必须由你确认。"/>
+  if(route.page==='parallel')return <Page page="parallel" title="并行工作台" description="给相互独立的任务各开一份工作树或只读子代理；逐路审查，再合回主会话。" actions={<div className="flex">
+    {parentBoard?.enabled&&<Button icon="play" disabled={busy||quotaReached||depthReached} onClick={()=>setShowSingleForm(v=>!v)}>{showSingleForm?'收起单路派发':'单路快速派发'}</Button>}
+    <Button icon="plus" primary onClick={()=>app.go('batch-new')}>新建并行任务</Button>
+  </div>}>
+    <Ribbon title="先分开跑，再集中审查" description="支持单路只读/写入派发与两路工作树批次；启动、停止和合回均由你确认。"/>
+    {parentBoard?.enabled&&<Surface title="并行编排配额">
+      <Row title="运行配额与边界" detail={`${parentBoard.activeCount} / ${parentBoard.maxConcurrent} 运行中 · 嵌套深度 ${parentBoard.currentDepth}/${parentBoard.maxDepth} · 权限封顶 ${permissionLabel[parent?.permissionMode??'manual']??parent?.permissionMode??'受控审批'}`} action={<Button onClick={restart}>刷新状态</Button>}/>
+    </Surface>}
+    {showSingleForm&&parentBoard?.enabled&&<Surface title="单路快速派发">
+      <form className="detail-form" data-form="single-delegate" onSubmit={e=>void runSingle(e)}>
+        <div className="detail-cols">
+          <label className="field">目标引擎实例（含实例 ID）
+            <AtelierSelect aria-label="目标引擎实例" value={singleEngine} onChange={e=>{setSingleTarget(e.target.value);setSingleModel('');}}>
+              {app.harnesses.map(h=><option key={h.id} value={idOf(h)} disabled={!ready(h)}>{label(h)} ({idOf(h)}){ready(h)?'':' · 不可用'}</option>)}
+            </AtelierSelect>
+          </label>
+          <label className="field">隔离模式
+            <AtelierSelect aria-label="隔离模式" value={singleIsolation} onChange={e=>setSingleIsolation(e.target.value as SubagentIsolation)}>
+              <option value="worktree_write">Worktree 隔离写入（需 Git 仓库）</option>
+                <option value="shared_write">共享工作区直接写入（不隔离）</option>
+              <option value="read_only">只读调研 / 审查（需引擎支持严格只读）</option>
+            </AtelierSelect>
+          </label>
+        </div>
+        <div className="detail-cols">
+          <label className="field">子任务角色标题<input name="roleTitle" required maxLength={160} placeholder="例如：代码安全审查 / 后端 API 实现" value={singleRole} onChange={e=>setSingleRole(e.target.value)}/></label>
+          <ModelPickerField name="model" label="指定模型（可选）" harness={singleHarness} value={singleModel} onChange={setSingleModel} disabled={busy}/>
+        </div>
+        <label className="field">任务说明<textarea name="prompt" rows={3} required maxLength={40000} placeholder="描述要委派给该子代理的具体目标与输出要求…" value={singlePrompt} onChange={e=>setSinglePrompt(e.target.value)}/></label>
+        {error&&<p role="alert">{error}</p>}
+        <div className="form-foot">
+          <Button onClick={()=>setShowSingleForm(false)}>取消</Button>
+          <button type="submit" className="btn primary" disabled={busy||!singleEngine||!singleRole.trim()||!singlePrompt.trim()||quotaReached||depthReached}>派发子任务</button>
+        </div>
+      </form>
+    </Surface>}
     <Surface title="并行批次">
       {!parent&&<div className="desk-clear" role="status">请先选择作为合回目标的主会话。
         <button type="button" className="btn" onClick={()=>app.openDialog('palette')}>选择会话</button></div>}
       {parent&&boardError&&<p role="alert">无法读取并行批次：{boardError}</p>}
       {parent&&!parentBoard&&!boardError&&<p role="status">正在读取并行批次…</p>}
       {parentBoard&&!parentBoard.enabled&&<p>当前会话未启用并行编排服务。</p>}
-      {!!parentBoard?.enabled&&!parentBoard.cohorts.length&&!planned&&<p>还没有并行任务。可先拟好两路独立任务，再确认启动。</p>}
+      {!!parentBoard?.enabled&&!parentBoard.cohorts.length&&!planned&&<p>还没有并行任务。可使用上方「单路快速派发」或「新建并行任务」创建。</p>}
       {batch && batch.parent===parentId&&!parentBoard?.cohorts.some(c=>c.cohortId===batch.id)&&<Row title={batch.title} detail="尚未启动" action={<Button onClick={()=>opens('batch-view',batch.id)}>打开批次</Button>}/>}
-      {parentBoard?.cohorts.map(c=><Row key={c.cohortId} title={batch?.id===c.cohortId?batch.title:c.subagents[0]?.roleTitle?.replace(/ · A$/,'')??c.cohortId} detail={c.runningCount?'执行中':c.subagents.every(s=>s.mergedAt)?'已合回':c.status==='completed'?'等待审查':'查看状态'} action={<Button onClick={()=>opens('batch-view',c.cohortId)}>打开批次</Button>}/>)}
+      {parentBoard?.cohorts.map(c=>{
+        const summaryTitle=batch?.id===c.cohortId?batch.title:c.subagents[0]?.roleTitle?.replace(/ · [AB]$/,'')??c.cohortId;
+        const targets=[...new Set(c.subagents.map(s=>s.targetInstanceId))].join(' / ');
+        const hasWait=c.subagents.some(s=>s.status==='awaiting_approval');
+        const allReadOnly=c.subagents.length>0&&c.subagents.every(s=>s.isolation==='read_only');
+        const containsWorktree=c.subagents.some(s=>s.isolation==='worktree_write');
+        const stateText=hasWait?'等待审批':c.runningCount?`执行中 (${c.runningCount})`:allReadOnly?'只读已完成':!containsWorktree?(c.status==='completed'?'共享写入已完成':'查看状态'):c.subagents.filter(s=>s.isolation==='worktree_write').every(s=>s.mergedAt)?'已合回':c.status==='completed'?'等待审查':'查看状态';
+        return <Row key={c.cohortId} title={summaryTitle} detail={`${stateText} · ${c.subagents.length} 路 · 实例 ${targets}`} action={<Button onClick={()=>opens('batch-view',c.cohortId)}>打开批次</Button>}/>;
+      })}
     </Surface>
   </Page>;
   if(route.page==='batch-new')return <Page page="batch-new" title="新建并行任务" description="预先安排两条隔离任务。本页不会启动任何进程。" returnTo={{label:'返回并行工作台',onClick:()=>app.go('parallel')}}>
     <div className="detail-cols"><Surface title="任务分工"><form className="detail-form" data-form="batch-new" onSubmit={plan}>
       <label className="field">批次名称<input name="title" placeholder="例如：重连修复与验证" required maxLength={150} value={titles.title} onChange={e=>setTitles({...titles,title:e.target.value})}/></label>
       <div className="p7-batch-inputs"><section><label className="field">任务 A<input name="taskA" placeholder="描述分支 A 的实现或排查目标…" required maxLength={4000} value={titles.taskA} onChange={e=>setTitles({...titles,taskA:e.target.value})}/></label>
-        <EngineRows caption="引擎 A" engines={app.harnesses} value={a} onChange={setPickA}/></section>
+        <EngineRows caption="引擎 A" engines={app.harnesses} value={a} onChange={next=>{setPickA(next);setModelA('');}}/>
+        <ModelPickerField name="modelA" label="模型 A（可选）" harness={harnessA} value={modelA} onChange={setModelA} disabled={busy}/></section>
         <section><label className="field">任务 B<input name="taskB" placeholder="描述分支 B 的实现或验证目标…" required maxLength={4000} value={titles.taskB} onChange={e=>setTitles({...titles,taskB:e.target.value})}/></label>
-        <EngineRows caption="引擎 B" engines={app.harnesses} value={b} onChange={setPickB}/></section></div>
+        <EngineRows caption="引擎 B" engines={app.harnesses} value={b} onChange={next=>{setPickB(next);setModelB('');}}/>
+        <ModelPickerField name="modelB" label="模型 B（可选）" harness={harnessB} value={modelB} onChange={setModelB} disabled={busy}/></section></div>
       <div className="form-foot"><button type="submit" className="btn primary" disabled={!parentBoard?.enabled||!a||!b}>准备两条工作树</button></div>
       {!parentBoard?.enabled&&<p role="status">{boardError||(!parent?'请先打开主会话。':'并行编排尚未就绪。')}</p>}
     </form></Surface><Surface title="合回目标"><Row title="主会话" detail={parent?.title??app.workspace?.name??'未选择'}/><Row title="隔离方式" detail="分别使用真实独立工作树，未审查不得合回"/><Row title="操作边界" detail="确认启动后才创建工作树并运行引擎"/></Surface></div>
   </Page>;
-  if(route.page==='batch-detail'&&branch&&parent&&selected)return <BranchPage key={branch.subagentId} app={app} branch={branch} finished={selected.subagents.every(s=>s.status==='completed')} back={()=>opens('batch-view',selected.cohortId)} refreshed={restart}/>;
+  if(route.page==='batch-detail'&&branch&&parent&&selected)return <BranchPage key={branch.subagentId} app={app} branch={branch} finished={branch.status==='completed'} back={()=>opens('batch-view',selected.cohortId)} refreshed={restart}/>;
   if(!selected&&!planned)return <Page page="batch-view" title="并行批次" returnTo={{label:'返回并行工作台',onClick:()=>app.go('parallel')}}><Empty title={boardError||(!parentBoard?'正在读取运行状态…':'找不到该批次')}/></Page>;
 
   const nodes=planned ? planned.lanes.map((lane,i)=>({name:lane.prompt,engine:lane.engine,run:selected?.subagents.find(run=>run.roleTitle===laneTitle(planned,i))})) :
     selected!.subagents.map(run=>({name:run.roleTitle,engine:run.targetInstanceId,run}));
   const count=nodes.filter(l=>l.run?.status==='completed').length;
-  const merged=nodes.filter(l=>l.run?.mergedAt).length;
-  const complete=Boolean(nodes.length)&&merged===nodes.length;
-  const current=count===nodes.length?(complete?2:1):0;
-  return <Page page="batch-view" title={planned?.title??selected?.subagents[0]?.roleTitle?.replace(/ · A$/,'')??'并行批次'} description={'并行批次 · 合回目标：'+(parent?.title??'未绑定会话')} returnTo={{label:'返回并行工作台',onClick:()=>app.go('parallel')}}>
+  const writeNodes=nodes.filter(l=>l.run?.isolation==='worktree_write'||!l.run);
+  const allReadOnly=nodes.length>0&&nodes.every(l=>l.run?.isolation==='read_only');
+  const allNoMerge=!writeNodes.length&&nodes.length>0;
+  const sharedResult=allNoMerge&&!allReadOnly;
+  const merged=writeNodes.filter(l=>l.run?.mergedAt).length;
+  const complete=Boolean(writeNodes.length)&&merged===writeNodes.length;
+  const current=count===nodes.length?(complete||allNoMerge?2:1):0;
+  return <Page page="batch-view" title={planned?.title??selected?.subagents[0]?.roleTitle?.replace(/ · [AB]$/,'')??'并行批次'} description={(allNoMerge?'并行批次 · 协调会话：':'并行批次 · 合回目标：')+(parent?.title??'未绑定会话')} returnTo={{label:'返回并行工作台',onClick:()=>app.go('parallel')}}>
     <section className="dispatch-board" data-phase={complete?'merged':current===1?'review':selected?'running':'queued'}>
-      <div className="dispatch-top"><div className="fit"><div className="eyebrow">PARALLEL TRACKS / ISOLATED</div><p>两条分支分别运行，用真实差异逐次审查。</p></div><ol className="dispatch-docket" aria-label="当前并行步骤">{['并行运行','逐路审查','合回结果'].map((name,i)=><li key={name} aria-current={i===current?'step':undefined}><span>0{i+1}</span>{name}</li>)}</ol></div>
+      <div className="dispatch-top"><div className="fit"><div className="eyebrow">{sharedResult?'SHARED WORKSPACE / 原工作区':'PARALLEL TRACKS'}</div><p>{sharedResult?'共享写入直接修改协调者工作区，无分支需要合回。':allReadOnly?'只读子代理仅产出分析结论，不改动工作区。':'各路分支分别运行，用真实差异逐次审查。'}</p></div><ol className="dispatch-docket" aria-label="当前并行步骤">{['并行运行','逐路审查',allNoMerge?'查看结果':'合回结果'].map((name,i)=><li key={name} aria-current={i===current?'step':undefined}><span>0{i+1}</span>{name}</li>)}</ol></div>
       <div className="branch-lanes">{nodes.map(({name,engine,run},i)=>{
         const stage=run?.mergedAt?3:run?.status==='completed'?2:run?.status==='running'||run?.status==='awaiting_approval'?1:0;
-        return <article key={run?.subagentId??i} className={'branch-lane lane-'+i}><header className="lane-head"><span className="lane-letter">{String.fromCharCode(65+i)}</span><div className="fit"><div className="eyebrow">WORKTREE {String(i+1).padStart(2,'0')}</div><h2>{name}</h2></div><span className="eng-icon"><Icon name="terminal"/></span></header>
-          <div className="lane-meta"><strong>{label(app.harnesses.find(h=>idOf(h)===engine||h.id===engine))}</strong><code>{run?.branchName??'未创建'}</code><span className="badge">{run?.mergedAt?'已合回':run?status[run.status]:'待启动'}</span></div>
-          <ol className="lane-steps" aria-label="分支状态">{['待启动','正在运行','差异就绪','已合回'].map((x,j)=><li key={x} className={j<=stage?'reached':undefined} aria-current={j===stage?'step':undefined}><span/>{x}</li>)}</ol>
-          <div className="lane-foot"><span className="meta">{run?.error??(run?.status==='completed'?'可查看实际差异':run?status[run.status]:'待启动')}</span><Button disabled={!run} onClick={()=>{if(run&&route.id)opens('batch-detail',route.id,run.subagentId);}}>审查此分支</Button></div>
+        const childSess=run?app.sessions.find(s=>s.id===run.childSessionId):undefined;
+        const needsApproval=Boolean(run&&(run.status==='awaiting_approval'||(childSess?.pendingApprovalCount??0)>0));
+        const runningLane=Boolean(run&&isActiveStatus(run.status));
+        return <article key={run?.subagentId??i} className={'branch-lane lane-'+(i%2)}><header className="lane-head"><span className="lane-letter">{String.fromCharCode(65+i)}</span><div className="fit"><div className="eyebrow">{run?.isolation==='shared_write'?'SHARED WORKSPACE':run?.isolation==='read_only'?'READ-ONLY':'WORKTREE'} {String(i+1).padStart(2,'0')}</div><h2>{name}</h2></div><span className="eng-icon"><Icon name="terminal"/></span></header>
+          <div className="lane-meta"><strong>{label(app.harnesses.find(h=>idOf(h)===engine||h.id===engine))}</strong><code>{engine}</code>{run&&<span className="badge">{isolationLabel(run.isolation)}</span>}{run?.effectiveApprovalPolicy&&<span className="badge">{permissionLabel[run.effectiveApprovalPolicy]??run.effectiveApprovalPolicy}</span>}<code>{run?.isolation==='shared_write'?'原工作区（无独立分支）':run?.isolation==='read_only'?'无工作树':(run?.branchName??'未创建')}</code><span className="badge">{run?.mergedAt?'已合回':run?status[run.status]:'待启动'}</span></div>
+          <ol className="lane-steps" aria-label="分支状态">{(run?.isolation==='shared_write'?['待启动','修改原工作区','可审查工作区变更']:run?.isolation==='read_only'?['待启动','正在运行','结果就绪']:['待启动','正在运行','差异就绪','已合回']).map((x,j)=><li key={x} className={j<=stage?'reached':undefined} aria-current={j===stage?'step':undefined}><span/>{x}</li>)}</ol>
+          <div className="lane-foot"><span className="meta">{run?.error??(run?.summary?run.summary.slice(0,90):run?.status==='completed'?(run.isolation==='read_only'?'只读结论已就绪':'可查看实际差异'):run?status[run.status]:'待启动')}</span><div className="flex">
+            {needsApproval&&run&&<Button icon="shield" primary disabled={busy} onClick={()=>void openChildApproval(app,run.childSessionId)}>前往审批</Button>}
+            {runningLane&&run&&<Button icon="stop" disabled={busy} onClick={()=>void stopRun(run)}>停止</Button>}
+            {run&&!runningLane&&(!run.worktreePath||run.worktreeCleaned||Boolean(run.mergedAt))&&<Button disabled={busy} onClick={()=>void deleteRun(run)}>删除记录</Button>}
+            {run&&<Button onClick={()=>app.openSession(run.childSessionId)}>打开子会话</Button>}
+            <Button disabled={!run} onClick={()=>{if(run&&route.id)opens('batch-detail',route.id,run.subagentId);}}>{run?.isolation==='shared_write'?'查看共享写入':run?.isolation==='read_only'?'查看详情':'审查此分支'}</Button>
+          </div></div>
         </article>;
       })}</div>
-      <div className="merge-map" aria-hidden="true"><svg viewBox="0 0 800 50" preserveAspectRatio="none"><path className="merge-a" d="M195 0v9q0 18 32 18h149q24 0 24 13v10"/><path className="merge-b" d="M605 0v9q0 18-32 18H424q-24 0-24 13v10"/><circle cx="400" cy="40" r="3.8"/></svg></div>
-      <div className="merge-gate"><div className="merge-gate-mark"><Icon name="git" size={20}/></div><div className="fit"><div className="eyebrow">MERGE GATE / 合回闸口</div><h2>{complete?'已合回主会话':count===nodes.length?'可以逐路审查':'等待分支完成'}</h2><p>后端逐条检查冲突并合回；不存在一次性合并整批操作。</p></div><div className="merge-numbers"><strong>{merged} / {nodes.length}</strong><span>已合回 · {count} 路就绪</span></div>
-        {planned&&nodes.some(l=>!l.run)?<Button icon="play" primary onClick={()=>void handle(runBatch)} disabled={busy||!parentBoard?.enabled}>{selected?'启动剩余分支':'启动两路任务'}</Button>:complete&&parent?<Button primary onClick={()=>app.openSession(parent.id)}>查看合回后的主会话</Button>:parent&&nodes.length>0&&nodes.every(l=>l.run?.parentContinuation==='manual'&&['completed','failed','stopped'].includes(l.run.status))?<Button onClick={()=>app.openSession(parent.id)}>返回主会话继续</Button>:null}
+      {!allNoMerge&&<div className="merge-map" aria-hidden="true"><svg viewBox="0 0 800 50" preserveAspectRatio="none"><path className="merge-a" d="M195 0v9q0 18 32 18h149q24 0 24 13v10"/><path className="merge-b" d="M605 0v9q0 18-32 18H424q-24 0-24 13v10"/><circle cx="400" cy="40" r="3.8"/></svg></div>}
+      <div className="merge-gate"><div className="merge-gate-mark"><Icon name="git" size={20}/></div><div className="fit"><div className="eyebrow">{sharedResult?'SHARED WORKSPACE / 原工作区':allReadOnly?'READ-ONLY COHORT / 只读汇总':'MERGE GATE / 合回闸口'}</div><h2>{sharedResult?'在原工作区审查改动':allReadOnly?(count===nodes.length?'只读调研已完成':'只读子代理运行中'):complete?'已合回主会话':count===nodes.length?'可以逐路审查':'等待分支完成'}</h2><p>{sharedResult?'请直接检查原工作区变化，不执行分支合并。':allReadOnly?'只读子代理未修改任何代码，可直接打开子会话查看结论。':'后端逐条检查冲突并合回；不存在一次性合并整批操作。'}</p></div><div className="merge-numbers"><strong>{allNoMerge?`${count} / ${nodes.length}`:`${merged} / ${writeNodes.length}`}</strong><span>{allNoMerge?'已完成':`已合回 · ${count} 路就绪`}</span></div>
+        {planned&&nodes.some(l=>!l.run)?<Button icon="play" primary onClick={()=>void handle(runBatch)} disabled={busy||!parentBoard?.enabled}>{selected?'启动剩余分支':'启动两路任务'}</Button>:(complete||allNoMerge)&&parent?<Button primary onClick={()=>app.openSession(parent.id)}>{allNoMerge?'返回主会话':'查看合回后的主会话'}</Button>:parent&&nodes.length>0&&nodes.every(l=>l.run?.parentContinuation==='manual'&&['completed','failed','stopped'].includes(l.run.status))?<Button onClick={()=>app.openSession(parent.id)}>返回主会话继续</Button>:null}
       </div>{error&&<p role="alert">{error}</p>}
     </section>
   </Page>;
@@ -182,16 +403,23 @@ function laneTitle(batch:LocalBatch,index:number):string {
   return batch.title+' · '+String.fromCharCode(65+index);
 }
 
-function BranchPage({app,branch,finished,back,refreshed}:{app:DeskApp;branch:SubagentRunRecord;finished:boolean;back:()=>void;refreshed:()=>void}) {
+export function BranchPage({app,branch,finished,back,refreshed}:{app:DeskApp;branch:SubagentRunRecord;finished:boolean;back:()=>void;refreshed:()=>void}) {
   const files=branch.diffStat?.changedFiles??[];
   const [path,selectPath]=useState(files[0]??'');
   const [diff,setDiff]=useState<GitFileDiffResult|null>(null);
   const [dry,setDry]=useState<GitDryRunMergeResult|null>(null);
   const [checked,setChecked]=useState(false);
+  const [cleanupAfterMerge,setCleanupAfterMerge]=useState(false);
+  const [deleteBranchAfterMerge,setDeleteBranchAfterMerge]=useState(false);
   const [busy,setBusy]=useState(false);
   const op=useRef(false);
   const [error,setError]=useState('');
   const [diffError,setDiffError]=useState('');
+  const sharedBranch=branch.isolation==='shared_write';
+  const readOnlyBranch=branch.isolation==='read_only';
+  const childSess=app.sessions.find(s=>s.id===branch.childSessionId);
+  const needsApproval=branch.status==='awaiting_approval'||(childSess?.pendingApprovalCount??0)>0;
+  const activeBranch=isActiveStatus(branch.status);
   useEffect(()=>{
     if(!path||!files.includes(path))return;
     const c=new AbortController();
@@ -211,29 +439,61 @@ function BranchPage({app,branch,finished,back,refreshed}:{app:DeskApp;branch:Sub
   };
   const merge=async()=>{
     if(!dry?.supported||dry.hasConflicts||!checked||!finished||branch.mergedAt)return;
-    if(!await app.confirm('合并这一条真实分支？',dry.headBranch+' → '+dry.baseBranch+'。会写入目标 Git 分支。请确认已查看实际差异。'))return;
+    const extraNote=(cleanupAfterMerge?'合并后将清理隔离工作树。':'')+(deleteBranchAfterMerge?'合并后将删除临时分支。':'');
+    if(!await app.confirm('合并这一条真实分支？',dry.headBranch+' → '+dry.baseBranch+'。会写入目标 Git 分支。'+extraNote+'请确认已查看实际差异。'))return;
     const outcome=await app.api.request<SubagentMergeBackResult>(subEndpoint(branch.subagentId)+'/merge-back',{
-      method:'POST',body:{confirmMerge:true,cleanupWorktree:false,deleteBranch:false,baseBranch:dry.baseBranch},
+      method:'POST',body:{confirmMerge:true,cleanupWorktree:cleanupAfterMerge,deleteBranch:deleteBranchAfterMerge,baseBranch:dry.baseBranch},
     });
     if(!outcome.merged)throw Error(outcome.message||'后端没有合回该分支。');
     app.notify('该分支已合回','ok');refreshed();back();
   };
-  return <Page page="batch-detail" title={branch.roleTitle} description="检查真实工作树差异，再回到并行批次。" returnTo={{label:'返回批次',onClick:back}}>
+  const stopBranch=async()=>{
+    if(!await app.confirm('停止该子任务？',`将中断「${branch.roleTitle}」（${branch.targetInstanceId}），已创建的工作树会保留。`))return;
+    await app.api.request(subEndpoint(branch.subagentId)+'/stop',{method:'POST',body:{reason:'用户在分支审查页手动停止'}});
+    app.notify('已停止子任务','ok');refreshed();
+  };
+  const cleanupWorktree=async()=>{
+    if(!await app.confirm('清理已合回的工作树？',`将移除 ${branch.worktreePath}（保留 Git 分支记录，不强制删除未提交内容）。`))return;
+    await app.api.request(subEndpoint(branch.subagentId)+'/worktree',{method:'DELETE',body:{force:false,deleteBranch:false}});
+    app.notify('已清理子任务 Worktree','ok');refreshed();
+  };
+  const canDeleteBranch=!activeBranch&&(!branch.worktreePath||branch.worktreeCleaned||Boolean(branch.mergedAt));
+  const deleteBranchRecord=async()=>{
+    if(!canDeleteBranch)return;
+    if(!await app.confirm('删除子任务历史记录？',`将移除「${branch.roleTitle}」（${branch.subagentId}）的历史记录。`))return;
+    await app.api.request(subEndpoint(branch.subagentId),{method:'DELETE'});
+    app.notify('已删除子任务记录','ok');refreshed();back();
+  };
+  return <Page page="batch-detail" title={branch.roleTitle} description={sharedBranch?'查看已直接写入协调者工作区的改动，无需合回。':readOnlyBranch?'查看只读子代理结论与运行状态。':'检查真实工作树差异，再回到并行批次。'} returnTo={{label:'返回批次',onClick:back}}>
     <section className="branch-review">
-      <div className="branch-provenance"><div className="flex"><span className="eng-icon"><Icon name="terminal"/></span><div><strong>{label(app.harnesses.find(h=>idOf(h)===branch.targetInstanceId))}</strong><p>{branch.branchName??'尚无工作树分支'}</p></div></div>
-        <p>{branch.summary??branch.error??status[branch.status]}</p><span className="mono">{branch.diffStat?branch.diffStat.filesChanged+' FILE · '+(branch.diffStat.insertions+branch.diffStat.deletions)+' LINES':'尚无文件统计'}</span></div>
-      <div className="change-console"><header><span><Icon name="paper" size={14}/>{files.length?<AtelierSelect aria-label="差异文件" value={path} onChange={e=>selectPath(e.target.value)}>{files.map(file=><option key={file} value={file}>{file}</option>)}</AtelierSelect>:'暂无后端提供的差异文件'}</span>
+      <div className="branch-provenance"><div className="flex"><span className="eng-icon"><Icon name="terminal"/></span><div><strong>{label(app.harnesses.find(h=>idOf(h)===branch.targetInstanceId))} <code>({branch.targetInstanceId})</code></strong><p>{branch.subagentId} · {isolationLabel(branch.isolation)} · {permissionLabel[branch.effectiveApprovalPolicy]??branch.effectiveApprovalPolicy} · {sharedBranch?'原工作区（无独立分支）':readOnlyBranch?'只读无工作树':(branch.branchName??'尚无工作树分支')}</p></div></div>
+        <p>{branch.summary??branch.error??status[branch.status]}</p><span className="mono">{sharedBranch?'SHARED WORKSPACE':readOnlyBranch?'READ-ONLY':branch.diffStat?branch.diffStat.filesChanged+' FILE · '+(branch.diffStat.insertions+branch.diffStat.deletions)+' LINES':'尚无文件统计'}</span></div>
+      {!readOnlyBranch&&<div className="change-console"><header><span><Icon name="paper" size={14}/>{files.length?<AtelierSelect aria-label="差异文件" value={path} onChange={e=>selectPath(e.target.value)}>{files.map(file=><option key={file} value={file}>{file}</option>)}</AtelierSelect>:'暂无后端提供的差异文件'}</span>
         {branch.diffStat&&<><span className="chip-add">+{branch.diffStat.insertions}</span><span className="chip-del">−{branch.diffStat.deletions}</span></>}</header>
         {diffError?<p role="alert">{diffError}</p>:diff?.binary?<p>二进制变更不能在这里预览。</p>:diff?.diff?<><Diff diff={diff.diff}/>{diff.truncated&&<p>后端预览已截断。</p>}</>:<p>{path?'没有可显示的当前工作树差异（已提交变更可能不在此预览中）。':'没有差异可预览。'}</p>}
-      </div>
-      <div className="merge-gate review-gate"><div className="merge-gate-mark"><Icon name="shield" size={19}/></div><div className="fit"><div className="eyebrow">REVIEW / 审查决定</div><h2>{branch.mergedAt?'此分支已合回':'只确认这一条分支'}</h2>
-        <p>审查不会自行合并；后端合并前还会重新检查冲突和分支状态。</p>
-        {!branch.mergedAt&&<label className="task-item"><input type="checkbox" checked={checked} onChange={e=>setChecked(e.target.checked)}/><span>已核对这一条分支的完整变更</span></label>}
-        {dry&&<p role="status">{dry.supported?(dry.hasConflicts?'存在冲突：'+dry.conflictFiles.join('、'):'后端未发现合并冲突'):(dry.message??'后端不支持预检')}</p>}
-      </div>{!branch.mergedAt&&<><Button icon="check" disabled={busy||branch.status!=='completed'} onClick={()=>void run(dryRun)}>预检合并冲突</Button>
-        <Button icon="git" primary disabled={busy||!checked||!dry?.supported||dry.hasConflicts||!finished} onClick={()=>void run(merge)}>合回这一条分支</Button></>}</div>
+      </div>}
+      {sharedBranch
+        ?<div className="merge-gate review-gate"><div className="fit"><div className="eyebrow">SHARED WORKSPACE / 原工作区</div><h2>无需分支合回</h2><p>改动已直接写入同一工作区，请检查当前工作区差异。</p><Button onClick={()=>app.openSession(branch.childSessionId)}>打开子会话</Button></div></div>
+        :readOnlyBranch
+        ?<div className="merge-gate review-gate"><div className="merge-gate-mark"><Icon name="shield" size={19}/></div><div className="fit"><div className="eyebrow">READ-ONLY / 只读调研</div><h2>只读子代理结果</h2><p>该任务在只读隔离模式下执行，未创建工作树或代码改动，无需合回。</p></div></div>
+        :<div className="merge-gate review-gate"><div className="merge-gate-mark"><Icon name="shield" size={19}/></div><div className="fit"><div className="eyebrow">REVIEW / 审查决定</div><h2>{branch.mergedAt?'此分支已合回':'只确认这一条分支'}</h2>
+          <p>审查不会自行合并；后端合并前还会重新检查冲突和分支状态。</p>
+          {!branch.mergedAt&&<>
+            <label className="task-item"><input type="checkbox" checked={checked} onChange={e=>setChecked(e.target.checked)}/><span>已核对这一条分支的完整变更</span></label>
+            <label className="task-item"><input type="checkbox" checked={cleanupAfterMerge} onChange={e=>setCleanupAfterMerge(e.target.checked)}/><span>合并后自动清理隔离 Worktree</span></label>
+            <label className="task-item"><input type="checkbox" checked={deleteBranchAfterMerge} onChange={e=>setDeleteBranchAfterMerge(e.target.checked)}/><span>合并后删除临时分支（{branch.branchName??'子分支'}）</span></label>
+          </>}
+          {dry&&<p role="status">{dry.supported?(dry.hasConflicts?'存在冲突：'+dry.conflictFiles.join('、'):'后端未发现合并冲突'):(dry.message??'后端不支持预检')}</p>}
+        </div>{!branch.mergedAt?<><Button icon="check" disabled={busy||branch.status!=='completed'} onClick={()=>void run(dryRun)}>预检合并冲突</Button>
+          <Button icon="git" primary disabled={busy||!checked||!dry?.supported||dry.hasConflicts||!finished} onClick={()=>void run(merge)}>合回这一条分支</Button></>
+          :branch.worktreePath&&!branch.worktreeCleaned&&<Button disabled={busy} onClick={()=>void run(cleanupWorktree)}>清理 Worktree</Button>}</div>}
       {error&&<p role="alert">{error}</p>}
-      <Button onClick={()=>app.openSession(branch.childSessionId)}>打开分支会话</Button>
+      <div className="flex">
+        {needsApproval&&<Button icon="shield" primary disabled={busy} onClick={()=>void openChildApproval(app,branch.childSessionId)}>前往审批</Button>}
+        {activeBranch&&<Button icon="stop" disabled={busy} onClick={()=>void run(stopBranch)}>停止子任务</Button>}
+        {canDeleteBranch&&<Button disabled={busy} onClick={()=>void run(deleteBranchRecord)}>删除记录</Button>}
+        <Button onClick={()=>app.openSession(branch.childSessionId)}>打开分支会话</Button>
+      </div>
     </section>
   </Page>;
 }

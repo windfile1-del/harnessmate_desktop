@@ -2600,6 +2600,16 @@ export interface SessionCanonicalEventDto {
     payload: Record<string, unknown>;
     createdAt: number;
 }
+/** Local usage projection. Never includes event bodies, credentials or tool arguments. */
+export interface SessionUsageLogDto extends SessionRunRecordDto {
+    workspaceId: string;
+    project: string;
+    title: string;
+    actualModel: string | null;
+    firstOutputMs: number | null;
+    tools: Array<[string, number]>;
+    usageSource: 'run' | 'events' | 'difference' | 'local-history' | 'unknown';
+}
 export interface SessionRunRecordDto {
     runId: string;
     sessionId: string;
@@ -2636,6 +2646,15 @@ export interface SessionTurnReceiptDto {
     runtimeRunId: string;
     createdAt: number;
     updatedAt: number;
+}
+/** Internal reconciliation hints for locally recorded runs without token counters. */
+export interface UsageHistoryHint {
+    instanceId: string;
+    nativeSessionId: string;
+    runId: string;
+    startedAt: number;
+    endedAt: number | null;
+    contextSizes: number[];
 }
 export interface SessionUsageAggregateDto {
     harnessId: string;
@@ -3004,6 +3023,18 @@ export interface SessionDataServiceV1 {
         limit?: number;
         workspaceId?: string;
     }): Promise<ServiceMethodResult<SessionCommittedChangesResponseV1>>;
+    listUsageLog?(req: {
+        before?: number;
+        limit: number;
+    }): Promise<ServiceMethodResult<{
+        rows: SessionUsageLogDto[];
+        next: number | null;
+        hints?: UsageHistoryHint[];
+    }>>;
+    readUsageReport?(): Promise<ServiceMethodResult<{
+        aggregates: SessionUsageAggregateDto[];
+        hints: UsageHistoryHint[];
+    }>>;
     getUsageAggregatesByInstance(): Promise<ServiceMethodResult<{
         aggregates: SessionUsageAggregateDto[];
     }>>;
@@ -3746,7 +3777,7 @@ export interface SessionOrchestrationServiceV1 {
         targetInstanceId: string;
         roleTitle: string;
         prompt: string;
-        isolation?: 'read_only' | 'worktree_write';
+        isolation?: 'read_only' | 'worktree_write' | 'shared_write';
         cohortId?: string;
         requestedApprovalPolicy?: string;
         model?: string | null;

@@ -1,3 +1,5 @@
+import { workspacePath, nonzeroExit } from './tool-outcome.js';
+import type { HandoffReceipt } from './handoff-snapshot.js';
 import type { SessionTaskState } from '@harnessmate/protocol';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -31,7 +33,8 @@ export interface ContextCompilerStorePort {
     sessionId: string,
     harnessId: string,
     nativeSessionId: string,
-  ): { snapshotId: string; sectionHashes: Record<string, string> } | undefined;
+    throughSeq?: number,
+  ): HandoffReceipt | undefined | Promise<HandoffReceipt | undefined>;
   resetBinding?(sessionId: string, harnessId: string, isCurrentHarness: boolean): void | Promise<void>;
   setSessionBindingExact?(
     sessionId: string,
@@ -300,7 +303,7 @@ export class ContextCompiler {
           opts.modelContextWindow - opts.nativeUsedTokens - currentUserTokens - workReserve;
         windowOverflow = remainingWindow < 1_000 || remainingWindow < fixedTokensPre + 400;
       }
-      const tightBudgetOverflow = budgetTokens - fixedTokensPre < 600;
+      const tightBudgetOverflow = !referenceOnly && budgetTokens - fixedTokensPre < 600;
       if (windowOverflow || tightBudgetOverflow) {
         forceFreshNativeSession = true;
         forceFreshReason = 'context_budget_overflow';
@@ -318,6 +321,12 @@ export class ContextCompiler {
       }
     }
 
+    const useReceipt = isWarmBinding && !forceFreshNativeSession && (referenceOnly || syncMode==='delta_only');
+    const previous = useReceipt && binding?.nativeSessionId
+      ? (this.store.getLastHandoffReceipt
+          ? await this.store.getLastHandoffReceipt(session.id,targetHarnessId,binding.nativeSessionId,targetSeq)
+          : extractLastHandoffReceiptFromEvents(await this.readEventsRange(session.id,0,targetSeq),targetHarnessId,binding.nativeSessionId))
+      : undefined;
     const turns = groupEventsIntoTurns(rawEvents, session.harnessId, opts.excludeTurnId);
     const rawUnsyncedTurns = turns.filter(
       (turn) =>
@@ -380,26 +389,43 @@ export class ContextCompiler {
 
     const safeObjective = await redactField(taskState.objective || session.title);
 
-    // Allocate token budgets for Block C (Older Digest) and Block D (Verbatim Recent Window)
-    const fixedTokens = estimateTokens(workspaceTruthBlock) + estimateTokens(ledgerBlock) + 320;
-    const remainingBudget = Math.max(2000, budgetTokens - fixedTokens);
-    const verbatimBudget = Math.floor(remainingBudget * 0.72);
-    const digestBudget = Math.max(800, remainingBudget - verbatimBudget);
-
-    // Pack Block D from newest turns backward until verbatimBudget is reached
+    // Reserve the recent user/answer pairs before allocating optional ledger detail.
+    const reserve = 300 + (previous ? estimateTokens(Object.keys(previous.sectionHashes).join(', ')) : 0);
+    const usable = Math.max(0,budgetTokens-reserve);
+    const priorityTurns=unsyncedTurns.slice(-2);
+    const priorityCost=priorityTurns.reduce((n,t)=>n+estimateTokens(renderTurnTranscript({...t,tools:[]},unsyncedTurns.indexOf(t)+1))+10,0);
+    const anchorsBudget=Math.min(Math.floor(usable*.46),Math.max(Math.floor(usable*.15),usable-priorityCost-360));
+    const workspace=trimToTokenBudget(workspaceTruthBlock,Math.floor(anchorsBudget*.35));
+    const ledger=fitLedger(ledgerBlock,anchorsBudget-estimateTokens(workspace));
+    const remainingBudget = usable-estimateTokens(workspace)-estimateTokens(ledger);
+    const verbatimBudget = Math.max(0,remainingBudget-Math.min(340,Math.floor(remainingBudget*.24))-48);
     const verbatimTurns: CompiledTurn[] = [];
-    let usedVerbatimTokens = 0;
-    for (let i = unsyncedTurns.length - 1; i >= 0; i--) {
-      const turn = unsyncedTurns[i]!;
-      const rendered = renderTurnTranscript(turn, i + 1);
-      const tTokens = estimateTokens(rendered);
-      // Always include at least the most recent un-synced turn even if large
-      if (verbatimTurns.length > 0 && usedVerbatimTokens + tTokens > verbatimBudget) {
-        break;
+    const shortened:CompiledTurn[]=[];
+    let usedVerbatimTokens=0;
+    for(let i=unsyncedTurns.length-1;i>=0;i--){
+      const turn=unsyncedTurns[i]!;
+      let selected=turn;
+      const cost=(value:CompiledTurn)=>estimateTokens(renderTurnTranscript(value,i+1))+10;
+      const space=(verbatimTurns.length>=2 ? Math.min(verbatimBudget,Math.floor(remainingBudget*.72)) : verbatimBudget)-usedVerbatimTokens;
+      const previousTurn=i===unsyncedTurns.length-1?unsyncedTurns[i-1]:undefined;
+      const protect=previousTurn?estimateTokens(renderTurnTranscript({...previousTurn,tools:[]},i))+10:0;
+      if(cost(turn)>space-Math.min(protect,Math.max(0,space-cost({...turn,tools:[]}))) && verbatimTurns.length<2){
+        selected={...turn,tools:[]};
+        if(cost(selected)>space){
+          // Keep complete paragraphs, newest conclusion first. If even the user
+          // request is larger than the packet, leave it recoverable by item ID.
+          const base={...selected,assistantText:''};
+          const answer=fitConclusion(turn.assistantText,space-cost(base)-18);
+          selected={...base,assistantText:answer};
+        }
       }
-      verbatimTurns.unshift(turn);
-      usedVerbatimTokens += tTokens;
+      if(cost(selected)>space)break;
+      if(selected!==turn)shortened.push(turn);
+      verbatimTurns.unshift(selected);
+      usedVerbatimTokens+=cost(selected);
+      if(usedVerbatimTokens>remainingBudget*.74 && verbatimTurns.length>=2)break;
     }
+    const digestBudget=Math.max(0,remainingBudget-usedVerbatimTokens-48);
 
     const overflowCount = unsyncedTurns.length - verbatimTurns.length;
     const overflowTurns = overflowCount > 0 ? unsyncedTurns.slice(0, overflowCount) : [];
@@ -410,10 +436,11 @@ export class ContextCompiler {
       session.id,
       syncedUpToSeq,
       targetSeq,
-      overflowTurns,
+      [...overflowTurns,...shortened],
       budgetTokens,
+      referenceOnly,
     );
-    const mcpPullInstruction = omittedInfo.count > 0
+    let mcpPullInstruction = omittedInfo.count > 0
       ? [
           '### Omitted Context Recovery (`hm_session_read`)',
           `- ${omittedInfo.count} earlier or large items were omitted to fit the context budget (recent IDs: ${omittedInfo.displayedItemIds.join(', ')}).`,
@@ -421,6 +448,15 @@ export class ContextCompiler {
         ].join('\n')
       : undefined;
 
+    if(mcpPullInstruction && estimateTokens(mcpPullInstruction)>digestBudget-24){
+      const recovery='### Omitted Context Recovery (hm_session_read)\n'+omittedInfo.count+' omitted items. Read session '+session.id+' by afterSeq='+syncedUpToSeq+' or itemId.';
+      let ids='';
+      for(const id of [...omittedInfo.displayedItemIds].reverse()){
+        if(estimateTokens(recovery+ids+id)>digestBudget-35)break;
+        ids=id+(ids?', '+ids:'');
+      }
+      mcpPullInstruction=recovery+(ids?' Recent IDs: '+ids:'');
+    }
     // Block C: Rolling Episode Digest (for turns beyond verbatim window + saved rollingSummary)
     const digestParts: string[] = [];
     if (taskState.rollingSummary && !isWarmBinding) {
@@ -457,6 +493,9 @@ export class ContextCompiler {
 
             const hotFiles = [...new Set([
               ...mutatedFiles,
+              // On a cold restore the target's own edits are relevant too. Do not
+              // rely on the optional ledger or a compressed summary naming them.
+              ...(!isWarmBinding ? extractMutatedFilesFromEvents(rawEvents, session.cwd, '', opts.excludeTurnId) : []),
               ...taskState.touchedFiles,
               ...compResult.chunks.flatMap((c) =>
                 c.referencedPaths.filter((p) => p.existsAtCheck).map((p) => p.path),
@@ -489,7 +528,7 @@ export class ContextCompiler {
       if (compressedSection) {
         digestParts.push(compressedSection);
         if (symbolSection) {
-          digestParts.push(symbolSection);
+          digestParts.unshift(symbolSection);
         }
       } else {
         const skeletonLines = overflowTurns.map((t, idx) => renderTurnSkeleton(t, idx + 1));
@@ -501,10 +540,8 @@ export class ContextCompiler {
         );
       }
     }
-    if (mcpPullInstruction) {
-      digestParts.push(mcpPullInstruction);
-    }
-    const digestBlock = digestParts.filter(Boolean).join('\n\n');
+    const summary=trimToTokenBudget(digestParts.filter(Boolean).join('\n\n'),digestBudget-estimateTokens(mcpPullInstruction??'')-24);
+    const digestBlock=[summary,mcpPullInstruction].filter(Boolean).join('\n\n');
 
     // Block D: Verbatim Transcript Markdown
     const verbatimBlock =
@@ -518,17 +555,13 @@ export class ContextCompiler {
       ? `## ${isWarmBinding ? 'Incremental Transcript' : 'Recent Conversation Transcript'} (${verbatimTurns.length} turns)\n\n${verbatimBlock}`
       : '';
     const coreSections = [
-      { id: 'workspace', source: 'git', text: referenceOnly ? trimMiddle(workspaceTruthBlock, 2_500) : workspaceTruthBlock },
-      { id: 'ledger', source: 'ledger', text: referenceOnly ? trimMiddle(ledgerBlock, 5_000) : ledgerBlock },
+      { id: 'workspace', source: 'git', text: workspace },
+      { id: 'ledger', source: 'ledger', text: ledger },
       { id: 'digest', source: 'conversation', text: digestBlock ? `## Earlier Context Digest\n\n${digestBlock}` : '' },
       { id: 'transcript', source: 'conversation', text: renderedVerbatim },
     ];
-    if (referenceOnly) {
-      coreSections[2]!.text = trimMiddle(coreSections[2]!.text, 2_500);
-      coreSections[3]!.text = trimMiddle(coreSections[3]!.text, 10_500);
-    }
     const extraSections: typeof coreSections = [];
-    let remainingChars = referenceOnly ? 2_500 : Math.min(8_000, budgetTokens);
+    let remainingTokens=usable-coreSections.reduce((sum,sec)=>sum+estimateTokens(sec.text)+2,0);
     const isolatedSections = this.collectIsolatedSections
       ? await this.collectIsolatedSections({
           sessionId: session.id,
@@ -547,10 +580,12 @@ export class ContextCompiler {
     ].sort(([, first], [, second]) => first.order - second.order);
     const rawExtraSections: typeof coreSections = [];
     this.events.waterfall('handoff.compose', Object.freeze({ append: (id: string, source: string, text: string) => {
-      if (remainingChars < 200 || !text.trim()) return;
-      const formatted = `## ${id}\n\n${trimMiddle(text, Math.min(remainingChars - 120, 2_000))}`;
+      if (remainingTokens < 50 || !text.trim()) return;
+      const body=trimToTokenBudget(text,remainingTokens-estimateTokens(id)-8);
+      if(!body)return;
+      const formatted = '## '+id+'\n\n'+body;
       rawExtraSections.push({ id, source, text: formatted });
-      remainingChars -= formatted.length;
+      remainingTokens -= estimateTokens(formatted)+2;
     } }), registrations.map(([id, { source, text }]) => (value, next) => { value.append(id, source, text); next(); }));
     for (const sec of rawExtraSections) {
       extraSections.push({
@@ -560,11 +595,13 @@ export class ContextCompiler {
     }
 
     const sectionText = [...coreSections, ...extraSections];
-    const previous = referenceOnly && syncMode !== 'full_ledger' && binding?.nativeSessionId
-      ? (this.store.getLastHandoffReceipt?.(session.id, targetHarnessId, binding.nativeSessionId) ??
-          extractLastHandoffReceiptFromEvents(rawEvents, targetHarnessId, binding.nativeSessionId))
-      : undefined;
-    const snapshot = composeSnapshot(sectionText, previous, { redact: true });
+    // Identical words in two different turns are still distinct instructions.
+    // Only state sections are safe to deduplicate against an older delivery.
+    const priorState=previous && {
+      ...previous,
+      sectionHashes:Object.fromEntries(Object.entries(previous.sectionHashes).filter(([id])=>id!=='transcript'&&id!=='digest')),
+    };
+    const snapshot = composeSnapshot(sectionText, priorState, { redact: true });
     const totalRedactedCount = compilerRedactedCount + (snapshot.redactedCount ?? 0);
     for (const cat of snapshot.redactedCategories ?? []) {
       redactedCategories.add(cat);
@@ -605,13 +642,9 @@ export class ContextCompiler {
       // Inject Workspace Truth + Task Ledger (+ older digest if any) as a compact anchor pair
       const anchorParts = [
         '[HarnessMate Context Sync — Shared Task State & Workspace Truth]',
-        workspaceTruthBlock,
-        ledgerBlock,
+        ...snapshot.sections.filter(sec=>sec.id!=='transcript').map(sec=>sec.text),
+        ...(removed.length?['Sections removed: '+removed.join(', ')]:[]),
       ];
-      if (digestBlock) {
-        anchorParts.push('## Earlier Un-Synced Turns Digest', digestBlock);
-      }
-      anchorParts.push(...extraSections.map(({ text }) => text));
       portableItems.push({
         type: 'message',
         role: 'user',
@@ -825,7 +858,21 @@ async function inspectWorkspaceTruth(
   digest.update(session.cwd.replace(/\\/g, '/')).update('\0');
   let gitInspected = false;
   try {
-    const git = await gitStatus(session.cwd);
+    let git = await gitStatus(session.cwd);
+    if(!git?.isGitRepo && session.cwd && fs.existsSync(session.cwd)){
+      const children=fs.readdirSync(session.cwd,{withFileTypes:true})
+        .filter(entry=>entry.isDirectory()&&!entry.name.startsWith('.')&&entry.name!=='node_modules')
+        .filter(entry=>fs.existsSync(path.join(session.cwd,entry.name,'.git')));
+      const relevant=children.filter(entry=>touchedFiles.some(file=>workspacePath(file,session.cwd).startsWith(entry.name+'/')));
+      const selected=relevant.length===1?relevant[0]:children.length===1?children[0]:undefined;
+      if(selected){
+        git=await gitStatus(path.join(session.cwd,selected.name));
+        if(git?.isGitRepo){
+          lines.push('- **Repository**: '+selected.name);
+          digest.update(selected.name);
+        }
+      }
+    }
     if (git?.isGitRepo) {
       gitInspected = true;
       lines.push(`- **Git Branch**: \`${git.branch || 'detached'}\` (ahead ${git.ahead}, behind ${git.behind})`);
@@ -893,7 +940,7 @@ function extractMutatedFilesFromEvents(
   const toolInfo = new Map<string, { toolKind: string; toolName: string; summary: string; input: unknown; harnessId?: string }>();
 
   const addPath = (rawPath: string) => {
-    const trimmed = rawPath.trim();
+    const trimmed = workspacePath(rawPath,cwd);
     if (!trimmed || trimmed.length > 260) return;
     let rel = trimmed;
     if (path.isAbsolute(trimmed) && cwd) {
@@ -967,14 +1014,16 @@ function extractMutatedFilesFromEvents(
   return [...mutated];
 }
 
-function extractLastHandoffReceiptFromEvents(
-  events: readonly CanonicalEvent[],
+export function extractLastHandoffReceiptFromEvents(
+  events: readonly {turnId?:string|null;type:string;payload:Record<string,unknown>}[],
   targetHarnessId: string,
   nativeSessionId: string,
+  rejected=new Set<string>(),
 ): { snapshotId: string; sectionHashes: Record<string, string> } | undefined {
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const ev = events[i]!;
-    if (String(ev.type) !== 'context.synced' && String(ev.type) !== 'context.handoff_applied') continue;
+    if(ev.turnId && (ev.type==='turn.failed'||ev.type==='turn.cancelled'))rejected.add(ev.turnId);
+    if(ev.type!=='handoff.snapshot_delivered'||(ev.turnId&&rejected.has(ev.turnId)))continue;
     const p = ev.payload;
     if (p.targetHarnessId !== targetHarnessId || p.nativeSessionId !== nativeSessionId) continue;
     const snapshotId = typeof p.snapshotId === 'string' ? p.snapshotId : '';
@@ -993,6 +1042,7 @@ async function collectOmittedItemIds(
   targetSeq: number,
   overflowTurns: CompiledTurn[],
   budgetTokens: number,
+  includeAllIds: boolean,
 ): Promise<{ count: number; itemIds: string[]; displayedItemIds: string[] }> {
   const overflowTurnIds = new Set(overflowTurns.map((t) => t.turnId));
   const itemsInRange: TurnBlockRecord[] = [];
@@ -1074,7 +1124,7 @@ async function collectOmittedItemIds(
   }
   collected.reverse();
 
-  const recent = collected.slice(-20);
+  const recent = includeAllIds ? collected : collected.slice(-20);
   const maxListChars = Math.max(300, Math.floor(budgetTokens / 2));
   const displayed: string[] = [];
   let chars = 0;
@@ -1139,7 +1189,7 @@ function groupEventsIntoTurns(
 
     switch (ev.type) {
       case 'message.user': {
-        turn.userText = String(p.text ?? '');
+        turn.userText = [turn.userText,String(p.text??'')].filter(Boolean).join('\n');
         if (Array.isArray(p.attachments)) {
           for (const a of p.attachments as Array<{ name?: string; relativePath?: string; kind?: string }>) {
             const label = a.relativePath || a.name;
@@ -1176,17 +1226,17 @@ function groupEventsIntoTurns(
         const hit = toolIdxMap.get(callId);
         if (hit) {
           const item = hit.turn.tools[hit.idx]!;
-          item.status = String(p.status ?? 'success');
-          item.outputExcerpt = trimMiddle(String(p.output ?? ''), 900);
-          item.diffExcerpt = trimMiddle(String(p.diff ?? ''), 1200);
+          item.status = item.toolKind==='shell'&&nonzeroExit(p,String(p.output??''))?'error':String(p.status??'success');
+          item.outputExcerpt = toolExcerpt(String(p.output ?? ''), 900);
+          item.diffExcerpt = toolExcerpt(String(p.diff ?? ''), 1200);
         } else {
           turn.tools.push({
             toolName: String(p.toolName ?? 'tool'),
             toolKind: 'other',
             summary: '',
             status: String(p.status ?? 'success'),
-            outputExcerpt: trimMiddle(String(p.output ?? ''), 900),
-            diffExcerpt: trimMiddle(String(p.diff ?? ''), 1200),
+            outputExcerpt: toolExcerpt(String(p.output ?? ''), 900),
+            diffExcerpt: toolExcerpt(String(p.diff ?? ''), 1200),
           });
         }
         break;
@@ -1210,7 +1260,7 @@ function renderTurnTranscript(turn: CompiledTurn, index: number): string {
   if (turn.userText) {
     const attach =
       turn.attachmentNotes.length > 0 ? ` _(Attachments: ${turn.attachmentNotes.join(', ')})_` : '';
-    parts.push(`**User**: ${trimMiddle(turn.userText, 2400)}${attach}`);
+    parts.push(`**User**: ${turn.userText}${attach}`);
   }
 
   if (turn.tools.length > 0) {
@@ -1231,7 +1281,7 @@ function renderTurnTranscript(turn: CompiledTurn, index: number): string {
   }
 
   if (turn.assistantText) {
-    parts.push(`**Assistant (${actor})**:\n${trimMiddle(turn.assistantText, 3600)}`);
+    parts.push(`**Assistant (${actor})**:\n${turn.assistantText}`);
   }
 
   if (turn.errorMessage) {
@@ -1254,7 +1304,7 @@ function renderAssistantWithToolsForInject(turn: CompiledTurn): string {
   }
 
   if (turn.assistantText) {
-    parts.push(trimMiddle(turn.assistantText, 3600));
+    parts.push(turn.assistantText);
   } else if (turn.errorMessage) {
     parts.push(`Turn failed with error: ${compactOneLine(turn.errorMessage, 300)}`);
   }
@@ -1289,18 +1339,49 @@ export function estimateTokens(text: string): number {
   return Math.ceil(cjk * 0.65 + other * 0.28);
 }
 
-function trimToTokenBudget(text: string, maxTokens: number): string {
-  if (estimateTokens(text) <= maxTokens) return text;
-  const approxChars = Math.max(200, Math.floor(maxTokens * 2.5));
-  return `${text.slice(0, approxChars)}\n... [truncated to fit context budget]`;
+function trimToTokenBudget(text:string,maxTokens:number):string {
+  if(maxTokens<=0)return '';
+  if(estimateTokens(text)<=maxTokens)return text;
+  const lines:string[]=[];
+  let fenced=false;
+  let block:string[]=[];
+  for(const line of text.split('\n')){
+    block.push(line);
+    if(/^\s*(?:\x60{3}|~~~)/.test(line))fenced=!fenced;
+    if(fenced)continue;
+    const tokens=estimateTokens(block.join('\n'))+1;
+    if(tokens<=maxTokens){lines.push(...block); maxTokens-=tokens;}
+    block=[];
+  }
+  return lines.join('\n').trim();
 }
 
-function trimMiddle(text: string, maxChars: number): string {
-  const trimmed = text.trim();
-  if (trimmed.length <= maxChars) return trimmed;
-  const head = Math.floor(maxChars * 0.65);
-  const tail = Math.floor(maxChars * 0.28);
-  return `${trimmed.slice(0, head)}\n... [${trimmed.length - head - tail} chars omitted] ...\n${trimmed.slice(-tail)}`;
+function fitLedger(text:string,budget:number){
+  if(estimateTokens(text)<=budget)return text;
+  const sections=text.split(/(?=^## )/m);
+  const priority=(s:string)=>/^## (?:Previously Recorded Constraints|Pinned|Objective)/.test(s)?0:
+    /^## (?:Open Blockers|Verification|Plan|Key Decisions)/.test(s)?1:
+    /^## (?:Failed|Previously Attempted)/.test(s)?3:2;
+  const selected:string[]=[];
+  for(const section of sections.sort((a,b)=>priority(a)-priority(b))){
+    const part=trimToTokenBudget(section,budget-2);
+    if(part.includes('\n')){selected.push(part);budget-=estimateTokens(part)+2;}
+  }
+  return selected.join('\n\n');
+}
+
+function fitConclusion(text:string,budget:number){
+  const paragraphs=text.split(/\n\s*\n/);
+  const selected:string[]=[];
+  for(const paragraph of paragraphs.reverse()){
+    const cost=estimateTokens(paragraph)+2;
+    if(cost<=budget){selected.unshift(paragraph);budget-=cost;}
+  }
+  return selected.join('\n\n');
+}
+
+function toolExcerpt(text:string,maxChars:number){
+  return text.length<=maxChars?text:trimToTokenBudget(text,Math.floor(maxChars*.28));
 }
 
 function compactOneLine(text: string, maxLen: number): string {

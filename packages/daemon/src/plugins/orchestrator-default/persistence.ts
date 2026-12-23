@@ -404,4 +404,12 @@ export class OrchestratorRepository {
       );
     });
   }
+
+  deleteSubagentRun(subagentId: string): boolean {
+    return this.db.runImmediate((tx) => {
+      if (!this.db.tableExists('subagent_runs')) return false;
+      const res = tx.run('DELETE FROM subagent_runs WHERE subagent_id = ?', [subagentId]);
+      return res.changes > 0;
+    });
+  }
 }

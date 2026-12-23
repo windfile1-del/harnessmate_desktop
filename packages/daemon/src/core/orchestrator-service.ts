@@ -29,6 +29,7 @@ export interface OrchestratorStorePort
     | 'settleActiveSubagentRuns'
     | 'hasRunningSubagents'
   > {
+  deleteSubagentRun?(subagentId: string): boolean;
   getSession(id: string): Session | null;
   getWorkspace(id: string): { id: string; rootPath: string; name: string } | null;
   listPendingApprovals?(sessionId?: string): ApprovalRequest[];
@@ -41,6 +42,7 @@ import { AgyAdapter } from '../harnesses/agy/agy-driver.js';
 import {
   evaluateAgyConsumerProvenance,
   mintAgyDispatchProvenance,
+  type AgyDispatchProvenance,
 } from '../harnesses/agy/native/wiring/provenance.js';
 import type { HarnessRegistry } from '../harnesses/registry.js';
 import type { GitService } from '../plugins/git-inspector/git-service-facade.js';
@@ -152,7 +154,7 @@ export interface OrchestratorHooks {
   sendTurn(
     sessionId: string,
     text: string,
-    opts?: { omitHandoff?: boolean; literalText?: boolean },
+    opts?: { omitHandoff?: boolean; literalText?: boolean; dispatchProvenance?: AgyDispatchProvenance },
   ): Promise<{ turnId: string }>;
   interruptSession(sessionId: string): Promise<void>;
   disposeSessionHandles(sessionId: string): Promise<void>;
@@ -199,7 +201,10 @@ export class OrchestratorService {
   private readonly deliveredCohorts = new Set<string>();
   private readonly cohortEnrollment = new Map<string,{ mode: 'auto' | 'manual'; count: number }>();
   private cohortKey(parentSessionId: string, cohortId: string): string { return JSON.stringify([parentSessionId, cohortId]); }
+  private readonly sharedWriteOwners = new Map<string, string>();
   private readonly drainingParents = new Set<string>();
+  private readonly inFlightWakeups = new Map<string, PendingWakeupEntry[]>();
+  private readonly acknowledgedWakeups = new Set<string>();
   private readonly settlingChildren = new Set<string>();
   private readonly wakeupDeliveriesByParent = new Map<string, number>();
 
@@ -336,15 +341,18 @@ export class OrchestratorService {
       );
     }
 
-    // Consumer AGY provenance guard: never delegate consumer OAuth AGY as a background HM worker
+    // Only the opt-in, signed official ACP adapter gets a distinct worker origin.
     const targetDriverId = adapter.driverId ?? adapter.kind;
+    const dispatchProvenance = adapter instanceof AgyAdapter && await adapter.canUseOfficialAcpWorker()
+      ? mintAgyDispatchProvenance('hm_official_acp_worker', 'system', 'orchestrator.delegate', adapter.id)
+      : mintAgyDispatchProvenance('hm_orchestrator_delegation', 'system', 'orchestrator.delegate');
     const provenanceDecision = evaluateAgyConsumerProvenance(
       {
         instanceId: adapter.id,
         driverId: targetDriverId,
         profile: adapter instanceof AgyAdapter ? adapter.getProfile() : null,
       },
-      mintAgyDispatchProvenance('hm_orchestrator_delegation', 'system', 'orchestrator.delegate'),
+      dispatchProvenance,
     );
     if (!provenanceDecision.allowed) {
       throw new OrchestratorError(
@@ -386,6 +394,9 @@ export class OrchestratorService {
     let branchName: string | null = null;
     let baseBranch: string | null = null;
 
+    if (req.isolation === 'shared_write' && (this.worktreePolicy === 'always' || req.baseBranch)) {
+      throw new OrchestratorError('E_INVALID_REQUEST', 'Shared write cannot select a base branch or override mandatory worktree isolation.');
+    }
     const wantsWorktree =
       this.worktreePolicy === 'always' ||
       req.isolation === 'worktree_write';
@@ -405,6 +416,7 @@ export class OrchestratorService {
     let childSession: Session;
     let now: number;
     try {
+      if (req.isolation === 'shared_write') this.reserveSharedWrite(parent.workspaceId, subagentId);
       if (wantsWorktree) {
         const repoInfo = await git.inspect(workspace.rootPath);
         if (repoInfo.isGitRepo) {
@@ -414,7 +426,7 @@ export class OrchestratorService {
           childCwd = wt.worktreePath;
           worktreePath = wt.worktreePath;
           branchName = wt.branch;
-        } else if (req.isolation === 'worktree_write' && (parentContinuation === 'manual' || this.worktreePolicy !== 'optional')) {
+        } else if (req.isolation === 'worktree_write') {
           throw new OrchestratorError('E_GIT_REPO_REQUIRED', 'Write delegation requires a Git repository');
         }
       }
@@ -462,6 +474,7 @@ export class OrchestratorService {
         finishedAt: null,
       });
     } catch (error) {
+      this.releaseSharedWrite(subagentId);
       if (worktreePath && branchName) {
         try {
           // Only compensate for this operation's newly created worktree. Never
@@ -486,6 +499,7 @@ export class OrchestratorService {
 
     // Reset cohort delivery tracking if a new subagent joins an existing cohort
     this.deliveredCohorts.delete(this.cohortKey(parentSessionId, cohortId));
+    this.acknowledgedWakeups.delete(this.cohortKey(parentSessionId, cohortId));
 
     hooks.emitCanonical(parent.id, 'subagent.spawned', {
       subagent: record,
@@ -515,12 +529,15 @@ export class OrchestratorService {
     const isolationHeader =
       req.isolation === 'worktree_write'
         ? `[Orchestrator Subtask · Isolated Git Worktree]\nRole: ${req.roleTitle}\nBranch: ${branchName} (base: ${baseBranch})\nWorking Directory: ${childCwd}\nRules: Perform your assigned implementation strictly inside this isolated worktree. Provide a concise final summary when done.\n\n`
-        : `[Orchestrator Subtask · Read-Only Research/Review]\nRole: ${req.roleTitle}\nIsolation: read_only (DO NOT modify repository files)\nWorking Directory: ${childCwd}\nRules: Perform read-only inspection/review only and report structured findings.\n\n`;
+        : req.isolation === 'shared_write'
+          ? `[Orchestrator Subtask · Shared Workspace Write]\nRole: ${req.roleTitle}\nWorking Directory: ${childCwd}\nRules: Edit only assigned files in the coordinator’s current checkout. There is no separate worktree or merge-back. Preserve existing and concurrent unrelated changes; stop and report conflicting edits instead of overwriting or reverting them.\n\n`
+          : `[Orchestrator Subtask · Read-Only Research/Review]\nRole: ${req.roleTitle}\nIsolation: read_only (DO NOT modify repository files)\nWorking Directory: ${childCwd}\nRules: Perform read-only inspection/review only and report structured findings.\n\n`;
 
     const composedPrompt = `${isolationHeader}${req.prompt}`;
 
     try {
       await hooks.sendTurn(childSession.id, composedPrompt, {
+        dispatchProvenance,
         omitHandoff: true,
         literalText: true,
       });
@@ -575,7 +592,8 @@ export class OrchestratorService {
     }
 
     const queuedCohortIds = new Set(
-      (this.pendingWakeupsByParent.get(parentSessionId) ?? []).map((w) => w.cohortId),
+      [...(this.pendingWakeupsByParent.get(parentSessionId) ?? []),
+       ...(this.inFlightWakeups.get(parentSessionId) ?? [])].map((w) => w.cohortId),
     );
 
     const cohorts: SubagentCohortSummary[] = [];
@@ -603,7 +621,7 @@ export class OrchestratorService {
         failedCount,
         stoppedCount,
         runningCount,
-        wakeupDelivered: this.deliveredCohorts.has(this.cohortKey(parentSessionId, cohortId)) && !items.some(r => r.parentContinuation === 'manual') && !queuedCohortIds.has(cohortId),
+        wakeupDelivered: this.acknowledgedWakeups.has(this.cohortKey(parentSessionId, cohortId)) && !queuedCohortIds.has(cohortId),
         wakeupQueued: queuedCohortIds.has(cohortId),
         subagents: items,
         createdAt,
@@ -676,6 +694,18 @@ export class OrchestratorService {
     return this.store.getWorkspace(workspaceId);
   }
 
+  private reserveSharedWrite(workspaceId: string, subagentId: string): void {
+    if (this.sharedWriteOwners.has(workspaceId)) {
+      throw new OrchestratorError('E_SUBAGENT_BUSY', 'Another worker is writing in this workspace. Queue the task or use a separate worktree.');
+    }
+    this.sharedWriteOwners.set(workspaceId, subagentId);
+  }
+  private releaseSharedWrite(subagentId: string): void {
+    for (const [workspaceId, owner] of this.sharedWriteOwners) {
+      if (owner === subagentId) this.sharedWriteOwners.delete(workspaceId);
+    }
+  }
+
   async sendToSubagent(subagentId: string, text: string): Promise<{ subagent: SubagentRunRecord; turnId: string }> {
     this.assertEnabled();
     const hooks = this.requireHooks();
@@ -700,6 +730,10 @@ export class OrchestratorService {
     const releaseStart = this.reserveStart(run.parentSessionId);
     let updatedRunning: SubagentRunRecord;
     try {
+      if (run.isolation === 'shared_write') {
+        if (this.worktreePolicy === 'always') throw new OrchestratorError('E_INVALID_REQUEST', 'Mandatory worktree isolation is enabled.');
+        this.reserveSharedWrite(child.workspaceId, subagentId);
+      }
       const updated = this.store.updateSubagentRun(subagentId, {
         status: 'running',
         error: null,
@@ -707,15 +741,28 @@ export class OrchestratorService {
       });
       if (!updated) throw new OrchestratorError('E_SUBAGENT_NOT_FOUND', `Subagent not found: ${subagentId}`);
       updatedRunning = updated;
+    } catch (err) {
+      this.releaseSharedWrite(subagentId);
+      throw err;
     } finally {
       releaseStart();
     }
     this.deliveredCohorts.delete(this.cohortKey(run.parentSessionId, run.cohortId));
+    this.acknowledgedWakeups.delete(this.cohortKey(run.parentSessionId, run.cohortId));
     this.armSubagentTimer(subagentId, run.timeoutMs);
     hooks.emitCanonical(run.parentSessionId, 'subagent.updated', { subagent: updatedRunning });
 
     try {
+      const child = await this.resolveSessionAsync(run.childSessionId);
+      const parent = await this.resolveSessionAsync(run.parentSessionId);
+      const adapter = child && parent
+        ? hooks.resolveTargetAdapter?.(child.harnessId, parent) ?? this.registry.get(child.harnessId)
+        : null;
+      const dispatchProvenance = adapter instanceof AgyAdapter && await adapter.canUseOfficialAcpWorker()
+        ? mintAgyDispatchProvenance('hm_official_acp_worker', 'system', 'orchestrator.followup', adapter.id)
+        : undefined;
       const { turnId } = await hooks.sendTurn(run.childSessionId, text, {
+        dispatchProvenance,
         omitHandoff: true,
         literalText: true,
       });
@@ -747,7 +794,17 @@ export class OrchestratorService {
     // Mark settling before interrupt so handleChildTerminal doesn't double-process
     this.settlingChildren.add(run.childSessionId);
     try {
-      await hooks.interruptSession(run.childSessionId).catch(() => {});
+      if (run.isolation === 'shared_write') {
+        try { await hooks.interruptSession(run.childSessionId); }
+        catch {
+          const current = this.store.getSubagentRun(run.subagentId);
+          if (current && TERMINAL_SUBAGENT_STATUSES.has(current.status)) {
+            this.releaseSharedWrite(run.subagentId);
+            return current;
+          }
+          throw new OrchestratorError('E_SUBAGENT_BUSY', 'Could not confirm that the shared writer stopped. The workspace lock remains until a terminal event; retry Stop or inspect the child session.');
+        }
+      } else await hooks.interruptSession(run.childSessionId).catch(() => {});
       const diffStat = await this.snapshotWorktreeAndDiffStat(run, `chore(subagent): snapshot before stop (${run.roleTitle})`);
       const summary = (await this.extractLatestAssistantSummary(run.childSessionId)) ?? run.summary ?? null;
       const updated =
@@ -758,6 +815,7 @@ export class OrchestratorService {
           diffStat,
           finishedAt: Date.now(),
         }) ?? run;
+      this.releaseSharedWrite(subagentId);
 
       hooks.emitCanonical(run.parentSessionId, 'subagent.updated', {
         subagent: updated,
@@ -796,7 +854,7 @@ export class OrchestratorService {
     if (run.isolation !== 'worktree_write' || !run.branchName) {
       throw new OrchestratorError(
         'E_NOT_WORKTREE_SUBAGENT',
-        `Subagent ${subagentId} is read-only and has no isolated worktree branch to merge`,
+        `Subagent ${subagentId} has no isolated worktree branch to merge; shared edits are already in the workspace`,
       );
     }
     const parent = await this.resolveSessionAsync(run.parentSessionId);
@@ -980,6 +1038,55 @@ export class OrchestratorService {
     return { subagent: updated, worktreeCleaned: true, branchDeleted };
   }
 
+  /**
+   * Deletes a terminal subagent history record. Rejects active runs and
+   * uncleaned/unmerged worktrees unless `force: true` is explicitly passed.
+   */
+  deleteSubagent(subagentId: string, opts?: { force?: boolean }): SubagentRunRecord {
+    const run = this.store.getSubagentRun(subagentId);
+    if (!run) {
+      throw new OrchestratorError('E_SUBAGENT_NOT_FOUND', `Subagent not found: ${subagentId}`);
+    }
+    if (!TERMINAL_SUBAGENT_STATUSES.has(run.status)) {
+      throw new OrchestratorError(
+        'E_SUBAGENT_ACTIVE',
+        `Subagent ${subagentId} is still active (${run.status}); stop it before deleting.`,
+      );
+    }
+    if (run.worktreePath && !run.worktreeCleaned && !run.mergedAt && !opts?.force) {
+      throw new OrchestratorError(
+        'E_WORKTREE_BUSY',
+        `Subagent ${subagentId} still has an unmerged worktree (${run.worktreePath}); clean it up or confirm force delete.`,
+      );
+    }
+    this.clearSubagentTimer(subagentId);
+    if (!this.store.deleteSubagentRun?.(subagentId)) {
+      throw new OrchestratorError('E_SUBAGENT_NOT_FOUND', `Subagent record could not be deleted: ${subagentId}`);
+    }
+    return run;
+  }
+
+  /**
+   * Cleans up orphaned terminal subagent records when a child or parent session is deleted.
+   * Preserves records that still reference an unmerged, uncleaned worktree on disk so work is never hidden.
+   */
+  onSessionDeleted(sessionId: string): number {
+    this.pendingWakeupsByParent.delete(sessionId);
+    this.inFlightWakeups.delete(sessionId);
+    const deleteFn = this.store.deleteSubagentRun;
+    if (!deleteFn) return 0;
+    const allRuns = this.store.listSubagentRuns({ limit: 1000 });
+    let deleted = 0;
+    for (const run of allRuns) {
+      if (run.childSessionId !== sessionId && run.parentSessionId !== sessionId) continue;
+      if (!TERMINAL_SUBAGENT_STATUSES.has(run.status)) continue;
+      if (run.worktreePath && !run.worktreeCleaned && !run.mergedAt) continue;
+      this.clearSubagentTimer(run.subagentId);
+      if (deleteFn(run.subagentId)) deleted += 1;
+    }
+    return deleted;
+  }
+
   // ── Lifecycle & Event Wiring ─────────────────────────────────────────
 
   async handleChildTurnCompleted(childSessionId: string): Promise<void> {
@@ -1046,15 +1153,7 @@ export class OrchestratorService {
   onParentSessionIdle(parentSessionId: string): void {
     const queue = this.pendingWakeupsByParent.get(parentSessionId);
     if (!queue || queue.length === 0) return;
-    if (this.drainingParents.has(parentSessionId)) return;
-
-    this.drainingParents.add(parentSessionId);
-    // Defer to microtask so parent turn completion bookkeeping finishes first
-    queueMicrotask(() => {
-      void this.drainPendingWakeups(parentSessionId).finally(() => {
-        this.drainingParents.delete(parentSessionId);
-      });
-    });
+    queueMicrotask(() => { void this.drainPendingWakeups(parentSessionId).catch(() => {}); });
   }
 
   /**
@@ -1080,11 +1179,19 @@ export class OrchestratorService {
     }
     this.subagentTimers.clear();
     this.pendingWakeupsByParent.clear();
+    this.inFlightWakeups.clear();
+    this.acknowledgedWakeups.clear();
 
     const reason = 'Orchestrator plugin disabled; worktree preserved for manual review';
     const active = this.store.listSubagentRuns({ statuses: ACTIVE_SUBAGENT_STATUSES });
+    // Do not pre-settle a shared writer: it may still be mutating the checkout.
+    // Confirm cancellation through the normal host stop path before releasing its lock.
+    for (const run of active.filter((item) => item.isolation === 'shared_write')) {
+      await this.stopSubagent(run.subagentId, reason, { suppressWakeup: true }).catch(() => {});
+    }
+    const isolatedOrReadOnly = active.filter((item) => item.isolation !== 'shared_write');
     const now = Date.now();
-    for (const run of active) {
+    for (const run of isolatedOrReadOnly) {
       this.settlingChildren.add(run.childSessionId);
       const updated = this.store.updateSubagentRun(run.subagentId, {
         status: 'stopped',
@@ -1098,7 +1205,7 @@ export class OrchestratorService {
       this.syncTaskLedgerStep(run.parentSessionId, updated);
     }
 
-    for (const run of active) {
+    for (const run of isolatedOrReadOnly) {
       if (this.hooks) {
         await this.hooks.interruptSession(run.childSessionId).catch(() => {});
         const diffStat = await this.snapshotWorktreeAndDiffStat(run, `chore(subagent): snapshot before disable (${run.roleTitle})`).catch(() => null);
@@ -1138,6 +1245,7 @@ export class OrchestratorService {
           finishedAt: Date.now(),
         }) ?? run;
 
+      this.releaseSharedWrite(run.subagentId);
       this.hooks?.emitCanonical(run.parentSessionId, 'subagent.updated', {
         subagent: updated,
       });
@@ -1241,53 +1349,67 @@ export class OrchestratorService {
   }
 
   private async drainPendingWakeups(parentSessionId: string): Promise<void> {
-    const queue = this.pendingWakeupsByParent.get(parentSessionId);
-    if (!queue || queue.length === 0) return;
-
-    const parent = await this.resolveSessionAsync(parentSessionId);
-    if (!parent || parent.status !== 'idle') return;
-    if (!this.hooks?.isOrchestratorEnabled()) {
-      this.pendingWakeupsByParent.delete(parentSessionId);
-      return;
-    }
-
-    // Consumer AGY provenance guard: do not auto-inject orchestrator wakeup turns into consumer OAuth AGY sessions
-    const parentAdapter = this.registry.get(parent.harnessId);
-    const parentDriverId = parentAdapter?.driverId ?? parentAdapter?.kind ?? parent.harnessKind;
-    const wakeupProvenance = evaluateAgyConsumerProvenance(
-      {
-        instanceId: parent.harnessId,
-        driverId: parentDriverId,
-        profile: parentAdapter instanceof AgyAdapter ? parentAdapter.getProfile() : null,
-      },
-      mintAgyDispatchProvenance('hm_orchestrator_wakeup', 'system', 'orchestrator.drainPendingWakeups'),
-    );
-    if (!wakeupProvenance.allowed) {
-      this.pendingWakeupsByParent.delete(parentSessionId);
-      return;
-    }
-
-    // Drain ALL queued cohorts into a SINGLE aggregated wakeup turn so parent is never spammed
-    const batch = queue.splice(0, queue.length);
-    this.pendingWakeupsByParent.delete(parentSessionId);
-
-    const aggregatedPrompt =
-      batch.length === 1
-        ? `[Orchestrator Cohort Wakeup · ${batch[0]!.cohortId}]\nAll parallel subagents in this cohort have finished. Review the aggregated results below and decide next steps (note: worktree branches are NOT auto-merged; human confirmation is required before merge-back).\n\n${batch[0]!.summaryMarkdown}`
-        : `[Orchestrator Aggregated Wakeup · ${batch.length} Cohorts]\nMultiple parallel subagent cohorts finished while you were busy. Review the combined results below:\n\n${batch.map((b) => b.summaryMarkdown).join('\n\n---\n\n')}`;
-
-    this.wakeupDeliveriesByParent.set(
-      parentSessionId,
-      (this.wakeupDeliveriesByParent.get(parentSessionId) ?? 0) + 1,
-    );
-
+    if (this.drainingParents.has(parentSessionId)) return;
+    this.drainingParents.add(parentSessionId);
     try {
-      await this.hooks.sendTurn(parentSessionId, aggregatedPrompt, {
-        omitHandoff: true,
-        literalText: true,
-      });
-    } catch {
-      // Never crash daemon if parent cannot accept wakeup turn
+      let queue = this.pendingWakeupsByParent.get(parentSessionId);
+      if (!queue || queue.length === 0) return;
+
+      const parent = await this.resolveSessionAsync(parentSessionId);
+      if (!parent || parent.status !== 'idle') return;
+      queue = this.pendingWakeupsByParent.get(parentSessionId);
+      if (!queue || queue.length === 0) return;
+      if (!this.hooks?.isOrchestratorEnabled()) {
+        this.pendingWakeupsByParent.delete(parentSessionId);
+        return;
+      }
+
+      // Consumer AGY provenance guard: do not auto-inject orchestrator wakeup turns into consumer OAuth AGY sessions
+      const parentAdapter = this.registry.get(parent.harnessId);
+      const parentDriverId = parentAdapter?.driverId ?? parentAdapter?.kind ?? parent.harnessKind;
+      const wakeupProvenance = evaluateAgyConsumerProvenance(
+        {
+          instanceId: parent.harnessId,
+          driverId: parentDriverId,
+          profile: parentAdapter instanceof AgyAdapter ? parentAdapter.getProfile() : null,
+        },
+        mintAgyDispatchProvenance('hm_orchestrator_wakeup', 'system', 'orchestrator.drainPendingWakeups'),
+      );
+      if (!wakeupProvenance.allowed) {
+        this.pendingWakeupsByParent.delete(parentSessionId);
+        return;
+      }
+
+      // Drain ALL queued cohorts into a SINGLE aggregated wakeup turn so parent is never spammed
+      const batch = queue.splice(0, queue.length);
+      this.pendingWakeupsByParent.delete(parentSessionId);
+      this.inFlightWakeups.set(parentSessionId, batch);
+
+      const aggregatedPrompt =
+        batch.length === 1
+          ? `[Orchestrator Cohort Wakeup · ${batch[0]!.cohortId}]\nAll parallel subagents in this cohort have finished. Review the aggregated results below and decide next steps (note: worktree branches are NOT auto-merged; human confirmation is required before merge-back).\n\n${batch[0]!.summaryMarkdown}`
+          : `[Orchestrator Aggregated Wakeup · ${batch.length} Cohorts]\nMultiple parallel subagent cohorts finished while you were busy. Review the combined results below:\n\n${batch.map((b) => b.summaryMarkdown).join('\n\n---\n\n')}`;
+
+      try {
+        await this.hooks.sendTurn(parentSessionId, aggregatedPrompt, {
+          omitHandoff: true,
+          literalText: true,
+        });
+        if (this.inFlightWakeups.get(parentSessionId) !== batch) return;
+        for (const entry of batch) this.acknowledgedWakeups.add(this.cohortKey(parentSessionId, entry.cohortId));
+        this.wakeupDeliveriesByParent.set(parentSessionId, (this.wakeupDeliveriesByParent.get(parentSessionId) ?? 0) + 1);
+      } catch {
+        if (this.inFlightWakeups.get(parentSessionId) !== batch) return;
+        this.hooks.publishAttention({ kind: 'session_updated', sessionId: parentSessionId,
+          sessionTitle: parent.title, harnessId: parent.harnessId, timestamp: Date.now(),
+          summary: 'Worker results are available, but automatic follow-up was not confirmed. Open the cohort results to continue.' });
+      }
+    } finally {
+      const wasInFlight = this.inFlightWakeups.delete(parentSessionId);
+      this.drainingParents.delete(parentSessionId);
+      if (wasInFlight && this.pendingWakeupsByParent.get(parentSessionId)?.length) {
+        this.onParentSessionIdle(parentSessionId);
+      }
     }
   }
 
@@ -1370,7 +1492,7 @@ export class OrchestratorService {
     for (const r of runs) {
       const diffText = r.diffStat
         ? `${r.branchName ?? '-'} (+${r.diffStat.insertions} -${r.diffStat.deletions}, ${r.diffStat.filesChanged} files)`
-        : r.branchName ?? 'read_only';
+        : r.branchName ?? (r.isolation === 'shared_write' ? 'shared workspace (no merge)' : r.isolation);
       const summaryCell = (r.summary || r.error || '-').replace(/\r?\n/g, ' ').replace(/\|/g, '\\|').slice(0, 140);
       lines.push(
         `| ${r.roleTitle.replace(/\|/g, '\\|')} | ${r.targetInstanceId} | ${r.isolation} | ${r.status} | ${diffText} | ${summaryCell} |`,

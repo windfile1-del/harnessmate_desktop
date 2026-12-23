@@ -1,3 +1,4 @@
+import { readTaskLog } from './task-log.js';
 import {
   AGY_ACCOUNTS_CONTRACT,
   AGY_RUNTIME_CONTRACT,
@@ -849,15 +850,34 @@ export function apply(ctx: HostPluginContext): void {
         return sendPluginError(reply, err, 400);
       }
       if (!session) return reply.code(404).send({ error: 'Session not found' });
-      const q = request.query as { afterSeq?: string };
+      const q = request.query as { afterSeq?: string; beforeSeq?: string; tail?: string; limit?: string };
       const parsedSeq = Number(q.afterSeq ?? 0);
       if (!Number.isSafeInteger(parsedSeq) || parsedSeq < 0) return reply.code(400).send({ error: 'Invalid event cursor' });
+      const tail = q.tail === '1' || q.tail === 'true';
+      let beforeSeq: number | undefined;
+      if (q.beforeSeq !== undefined && q.beforeSeq !== '') {
+        const parsedBefore = Number(q.beforeSeq);
+        if (!Number.isSafeInteger(parsedBefore) || parsedBefore <= 0) return reply.code(400).send({ error: 'Invalid beforeSeq cursor' });
+        beforeSeq = parsedBefore;
+      }
+      let limit: number | undefined;
+      if (q.limit !== undefined && q.limit !== '') {
+        const parsedLimit = Number(q.limit);
+        if (!Number.isSafeInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 4000) return reply.code(400).send({ error: 'Invalid event limit' });
+        limit = parsedLimit;
+      }
       try {
-        const page = await requireSessionManager().getSessionEventsPageAsync(id, parsedSeq);
+        const page = await requireSessionManager().getSessionEventsPageAsync(id, parsedSeq, {
+          ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+          ...(tail ? { tail: true } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        });
         return {
           events: page.events,
           lastSeq: page.lastSeq,
           hasMore: page.hasMore,
+          earliestSeq: page.earliestSeq,
+          hasEarlier: page.hasEarlier,
           ...(page.stream ? { stream: page.stream } : {}),
         };
       } catch (err) {
@@ -1173,6 +1193,51 @@ export function apply(ctx: HostPluginContext): void {
       }
     });
 
+    app.get('/api/v1/sessions/:id/task-log', async (request, reply) => {
+      if (getRequestPrincipal(request)?.kind !== 'local' || !isLoopbackAddress(request.socket.remoteAddress)) {
+        return reply.code(403).send({ error: '仅限本机桌面查看任务日志' });
+      }
+      const { id } = request.params as { id: string };
+      const { seq, cursor } = request.query as { seq?: string; cursor?: string };
+      if (!Number.isSafeInteger(Number(seq)) || Number(seq)<1) return reply.code(400).send({error:'无效任务'});
+      reply.header('Cache-Control','no-store');
+      const session = await dataClient.getSession(id);
+      if (!session || session.importMode === 'mirror') return reply.code(404).send({error:'会话不可用'});
+      const { events } = await dataClient.listEvents({sessionId:id,afterSeq:Number(seq)-1,limit:1});
+      const ev = events[0];
+      if (!ev || ev.seq!==Number(seq) || ev.type!=='tool.call.started' || ev.payload.toolKind!=='shell') return {source:'stream'};
+      const input = ev.payload.input as Record<string,unknown> | undefined;
+      const command = String(input?.command ?? input?.CommandLine ?? input?.cmd ?? ev.payload.summary ?? '');
+      let harnessId = typeof ev.payload.harnessId === 'string' && ev.payload.harnessId.trim()
+        ? ev.payload.harnessId.trim()
+        : '';
+      if (!harnessId && ev.turnId) {
+        let beforeSeq = ev.seq;
+        for (let pageIndex = 0; pageIndex < 5 && beforeSeq > 1 && !harnessId; pageIndex += 1) {
+          const prior = await dataClient.listEvents({ sessionId: id, beforeSeq, tail: true, limit: 200 });
+          for (let i = prior.events.length - 1; i >= 0; i -= 1) {
+            const p = prior.events[i]!;
+            if (p.type === 'turn.started' && p.turnId === ev.turnId && typeof p.payload.harnessId === 'string' && p.payload.harnessId.trim()) {
+              harnessId = p.payload.harnessId.trim();
+              break;
+            }
+          }
+          const first = prior.events[0]?.seq;
+          if (!first || first >= beforeSeq || prior.hasEarlier === false) break;
+          beforeSeq = first;
+        }
+      }
+      harnessId = harnessId || session.harnessId;
+      const adapter = registry.get(harnessId);
+      const ctx = adapter?.kind==='agy' && 'getLaunchContextSync' in adapter && typeof adapter.getLaunchContextSync==='function'
+        ? adapter.getLaunchContextSync() : undefined;
+      const binding = ctx ? await dataClient.getHarnessBinding(id,harnessId) : null;
+      const agy = binding?.nativeSessionId && ctx?.appDataPath
+        ? {appDataPath:ctx.appDataPath,nativeSessionId:binding.nativeSessionId} : undefined;
+      const result = await readTaskLog({cwd:session.cwd,command,startedAt:ev.createdAt,cursor,agy});
+      return result ?? {source:'stream'};
+    });
+
     app.post('/api/v1/sessions/:id/subagents/manual-review', async (request, reply) => {
       if (getRequestPrincipal(request)?.kind !== 'local' || !isLoopbackAddress(request.socket.remoteAddress)) {
         return reply.code(403).send({ error: '手动审查批次仅可从本机桌面发起。' });
@@ -1290,6 +1355,29 @@ export function apply(ctx: HostPluginContext): void {
         });
       } catch (err) {
         const code = getErrorCode(err) ?? 'E_WORKTREE_REMOVE_FAILED';
+        const status =
+          code === 'E_PLUGIN_DISABLED' || code === 'E_WORKTREE_BUSY' || code === 'E_SUBAGENT_ACTIVE'
+            ? 409
+            : code === 'E_SUBAGENT_NOT_FOUND'
+              ? 404
+              : 400;
+        return reply.code(status).send({ error: err instanceof Error ? err.message : String(err), code });
+      }
+    });
+
+    app.delete('/api/v1/subagents/:subagentId', async (request, reply) => {
+      const { subagentId } = request.params as { subagentId: string };
+      const q = request.query as { force?: string };
+      const body = (request.body && typeof request.body === 'object' ? request.body : {}) as {
+        force?: boolean;
+      };
+      try {
+        const deleted = requireSessionManager().getOrchestratorService().deleteSubagent(subagentId, {
+          force: body.force ?? (q.force === '1' || q.force === 'true'),
+        });
+        return { deleted: true, subagent: deleted };
+      } catch (err) {
+        const code = getErrorCode(err) ?? 'E_SUBAGENT_DELETE_FAILED';
         const status =
           code === 'E_PLUGIN_DISABLED' || code === 'E_WORKTREE_BUSY' || code === 'E_SUBAGENT_ACTIVE'
             ? 409
@@ -1479,6 +1567,22 @@ export function apply(ctx: HostPluginContext): void {
       } catch (err) {
         return sendPluginError(reply, err, 409);
       }
+    });
+
+    app.post('/api/v1/sessions/:id/edit-directories', async (request, reply) => {
+      if (getRequestPrincipal(request)?.kind !== 'local' || !isLoopbackAddress(request.socket.remoteAddress)) {
+        return reply.code(403).send({error:'仅限本机桌面管理目录授权'});
+      }
+      const { id } = request.params as {id:string};
+      const session = await dataClient.getSession(id);
+      if (!session || session.importMode==='mirror' || session.status==='archived') return reply.code(404).send({error:'会话不可用'});
+      const {action,directory} = (request.body ?? {}) as {action:string;directory?:string};
+      try {
+        const grants=requireSessionManager().getRequestBroker(id).rules.editGrants;
+        if (action!=='list' && (!(action==='grant'||action==='revoke') || typeof directory!=='string')) throw Error('无效的目录操作');
+        const entries=action==='list'?grants.list(id):grants.change(id,session.cwd,directory!,action==='revoke');
+        return {directories:entries.map(g=>g.directory)};
+      } catch(error) {return reply.code(400).send({error:error instanceof Error?error.message:'无法更新目录授权'});}
     });
 
     app.get('/api/v1/sessions/:id/request-mode', async (request, reply) => {

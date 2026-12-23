@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   HARNESS_DRIVER_CLAUDE_CONTRACT,
   HARNESS_DRIVER_CONTRACT,
@@ -74,8 +75,6 @@ export function createClaudeDriverPlugin(params: {
   config: DaemonPersistedConfig;
   overrides?: readonly HarnessAdapter[];
 }): Omit<HostPlugin, 'id' | 'enabled' | 'revision'> {
-  let runSeq = 0;
-
   return {
     provides: [HARNESS_DRIVER_CONTRACT, HARNESS_DRIVER_CLAUDE_CONTRACT, 'harness.claude'],
     apply(ctx, settings) {
@@ -83,7 +82,7 @@ export function createClaudeDriverPlugin(params: {
       const providerInstanceId = ctx.instanceId ?? HARNESS_CLAUDE_DEFAULT_INSTANCE_ID;
       const isPrimaryInstance =
         providerInstanceId === HARNESS_CLAUDE_DEFAULT_INSTANCE_ID || providerInstanceId === HARNESS_CLAUDE_PLUGIN_ID;
-      const runId = `claude-run-${++runSeq}`;
+      const runId = ctx.runId ?? `claude-run-${randomUUID()}`;
       const activeHandles = new Set<AdapterSessionHandle>();
 
       const cfg = (settings ?? {}) as {

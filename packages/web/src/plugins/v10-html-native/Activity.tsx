@@ -4,17 +4,47 @@ import { Icon } from './blue-ui';
 import type { Step, TimelineRecord } from './RoomProjection';
 import { cleanOutput } from './TerminalPanel';
 
+function compactLine(value?: string): string | undefined {
+  if (!value) return undefined;
+  const cleaned = value.replace(/\s+/g, ' ').trim();
+  return cleaned || undefined;
+}
+
 export function stepLabel(step:Step){
-  const hint=step.command||step.path;
+  const rawHint=step.command||step.path||(step.icon==='shield'&&step.detail&&(step.detail!==step.title||step.title.length>40)?step.detail:undefined);
+  const hint=compactLine(rawHint);
   const label=({terminal:'运行命令',paper:'读取文件',git:'修改文件',search:'搜索',shield:'请求审批'} as Record<string,string>)[step.icon];
-  return {title:hint&&label?label:step.title,hint};
+  return {title:hint&&label?label:(compactLine(step.title)??step.title),hint};
+}
+
+function isCommandOnlyInput(rawInput: string, command?: string): boolean {
+  if (!rawInput || !command) return false;
+  const trimmed = rawInput.trim();
+  if (trimmed === command.trim()) return true;
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const entries = Object.entries(parsed).filter(([, v]) => v !== undefined && v !== null && v !== '');
+      if (entries.length === 1) {
+        const [k, v] = entries[0]!;
+        if (/^(?:command|CommandLine|commandLine|command_line|cmd|script|shellCommand)$/i.test(k) && String(v).trim() === command.trim()) {
+          return true;
+        }
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export function StepReader({step}:{step:Step}){
   const [tab,set]=useState('');
+  const rawInput=step.input||(!step.output&&!step.diff&&!step.command?step.detail:'');
+  const dedupedInput=rawInput&&isCommandOnlyInput(rawInput,step.command)?'':rawInput;
   const choices=[
     ['差异',step.diff,'diff'],['输出',step.output&&cleanOutput(step.output),'文本'],
-    ['命令',step.command,'shell'],['输入',step.input||(!step.output&&!step.diff?step.detail:''),'参数'],
+    ['命令',step.command,'shell'],['输入',dedupedInput,'参数'],
   ].filter(([,value])=>!!value);
   const active=choices.find(([key])=>key===tab)??choices[0];
   if(!active)return <p className="trace-hint">没有附带输出</p>;
@@ -44,8 +74,8 @@ export function RecordIndex({rows,jump,locate}:{rows:TimelineRecord[];jump:(id:s
   const entries=rows.flatMap(row=>{
     if(row.kind==='run')return row.steps.map(step=>({
       key:step.id,label:step.command||step.path||step.title,icon:step.icon,
-      kind:step.state==='blocking'?'异常':step.diff||step.icon==='git'?'改动':'工具',
-      match:!!query&&[step.title,step.path,step.command,step.input,step.output,step.diff].some(v=>v?.toLowerCase().includes(query)),
+      kind:step.state==='blocking'?'异常':step.state==='wait'?'异常':step.diff||step.icon==='git'?'改动':'工具',
+      match:!!query&&[step.title,step.path,step.command,step.detail,step.input,step.output,step.diff].some(v=>v?.toLowerCase().includes(query)),
       open:()=>jump(step.id)
     }));
     if(row.kind==='user')return [{

@@ -27,7 +27,7 @@ export interface DesktopViewKernelController {
     method: string,
     data?: unknown,
     channel?: 'desktop-view:event' | 'plugin-browser:event',
-  ) => Promise<void>;
+  ) => Promise<unknown>;
 }
 
 export function registerDesktopViewKernel(
@@ -42,6 +42,7 @@ export function registerDesktopViewKernel(
   const canLoad = (value: string, navigation: boolean) => {
     try {
       const url = new URL(value);
+      if (url.username || url.password) return false;
       if (navigation && !['http:', 'https:'].includes(url.protocol)) return false;
       if (['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)) {
         const port = url.port || (url.protocol === 'https:' || url.protocol === 'wss:' ? '443' : '80');
@@ -186,7 +187,7 @@ export function registerDesktopViewKernel(
       const [width, height] = view.guest.getContentSize();
       const x = Math.round(Number(input.x));
       const y = Math.round(Number(input.y));
-      if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= width! || y >= height!) return;
+      if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= width! || y >= height!) throw new Error('坐标超出视图');
       if (input.type === 'wheel') {
         await inputDriver.sendCommand('Input.dispatchMouseEvent', {
           type: 'mouseWheel',
@@ -267,6 +268,45 @@ export function registerDesktopViewKernel(
 
     if (!view) throw new Error('请先创建或挂载桌面视图');
     const contents = view.guest.webContents;
+    if (method === 'snapshot') {
+      await authorize(view.instanceId, view.runId);
+      if (views.get(viewId) !== view || !canLoad(contents.getURL(), true)) throw new Error('页面尚未就绪');
+      const [width,height] = view.guest.getContentSize();
+      const area=(data as {region?:Record<string,unknown>})?.region;
+      const crop=area?{x:Number(area.x),y:Number(area.y),width:Number(area.w),height:Number(area.h)}:undefined;
+      if(crop && (!Object.values(crop).every(Number.isSafeInteger)||crop.x<0||crop.y<0||crop.width<1||crop.height<1||
+         crop.x+crop.width>width||crop.y+crop.height>height))throw Error('截图区域越界');
+      // A fixed, read-only isolated-world projection. Never accept renderer
+      // expressions or selectors. Omit form values, query strings and fragments.
+      const projection = await contents.executeJavaScriptInIsolatedWorld(1001, [{ code: `(() => {
+        const crop=${JSON.stringify(crop??null)};
+        const controls=[],others=[];let inspected=0;
+        for (const el of document.querySelectorAll('a[href],button,input,textarea,select,[role],[contenteditable],[tabindex],summary')) {
+          if(controls.length>=80||++inspected>1600) break;
+          const r=el.getBoundingClientRect();
+          const x=Math.floor((Math.max(0,r.left)+Math.min(innerWidth,r.right))/2);
+          const y=Math.floor((Math.max(0,r.top)+Math.min(innerHeight,r.bottom))/2);
+          if(crop&&(x<crop.x||y<crop.y||x>=crop.x+crop.width||y>=crop.y+crop.height))continue;
+          if(!r.width || !r.height || !el.contains(document.elementFromPoint(x,y)))continue;
+          const label=el.getAttribute('aria-label') || el.getAttribute('placeholder') ||
+            (el.matches('input,textarea,[contenteditable]')?'':el.innerText) || el.title || '';
+          const priority=el===document.activeElement||el.matches('button,input,textarea,select,[role=button],[role=tab],[contenteditable]');
+          if(!priority&&!label.trim())continue;
+          const list=priority?controls:others;
+          if(list.length>=80)continue;
+          list.push({x,y,role:(el.getAttribute('role')||el.type||el.localName).slice(0,45),label:label.trim().slice(0,100)});
+        }
+        return {width:innerWidth,height:innerHeight,origin:location.origin,title:crop?'':document.title.slice(0,150),
+          region:crop,controls:controls.concat(others).slice(0,80),text:crop?'':(document.body?.innerText||'').slice(0,4500)};
+      })()` }]);
+      if ((data as {image?:boolean})?.image !== true) return projection;
+      const capture = await contents.capturePage(crop);
+      if (capture.isEmpty() || views.get(viewId) !== view) return projection;
+      const pixels=capture.resize(crop?{width:crop.width,height:crop.height}:{width,height});
+      let jpeg=pixels.toJPEG(crop?88:76).toString('base64');
+      if(jpeg.length>480000)jpeg=pixels.toJPEG(52).toString('base64');
+      return jpeg.length <= 480000 ? {...projection,jpeg} : projection;
+    }
     if (method === 'resize') {
       const { width, height } = (data ?? {}) as { width?: number; height?: number };
       const w = Math.max(240, Math.min(1600, Math.round(Number(width) || 1000)));

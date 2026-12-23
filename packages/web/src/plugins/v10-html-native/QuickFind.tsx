@@ -20,10 +20,23 @@ export function findEntries(app:DeskApp, navigation:Navigation, query:string):En
     {id:'templates',title:'提示词模板库',group:'工具',icon:'paper',run:()=>app.go('tool-detail','templates')},
     {id:'diagnostics',title:'系统健康体检',group:'工具',icon:'shield',run:()=>app.go('tool-detail','diagnostics')},
     {id:'worktrees',title:'Git 工作树',group:'工具',icon:'git',run:()=>app.go('tool-detail','worktrees')},
-    {id:'usage',title:'本地用量',group:'工具',icon:'wave',run:()=>app.go('tool-detail','usage')},
+    {id:'usage',title:'账号与用量 · 额度监控与运行日志',group:'工具',icon:'wave',run:()=>app.go('tool-detail','usage')},
+    {id:'desktop-browser',title:'桌面浏览器',group:'工具',icon:'columns',run:()=>app.go('tool-detail','desktop')},
+    {id:'headless-browser',title:'无头浏览器',group:'工具',icon:'terminal',run:()=>app.go('tool-detail','headless')},
+    {id:'messages',title:'消息工作室',group:'工具',icon:'paper',run:()=>app.go('tool-detail','messages')},
+    {id:'agy-workbench',title:'AGY 工作台',group:'引擎工作台',icon:'spark',run:()=>app.go('connect',undefined,'agy')},
+    {id:'codex-workbench',title:'Codex 工作台',group:'引擎工作台',icon:'terminal',run:()=>{
+      const p=app.plugins.find((x)=>x.id==='hm.plugin.codex-workbench');
+      if(!p||p.enabled===false)app.go('plugin-detail',p?.instanceId??p?.id??'hm.plugin.codex-workbench');
+      else app.go('plugin-pages',p.instanceId??p.id,'codex-workbench');
+    }},
     ...navigation.map(([id,title,icon])=>({id,title,icon,group:'导航',run:()=>app.go(id)})),
     ...([['mcp','MCP 服务'],['plugins','插件管理'],['mobile','移动配对'],['builder','插件工坊']] as const)
       .map(([tab,title])=>({id:tab,title,icon:'nodes',group:'连接与扩展',run:()=>app.go('connect',undefined,tab)})),
+    ...(app.openManagement?[
+      {id:'plugin-center-install',title:'安装与管理（插件中心）',group:'连接与扩展',icon:'plugin',run:()=>{void app.openManagement?.('plugins');}},
+      {id:'plugin-center-instances',title:'实例与绑定',group:'连接与扩展',icon:'nodes',run:()=>{void app.openManagement?.('instances');}},
+    ]:[]),
     ...app.harnesses.map(h=>({id:'engine-'+h.id,title:h.displayName,group:'引擎',icon:'terminal',run:()=>app.go('engine-detail',h.id)})),
   ];
   const sessions=app.sessions.filter(s=>{

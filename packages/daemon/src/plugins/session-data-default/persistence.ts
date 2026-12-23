@@ -1,7 +1,7 @@
 import type { PluginSqlMigrationSpecV1, PluginSqlTxV1 } from '@harnessmate/plugin-api';
 
 export const SESSION_DATA_SCHEMA_COMPONENT = 'session-data-default';
-export const SESSION_DATA_SCHEMA_VERSION = 1;
+export const SESSION_DATA_SCHEMA_VERSION = 2;
 
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -278,7 +278,13 @@ export function initializeSessionDataSchema(tx: PluginSqlTxV1): void {
 export const sessionDataMigration: PluginSqlMigrationSpecV1 = {
   component: SESSION_DATA_SCHEMA_COMPONENT,
   targetVersion: SESSION_DATA_SCHEMA_VERSION,
-  up(tx) {
-    initializeSessionDataSchema(tx);
+  up(tx, fromVersion) {
+    if (fromVersion < 1) initializeSessionDataSchema(tx);
+    tx.exec(`
+      CREATE INDEX IF NOT EXISTS idx_usage_log_turn ON session_events(session_id, turn_id, seq)
+        WHERE type IN ('usage.updated','turn.started','message.assistant.delta','tool.call.started');
+      CREATE INDEX IF NOT EXISTS idx_usage_log_previous ON session_events(session_id, seq)
+        WHERE type = 'usage.updated';
+    `);
   },
 };

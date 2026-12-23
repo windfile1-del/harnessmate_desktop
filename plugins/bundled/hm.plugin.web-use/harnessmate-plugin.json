@@ -1,0 +1,30 @@
+{
+  "id": "hm.plugin.web-use",
+  "name": "浏览器",
+  "description": "侧栏隔离浏览器，支持用户操作和当前会话的模型工具。",
+  "version": "1.0.0",
+  "apiVersion": 4,
+  "category": "ui",
+  "executionMode": "in-process",
+  "main": "runtime/index.mjs",
+  "permissions": [
+    "browser:preview"
+  ],
+  "provides": [
+    "interaction.web.v1",
+    "session.interaction.internal"
+  ],
+  "contributes": {
+    "slots": [
+      {
+        "slot": "inspector.tabs",
+        "id": "web-use",
+        "title": "浏览器",
+        "key": "interaction.web",
+        "ui": "ui/index.html",
+        "module": "ui/module.mjs",
+        "order": 1
+      }
+    ]
+  }
+}

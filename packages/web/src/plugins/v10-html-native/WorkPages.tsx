@@ -2,7 +2,7 @@ import { Answer } from './Answer';
 import { AtelierSelect } from './AtelierSelect';
 import { disabledProvider, ServiceNotice } from './OptionalService';
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { SecretRequestSpecSchema, UserQuestionSpecSchema, type CanonicalEvent, type CustomRiskRule, type Session, type SessionTaskState, type SessionTriageState } from '@harnessmate/protocol';
+import { SecretRequestSpecSchema, UserQuestionSpecSchema, type CanonicalEvent, type CustomRiskRule, type Session, type SessionTaskState, type SessionTriageState, type UpdateSessionTriageRequest } from '@harnessmate/protocol';
 import type { HistoryImportPreviewResponse, HistoryImportExecuteResponse, HistorySourceDiscoverResponse, HistorySummary, RuntimeRequestDto, SessionSearchQueryResponse } from '@harnessmate/plugin-api';
 import { Page, Surface, Ribbon, Icon } from './blue-ui';
 import { getCliEngineVisual } from './engine-profiles';
@@ -303,9 +303,17 @@ export function ReviewCard({app,value:r,refresh}:Props&{value:RuntimeRequestDto;
   const titleText=requestName(r);
   const rawSummary=String(r.approval.summary??'').trim();
   const distinctSummary=rawSummary&&rawSummary!==titleText?rawSummary:'';
+  const inputRec=r.approval.input&&typeof r.approval.input==='object'?(r.approval.input as Record<string,unknown>):null;
+  const inputCmd=inputRec?(['CommandLine','commandLine','command_line','command','cmd','script','shellCommand'].map(k=>typeof inputRec[k]==='string'?String(inputRec[k]).trim():'').find(Boolean)??''):'';
+  const inputPath=inputRec?(['file_path','filePath','path','TargetFile','AbsolutePath'].map(k=>typeof inputRec[k]==='string'?String(inputRec[k]).trim():'').find(Boolean)??''):'';
+  const diffPreview=typeof r.approval.diffPreview==='string'&&r.approval.diffPreview.trim()?r.approval.diffPreview.trim():'';
+  const riskMeta:Record<string,[string,string]>={low:['低风险',''],medium:['中风险','warn'],high:['高风险','bad'],critical:['严重风险','bad']};
+  const [riskText,riskTone]=riskMeta[String(r.approval.riskLevel??'')]??['',''];
+  const rawAnnotations=r.approval.annotations;
+  const annotationNotes=Array.isArray(rawAnnotations)?rawAnnotations.map((a)=>a&&typeof a==='object'?String((a as {reason?:unknown;label?:unknown}).reason??(a as {label?:unknown}).label??'').trim():'').filter(Boolean):[];
   return <article className="p6-request">
-    <header className="p6-request-top"><span className="p6-request-icon"><Icon name="shield" size={18}/></span><div className="fit"><div className="p6-annotation">操作单 · {r.requestId}</div><h2>{titleText}</h2></div><span className={'badge '+(pending?'warn':'good')}>{requestStatus(r)}</span></header>
-    <div className="p6-request-body">{distinctSummary&&<p className="p6-full-summary">{distinctSummary}</p>}<div className="p6-facts"><div><span>操作与引擎</span><strong>{s?engineName(app,s):r.origin.providerInstanceId}</strong></div><div><span>来源会话</span><strong>{s?.title??r.sessionId}</strong></div></div></div>
+    <header className="p6-request-top"><span className="p6-request-icon"><Icon name="shield" size={18}/></span><div className="fit"><div className="p6-annotation">操作单 · {r.requestId}</div><h2>{titleText}</h2></div>{riskText&&<span className={'badge '+riskTone}>{riskText}</span>}<span className={'badge '+(pending?'warn':'good')}>{requestStatus(r)}</span></header>
+    <div className="p6-request-body">{distinctSummary&&<p className="p6-full-summary">{distinctSummary}</p>}{inputCmd&&inputCmd!==distinctSummary&&inputCmd!==titleText&&<pre className="console" aria-label="请求执行的命令">{inputCmd}</pre>}{!inputCmd&&inputPath&&<div className="p6-file-path"><Icon name="folder" size={13}/><code>{inputPath}</code></div>}{diffPreview&&<div className="p6-code-frame"><div className="p6-code-head"><Icon name="git" size={13}/><span>变更预览</span></div><div className="p6-code-grid">{diffPreview.split('\n').slice(0,120).map((line,idx)=><div className={'p6-code-line'+(line.startsWith('+')&&!line.startsWith('+++')?' add':line.startsWith('-')&&!line.startsWith('---')?' del':'')} key={idx}><span>{idx+1}</span><code>{line||' '}</code></div>)}</div></div>}{annotationNotes.length>0&&<p className="p6-inline-note">{annotationNotes.join(' · ')}</p>}<div className="p6-facts"><div><span>操作与引擎</span><strong>{s?engineName(app,s):r.origin.providerInstanceId}</strong></div><div><span>来源会话</span><strong>{s?.title??r.sessionId}</strong></div></div></div>
     {!pending&&<div className="p6-verdict" role="status"><span>送达状态：{deliveryLabel(r.delivery)}</span><span aria-hidden="true">·</span><span>{r.decisionReceipt?.scope?'授权范围：'+scopeLabel(r.decisionReceipt.scope):'未提供授权范围'}</span></div>}
     {(pending&&critical)&&<label className="p6-review-actions"><input type="checkbox" checked={armed} onChange={e=>setArmed(e.target.checked)}/>我已审阅上述高风险操作</label>}
     {pending&&userQuestion&&<form className="detail-form p6-request-body" onSubmit={e=>{
@@ -454,11 +462,39 @@ function Ledger({app}:Props){
 }
 
 const unread=(s:SessionTriageState)=>s.meta.forceUnread||s.latestTurnSeq>s.meta.lastViewedTurnSeq;
+const INBOX_PRIORITY=['needs_attention','unread','running','pinned','normal','snoozed','settled'] as const;
+export type InboxGroup = (typeof INBOX_PRIORITY)[number];
+export function classifyInboxItem(item:SessionTriageState,session?:Session):InboxGroup {
+  const pendingApprovalCount=session&&session.lastSeq>item.sessionSeq?session.pendingApprovalCount:item.pendingApprovalCount;
+  const status=session&&session.lastSeq>item.sessionSeq?session.status:item.status;
+  if(pendingApprovalCount>0||status==='awaiting_approval'||status==='error')return 'needs_attention';
+  if(unread(item))return 'unread';
+  if(status==='running'||item.hasRunningSubagents)return 'running';
+  if(item.meta.snoozedUntilMs!=null)return 'snoozed';
+  if(item.meta.settled)return 'settled';
+  return item.meta.pinned?'pinned':'normal';
+}
+function nextMorningMs(now = new Date()): number {
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 9).getTime();
+}
 function Inbox({app}:Props){
-  const load=useLoad('triage',async signal=>({sessions:await app.api.invoke<SessionTriageState[]>('session.inbox.v1','list',[],{signal})}),4000);
+  const load=useLoad('triage',async signal=>{
+    const [sessions,snooze]=await Promise.all([
+      app.api.invoke<SessionTriageState[]>('session.inbox.v1','list',[],{signal}),
+      app.api.get<{status:string}>('/api/v1/plugins/services/resolve?contract=session.snooze.v1&allowSingleCandidate=1',signal).catch(()=>null),
+    ]);
+    return {sessions,snoozeAvailable:snooze?.status==='ready'};
+  },4000);
   const [tab,setTab]=useState('all');const [busy,setBusy]=useState(false);
+  const [snoozeOpenFor,setSnoozeOpenFor]=useState<string|null>(null);
+  const [customSnooze,setCustomSnooze]=useState('');
   const openRequest=useRef<AbortController|null>(null);
   useEffect(()=>()=>openRequest.current?.abort(),[]);
+  useEffect(()=>{
+    const ctrl=new AbortController();
+    void app.api.request('/api/v1/triage/check-snoozes',{method:'POST',signal:ctrl.signal}).catch(()=>{/* optional */});
+    return()=>ctrl.abort();
+  },[app.api]);
   const openEntry=async(item:SessionTriageState)=>{
     if(openRequest.current||busy)return;
     if(!item.pendingApprovalCount){app.openSession(item.sessionId);return;}
@@ -488,31 +524,97 @@ function Inbox({app}:Props){
       if(openRequest.current===ctrl)openRequest.current=null;
     }
   };
-  const sessions=load.data?.sessions??[];
-  const visible=sessions.filter(s=>tab==='all'||unread(s));
+  const snoozeAvailable=Boolean(load.data?.snoozeAvailable);
+  const entries=(load.data?.sessions??[])
+    .map(item=>{
+      const session=app.sessions.find(s=>s.id===item.sessionId);
+      const group=classifyInboxItem(item,session);
+      const sortTs=group==='unread'&&item.meta.forceUnread
+        ?Math.max(session?.updatedAt??0,item.meta.updatedAt)
+        :(session?.updatedAt??item.meta.updatedAt);
+      return {item,session,group,sortTs};
+    })
+    .sort((a,b)=>INBOX_PRIORITY.indexOf(a.group)-INBOX_PRIORITY.indexOf(b.group)||b.sortTs-a.sortTs);
+  const pendingCount=entries.filter(e=>e.group==='needs_attention'||e.group==='unread').length;
+  const unreadCount=entries.filter(e=>unread(e.item)).length;
+  const deferredCount=entries.filter(e=>e.group==='snoozed'||e.group==='settled').length;
+  const visible=entries.filter(({item,group})=>{
+    if(tab==='pending')return group==='needs_attention'||group==='unread';
+    if(tab==='unread')return unread(item);
+    if(tab==='deferred')return group==='snoozed'||group==='settled';
+    return true;
+  });
   const mark=async (s:SessionTriageState)=>{
     const scope=app.sessions.find(item=>item.id===s.sessionId);
-    await app.api.invoke<SessionTriageState>('session.inbox.v1','markViewed',[s.sessionId,{throughTurnSeq:s.latestTurnSeq,observedUpdatedAt:s.meta.updatedAt}],{
+    const updated=await app.api.invoke<SessionTriageState>('session.inbox.v1','markViewed',[s.sessionId,{throughTurnSeq:s.latestTurnSeq,observedUpdatedAt:s.meta.updatedAt}],{
       sessionId:s.sessionId,workspaceId:scope?.workspaceId,
     });
+    if(updated?.sessionId)app.onTriageChanged?.(updated);
+  };
+  const patchTriage=async (s:SessionTriageState,patch:UpdateSessionTriageRequest)=>{
+    const scope=app.sessions.find(item=>item.id===s.sessionId);
+    const updated=await app.api.invoke<SessionTriageState>('session.inbox.v1','update',[s.sessionId,patch],{
+      sessionId:s.sessionId,workspaceId:scope?.workspaceId,
+    });
+    if(updated?.sessionId)app.onTriageChanged?.(updated);
   };
   const run=async(operation:()=>Promise<unknown>)=>{
     if(busy)return;setBusy(true);
     try{await operation();}catch(e){app.notify(errorText(e),'error');}finally{setBusy(false);load.refresh();}
   };
-  return <Page page="inbox" title="通知与分诊" description="这里汇集需要处理的审批、任务和接力，不遮住输入区。"
-    actions={<B disabled={busy||!sessions.some(unread)} run={()=>void run(async()=>{
-      for(const s of sessions.filter(unread))await mark(s);
+  const customSnoozeMs=Date.parse(customSnooze);
+  return <Page page="inbox" title="通知与分诊" description="这里汇集需要处理的审批、未读、延后提醒与已结单会话，不遮住输入区。"
+    actions={<B disabled={busy||!unreadCount} run={()=>void run(async()=>{
+      for(const {item} of entries.filter(e=>unread(e.item)))await mark(item);
     })}>全部标为已读</B>}>
-    
-    <Tabs entries={ [['all','全部'],['unread','未读 '+(load.data?sessions.filter(unread).length:'')]] } selected={tab} change={setTab}/>
+
+    <Tabs entries={[
+      ['all','全部 '+(load.data?entries.length:'')],
+      ['pending','待处理 '+(load.data?pendingCount:'')],
+      ['unread','未读 '+(load.data?unreadCount:'')],
+      ['deferred','已延后/已处理 '+(load.data?deferredCount:'')],
+    ]} selected={tab} change={setTab}/>
     {load.error&&<div role="alert" className="desk-clear">{load.error}
       <B run={load.refresh}>重试</B><B run={()=>app.go('connect',undefined,'plugins')}>检查插件</B></div>}
     {load.data&&<Surface title="通知清单">
-      {visible.map(item=><Row key={item.sessionId} title={app.sessions.find(s=>s.id===item.sessionId)?.title??item.sessionId}
-        detail={(unread(item)?'未读 · ':'')+(item.pendingApprovalCount?item.pendingApprovalCount+' 项待审批':'会话更新')} action={<div className="flex">
-          {unread(item)&&<B disabled={busy} run={()=>void run(()=>mark(item))}>标为已读</B>}
-          <B primary disabled={busy} run={()=>void openEntry(item)}>{item.pendingApprovalCount?'审阅待处理请求':'打开'}</B></div>}/>)}
+      {visible.map(({item,session,group})=>{
+        const meta=item.meta;
+        const isSnoozed=meta.snoozedUntilMs!=null;
+        const statusParts=[
+          group==='needs_attention'?'需处理':group==='running'?'运行中':'',
+          unread(item)?'未读':'',
+          meta.pinned?'已置顶':'',
+          isSnoozed?`延后至 ${dateText(meta.snoozedUntilMs!)}`:'',
+          meta.settled?'已处理':'',
+          item.pendingApprovalCount?`${item.pendingApprovalCount} 项待审批`:'会话更新',
+        ].filter(Boolean);
+        return <div key={item.sessionId} className="v10-inbox-entry">
+          <Row title={session?.title??item.sessionId}
+            detail={statusParts.join(' · ')}
+            action={<div className="flex">
+              <B disabled={busy} run={()=>void run(()=>patchTriage(item,{pinned:!meta.pinned}))}>{meta.pinned?'取消置顶':'置顶'}</B>
+              {unread(item)
+                ?<B disabled={busy} run={()=>void run(()=>mark(item))}>标为已读</B>
+                :<B disabled={busy} run={()=>void run(()=>patchTriage(item,{forceUnread:true}))}>标为未读</B>}
+              {snoozeAvailable&&<B disabled={busy} run={()=>{
+                setSnoozeOpenFor(cur=>cur===item.sessionId?null:item.sessionId);
+                setCustomSnooze('');
+              }}>{isSnoozed?'修改延后':'延后提醒'}</B>}
+              <B disabled={busy} run={()=>void run(()=>patchTriage(item,{settled:!meta.settled}))}>{meta.settled?'重新待办':'结单'}</B>
+              <B primary disabled={busy} run={()=>void openEntry(item)}>{item.pendingApprovalCount?'审阅待处理请求':'打开'}</B>
+            </div>}/>
+          {snoozeAvailable&&snoozeOpenFor===item.sessionId&&<div className="desk-clear" role="group" aria-label="设置延后提醒">
+            <span>延后提醒：</span>
+            <B disabled={busy} run={()=>void run(async()=>{await patchTriage(item,{snoozedUntilMs:Date.now()+30*60_000});setSnoozeOpenFor(null);app.notify('已延后 30 分钟','ok');})}>30 分钟后</B>
+            <B disabled={busy} run={()=>void run(async()=>{await patchTriage(item,{snoozedUntilMs:Date.now()+2*60*60_000});setSnoozeOpenFor(null);app.notify('已延后 2 小时','ok');})}>2 小时后</B>
+            <B disabled={busy} run={()=>void run(async()=>{await patchTriage(item,{snoozedUntilMs:nextMorningMs()});setSnoozeOpenFor(null);app.notify('已延后至明天上午 9:00','ok');})}>明天上午 9:00</B>
+            <input type="datetime-local" aria-label="自定义提醒时间" value={customSnooze} onChange={e=>setCustomSnooze(e.target.value)}/>
+            <B disabled={busy||!(customSnoozeMs>Date.now())} run={()=>void run(async()=>{await patchTriage(item,{snoozedUntilMs:customSnoozeMs});setSnoozeOpenFor(null);app.notify('已设置自定义延后提醒','ok');})}>设置自定义时间</B>
+            {isSnoozed&&<B disabled={busy} run={()=>void run(async()=>{await patchTriage(item,{snoozedUntilMs:null});setSnoozeOpenFor(null);app.notify('已取消延后','ok');})}>取消延后</B>}
+            <B disabled={busy} run={()=>setSnoozeOpenFor(null)}>关闭</B>
+          </div>}
+        </div>;
+      })}
       {load.data&&visible.length===0&&<Empty title="没有匹配的通知"/>}
     </Surface>}
   </Page>;
@@ -537,7 +639,7 @@ export function RoomReviewCard({app, requestId}:Props&{requestId:string}) {
   const read=useLoad((sessionId??'')+':'+requestId,signal=>sessionId ?
     app.api.invoke<{requests:RuntimeRequestDto[]}>(requests,'snapshot',[{sessionId,includeHistory:true}],{sessionId,workspaceId:app.session?.workspaceId,signal}) :
     Promise.resolve({requests:[]}),sessionId?3000:undefined);
-  const request=read.data?.requests.find(r=>!r.closed&&r.requestId===requestId&&r.sessionId===sessionId);
+  const request=read.data?.requests.find(r=>r.requestId===requestId&&r.sessionId===sessionId);
   if(!request)return <p role={read.error?'alert':'status'}>{read.error??(read.data?'此会话中没有这条可见请求。':'读取请求…')}</p>;
   return <>{read.error&&<p role="alert">审批状态可能已过期，正在重试 · {read.error}</p>}<ReviewCard key={request.requestId+':'+request.version} app={app} value={request} refresh={read.refresh}/>
     <div className="p6-drawer-actions"><B run={()=>app.go('approval-detail',request.requestId,request.status==='pending'?'queue':'past')}>查看完整审批详情</B></div></>;

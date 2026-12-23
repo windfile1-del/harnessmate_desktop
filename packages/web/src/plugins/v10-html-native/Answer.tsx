@@ -2,6 +2,7 @@ import { memo, useEffect, useState } from 'react';
 import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Icon } from './blue-ui';
+import { FileLinkChip, linkifyReactChildren, parseFileLinkTarget } from './file-links';
 
 export function CopyButton({ text, label }: { text: string; label: string }) {
   const [status, setStatus] = useState('');
@@ -53,12 +54,68 @@ export const CodePanel=memo(function CodePanel({value,language,plain=false}:{val
   </div>;
 });
 
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/=\s]+$/i;
+
+function safeMarkdownUrl(url: string): string {
+  const trimmed = url.trim();
+  if (/^https?:\/\//i.test(trimmed) || /^file:\/\//i.test(trimmed) || SAFE_DATA_IMAGE_RE.test(trimmed)) {
+    return trimmed;
+  }
+  if (parseFileLinkTarget(trimmed, { allowBareFilename: true })) return trimmed;
+  return '';
+}
+
+function SafeMarkdownImage({ src, alt }: { src?: string; alt?: string }) {
+  const [revealed, setRevealed] = useState(false);
+  const label = alt || '未加载';
+  if (src && SAFE_DATA_IMAGE_RE.test(src)) {
+    return <img src={src} alt={label} className="v10-inline-img" loading="lazy" />;
+  }
+  if (src && /^https?:\/\//i.test(src)) {
+    if (revealed) {
+      return (
+        <span className="v10-inline-img-wrap">
+          <img src={src} alt={label} className="v10-inline-img" referrerPolicy="no-referrer" loading="lazy" />
+          <button type="button" className="answer-link" onClick={() => setRevealed(false)}>隐藏远程图片</button>
+        </span>
+      );
+    }
+    return (
+      <span className="v10-img-placeholder">
+        <span> [图片 · {label}] </span>
+        <button type="button" className="answer-link" onClick={() => setRevealed(true)}>点击加载</button>
+      </span>
+    );
+  }
+  return <span> [图片 · {label}] </span>;
+}
+
 const components: Components = {
-  // Keep remote media inert and links outside the workbench.
-  img: ({ alt }) => <span> [图片 · {alt || '未加载'}] </span>,
-  a: ({ href, children }) => href && /^https?:\/\//i.test(href)
-    ? <a href={href} target="_blank" rel="noopener noreferrer" title={href}>{children}</a>
-    : <span>{children}</span>,
+  // Keep remote media inert by default and route local file links through workbench handlers.
+  img: ({ src, alt }) => <SafeMarkdownImage src={src} alt={alt} />,
+  a: ({ href, children }) => {
+    if (href && /^https?:\/\//i.test(href)) {
+      return <a href={href} target="_blank" rel="noopener noreferrer" title={href}>{children}</a>;
+    }
+    const parsed = href ? parseFileLinkTarget(href, { allowBareFilename: true }) : null;
+    if (parsed) {
+      return <FileLinkChip target={parsed}>{children}</FileLinkChip>;
+    }
+    return <span>{children}</span>;
+  },
+  code: ({ className, children }) => {
+    const isBlock = typeof className === 'string' && className.includes('language-');
+    if (!isBlock && typeof children === 'string' && !children.includes('\n')) {
+      const parsed = parseFileLinkTarget(children.trim(), { allowBareFilename: true });
+      if (parsed) {
+        return <FileLinkChip target={parsed} inlineCode>{children}</FileLinkChip>;
+      }
+    }
+    return <code className={className}>{children}</code>;
+  },
+  p: ({ children }) => <p>{linkifyReactChildren(children)}</p>,
+  li: ({ children }) => <li>{linkifyReactChildren(children)}</li>,
+  td: ({ children }) => <td>{linkifyReactChildren(children)}</td>,
   table: ({ children }) => <div className="answer-table"><table>{children}</table></div>,
   pre: ({ node, children }) => {
     const code = node?.children[0];
@@ -72,6 +129,6 @@ const components: Components = {
 // The desk also re-renders on keystrokes and polling. Parse only changed answers.
 export const Answer = memo(function Answer({ text }: { text: string }) {
   return <div className="turn-text answer-body">
-    <Markdown components={components} remarkPlugins={[remarkGfm]}>{text}</Markdown>
+    <Markdown components={components} urlTransform={safeMarkdownUrl} remarkPlugins={[remarkGfm]}>{text}</Markdown>
   </div>;
 });

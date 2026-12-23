@@ -1,3 +1,4 @@
+import { nonzeroExit } from '../../core/tool-outcome.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
@@ -1098,6 +1099,7 @@ export class AcpSessionHandle implements AdapterSessionHandle {
   private readonly earlyBuffer: NormalizedAdapterEvent[] = [];
   private readonly rpc: StdioJsonRpcClient;
   private readonly pendingApprovals = new Map<string, PendingAcpApproval>();
+  private readonly seenToolCalls = new Map<string,ToolKind>();
   private permissionMode: PermissionMode = 'manual';
   private permissionModeConfigured = false;
   private availableModes: AcpSessionNewResult['modes'];
@@ -1143,21 +1145,49 @@ export class AcpSessionHandle implements AdapterSessionHandle {
       onTransportFrame: (frame) => {
         this.nativeHooks?.onTransportFrame?.(frame);
       },
-      onExit: (code, signal) => {
+      onExit: (code, signal, stderrHint) => {
+        this.pendingApprovals.clear();
+        this.seenToolCalls.clear();
+        this.inFlightPromptIds.clear();
+        if (this.unacknowledgedCancelTimer) {
+          clearTimeout(this.unacknowledgedCancelTimer);
+          this.unacknowledgedCancelTimer = null;
+        }
         this.nativeHooks?.onTransportClosed?.(
           this.rpc.connectionId,
-          `ACP server exited (code=${code}, signal=${signal})`,
+          `ACP server exited (code=${code}, signal=${signal})${stderrHint ?? ''}`,
         );
         if (this.currentTurnId && !this.nativeCommandAbort) {
+          const turnId = this.currentTurnId;
+          this.currentTurnId = null;
+          if (this.thinkingAccum) {
+            const text = this.thinkingAccum;
+            this.thinkingAccum = '';
+            this.emit({ type: 'thinking.completed', turnId, text });
+          }
+          if (this.assistantAccum) {
+            const text = this.assistantAccum;
+            this.assistantAccum = '';
+            this.emit({ type: 'message.assistant.completed', turnId, text });
+          }
           this.emit({
             type: 'turn.failed',
-            turnId: this.currentTurnId,
-            message: `ACP server exited unexpectedly (code=${code}, signal=${signal})`,
+            turnId,
+            code: 'process_exit',
+            message: `ACP server exited unexpectedly (code=${code}, signal=${signal})${stderrHint ?? ''}`,
           });
-          this.currentTurnId = null;
         }
       },
     });
+  }
+
+  private recordSeenToolCall(toolCallId: string, kind: ToolKind): void {
+    if (!toolCallId) return;
+    this.seenToolCalls.set(toolCallId,kind);
+    if (this.seenToolCalls.size > 500) {
+      const oldest = this.seenToolCalls.keys().next().value;
+      if (oldest) this.seenToolCalls.delete(oldest);
+    }
   }
 
   get nativeSessionId(): string | null {
@@ -1864,6 +1894,23 @@ export class AcpSessionHandle implements AdapterSessionHandle {
         : undefined;
     let promptContext: PromptContext | null = null;
     let activeRpcId: string | number | undefined;
+    const promptIdleTimeoutMs = (() => {
+      const raw = Number(process.env.HARNESSMATE_ACP_PROMPT_IDLE_TIMEOUT_MS);
+      return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 30 * 60_000;
+    })();
+    const promptMaxDurationMs = (() => {
+      const raw = Number(process.env.HARNESSMATE_ACP_PROMPT_MAX_MS);
+      return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+    })();
+    const promptRequestOptions = {
+      idleTimeoutMs: promptIdleTimeoutMs,
+      ...(promptMaxDurationMs > 0 ? { maxDurationMs: promptMaxDurationMs } : {}),
+      onTimeout: () => {
+        if (sessionId) {
+          this.rpc?.notify('session/cancel', { sessionId });
+        }
+      },
+    };
     const runPrompt = async () => {
       try {
         const reqMeta = this.rpc.requestWithMeta<{ stopReason?: string }>(
@@ -1872,7 +1919,7 @@ export class AcpSessionHandle implements AdapterSessionHandle {
             sessionId,
             prompt: promptBlocks,
           },
-          15 * 60_000,
+          promptRequestOptions,
         );
         activeRpcId = reqMeta.rpcId;
         this.inFlightPromptIds.add(reqMeta.rpcId);
@@ -1911,7 +1958,7 @@ export class AcpSessionHandle implements AdapterSessionHandle {
               sessionId,
               prompt: fallback.promptBlocks,
             },
-            15 * 60_000,
+            promptRequestOptions,
           );
           activeRpcId = retryMeta.rpcId;
           this.inFlightPromptIds.add(retryMeta.rpcId);
@@ -2387,6 +2434,34 @@ export class AcpSessionHandle implements AdapterSessionHandle {
         { nativePermissionsActive },
       );
       if (policyOutcome) {
+        if (policyOutcome.outcome.outcome === 'selected') {
+          const tcId = typeof toolCall.toolCallId === 'string' ? toolCall.toolCallId.trim() : '';
+          const tcName = String(toolCall.title ?? toolCall.kind ?? 'tool');
+          const tcKind = inferAcpToolKind(toolCall, tcName);
+          const tcCmd = tcKind === 'shell' ? extractAcpCommandText(toolCall, '') : '';
+          if (tcId && !this.seenToolCalls.has(tcId)) {
+            this.recordSeenToolCall(tcId,tcKind);
+            this.emit({
+              type: 'tool.call.started',
+              turnId,
+              toolCallId: tcId,
+              toolName: tcName,
+              toolKind: tcKind,
+              summary: tcCmd || tcName,
+              input: toolCall.rawInput ?? (tcCmd ? { command: tcCmd } : undefined),
+            });
+          } else if (tcId && tcCmd) {
+            this.emit({
+              type: 'tool.call.delta',
+              turnId,
+              toolCallId: tcId,
+              outputDelta: '',
+              command: tcCmd,
+              summary: tcCmd,
+              status: 'in_progress',
+            });
+          }
+        }
         this.rpc.respond(req.id, policyOutcome);
         return;
       }
@@ -2414,7 +2489,10 @@ export class AcpSessionHandle implements AdapterSessionHandle {
       const diffPreview = extractAcpDiff(toolCall);
       const securityWarning =
         this.runtimeOpts.flavorPolicy.extractPermissionSecurityWarning?.(rawOptions);
-      const baseSummary = String(toolCall.title ?? 'Permission requested by ACP agent');
+      const baseSummary =
+        toolKind === 'shell' && commandText && /^(?:tool|execute|shell|command|run_command|bash|powershell|terminal|Tool Permission)$/i.test(String(toolCall.title ?? '').trim())
+          ? commandText
+          : String(toolCall.title ?? (commandText || 'Permission requested by ACP agent'));
       const summary = securityWarning ? `${baseSummary} · ⚠️ ${securityWarning}` : baseSummary;
 
       this.pendingApprovals.set(nativeRequestId, { rpcId: req.id, options: rawOptions });
@@ -2464,7 +2542,11 @@ export class AcpSessionHandle implements AdapterSessionHandle {
     }
     if (method !== 'session/update') return;
     this.sessionLoadTracker?.notifyUpdate();
+    if (this.isHistoryReplayActive) return;
     const params = (rawParams ?? {}) as Record<string, unknown>;
+    if (typeof params.sessionId === 'string' && this._nativeSessionId && params.sessionId !== this._nativeSessionId) {
+      return;
+    }
     const update = (params.update ?? params) as Record<string, unknown>;
     const kind = String(update.sessionUpdate ?? update.type ?? '');
     const turnId = this.currentTurnId ?? 'turn_bg';
@@ -2514,14 +2596,21 @@ export class AcpSessionHandle implements AdapterSessionHandle {
         const toolCallId = String(update.toolCallId ?? `acp_tc_${Date.now()}`);
         const toolName = String(update.title ?? update.kind ?? 'tool');
         const toolKind = inferAcpToolKind(update, toolName);
+        const commandText = toolKind === 'shell' ? extractAcpCommandText(update, '') : '';
+        const genericTitle = /^(?:tool|execute|shell|command|run_command|bash|powershell|terminal)$/i.test(toolName.trim());
+        const summary = commandText && (genericTitle || !update.title)
+          ? commandText
+          : String(update.title ?? (commandText || toolName));
+        const input = update.rawInput ?? (commandText ? { command: commandText } : undefined);
+        this.recordSeenToolCall(toolCallId,toolKind);
         this.emit({
           type: 'tool.call.started',
           turnId,
           toolCallId,
           toolName,
           toolKind,
-          summary: String(update.title ?? toolName),
-          input: update.rawInput,
+          summary,
+          input,
         });
         break;
       }
@@ -2533,23 +2622,64 @@ export class AcpSessionHandle implements AdapterSessionHandle {
         const diffText = extractAcpDiff(update);
 
         if (status === 'completed' || status === 'failed' || status === 'cancelled') {
+          if (toolCallId && !this.seenToolCalls.has(toolCallId)) {
+            const fallbackName = String(update.title ?? update.kind ?? 'tool');
+            const inferredKind = inferAcpToolKind(update, fallbackName);
+            const inferredCmd = inferredKind === 'shell' ? extractAcpCommandText(update, '') : '';
+            this.emit({
+              type: 'tool.call.started',
+              turnId,
+              toolCallId,
+              toolName: fallbackName,
+              toolKind: inferredKind,
+              summary: inferredCmd || fallbackName,
+              input: update.rawInput ?? (inferredCmd ? { command: inferredCmd } : undefined),
+            });
+          }
+          const shell=(this.seenToolCalls.get(toolCallId)??inferAcpToolKind(update,String(update.title??'')))==='shell';
+          const failedExit=shell && nonzeroExit(update.rawOutput,outputText??'');
+          this.seenToolCalls.delete(toolCallId);
           this.emit({
             type: 'tool.call.completed',
             turnId,
             toolCallId,
             toolName: String(update.title ?? 'tool'),
-            status: status === 'completed' ? 'success' : status === 'cancelled' ? 'cancelled' : 'error',
+            status: status === 'completed' && !failedExit ? 'success' : status === 'cancelled' ? 'cancelled' : 'error',
             output: outputText,
             diff: diffText,
           });
-        } else if (outputText || diffText) {
-          this.emit({
-            type: 'tool.call.delta',
-            turnId,
-            toolCallId,
-            outputDelta: outputText ?? '',
-            diffDelta: diffText,
-          });
+        } else {
+          const updatedTitle = typeof update.title === 'string' && update.title.trim() ? update.title.trim() : '';
+          const toolKind = inferAcpToolKind(update, updatedTitle || 'tool');
+          const commandText = extractAcpCommandFromRawInput(update.rawInput)
+            || (toolKind === 'shell' ? extractAcpCommandText(update, '') : '');
+          const isGenericUpdateTitle = /^(?:tool|execute|shell|command|run_command|bash|powershell|terminal)$/i.test(updatedTitle);
+          const effectiveSummary = commandText && (!updatedTitle || isGenericUpdateTitle) ? commandText : updatedTitle;
+          if (toolCallId && !this.seenToolCalls.has(toolCallId)) {
+            this.recordSeenToolCall(toolCallId,toolKind);
+            const fallbackName = updatedTitle || String(update.kind ?? 'tool');
+            this.emit({
+              type: 'tool.call.started',
+              turnId,
+              toolCallId,
+              toolName: fallbackName,
+              toolKind,
+              summary: effectiveSummary || fallbackName,
+              input: update.rawInput ?? (commandText ? { command: commandText } : undefined),
+            });
+          }
+          if (outputText || diffText || effectiveSummary || commandText || status) {
+            this.emit({
+              type: 'tool.call.delta',
+              turnId,
+              toolCallId,
+              outputDelta: outputText ?? '',
+              diffDelta: diffText,
+              ...(effectiveSummary ? { summary: effectiveSummary } : {}),
+              ...(commandText ? { command: commandText } : {}),
+              ...(status ? { status } : {}),
+            });
+          }
         }
         break;
       }
@@ -2795,16 +2925,19 @@ export function inferAcpToolKind(toolCall: Record<string, unknown>, fallbackTitl
   return 'other';
 }
 
-export function extractAcpCommandText(toolCall: Record<string, unknown>, fallbackTitle?: string): string {
-  const rawInput = toolCall.rawInput && typeof toolCall.rawInput === 'object'
-    ? (toolCall.rawInput as Record<string, unknown>)
-    : null;
-  if (rawInput) {
-    for (const key of ['CommandLine', 'commandLine', 'command_line', 'command', 'cmd', 'script', 'shellCommand']) {
-      const val = rawInput[key];
-      if (typeof val === 'string' && val.trim()) return val.trim();
-    }
+function extractAcpCommandFromRawInput(rawInput: unknown): string {
+  if (!rawInput || typeof rawInput !== 'object') return '';
+  const rec = rawInput as Record<string, unknown>;
+  for (const key of ['CommandLine', 'commandLine', 'command_line', 'command', 'cmd', 'script', 'shellCommand']) {
+    const val = rec[key];
+    if (typeof val === 'string' && val.trim()) return val.trim();
   }
+  return '';
+}
+
+export function extractAcpCommandText(toolCall: Record<string, unknown>, fallbackTitle?: string): string {
+  const fromInput = extractAcpCommandFromRawInput(toolCall.rawInput);
+  if (fromInput) return fromInput;
   if (typeof toolCall.title === 'string' && toolCall.title.trim()) return toolCall.title.trim();
   return (fallbackTitle ?? '').trim();
 }
@@ -2871,7 +3004,11 @@ export function extractAcpToolOutput(obj: Record<string, unknown>): string | und
         if (rec.type === 'content' && rec.content && typeof rec.content === 'object') {
           return String((rec.content as { text?: string }).text ?? '');
         }
-        return typeof rec.text === 'string' ? rec.text : '';
+        if (typeof rec.text === 'string' && rec.text) return rec.text;
+        if (typeof rec.output === 'string' && rec.output) return rec.output;
+        if (typeof rec.stdout === 'string' && rec.stdout) return rec.stdout;
+        if (typeof rec.stderr === 'string' && rec.stderr) return rec.stderr;
+        return '';
       })
       .filter(Boolean);
     if (chunks.length > 0) return chunks.join('\n');
@@ -2886,7 +3023,12 @@ export function extractAcpDiff(obj: Record<string, unknown>): string | undefined
     if (!item || typeof item !== 'object') continue;
     const rec = item as Record<string, unknown>;
     if (rec.type === 'diff' && typeof rec.path === 'string') {
-      diffs.push(`--- ${rec.path}\n+++ ${rec.path}\n${String(rec.newText ?? '')}`);
+      const oldText = typeof rec.oldText === 'string' ? rec.oldText : '';
+      const newText = typeof rec.newText === 'string' ? rec.newText : '';
+      const removed = oldText ? oldText.split(/\r?\n/).map((l) => `-${l}`).join('\n') : '';
+      const added = newText ? newText.split(/\r?\n/).map((l) => `+${l}`).join('\n') : '';
+      const body = [removed, added].filter(Boolean).join('\n');
+      diffs.push(`--- ${rec.path}\n+++ ${rec.path}\n${body}`);
     }
   }
   return diffs.length > 0 ? diffs.join('\n') : undefined;

@@ -58,6 +58,10 @@ it('loads the default usage and MCP assets through their selected plugin instanc
   const usage = (await daemon.app.inject('/api/v1/plugins/services/resolve?contract=harness.usage.v1')).json().instanceId;
   const mcp = (await daemon.app.inject('/api/v1/plugins/services/resolve?contract=harness.mcp-config.v1')).json().instanceId;
   const route = (instance: string, suffix: string) => `/api/v1/plugin-instances/${instance}/routes${suffix}`;
+  const log = await daemon.app.inject(route(usage, '/log'));
+  expect(log.statusCode).toBe(200);
+  expect(log.json()).toMatchObject({ rows: [], available: true });
+  expect((await daemon.app.inject(route(usage, '/log?before=-1'))).statusCode).toBe(400);
   const accountsRes = await daemon.app.inject(route(usage, '/accounts'));
   expect(accountsRes.statusCode).toBe(200);
   expect(Array.isArray(accountsRes.json().accounts)).toBe(true);

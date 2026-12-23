@@ -1,7 +1,8 @@
 const bridge = window.harnessMate;
 const view = document.querySelector('#view');
 const dayLength = 86_400_000;
-const today = Math.floor(Date.now() / dayLength) * dayLength;
+// Arithmetic uses a synthetic midnight for the daemon's local calendar date.
+let today;
 const dateKey = (time) => new Date(time).toISOString().slice(0, 10);
 const number = new Intl.NumberFormat('zh-CN');
 const compact = new Intl.NumberFormat('zh-CN', { notation: 'compact', maximumFractionDigits: 1 });
@@ -77,10 +78,7 @@ node('h1', '配额与用量', headingCopy);
 node('p', '查看本机用量、账号限额和切换策略。', headingCopy);
 const refresh = button('刷新用量', () => {}, header, 'action');
 refresh.onclick = run(refresh, async () => {
-  const tab = activeTab;
-  if (tab === 'overview') usage = await route('/local-usage');
-  if (tab === 'accounts') accounts = await route('/accounts', 'GET', undefined, { refresh: 'true' });
-  if (tab === activeTab) await showTab(tab);
+  await showTab(activeTab, true);
 });
 const tabs = node('nav', undefined, view, 'tabs');
 tabs.setAttribute('aria-label', '配额与用量');
@@ -123,7 +121,7 @@ function overviewData() {
 }
 
 function drawTrend(parent, daily) {
-  const { section, heading } = card('用量趋势', '按 UTC 自然日统计', parent);
+  const { section, heading } = card('用量趋势', '按本机自然日统计 · ' + (usage.timeZone || '本地时区'), parent);
   segment(heading, '趋势指标', [['tokens', 'Token'], ['cost', '估算费用']], metric, (value) => {
     metric = value;
     drawOverview(content, '趋势指标');
@@ -268,6 +266,8 @@ function drawOverview(parent, focusLabel) {
     node('p', '本机用量来源暂不可用，可启动会话数据插件后刷新。', parent, 'empty');
     return;
   }
+  today = Date.parse(usage.today + 'T00:00:00Z');
+  if (!Number.isFinite(today)) today = Math.floor(Date.now()/dayLength)*dayLength;
   const { aggregates, daily } = overviewData();
   const last = selectedDay || dateKey(today);
   const first = selectedDay || dateKey(today - (range - 1) * dayLength);
@@ -288,10 +288,10 @@ function drawOverview(parent, focusLabel) {
   const overview = node('div', undefined, parent, 'summary');
   overview.setAttribute('aria-label', selectedDay ? selectedDay + ' 用量' : '所选时段用量');
   const metrics = [
-    ['Token 总量', compact.format(tokenCount(totals)), `输入 ${compact.format(totals.inputTokens)} · 输出 ${compact.format(totals.outputTokens)}`],
-    ['缓存读取', compact.format(totals.cachedTokens), '已记录的缓存 Token'],
+    ['已记录 Token 总量', compact.format(tokenCount(totals)), `输入 ${compact.format(totals.inputTokens)} · 输出 ${compact.format(totals.outputTokens)}`],
+    ['缓存读取', compact.format(totals.cachedTokens), 'AGY 和 Codex 缓存已计入输入'],
     ['估算费用', totals.costUsd ? dollars.format(totals.costUsd) : '—', '仅汇总已记录费用'],
-    ['有用量的实例', String(aggregates.filter((row) => row.dailyBuckets.some((day) => day.date >= first && day.date <= last && (tokenCount(day) || day.costUsd || day.cachedTokens))).length), selectedDay || `${range} 天 · UTC`],
+    ['有用量的实例', String(aggregates.filter((row) => row.dailyBuckets.some((day) => day.date >= first && day.date <= last && (tokenCount(day) || day.costUsd || day.cachedTokens))).length), selectedDay || `${range} 天 · ${usage.timeZone || '本地时区'}`],
   ];
   for (const [label, value, detail] of metrics) {
     const item = node('section', undefined, overview, 'metric');
@@ -299,6 +299,8 @@ function drawOverview(parent, focusLabel) {
     node('strong', value, item);
     node('small', detail, item);
   }
+  node('p', '仅统计本机 HarnessMate 记录。AGY 使用已匹配的本地生成计数，缺少用量时不累计上下文占用。', parent, 'account-empty');
+  if (usage.availableSources < usage.totalSources) node('p', '部分数据源不可用，当前仅显示已读取记录。', parent, 'notice');
   drawTrend(parent, daily);
   drawHeatmap(parent, daily);
   const calendar = parent.querySelector('.calendar-scroll');
@@ -309,16 +311,28 @@ function drawOverview(parent, focusLabel) {
   if (focusLabel) parent.querySelector(`[aria-label="${focusLabel}"] [aria-pressed="true"]`)?.focus({ preventScroll: true });
 }
 
-function drawAccounts(parent) {
-  const { section } = card('账号与额度窗口', '额度来自各 CLI 当前可读取的账号信息。', parent, 'account-section');
+function drawAccounts(parent, pending = false) {
+  const { section } = card('账号与额度窗口', pending ? '已载入本机累计用量，正在查询账号信息…' : '本机用量为全部日期累计。在线额度由各 CLI 提供，不支持时仅显示本机用量。', parent, 'account-section');
   const grid = node('div', undefined, section, 'account-grid');
   if (!accounts.accounts.length) node('p', '暂无已注册的 CLI 实例。', grid, 'empty');
-  for (const account of accounts.accounts) {
-    const tile = node('article', undefined, grid, 'account');
+  const missing = account => /binary .*not found|cli not found|未安装|找不到可执行文件/i.test(account.error || '');
+  const hidden = accounts.accounts.filter(a => missing(a) && !a.localSessionCount && !a.loggedIn);
+  let extra;
+  if (hidden.length) {
+    const details = node('details', undefined, section, 'unavailable');
+    node('summary', '未检测到 CLI · ' + hidden.length, details);
+    extra = node('div', undefined, details, 'account-grid');
+  }
+  for (const account of [...accounts.accounts].sort((a,b) => b.localInputTokens - a.localInputTokens)) {
+    const tile = node('article', undefined, hidden.includes(account) ? extra : grid, 'account');
     const header = node('div', undefined, tile, 'row spread');
     node('h3', account.displayName, header);
     const isAgy = (account.driverId ?? account.harnessKind) === 'agy';
-    node('span', isAgy ? '本机记录' : account.loggedIn ? '已认证' : '未认证', header, 'badge');
+    const waiting = pending || account.pending;
+    const timeout = /超时|time[ -]?out|timed out/i.test(account.error || '');
+    const status = isAgy ? '本机记录' : waiting ? '查询中' : account.loggedIn ? '已认证'
+      : missing(account) ? '未检测到 CLI' : timeout ? '查询超时' : account.error ? '查询失败' : '状态未知';
+    node('span', status, header, account.loggedIn || isAgy ? 'badge' : 'badge neutral');
     const identity = [account.accountLabel, account.planType].filter(Boolean).join(' · ');
     node('p', identity || accountId(account), tile, 'account-identity');
     for (const limit of account.rateLimits) {
@@ -333,10 +347,19 @@ function drawAccounts(parent) {
       progress.setAttribute('aria-label', limit.label);
       if (limit.resetsAt) node('small', '重置于 ' + new Date(limit.resetsAt).toLocaleString('zh-CN'), window);
     }
-    if (!account.rateLimits.length) node('p', isAgy ? '在官方 Antigravity 客户端查看在线额度。' : '当前未获得额度窗口。', tile, 'account-empty');
+    if (!account.rateLimits.length) {
+      const reason = isAgy ? '仅统计本机消耗。在线额度请在官方 Antigravity 客户端查看。'
+        : waiting ? '正在读取 CLI…' : missing(account) ? '请检查安装和 CLI 路径。'
+        : timeout ? '查询超时，登录状态暂时无法确认。可稍后刷新。'
+        : account.error ? '未能读取额度，请检查 CLI 状态后刷新。'
+        : '该实例未返回额度窗口。';
+      node('p', reason, tile, 'account-empty');
+    }
     const history = node('dl', undefined, tile, 'account-history');
     const facts = [
       ['本机会话', account.localSessionCount],
+      ['累计 Token', account.localInputTokens + account.localOutputTokens],
+      ['缓存读取', account.localCachedTokens],
       ['输入 Token', account.localInputTokens],
       ['输出 Token', account.localOutputTokens],
       ['历史 Token', account.lifetimeTokens],
@@ -349,7 +372,10 @@ function drawAccounts(parent) {
       node('dt', label, fact);
       node('dd', number.format(value), fact);
     }
-    if (account.error && !isAgy) node('p', account.error, tile, 'notice');
+
+    if (isAgy && !pending && !account.localInputTokens && !account.localOutputTokens && account.localSessionCount) {
+      node('small', '暂无可匹配的本机生成记录，无法确认实际消耗。', tile, 'account-empty');
+    }
     if (isAgy && session) {
       const switcher = button('手动切换会话实例', () => {}, tile);
       switcher.onclick = run(switcher, async () => {
@@ -417,7 +443,7 @@ function drawPolicy(parent, policy, harnesses) {
   });
 }
 
-async function showTab(tab) {
+async function showTab(tab, force = false) {
   const version = ++navigationVersion;
   activeTab = tab;
   for (const [id, control] of Object.entries(tabButtons)) {
@@ -432,11 +458,33 @@ async function showTab(tab) {
   loading.setAttribute('role', 'status');
   try {
     if (tab === 'overview') {
-      usage ??= await route('/local-usage');
-      if (version === navigationVersion) drawOverview(content);
+      const fresh = await route('/local-usage');
+      if (version !== navigationVersion) return;
+      usage = fresh;
+      drawOverview(content);
     } else if (tab === 'accounts') {
-      accounts ??= await route('/accounts');
+      const local = await route('/accounts', 'GET', undefined, { local: 'true' });
+      if (version !== navigationVersion) return;
+      accounts = local;
+      content.replaceChildren();
+      drawAccounts(content, true);
+      let fresh = local;
+      try {
+        fresh = await route('/accounts', 'GET', undefined, { refresh: String(force) });
+        if (version !== navigationVersion) return;
+        if (fresh.accounts.some(account => account.pending)) {
+          accounts = fresh;
+          content.replaceChildren();
+          drawAccounts(content);
+          fresh = await route('/accounts', 'GET', undefined, { wait: 'true' });
+        }
+      } catch {
+        if (version !== navigationVersion) return;
+        notice.textContent = '账号查询失败，仍显示本机累计用量。';
+        fresh = { accounts: fresh.accounts.map(a => a.pending ? { ...a, pending:false, error:'查询超时' } : a) };
+      }
       if (version === navigationVersion) {
+        accounts = fresh;
         content.replaceChildren();
         drawAccounts(content);
       }

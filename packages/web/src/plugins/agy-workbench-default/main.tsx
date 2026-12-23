@@ -3,7 +3,8 @@ import { createRoot } from 'react-dom/client';
 import './workbench.css';
 import { AgyArtifactReviewPanel, AgyEcosystemPanel } from '../../components/agy/AgyArtifactReviewPanel';
 import { AgyComposerControls } from '../../components/agy/AgyComposerControls';
-import { AgySettingsSlot } from '../../components/agy/AgySettingsSlot';
+import type { AgyAuthState, HarnessInfo } from '@harnessmate/protocol';
+import { AgySettingsSlot, type AgyAccountsClient } from '../../components/agy/AgySettingsSlot';
 import { registerBoostStudioView } from '../../components/agy/native/boost/register';
 import { registerSubagentManagerView } from '../../components/agy/native/child/register';
 import { registerAgyNativeRuntimeView } from '../../components/agy/native/runtime';
@@ -90,30 +91,92 @@ function AgyWorkbenchPluginRoot() {
     }).catch((error) => setNavigationError(error instanceof Error ? error.message : String(error)));
   }
 
-  if (slotId === 'agy-settings') {
-    const agyHarness = harnesses.find((h) => h.driverId === 'agy' || h.kind === 'agy') ?? {
-      id: 'agy',
-      driverId: 'agy',
-      kind: 'agy' as const,
-      displayName: 'Antigravity CLI',
-      description: 'AGY ACP',
-      protocolLabel: 'ACP',
-      binaryPath: null,
-      version: null,
-      health: 'ready' as const,
-      models: [],
-      capabilities: {
-        streaming: true,
-        interactiveApproval: true,
-        reasoningEfforts: [],
-        permissionModes: ['manual'],
-        sessionResume: true,
-        sessionFork: false,
-        imageInput: true,
-        subagents: true,
+  const accountsApi = useMemo<AgyAccountsClient | undefined>(() => {
+    const bridge = workbenchBridge;
+    if (!bridge) return undefined;
+    const toAuthState = (dto: Record<string, unknown> | undefined, fallbackId: string): AgyAuthState => ({
+      instanceId: typeof dto?.instanceId === 'string' ? dto.instanceId : fallbackId,
+      phase: (typeof dto?.phase === 'string' ? dto.phase : 'idle') as AgyAuthState['phase'],
+      flowId: typeof dto?.flowId === 'string' ? dto.flowId : null,
+      authorizationUrl: typeof dto?.authUrl === 'string' ? dto.authUrl : typeof dto?.authorizationUrl === 'string' ? dto.authorizationUrl : null,
+      expiresAt: typeof dto?.expiresAt === 'number' ? dto.expiresAt : null,
+      message: typeof dto?.message === 'string' ? dto.message : typeof dto?.error === 'string' ? dto.error : null,
+    });
+    const callAccounts = async <T,>(method: string, args: unknown[] = []): Promise<T> => {
+      const res = (await bridge.services.call('agy.accounts.v1', method, args, {})) as {
+        value?: { ok?: boolean; value?: T; error?: { code?: string; message?: string } };
+      };
+      const payload = res?.value;
+      if (!payload || payload.ok === false) {
+        throw new Error(payload?.error?.message || `AGY 账号操作失败 (${payload?.error?.code ?? 'unknown'})`);
+      }
+      return payload.value as T;
+    };
+    return {
+      async listAgyInstances() {
+        const data = await callAccounts<{
+          instances: Array<{ profile: Record<string, unknown>; authState: Record<string, unknown> }>;
+        }>('listInstances', []);
+        return {
+          instances: (data.instances ?? []).map((item) => ({
+            profile: item.profile as never,
+            authState: toAuthState(item.authState, String(item.profile?.instanceId ?? 'agy')),
+          })),
+        };
+      },
+      async upsertAgyInstance(profile) {
+        return callAccounts('upsertInstance', [{ profile }]);
+      },
+      async deleteAgyInstance(profileInstanceId, purgeData = false) {
+        return callAccounts('deleteInstance', [{ profileInstanceId, purgeData }]);
+      },
+      async startAgyLogin(profileInstanceId) {
+        const data = await callAccounts<{ state: Record<string, unknown> }>('startLogin', [{ profileInstanceId }]);
+        return { state: toAuthState(data.state, profileInstanceId) };
+      },
+      async respondAgyLogin(profileInstanceId, flowId, codeOrUrl) {
+        return callAccounts('respondLogin', [{ profileInstanceId, flowId, codeOrUrl }]);
+      },
+      async cancelAgyLogin(profileInstanceId, flowId) {
+        return callAccounts('cancelLogin', [{ profileInstanceId, ...(flowId ? { flowId } : {}) }]);
+      },
+      async logoutAgy(profileInstanceId, confirmSharedKeyring) {
+        return callAccounts('logout', [{ profileInstanceId, confirmSharedKeyring }]);
       },
     };
-    return <AgySettingsSlot harness={agyHarness} onRefresh={() => {}} />;
+  }, []);
+
+  if (slotId === 'agy-settings') {
+    const propsHarness = embeddedContext.props.harness as HarnessInfo | undefined;
+    const agyHarness = propsHarness && (propsHarness.driverId === 'agy' || propsHarness.kind === 'agy')
+      ? propsHarness
+      : harnesses.find((h) => h.driverId === 'agy' || h.kind === 'agy') ?? {
+          id: 'agy',
+          driverId: 'agy',
+          kind: 'agy' as const,
+          displayName: 'Antigravity CLI',
+          description: 'AGY ACP',
+          protocolLabel: 'ACP',
+          binaryPath: null,
+          version: null,
+          health: 'ready' as const,
+          models: [],
+          capabilities: {
+            streaming: true,
+            interactiveApproval: true,
+            reasoningEfforts: [],
+            permissionModes: ['manual'],
+            sessionResume: true,
+            sessionFork: false,
+            imageInput: true,
+            subagents: true,
+          },
+        };
+    return <AgySettingsSlot harness={agyHarness} accountsApi={accountsApi} onRefresh={() => {
+      if (typeof embeddedContext.props.onRefresh === 'function') {
+        (embeddedContext.props.onRefresh as () => void)();
+      }
+    }} />;
   }
 
   if (isWorkspacePage && session?.harnessKind !== 'agy') {

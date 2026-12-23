@@ -17,7 +17,10 @@ const app={session,harnesses:[harness],connected:true,events:[event('s','message
 describe('V10 approved HTML cleanroom controls',()=>{
   it('uses the prototype classes and ids without opening a dialog or mutating the real session during render',()=>{
     const html=renderToStaticMarkup(<ComposerControls app={app}/>);
-    for(const id of ['live-engine','live-model','live-reason','p8-recipes-open'])expect(html).toContain(`id="${id}"`);
+    for(const id of ['live-engine','live-model','p8-recipes-open'])expect(html).toContain(`id="${id}"`);
+    expect(html).not.toContain('id="live-reason"');
+    expect(html).toContain('hm-live-effort-chip');
+    expect(html).toContain('低');
     expect(html).toContain('p10-model-chevron');
     expect(html).toContain('本机模型 A');
     expect(app.openDialog).not.toHaveBeenCalled();

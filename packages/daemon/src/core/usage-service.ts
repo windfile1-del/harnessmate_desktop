@@ -1,4 +1,5 @@
-import type { SessionDataServiceV1, SessionUsageAggregateDto } from '@harnessmate/plugin-api';
+import { localUsageDay } from './usage-day.js';
+import type { UsageHistoryHint, SessionDataServiceV1, SessionUsageAggregateDto } from '@harnessmate/plugin-api';
 import type {
   DailyTokenBucket,
   HarnessAccountUsage,
@@ -33,6 +34,8 @@ export interface SessionContextMeterSnapshot {
   level: 'normal' | 'warning' | 'critical';
   isEstimated: boolean;
 }
+
+type Generation = ReturnType<NonNullable<HarnessAdapter['readLocalGenerations']>>[number];
 
 interface CachedRemoteUsage {
   adapter: HarnessAdapter;
@@ -73,10 +76,82 @@ export class UsageService {
     this.getSessionDataServices = structured?.getSessionDataServices;
   }
 
+  // Only use generations in a bound run with a corroborating local context
+  // report. Never count the occupancy itself or return native identifiers.
+  private reconcile(hints: UsageHistoryHint[], add: (hint: UsageHistoryHint, g: Generation) => void) {
+    const groups = new Map<string, UsageHistoryHint[]>();
+    for (const hint of hints) {
+      const key = JSON.stringify([hint.instanceId, hint.nativeSessionId]);
+      const group = groups.get(key) ?? [];
+      group.push(hint);
+      groups.set(key, group);
+    }
+    for (const group of groups.values()) {
+      const first = group[0]!;
+      const adapter = this.registry.get(first.instanceId);
+      if (!adapter?.readLocalGenerations) continue;
+      const windows = group.map(h => ({ hint:h, sizes:new Set(h.contextSizes) }));
+      let generations: readonly Generation[];
+      try { generations = adapter.readLocalGenerations(first.nativeSessionId); } catch { continue; }
+      for (const g of generations) {
+        const window = windows.find(({hint:h,sizes}) => g.timestamp >= h.startedAt &&
+          g.timestamp <= (h.endedAt ?? this.now()) && sizes.has(g.inputTokens + g.outputTokens));
+        if (window) add(window.hint, g);
+      }
+    }
+  }
+
+  private async readSource(source: SessionDataServiceV1) {
+    if (!source.readUsageReport) return source.getUsageAggregatesByInstance();
+    const result = await source.readUsageReport();
+    if (!result.ok) return result;
+    const byId = new Map(result.value.aggregates.map(a => [a.instanceId, a]));
+    this.reconcile(result.value.hints, (hint,g) => {
+      const agg = byId.get(hint.instanceId);
+      if (!agg) return;
+      const date = localUsageDay(g.timestamp);
+      let day = agg.dailyBuckets.find(b => b.date === date);
+      if (!day) {
+        day = { date, inputTokens:0, outputTokens:0, cachedTokens:0, costUsd:0 };
+        agg.dailyBuckets.push(day);
+      }
+      for (const row of [agg, day]) {
+        row.inputTokens += g.inputTokens;
+        row.outputTokens += g.outputTokens;
+        row.cachedTokens += g.cachedTokens;
+      }
+    });
+    return result;
+  }
+
+  async readLog(source: number, before?: number) {
+    const sources = this.getSessionDataServices?.() ?? [];
+    const service = sources[source];
+    const result = await service?.listUsageLog?.({ before, limit: 250 }).catch(() => null);
+    if (result?.ok && result.value.hints?.length) {
+      const byRun = new Map(result.value.rows.map(r => [r.runId, r]));
+      this.reconcile(result.value.hints, (hint,g) => {
+        const row = byRun.get(hint.runId);
+        if (!row || (row.usage && row.usageSource !== 'local-history')) return;
+        row.usageSource = 'local-history';
+        row.usage ??= { inputTokens:0, outputTokens:0 };
+        row.usage.inputTokens += g.inputTokens;
+        row.usage.outputTokens += g.outputTokens;
+        row.usage.cachedTokens = (row.usage.cachedTokens ?? 0) + g.cachedTokens;
+      });
+    }
+    const next = result?.ok ? result.value.next : null;
+    return {
+      rows: result?.ok ? result.value.rows : [],
+      available: Boolean(result?.ok),
+      next: next != null ? { source, before: next } : source + 1 < sources.length ? { source: source + 1 } : null,
+    };
+  }
+
   async readLocalUsage() {
     const sources = this.getSessionDataServices?.() ?? [];
     const snapshots = await Promise.all(sources.map((source) =>
-      source.getUsageAggregatesByInstance().catch(() => null),
+      this.readSource(source).catch(() => null),
     ));
     const merged = new Map<string, SessionUsageAggregateDto>();
     const daysByInstance = new Map<string, Map<string, SessionUsageAggregateDto['dailyBuckets'][number]>>();
@@ -115,12 +190,12 @@ export class UsageService {
       displayName: this.registry.getInstanceConfig(aggregate.instanceId)?.displayName ?? this.registry.get(aggregate.instanceId)?.displayName ?? aggregate.instanceId,
       dailyBuckets: [...daysByInstance.get(aggregate.instanceId)!.values()].sort((a, b) => a.date.localeCompare(b.date)),
     }));
-    return { aggregates, availableSources, totalSources: sources.length };
+    return { aggregates, availableSources, totalSources: sources.length, today: localUsageDay(this.now()), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone };
   }
 
   private async readLocalAggregates(): Promise<Map<string, LocalInstanceUsageAggregate>> {
     const { aggregates } = await this.readLocalUsage();
-    const recent = new Date(this.now() - 14 * 86_400_000).toISOString().slice(0, 10);
+    const recent = localUsageDay(this.now() - 13 * 86_400_000);
     return new Map(aggregates.map((aggregate) => [aggregate.instanceId, {
       ...aggregate,
       dailyBuckets: aggregate.dailyBuckets.filter((day) => day.date >= recent).slice(-14)
@@ -132,7 +207,7 @@ export class UsageService {
    * Collects usage & quota snapshots across ALL registered Harness instances.
    * Respects the 60s TTL cache unless `forceRefresh` is explicitly requested.
    */
-  async collectAccountUsage(opts?: { forceRefresh?: boolean }): Promise<HarnessAccountUsage[]> {
+  async collectAccountUsage(opts?: { forceRefresh?: boolean; localOnly?: boolean; preview?: boolean }): Promise<HarnessAccountUsage[]> {
     const forceRefresh = opts?.forceRefresh === true;
     const services = this.getSessionDataServices?.() ?? [];
     const localAggs = services.length === 0
@@ -142,7 +217,7 @@ export class UsageService {
 
     return Promise.all(
       adapters.map((adapter) =>
-        this.collectForAdapter(adapter, localAggs.get(adapter.id), forceRefresh),
+        this.collectForAdapter(adapter, localAggs.get(adapter.id), forceRefresh, opts?.localOnly, opts?.preview),
       ),
     );
   }
@@ -244,6 +319,8 @@ export class UsageService {
     adapter: HarnessAdapter,
     local: LocalInstanceUsageAggregate | undefined,
     forceRefresh: boolean,
+    localOnly = false,
+    preview = false,
   ): Promise<HarnessAccountUsage> {
     const nowTs = this.now();
     const driverId = adapter.driverId ?? adapter.kind;
@@ -273,7 +350,7 @@ export class UsageService {
       cached: false,
     };
 
-    if (typeof adapter.readUsageLimits !== 'function') {
+    if (localOnly || typeof adapter.readUsageLimits !== 'function') {
       // Graceful degradation for custom/third-party drivers without remote usage hook
       base.billingTier = this.getKnownBillingTier(adapter.id);
       return base;
@@ -284,7 +361,15 @@ export class UsageService {
       return this.mergeRemoteResult(base, existingCache.result, existingCache.fetchedAt, true);
     }
 
-    const remote = await this.fetchWithDeduplication(adapter);
+    // The panel can render fast providers before a slow CLI finishes.
+    // Its follow-up reuses the same inflight probes or their cached results.
+    const pending = this.fetchWithDeduplication(adapter);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const remote = preview ? await Promise.race([
+      pending,
+      new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 1200); }),
+    ]).finally(() => { if (timer) clearTimeout(timer); }) : await pending;
+    if (remote === undefined) return Object.assign(base, { pending: true });
     if (!remote) return base;
     return this.mergeRemoteResult(base, remote.result, remote.fetchedAt, false);
   }
@@ -302,8 +387,8 @@ export class UsageService {
           adapter.readUsageLimits!(),
           new Promise<never>((_, reject) => {
             timeoutHandle = setTimeout(() => {
-              reject(new Error(`用量探测超时（5s），仅显示本地已记录用量（${adapter.displayName || adapter.id}）`));
-            }, 5_000);
+              reject(new Error(`用量探测超时（18s），仅显示本地已记录用量（${adapter.displayName || adapter.id}）`));
+            }, 18_000);
           }),
         ]).finally(() => {
           if (timeoutHandle) clearTimeout(timeoutHandle);

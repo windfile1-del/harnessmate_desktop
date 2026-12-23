@@ -11,11 +11,14 @@ import {
   getCliEngineVisual,
   type V10CliEngineConfigField as CliEngineConfigField,
 } from './engine-profiles';
+import { EngineLogo } from './brand-icons';
+import { EngineConstellation } from './EngineConstellation';
 import { DraftReview } from './DraftReview';
 import { QRCodeSVG } from 'qrcode.react';
 import { confirmedPairingQr } from './paired-qr';
 import { PolicyEditor } from './Failover';
-import { Worktrees, LocalUsage } from './SessionExtras';
+import { Worktrees } from './SessionExtras';
+import { UsageCenter } from './UsageCenter';
 import { ArenaPage } from './ArenaPage';
 import { PromptLibrary } from './PromptLibrary';
 import { DiagnosticsPanel } from './DiagnosticsPanel';
@@ -23,7 +26,8 @@ import { Icon, Page, Ribbon, Surface } from './blue-ui';
 import { NativeBrowserPanel } from './NativeBrowserPanel';
 import { formatContextTokensShort, NativeConfigSurface } from './NativeConfigSurface';
 import type { DeskApp, PageId } from './desk-types';
-import { readV10Preferences, saveV10Preferences, type V10Preferences } from './tools-preferences';
+import { COMPOSER_SCENE_OPTIONS, readV10Preferences, saveV10Preferences, type V10Preferences } from './tools-preferences';
+import { sendTestNotification } from './attention-notifier';
 import { isMcpConfigurableEngine, mcpEntryCanModify, mcpEntryCanToggle, supportsMcpTransport } from './tools-mcp-policy';
 
 const CONNECT = [
@@ -34,7 +38,7 @@ const TOOL = {
   headless: { icon:'terminal', title:'无头浏览器', num:'02', desc:'把自动检查与人工观察分开。' },
   messages: { icon:'paper', title:'消息工作室', num:'03', desc:'撰写接力摘要、变更通知与发布说明。' },
   worktrees: { icon:'git', title:'Git 工作树', num:'04', desc:'查看项目分支、关联会话，创建独立工作树。' },
-  usage: { icon:'wave', title:'本地用量', num:'05', desc:'按引擎查看会话数、缓存命中率与趋势分布，支持导出报表。' },
+  usage: { icon:'wave', title:'账号与用量', num:'05', desc:'管理引擎账号，查看额度、运行日志和会话用量。' },
   arena: { icon:'switch', title:'多引擎对比', num:'06', desc:'同一需求并发交给 2–3 个就绪引擎，实时对比结果与步骤。' },
   templates: { icon:'paper', title:'提示词模板库', num:'07', desc:'沉淀可复用的工程提示词与变量插槽，一键填入会话草稿。' },
   diagnostics: { icon:'shield', title:'系统健康体检', num:'08', desc:'检查微内核纯度、插件运行态与全引擎矩阵，一键复制诊断报告。' },
@@ -49,8 +53,8 @@ function Row({ title, detail, action }: { title:string; detail?:ReactNode; actio
 function Badge({children,style=''}:{children:ReactNode;style?:string}) {
   return <span className={'badge '+style}>{children}</span>;
 }
-function Tile({name,tone,title,description,num,numTone,children}:{name:string;tone?:string;title:string;description:string;num:string;numTone?:'good'|'warn';children:ReactNode}) {
-  return <article className="feature-card"><div className="feature-top"><span className={tone?'eng-icon '+tone:'eng-icon'}><Icon name={name}/></span><span className={'feature-number'+(numTone?' is-'+numTone:'')}>{num}</span></div>
+function Tile({name,tone,customIcon,title,description,num,numTone,children}:{name:string;tone?:string;customIcon?:ReactNode;title:string;description:string;num:string;numTone?:'good'|'warn';children:ReactNode}) {
+  return <article className="feature-card"><div className="feature-top">{customIcon ?? <span className={tone?'eng-icon '+tone:'eng-icon'}><Icon name={name}/></span>}<span className={'feature-number'+(numTone?' is-'+numTone:'')}>{num}</span></div>
     <h3>{title}</h3><p>{description}</p>{children}</article>;
 }
 function Tabs({entries,value,onChange,label}:{entries:readonly (readonly [string,string])[]; value:string; onChange:(value:string)=>void;label:string}) {
@@ -71,7 +75,7 @@ function Tabs({entries,value,onChange,label}:{entries:readonly (readonly [string
       }}>{text}</button>)}
   </div>;
 }
-const WIDE_FACT_KEYS = new Set(['可用模型', '能力矩阵', 'CLI 文件', '原生命令', '登录凭据']);
+const WIDE_FACT_KEYS = new Set(['可用模型', '能力矩阵', 'CLI 文件', '原生命令', '登录凭据', '目录', '包摘要', '声明的权限']);
 function Facts({ rows }: { rows: readonly (readonly [string,ReactNode])[] }) {
   return <dl className="p6-facts">{rows.map(([name,text])=><div key={name} className={WIDE_FACT_KEYS.has(name)?'is-wide':undefined}><dt>{name}</dt><dd>{text}</dd></div>)}</dl>;
 }
@@ -79,8 +83,8 @@ function StepList({ steps, active, label }: { steps: readonly string[]; active:n
   return <ol className="p6-steps" aria-label={label}>{steps.map((step,i)=><li key={step} className={i<=active?'was':''}
     aria-current={i===active?'step':undefined}><span>{i<active?<Icon name="check" size={12}/>:String(i+1).padStart(2,'0')}</span>{step}</li>)}</ol>;
 }
-function Pass({icon,tone,kicker,title,description,state}:{icon:string;tone?:string;kicker:string;title:string;description:ReactNode;state?:ReactNode}) {
-  return <div className="p6-engine-pass p6-engine-profile"><span className={tone?'eng-icon '+tone:undefined}><Icon name={icon} size={21}/></span><div className="fit">
+function Pass({icon,tone,customIcon,kicker,title,description,state}:{icon:string;tone?:string;customIcon?:ReactNode;kicker:string;title:string;description:ReactNode;state?:ReactNode}) {
+  return <div className="p6-engine-pass p6-engine-profile">{customIcon ?? <span className={tone?'eng-icon '+tone:undefined}><Icon name={icon} size={21}/></span>}<div className="fit">
     <div className="p6-annotation">{kicker}</div><strong>{title}</strong><p>{description}</p></div>{state}</div>;
 }
 function Empty({ title, children }: {title:string; children:ReactNode}) {
@@ -214,12 +218,83 @@ function pluginSource(p:InstalledPluginInfo) {
 }
 const id = encodeURIComponent;
 
+function openCodexWorkbench(app:DeskApp) {
+  const codexPlugin=app.plugins.find((p)=>p.id==='hm.plugin.codex-workbench');
+  if(!codexPlugin||codexPlugin.enabled===false){
+    app.go('plugin-detail',codexPlugin?.instanceId??codexPlugin?.id??'hm.plugin.codex-workbench');
+    return;
+  }
+  app.go('plugin-pages',codexPlugin.instanceId??codexPlugin.id,'codex-workbench');
+}
+
+type ToolCardSpec = {
+  key:string;
+  icon:string;
+  title:string;
+  num:string;
+  desc:string;
+  open:(app:DeskApp)=>void;
+  extraLabel?:string;
+  extraAction?:(app:DeskApp)=>void;
+};
+const TOOL_GROUPS: readonly { title:string; note:string; items:readonly ToolCardSpec[] }[] = [
+  {
+    title:'会话与代码工具',
+    note:'高频开发、账号额度与历史整理功能直达',
+    items:[
+      { key:'arena', ...TOOL.arena, open:(app)=>app.go('tool-detail','arena') },
+      { key:'templates', ...TOOL.templates, open:(app)=>app.go('tool-detail','templates') },
+      { key:'worktrees', ...TOOL.worktrees, open:(app)=>app.go('tool-detail','worktrees') },
+      { key:'import', icon:'download', title:'历史会话导入', num:'09', desc:'发现并导入本机 Codex、Claude Code 与 Antigravity 历史会话。', open:(app)=>app.go('import') },
+      { key:'usage', ...TOOL.usage, open:(app)=>app.go('tool-detail','usage') },
+      { key:'messages', ...TOOL.messages, open:(app)=>app.go('tool-detail','messages') },
+    ],
+  },
+  {
+    title:'浏览器与观察',
+    note:'交互式桌面浏览器与只读无头检查',
+    items:[
+      { key:'desktop', ...TOOL.desktop, open:(app)=>app.go('tool-detail','desktop') },
+      { key:'headless', ...TOOL.headless, open:(app)=>app.go('tool-detail','headless') },
+    ],
+  },
+  {
+    title:'引擎工作台与连接',
+    note:'常用引擎专属面板、MCP 聚合与移动端配对',
+    items:[
+      { key:'agy', icon:'spark', title:'AGY 工作台', num:'10', desc:'管理 Antigravity 多账号档案与原生工作台入口。', open:(app)=>app.go('connect',undefined,'agy') },
+      { key:'codex-workbench', icon:'terminal', title:'Codex 工作台', num:'11', desc:'直达 Codex 专属工作页、活动记录与原生操作。', open:openCodexWorkbench },
+      { key:'mcp', icon:'nodes', title:'MCP 服务', num:'12', desc:'统一查看并配置跨 CLI 引擎的 MCP 工具服务。', open:(app)=>app.go('connect',undefined,'mcp') },
+      { key:'mobile', icon:'phone', title:'移动配对', num:'13', desc:'开启本机 HTTPS 监听并扫码连接手机端。', open:(app)=>app.go('connect',undefined,'mobile') },
+    ],
+  },
+  {
+    title:'诊断与扩展',
+    note:'运行状态体检、AI 插件开发与插件中心管理',
+    items:[
+      { key:'diagnostics', ...TOOL.diagnostics, open:(app)=>app.go('tool-detail','diagnostics') },
+      { key:'builder', icon:'spark', title:'AI 插件工坊', num:'14', desc:'使用当前就绪引擎生成并审阅新插件草稿。', open:(app)=>app.go('connect',undefined,'builder') },
+      {
+        key:'plugins', icon:'plugin', title:'插件中心', num:'15', desc:'浏览已安装扩展、启停实例或查看工作区授权。',
+        open:(app)=>app.go('connect',undefined,'plugins'),
+        extraLabel:'安装与管理',
+        extraAction:(app)=>{void app.openManagement?.('plugins');},
+      },
+    ],
+  },
+];
+
 function ToolsIndex({app}:{app:DeskApp}) {
-  return <Page page="tools" title="工作工具" description="管理工作树，查看用量，打开浏览器或撰写消息。">
-    
-    <div className="tile-grid three">{Object.entries(TOOL).map(([key,t])=><Tile key={key} name={t.icon} title={t.title} description={t.desc} num={t.num}>
-      <Btn onClick={()=>app.go('tool-detail',key)}>打开 {t.title}<Icon name="chevron" size={12}/></Btn>
-    </Tile>)}</div>
+  return <Page page="tools" title="工作工具" description="按常用功能直达各插件能力，无需先进入插件中心逐层查找。">
+    {TOOL_GROUPS.map((group)=><section key={group.title} className="hm-tool-group" aria-label={group.title}>
+      <header className="hm-tool-group-head"><h2>{group.title}</h2><span>{group.note}</span></header>
+      <div className="tile-grid three">{group.items.map((t)=><Tile key={t.key} name={t.icon} title={t.title} description={t.desc} num={t.num}>
+        <div className="flex" style={{flexWrap:'wrap',gap:8}}>
+          <Btn onClick={()=>t.open(app)}>打开 {t.title}<Icon name="chevron" size={12}/></Btn>
+          {t.extraLabel&&t.extraAction&&app.openManagement&&<Btn style="subtle" onClick={()=>t.extraAction?.(app)}>{t.extraLabel}</Btn>}
+        </div>
+      </Tile>)}</div>
+    </section>)}
   </Page>;
 }
 
@@ -246,7 +321,7 @@ function MessageTool() {
     <button className="btn primary" disabled={!body.trim()}>保存本地记录</button><p role="status">{status}</p>
   </form></Surface><Surface title="消息预览"><div className="p6-message-proof"><header><span><Icon name="paper"/></span><div>
     <span className="p6-annotation">MESSAGE PROOF / 保存在本地</span><strong>{kind}</strong></div></header>
-    <p>{body||'尚未撰写。'}</p><footer><Icon name="shield" size={12}/> 不会把消息发给其他人</footer></div></Surface></div>
+    <p id="notice-live-body">{body||'尚未撰写。'}</p><footer><Icon name="shield" size={12}/> 不会把消息发给其他人</footer></div></Surface></div>
     <Surface title="本地发布记录">{notes.length?notes.map((note,index)=><Row key={note.at+'-'+index} title={note.kind}
       detail={note.body+' · '+new Date(note.at).toLocaleString()}/>):<Empty title="还没有保存记录">在左侧撰写并保存。这里不是发送队列。</Empty>}</Surface></>;
 }
@@ -345,7 +420,7 @@ function ToolDetail({app}:{app:DeskApp}) {
     const workspace=app.workspace;
     return <Page page="tool-detail" title={TOOL[name].title} description={name==='worktrees'?workspace?.name:TOOL[name].desc}
       returnTo={{label:'返回工作工具',onClick:()=>app.go('tools')}}>
-      {name==='usage'?<LocalUsage app={app}/>:workspace?.isGitRepo?
+      {name==='usage'?<UsageCenter app={app}/>:workspace?.isGitRepo?
         <Worktrees key={workspace.id} app={app} path={'/api/v1/workspaces/'+id(workspace.id)+'/worktrees'}/>:
         <Empty title="请选择 Git 项目">在项目总览切换到已初始化的 Git 仓库。</Empty>}
     </Page>;
@@ -398,7 +473,9 @@ function Connections({app,bridge,forcedTab}:{app:DeskApp;bridge?:TrustedModulePa
           ['other',`未就绪 ${otherCount}`],
         ] as const).map(([key,label])=><button key={key} type="button" aria-pressed={engineFilter===key} onClick={()=>setEngineFilter(key)}>{label}</button>)}
       </div>}
+      {filteredEngines.length>0&&<EngineConstellation app={app} engines={filteredEngines} allEngines={orderedEngines}/>}
       <div className="tile-grid">{filteredEngines.length?filteredEngines.map((h)=><Tile key={h.id} name={engineIcon(h)} tone={engineTone(h)}
+        customIcon={<EngineLogo kind={h.kind} id={h.id} size={20}/>}
         title={h.displayName} description={engineCardSummary(h)} num={engineStatus(h)} numTone={ready(h)?'good':'warn'}>
         <Btn onClick={()=>app.go('engine-detail',h.id)}>引擎设置</Btn></Tile>):
         <Empty title={orderedEngines.length?'当前筛选下没有引擎':'没有可列出的引擎'}>{orderedEngines.length?'切换上方筛选条件查看全部引擎。':'连接桌面服务并等待引擎探测。'}</Empty>}</div>
@@ -486,11 +563,11 @@ function AgyPanel({app,bridge}:{app:DeskApp;bridge?:TrustedModulePageBridge}) {
           }).catch((err)=>app.notify(err instanceof Error?err.message:String(err),'error'));
         }}>打开完整 AGY 原生工作台</Btn>}
       </div></Surface><Surface title="运行边界">
-        <Pass icon="spark" kicker="ACTIVE PROFILE / 当前账户" title={accountTitle} description={agy&&!ready(agy)?engineGuidance(agy):'模型与额度以实际 CLI 为准。'}/>
+        <Pass icon="spark" customIcon={<EngineLogo kind="agy" id={agy?.id ?? 'agy'} size={22}/>} kicker="ACTIVE PROFILE / 当前账户" title={accountTitle} description={agy&&!ready(agy)?engineGuidance(agy):'模型与额度以实际 CLI 为准。'}/>
         <StepList steps={['设定任务参数','创建真实会话','回看运行记录']} active={0} label="编排步骤"/>
         <Btn style="subtle" onClick={()=>choose('accounts')}>查看账户</Btn></Surface></div>}
     {tab==='accounts'&&<div className="detail-cols"><Surface title="当前账户">
-      <Pass icon="spark" kicker="ACTIVE PROFILE / CLI 会话" title={accountTitle} description="此页面不读取或修改凭据。"/>
+      <Pass icon="spark" customIcon={<EngineLogo kind="agy" id={agy?.id ?? 'agy'} size={22}/>} kicker="ACTIVE PROFILE / CLI 会话" title={accountTitle} description="此页面不读取或修改凭据。"/>
       {profiles.length>0?<form className="detail-form" onSubmit={e=>{
         e.preventDefault();
         if(!app.connected||!pending||!ready(pending))return;
@@ -759,7 +836,7 @@ function EngineDetail({app,bridge}:{app:DeskApp;bridge?:TrustedModulePageBridge}
   const passDesc = passLead ? `${passLead} · ${passProto}` : passProto;
   return <Page page="engine-detail" title={h.displayName+' 引擎设置'} description="查看本机已注册的启动档案和实际探测结果。"
     returnTo={{label:'返回引擎中心',onClick:()=>app.go('connect',undefined,'engines')}}>
-    <Pass icon={engineIcon(h)} tone={engineTone(h)} kicker="ADAPTER PROFILE / 启动档案" title={h.displayName} description={passDesc}
+    <Pass icon={engineIcon(h)} tone={engineTone(h)} customIcon={<EngineLogo kind={h.kind} id={h.id} size={22}/>} kicker="ADAPTER PROFILE / 启动档案" title={h.displayName} description={passDesc}
       state={<Badge style={ready(h)?'good':'warn'}>{engineStatus(h)}</Badge>}/>
     <div className="detail-cols"><Surface title="启动参数"><Facts rows={[
       ['协议与启动',(h.protocolLabel||profile?.protocolSummary||'未提供')+(transportLabel?` (${transportLabel})`:'')],
@@ -834,7 +911,7 @@ function PluginDetail({app}:{app:DeskApp}) {
     <Tabs entries={[['readme','插件详情'],['instances','实例设置']]} value={tab} onChange={setTab} label="插件详情"/>
     <div className="detail-cols">{tab==='readme'?<>
       <Surface title="功能与权限"><Facts rows={[[ '声明的权限',plugin.permissions?.join('、')||'无显式声明'],
-        ['运行方式',plugin.runtimeMode??'未提供'],['实例',String(peers.length)],['版本',plugin.version],
+        ['运行方式',({in_process:'进程内',isolated:'隔离沙箱',hybrid:'混合模式',trusted:'受信任进程内'} as Record<string,string>)[plugin.runtimeMode??'']??plugin.runtimeMode??'未提供'],['实例',String(peers.length)],['版本',plugin.version],
         ['来源',pluginSource(plugin)],['目录',plugin.devSourceDir||plugin.sourcePath||'未提供'],['包摘要',plugin.packageDigest||'未提供']]}/>
         <p className="p6-inline-note"><Icon name="shield" size={13}/>声明不是实际授权；实际权限仍由工作区与后端校验。</p>
         <h3>当前工作区授权</h3>
@@ -850,10 +927,10 @@ function PluginDetail({app}:{app:DeskApp}) {
       <Surface title="运行状态"><Row title={pluginStatus(plugin)} detail={(({ACTIVE:'运行中',DISPOSED:'已停止',FAILED:'加载失败',PENDING:'等待依赖',LOADING:'加载中',UNLOADING:'正在卸载'} as Record<string,string>)[plugin.runtimeState??'']??plugin.runtimeState??'未报告运行状态')}/>
         {plugin.loadError&&<p role="alert" className="p6-inline-note">{plugin.loadError}</p>}
         {!!plugin.missingServices?.length&&<p className="p6-inline-note">缺少服务：{plugin.missingServices.join('、')}</p>}
-        {app.openManagement&&!plugin.builtin&&<div className="side-footer">
-          {plugin.requiresReconfirmation&&<Btn disabled={!app.connected} onClick={()=>void app.openManagement?.('plugins',
+        {app.openManagement&&<div className="side-footer">
+          {!plugin.builtin&&plugin.requiresReconfirmation&&<Btn disabled={!app.connected} onClick={()=>void app.openManagement?.('plugins',
             {pluginId:plugin.id,pluginTab:'installed'})}>重新确认信任</Btn>}
-          {!plugin.devMode&&<Btn disabled={!app.connected} onClick={()=>void app.openManagement?.('plugins',
+          {!plugin.builtin&&!plugin.devMode&&<Btn disabled={!app.connected} onClick={()=>void app.openManagement?.('plugins',
             {pluginId:plugin.id,pluginTab:'catalog'})}>查看版本与更新</Btn>}
           <Btn disabled={!app.connected} onClick={()=>void app.openManagement?.('plugins',
             {pluginId:plugin.id,pluginTab:'installed'})}>日志与管理</Btn>
@@ -944,7 +1021,8 @@ function McpDetail({app}:{app:DeskApp}) {
     if(!m||busy||!app.connected||!(remove?mcpEntryCanModify(m):mcpEntryCanToggle(m)))return;
     setBusy(true);setError(undefined);
     try{
-      if(!await app.confirm(remove?'移除 MCP 服务':'更改 MCP 启用状态',m.name+' · '+m.harnessId))return;
+      const engineLabel=app.harnesses.find(h=>h.id===m.harnessId)?.displayName??m.harnessId;
+      if(!await app.confirm(remove?'移除 MCP 服务':'更改 MCP 启用状态',m.name+' · '+engineLabel))return;
       const result=await app.api.request<{result:{ok:boolean}}>(remove?'/api/v1/mcp/servers/'+id(m.harnessId)+'/'+id(m.name):'/api/v1/mcp/servers/toggle',
         remove?{method:'DELETE'}:{method:'PATCH',body:{harnessId:m.harnessId,name:m.name,enabled:m.status==='disabled'}});
       if(!result.result.ok)throw new Error('引擎未确认该修改。');
@@ -971,7 +1049,7 @@ function McpDetail({app}:{app:DeskApp}) {
           onChange={(e)=>setEndpoint(e.target.value)}/></label>
         {transport==='stdio'&&<label className="field">命令参数（JSON 字符串数组）<input value={args} placeholder='[]' onChange={(e)=>setArgs(e.target.value)}/></label>}
         <button className="btn primary" disabled={!app.connected||busy||!selectedEngine}>添加服务</button>
-      </form>:m?<><Facts rows={[[ '服务名称',m.name],['传输方式',m.transport],['目标引擎',m.harnessId]]}/>
+      </form>:m?<><Facts rows={[[ '服务名称',m.name],['传输方式',m.transport.toUpperCase()],['目标引擎',app.harnesses.find(h=>h.id===m.harnessId)?.displayName??m.harnessId]]}/>
         <p className="p6-inline-note">这里不回显命令、地址或认证材料。现有端点修改请通过对应引擎的配置流程。</p></>:current.value||current.error?<Empty title="未读取到服务">请返回服务列表，或刷新登记状态。</Empty>:
         <p role="status">正在读取登记状态…</p>}
       <ErrorNote error={error??current.error}/>
@@ -1037,6 +1115,29 @@ function usePair(app:DeskApp){
   },[app.connected]);
   return {...(app.connected?data:{loading:false,error:new Error('本地服务未连接。')}),refresh};
 }
+export function PairingQrCard({ qr, onCopy }: { qr: string; onCopy: () => void }) {
+  return (
+    <div className="v10-qr-wrap">
+      <div className="v10-qr-frame">
+        <QRCodeSVG
+          value={qr}
+          size={208}
+          marginSize={4}
+          level="M"
+          bgColor="#FFFFFF"
+          fgColor="#000000"
+          className="v10-qr-svg"
+          style={{ stroke: 'none', strokeWidth: 0, display: 'block' }}
+          title="手机扫码配对桌面端"
+        />
+      </div>
+      <div className="flex" style={{ gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+        <Btn style="subtle" onClick={onCopy}>复制配对链接</Btn>
+      </div>
+    </div>
+  );
+}
+
 function MobileIndex({app}:{app:DeskApp}) {
   const pair=usePair(app);
   const [now,setNow]=useState(Date.now);
@@ -1094,6 +1195,15 @@ function MobileIndex({app}:{app:DeskApp}) {
   const canPair=!!(val?.lanEnabled&&val.remoteTlsConfigured&&val.remoteUrl);
   const qr=confirmedPairingQr(live,val?.remoteUrl,val?.tlsFingerprint256);
   const showSetupForm=Boolean(val&&(!val.remoteTlsConfigured||setupOpen));
+  const copyPairingUri=async()=>{
+    if(!qr)return;
+    try{
+      await navigator.clipboard.writeText(qr);
+      app.notify('已复制配对链接，可在手机端粘贴配对。','ok');
+    }catch{
+      app.notify('复制失败，请检查剪贴板权限或直接扫码。','error');
+    }
+  };
   const status=val?(!val.remoteTlsConfigured?'点击下方按钮即可自动生成本机局域网 HTTPS 证书并开启手机扫码配对（无需额外工具或重启）。':
     !val.lanEnabled?'局域网访问已关闭。':
     val.remoteUrl?'HTTPS 监听已就绪。':'局域网开关已启用；若监听未启动，请尝试重新生成证书或检查端口占用。'):
@@ -1110,10 +1220,8 @@ function MobileIndex({app}:{app:DeskApp}) {
     {status&&<p role="status">{status}</p>}
     {canPair&&<><p>桌面服务地址：<code>{val?.remoteUrl}</code></p>
       {val?.tlsFingerprint256&&<p className="p6-inline-note">TLS 证书指纹 (SHA-256){expiry?` · 有效期至 ${expiry}`:''}：<code>{val.tlsFingerprint256}</code></p>}
-      {qr&&<div style={{display:'flex',justifyContent:'center',margin:'12px 0'}}>
-        <QRCodeSVG value={qr} size={208} marginSize={4} level="M" title="手机扫码配对桌面端" />
-      </div>}
-      <p className="p6-inline-note">{qr?'打开手机端桌面配对，扫码后核对上方地址与证书指纹，再确认连接。':'在手机端桌面配对页输入上方 HTTPS 地址和配对码，并核对证书指纹。'} 配对码仅供自己的设备使用。</p></>}
+      {qr&&<PairingQrCard qr={qr} onCopy={()=>void copyPairingUri()} />}
+      <p className="p6-inline-note">{qr?'打开手机端桌面配对，扫码或粘贴完整配对链接后核对上方地址与证书指纹，再确认连接。仅手动输入 HTTPS 地址和 6 位配对码要求手机系统信任该证书，自签名证书需扫码或粘贴配对链接；若超时请检查 Windows 防火墙是否放行端口。':'在手机端桌面配对页输入上方 HTTPS 地址和配对码（自签名证书需使用含指纹的 v2 配对链接），并核对证书指纹。'} 配对码仅供自己的设备使用。</p></>}
     {showSetupForm&&<div className="stack" style={{gap:10,margin:'10px 0'}}>
       {detectedHosts.length>0&&<div className="flex" style={{flexWrap:'wrap',gap:6,alignItems:'center'}}>
         <span className="meta">检测到本机地址：</span>
@@ -1305,7 +1413,10 @@ function BuilderPanel({app}:{app:DeskApp}) {
         if(item){setTask(item);setTaskId(item.taskId);setTaskOwner(route);setProblem(undefined);}
       }}>
         <option value="" disabled>选择历史或后台任务</option>
-        {[...reports.value].reverse().map(t=><option key={t.taskId} value={t.taskId}>{t.status} · {t.result?.prompt?.slice(0,44)||t.taskId}</option>)}
+        {[...reports.value].reverse().map(t=>{
+          const statusZh=({queued:'排队中',running:'执行中',completed:'已完成',failed:'未通过',cancelled:'已取消'} as Record<string,string>)[t.status]??t.status;
+          return <option key={t.taskId} value={t.taskId}>{statusZh} · {t.result?.prompt?.slice(0,44)||'未命名任务'}</option>;
+        })}
       </AtelierSelect></label>}
     <StepList steps={['填写需求','生成草稿','查看验证结果']} active={trackedTask?.status==='completed'?2:trackedTask?1:0} label="插件工坊进度"/>
     <ErrorNote error={problem}/>
@@ -1328,10 +1439,17 @@ function BuilderPanel({app}:{app:DeskApp}) {
 function Settings({app}:{app:DeskApp}) {
   const [prefs,setPrefs]=useState(readV10Preferences);
   const [feedback,setFeedback]=useState('');
-  const field=(name:Exclude<keyof V10Preferences,'defaultEngine'>,label:string)=><label className="task-item" key={name}>
+  const field=(name:'compact'|'enterSend'|'showBranch'|'motion',label:string)=><label className="task-item" key={name}>
     <input type="checkbox" checked={prefs[name]} onChange={(e)=>{
       setPrefs((prev)=>({...prev,[name]: e.target.checked}));setFeedback('');
     }}/><span>{label}</span></label>;
+  const updateNotifPref=(patch:Partial<V10Preferences>,msg:string)=>{
+    setPrefs((prev)=>{
+      const next={...prev,...patch};
+      if(saveV10Preferences(next))setFeedback(msg);
+      return next;
+    });
+  };
   return <Page page="settings" title="偏好与运行时" description="这些设置保存在当前桌面配置。">
     
     <div className="detail-cols"><Surface title="日常偏好"><form className="detail-form" onSubmit={(e)=>{
@@ -1342,11 +1460,35 @@ function Settings({app}:{app:DeskApp}) {
         {(['light','dark'] as const).map((mode)=><label key={mode}><input type="radio" name="theme" checked={app.tone===mode}
           onChange={()=>app.setTone(mode)}/><span>{mode==='light'?'亮色':'深色'}</span></label>)}
       </div></fieldset>
+      <fieldset className="p7-control"><legend>输入框灵动场景（即时生效，悬停自动复原）</legend><div className="p7-pill-grid hm-scene-picker">
+        {COMPOSER_SCENE_OPTIONS.map((opt)=><label key={opt.id}><input type="radio" name="composerScene" checked={prefs.composerScene===opt.id}
+          onChange={()=>{const next={...prefs,composerScene:opt.id};setPrefs(next);if(saveV10Preferences(next))setFeedback('已切换输入框场景：'+opt.label);}}/><span>{opt.label}</span></label>)}
+      </div></fieldset>
+      <fieldset className="p7-control"><legend>Windows 桌面通知与自定义提示音（即时生效）</legend>
+        <div className="hm-notif-box">
+          <label className="task-item"><input type="checkbox" checked={prefs.desktopNotifications}
+            onChange={(e)=>updateNotifPref({desktopNotifications:e.target.checked},e.target.checked?'已启用 Windows 静音通知':'已关闭 Windows 通知')}/>
+            <span>任务完成或需要审批时发送 Windows 通知（静音，不使用系统默认音）</span></label>
+          <label className="task-item"><input type="checkbox" checked={prefs.notificationSound}
+            onChange={(e)=>updateNotifPref({notificationSound:e.target.checked},e.target.checked?'已启用自定义提示音':'已静音自定义提示音')}/>
+            <span>播放 HarnessMate 原创合成提示音</span></label>
+          <label className="task-item"><input type="checkbox" checked={prefs.notifyOnlyWhenUnfocused}
+            onChange={(e)=>updateNotifPref({notifyOnlyWhenUnfocused:e.target.checked},e.target.checked?'已改为仅在后台/未聚焦时通知':'已改为前后台均通知')}/>
+            <span>仅在窗口未聚焦或最小化时通知</span></label>
+          <label className="hm-notif-vol"><span>提示音音量：{Math.round(prefs.notificationVolume*100)}%</span>
+            <input type="range" min={0} max={100} step={5} value={Math.round(prefs.notificationVolume*100)}
+              onChange={(e)=>updateNotifPref({notificationVolume:Number(e.target.value)/100},`提示音音量：${e.target.value}%`)}/></label>
+          <div className="flex" style={{flexWrap:'wrap',gap:8}}>
+            <Btn style="subtle" onClick={()=>{sendTestNotification('completed',prefs.notificationVolume);setFeedback('已触发完成通知与提示音试听');}}>试听 / 测试完成通知</Btn>
+            <Btn style="subtle" onClick={()=>{sendTestNotification('approval',prefs.notificationVolume);setFeedback('已触发审批通知与提示音试听');}}>试听 / 测试审批通知</Btn>
+          </div>
+        </div>
+      </fieldset>
       <fieldset className="p7-control"><legend>新会话默认引擎</legend><div className="p7-engine-cards">
         {app.harnesses.map((h)=><label className="p7-engine-card" data-engine={h.kind} key={h.id}>
           <input type="radio" name="defaultEngine" checked={prefs.defaultEngine===h.id} disabled={!ready(h)} onChange={()=>{
             setPrefs((p)=>({...p,defaultEngine:h.id}));setFeedback('');
-          }}/><span className="p7-card-main"><span className={`eng-icon ${engineTone(h)}`}><Icon name={engineIcon(h)} size={14}/></span>
+          }}/><span className="p7-card-main"><EngineLogo kind={h.kind} id={h.id} size={16}/>
             <span><strong>{h.displayName}</strong><small>{engineStatus(h)}</small></span>
             <span className="p7-engine-seal"><Icon name="check" size={11}/></span></span></label>)}
       </div><button type="button" className="text-btn" onClick={()=>{setPrefs((p)=>({...p,defaultEngine:null}));setFeedback('');}}>

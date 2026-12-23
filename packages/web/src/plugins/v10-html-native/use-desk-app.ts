@@ -50,6 +50,171 @@ function storedDraftIds() {
   return ids;
 }
 const eventCap=1000;
+const SESSION_EVENT_CACHE_MAX=12;
+const SESSION_EVENT_CACHE_MAX_EVENTS=2500;
+const PERSISTED_HISTORY_DB='hm-v10-history-cache';
+const PERSISTED_HISTORY_STORE='sessions';
+const PERSISTED_HISTORY_MAX_EVENTS=500;
+
+export interface CachedSessionHistory {
+  id:string;
+  all:CanonicalEvent[];
+  shown:number;
+  cursor:number;
+  earliestSeq?:number|null;
+  hasEarlier?:boolean;
+  savedAt?:number;
+}
+
+function openHistoryDb():Promise<IDBDatabase|null> {
+  if(typeof indexedDB==='undefined')return Promise.resolve(null);
+  return new Promise((resolve)=>{
+    try{
+      const req=indexedDB.open(PERSISTED_HISTORY_DB,1);
+      req.onupgradeneeded=()=>{
+        const db=req.result;
+        if(!db.objectStoreNames.contains(PERSISTED_HISTORY_STORE)){
+          db.createObjectStore(PERSISTED_HISTORY_STORE,{keyPath:'id'});
+        }
+      };
+      req.onsuccess=()=>resolve(req.result);
+      req.onerror=()=>resolve(null);
+      req.onblocked=()=>resolve(null);
+    }catch{
+      resolve(null);
+    }
+  });
+}
+
+async function readPersistedSessionHistory(id:string):Promise<CachedSessionHistory|undefined> {
+  const db=await openHistoryDb();
+  if(!db)return undefined;
+  return new Promise((resolve)=>{
+    try{
+      const tx=db.transaction(PERSISTED_HISTORY_STORE,'readonly');
+      const req=tx.objectStore(PERSISTED_HISTORY_STORE).get(id);
+      req.onsuccess=()=>{
+        const value=req.result as CachedSessionHistory|undefined;
+        if(value&&value.id===id&&Array.isArray(value.all)&&value.all.length>0&&Number.isSafeInteger(value.cursor)&&value.cursor>0){
+          resolve({
+            id:value.id,
+            all:value.all,
+            shown:Math.max(eventCap,value.shown??eventCap),
+            cursor:value.cursor,
+            earliestSeq:value.earliestSeq??value.all[0]?.seq??null,
+            hasEarlier:Boolean(value.hasEarlier),
+            savedAt:value.savedAt,
+          });
+        }else{
+          resolve(undefined);
+        }
+      };
+      req.onerror=()=>resolve(undefined);
+      tx.oncomplete=()=>db.close();
+      tx.onerror=()=>db.close();
+    }catch{
+      db.close();
+      resolve(undefined);
+    }
+  });
+}
+
+async function writePersistedSessionHistory(record:CachedSessionHistory):Promise<void> {
+  if(!record.id||record.cursor<=0||record.all.length===0)return;
+  const db=await openHistoryDb();
+  if(!db)return;
+  const trimmed=record.all.length>PERSISTED_HISTORY_MAX_EVENTS
+    ?record.all.slice(-PERSISTED_HISTORY_MAX_EVENTS)
+    :record.all;
+  const hasEarlier=Boolean(record.hasEarlier||record.all.length>trimmed.length);
+  const entry:CachedSessionHistory={
+    id:record.id,
+    all:trimmed,
+    shown:Math.max(eventCap,trimmed.length),
+    cursor:record.cursor,
+    earliestSeq:trimmed[0]?.seq??record.earliestSeq??null,
+    hasEarlier,
+    savedAt:Date.now(),
+  };
+  await new Promise<void>((resolve)=>{
+    try{
+      const tx=db.transaction(PERSISTED_HISTORY_STORE,'readwrite');
+      const store=tx.objectStore(PERSISTED_HISTORY_STORE);
+      store.put(entry);
+      const allReq=store.getAll();
+      allReq.onsuccess=()=>{
+        const rows=(allReq.result as CachedSessionHistory[])??[];
+        if(rows.length>SESSION_EVENT_CACHE_MAX){
+          rows.sort((a,b)=>(b.savedAt??0)-(a.savedAt??0));
+          for(const stale of rows.slice(SESSION_EVENT_CACHE_MAX)){
+            store.delete(stale.id);
+          }
+        }
+      };
+      tx.oncomplete=()=>{db.close();resolve();};
+      tx.onerror=()=>{db.close();resolve();};
+    }catch{
+      db.close();
+      resolve();
+    }
+  });
+}
+
+async function deletePersistedSessionHistory(id:string):Promise<void> {
+  if(!id)return;
+  const db=await openHistoryDb();
+  if(!db)return;
+  await new Promise<void>((resolve)=>{
+    try{
+      const tx=db.transaction(PERSISTED_HISTORY_STORE,'readwrite');
+      tx.objectStore(PERSISTED_HISTORY_STORE).delete(id);
+      tx.oncomplete=()=>{db.close();resolve();};
+      tx.onerror=()=>{db.close();resolve();};
+    }catch{
+      db.close();
+      resolve();
+    }
+  });
+}
+
+export function writeSessionHistoryCache(
+  cache:Map<string,CachedSessionHistory>,
+  record:CachedSessionHistory,
+  maxSessions=SESSION_EVENT_CACHE_MAX,
+  maxEvents=SESSION_EVENT_CACHE_MAX_EVENTS,
+):void {
+  if(!record.id||record.cursor<=0)return;
+  const wasTruncated=record.all.length>maxEvents;
+  const trimmed=wasTruncated?record.all.slice(-maxEvents):record.all;
+  const earliestSeq=wasTruncated?(trimmed[0]?.seq??record.earliestSeq??null):(record.earliestSeq??trimmed[0]?.seq??null);
+  const hasEarlier=Boolean(record.hasEarlier||wasTruncated);
+  cache.delete(record.id);
+  cache.set(record.id,{id:record.id,all:trimmed,shown:record.shown,cursor:record.cursor,earliestSeq,hasEarlier});
+  while(cache.size>maxSessions){
+    const oldest=cache.keys().next().value;
+    if(oldest===undefined)break;
+    cache.delete(oldest);
+  }
+}
+
+export function readSessionHistoryCache(
+  cache:Map<string,CachedSessionHistory>,
+  id:string,
+):CachedSessionHistory|undefined {
+  const hit=cache.get(id);
+  if(!hit)return undefined;
+  // Refresh LRU recency
+  cache.delete(id);
+  cache.set(id,hit);
+  return {
+    id:hit.id,
+    all:[...hit.all],
+    shown:hit.shown,
+    cursor:hit.cursor,
+    earliestSeq:hit.earliestSeq??hit.all[0]?.seq??null,
+    hasEarlier:Boolean(hit.hasEarlier),
+  };
+}
 
 const readPref=(name:string):string|null=>{
   try{return localStorage.getItem('hm-native-v10:'+name);}catch{return null;}
@@ -147,7 +312,9 @@ export function useDeskApp(api:DeskApi) {
   const refreshVersion=useRef(0);
   const fetching=useRef(false);
   const optionalFlight=useRef<AbortController|undefined>(undefined);
-  const eventHistory=useRef<{id:string;all:CanonicalEvent[];shown:number;cursor:number}|undefined>(undefined);
+  const eventHistory=useRef<CachedSessionHistory|undefined>(undefined);
+  const eventCacheRef=useRef(new Map<string,CachedSessionHistory>());
+  const loadingMoreRef=useRef(false);
   const session=header.sessions.find((s)=>s.id===selected)??null;
   // A room keeps the workspace of the conversation. The overview, by
   // contrast, follows the user's explicit project choice even if the previous
@@ -294,29 +461,65 @@ export function useDeskApp(api:DeskApi) {
   },[api,connected,selected,session?.id,session?.workspaceId,session?.status,session?.importMode,updateDraft]);
 
   useEffect(()=>{
-    setEvents([]);setHasMore(false);setSyncError('');showFinish(undefined);
-    if(!selected){eventHistory.current=undefined;return;}
+    setSyncError('');showFinish(undefined);
+    if(!selected){eventHistory.current=undefined;setEvents([]);setHasMore(false);setEventsLoading(false);return;}
     const ctrl=new AbortController();
     const id=selected;
-    const record={id,all:[] as CanonicalEvent[],shown:eventCap,cursor:0};
+    const cached=readSessionHistoryCache(eventCacheRef.current,id);
+    const record:CachedSessionHistory=cached??{id,all:[],shown:eventCap,cursor:0,earliestSeq:null,hasEarlier:false};
     eventHistory.current=record;
-    setEventsLoading(true);
-    let inflight=false; let paused=false; let hydrated=false; let wsLive=false;
+    if(cached){
+      setEvents(record.all.slice(-record.shown));
+      setHasMore(record.all.length>record.shown||Boolean(record.hasEarlier));
+      setEventsLoading(false);
+    }else{
+      setEvents([]);
+      setHasMore(false);
+      setEventsLoading(true);
+    }
+    let inflight=false; let resyncPending=false; let paused=false; let hydrated=Boolean(cached); let wsLive=false;
     let pendingReceipt:Finish|undefined;
+    let lastCheckedFinishSeq=cached?.cursor??0;
     let headSyncTimer:number|null=null;
+    let persistTimer:number|null=null;
+    let initialBufferedWs:CanonicalEvent[]=[];
     const own=()=>!ctrl.signal.aborted&&selectedRef.current===id;
 
-    const applyIncomingEvents=(incoming:readonly CanonicalEvent[], sessionSnapshot?:Session)=>{
-      if(!own()||incoming.length===0)return;
+    const schedulePersist=()=>{
+      if(persistTimer!==null)return;
+      persistTimer=window.setTimeout(()=>{
+        persistTimer=null;
+        if(record.cursor>0&&record.all.length>0){
+          void writePersistedSessionHistory(record);
+        }
+      },600);
+    };
+
+    const publishRecord=()=>{
+      setEvents(record.all.slice(-record.shown));
+      setHasMore(record.all.length>record.shown||Boolean(record.hasEarlier));
+    };
+
+    const applyIncomingEvents=(incoming:readonly CanonicalEvent[], sessionSnapshot?:Session, meta?:{earliestSeq?:number|null;hasEarlier?:boolean;forcePublish?:boolean})=>{
+      if(!own())return;
       const boundary=record.cursor;
-      record.all=reduceEvents(record.all,incoming,id);
-      record.cursor=record.all.at(-1)?.seq??boundary;
-      if(incoming.some(e=>e.type==='message.user')){
+      if(incoming.length>0){
+        record.all=reduceEvents(record.all,incoming,id);
+        record.cursor=record.all.at(-1)?.seq??boundary;
+      }
+      if(meta?.earliestSeq!==undefined)record.earliestSeq=meta.earliestSeq;
+      else if(record.earliestSeq===undefined||record.earliestSeq===null)record.earliestSeq=record.all[0]?.seq??null;
+      if(meta?.hasEarlier!==undefined)record.hasEarlier=meta.hasEarlier;
+      if(incoming.length>0||meta?.forcePublish){
+        writeSessionHistoryCache(eventCacheRef.current,record);
+        schedulePersist();
+      }
+      if(hydrated&&incoming.some(e=>e.seq>boundary&&e.type==='message.user')){
         setPendingSend((cur)=>cur&&cur.sessionId===id?undefined:cur);
       }
-      if(hydrated){
+      if(hydrated&&incoming.length>0){
         if(sessionSnapshot){
-          const receipt=newFinish(record.all,boundary,sessionSnapshot);
+          const receipt=newFinish(record.all,Math.min(boundary,lastCheckedFinishSeq||boundary),sessionSnapshot);
           if(receipt)pendingReceipt=receipt;
         }
         if(incoming.some(e=>e.seq>boundary&&e.sessionId===id&&(e.type==='message.user'||e.type.startsWith('turn.')))){
@@ -325,18 +528,44 @@ export function useDeskApp(api:DeskApi) {
           }
         }
       }
-      setEvents(record.all.slice(-record.shown));
-      setHasMore(record.all.length>record.shown);
+      if(hydrated||meta?.forcePublish){
+        publishRecord();
+      }
     };
 
+    // Hydrate from IndexedDB on cold app open so previously visited sessions render immediately.
+    if(!cached){
+      void readPersistedSessionHistory(id).then((persisted)=>{
+        if(!own()||hydrated||!persisted)return;
+        record.all=reduceEvents(persisted.all,initialBufferedWs,id);
+        initialBufferedWs=[];
+        record.cursor=record.all.at(-1)?.seq??persisted.cursor;
+        record.shown=Math.max(eventCap,persisted.shown,record.all.length);
+        record.earliestSeq=persisted.earliestSeq??record.all[0]?.seq??null;
+        record.hasEarlier=Boolean(persisted.hasEarlier);
+        lastCheckedFinishSeq=record.cursor;
+        writeSessionHistoryCache(eventCacheRef.current,record);
+        hydrated=true;
+        publishRecord();
+        setEventsLoading(false);
+        if(!inflight)scheduleHeadSync();
+      });
+    }
+
     const poll=async()=>{
-      if(!own()||inflight||paused||document.hidden)return;
+      if(!own()||paused||document.hidden)return;
+      if(inflight){resyncPending=true;return;}
       inflight=true;
+      resyncPending=false;
       try {
         const boundary=record.cursor;
+        const useTail=!hydrated&&boundary===0;
+        const eventsUrl=useTail
+          ?`/api/v1/sessions/${encodeURIComponent(id)}/events?tail=1&limit=${eventCap}`
+          :`/api/v1/sessions/${encodeURIComponent(id)}/events?afterSeq=${boundary}`;
         const [head,delta]=await Promise.all([
           api.get<{session:Session}>(`/api/v1/sessions/${encodeURIComponent(id)}`,ctrl.signal),
-          api.get<{events:CanonicalEvent[];lastSeq:number}>(`/api/v1/sessions/${encodeURIComponent(id)}/events?afterSeq=${boundary}`,ctrl.signal),
+          api.get<{events:CanonicalEvent[];lastSeq:number;hasMore?:boolean;earliestSeq?:number|null;hasEarlier?:boolean}>(eventsUrl,ctrl.signal),
         ]);
         if(!own())return;
         setSyncError('');
@@ -347,27 +576,73 @@ export function useDeskApp(api:DeskApi) {
           if (previous&&previous.updatedAt===head.session.updatedAt&&previous.status===head.session.status&&
               previous.model===head.session.model&&previous.actualModel===head.session.actualModel&&previous.harnessId===head.session.harnessId&&
               previous.nativeSessionId===head.session.nativeSessionId&&previous.pendingApprovalCount===head.session.pendingApprovalCount&&
-              previous.reasoningEffort===head.session.reasoningEffort&&previous.title===head.session.title) return h;
+              previous.reasoningEffort===head.session.reasoningEffort&&previous.title===head.session.title&&
+              previous.permissionMode===head.session.permissionMode&&previous.lastSeq===head.session.lastSeq&&
+              previous.worktreeBranch===head.session.worktreeBranch&&previous.importMode===head.session.importMode&&
+              previous.modelReroutedReason===head.session.modelReroutedReason&&
+              previous.confirmedThoughtLevel===head.session.confirmedThoughtLevel&&
+              previous.permissionEnforcement===head.session.permissionEnforcement&&
+              JSON.stringify(previous.usage??null)===JSON.stringify(head.session.usage??null)) return h;
           return {...h,sessions:index>=0?h.sessions.map((s)=>s.id===id?head.session:s):[head.session,...h.sessions]};
         });
-        const reset=Number.isSafeInteger(delta.lastSeq)&&delta.lastSeq<boundary;
-        if(reset){record.all=[];record.cursor=0;setEvents([]);showFinish(undefined);pendingReceipt=undefined;hydrated=false;return;}
-        if(head.session.status!=='idle')showFinish(undefined);
-        if(delta.events.length>0){
-          applyIncomingEvents(delta.events,head.session);
+        const headLastSeq=head.session.lastSeq;
+        const reset=(Number.isSafeInteger(delta.lastSeq)&&delta.lastSeq<boundary)||(Number.isSafeInteger(headLastSeq)&&headLastSeq<boundary);
+        if(reset){
+          eventCacheRef.current.delete(id);
+          void deletePersistedSessionHistory(id);
+          record.all=[];record.cursor=0;record.earliestSeq=null;record.hasEarlier=false;
+          lastCheckedFinishSeq=0;initialBufferedWs=[];
+          setEvents([]);setHasMore(false);showFinish(undefined);pendingReceipt=undefined;hydrated=false;resyncPending=true;
+          return;
         }
+        if(head.session.status!=='idle')showFinish(undefined);
+        let collected=initialBufferedWs.length?[...delta.events,...initialBufferedWs]:delta.events;
+        initialBufferedWs=[];
+        let nextCursor=delta.lastSeq;
+        let more=Boolean(delta.hasMore);
+        const tailSupported=useTail&&(delta.earliestSeq!==undefined||delta.hasEarlier!==undefined);
+        let pages=0;
+        // Fallback loop for incremental deltas or older backends without tail support.
+        // Initial unhydrated loads wait until this finishes so text does not jump downward.
+        const maxPages=hydrated?4:16;
+        while(more&&pages<maxPages&&own()){
+          pages+=1;
+          const page=await api.get<{events:CanonicalEvent[];lastSeq:number;hasMore?:boolean}>(`/api/v1/sessions/${encodeURIComponent(id)}/events?afterSeq=${nextCursor}`,ctrl.signal);
+          if(!page.events.length)break;
+          collected=[...collected,...page.events];
+          nextCursor=page.lastSeq;
+          more=Boolean(page.hasMore);
+        }
+        const nextEarliest=tailSupported?(delta.earliestSeq??(collected[0]?.seq??null)):undefined;
+        const nextHasEarlier=tailSupported?Boolean(delta.hasEarlier):undefined;
+        if(collected.length>0||!hydrated){
+          applyIncomingEvents(collected,head.session,{
+            ...(nextEarliest!==undefined?{earliestSeq:nextEarliest}:{}),
+            ...(nextHasEarlier!==undefined?{hasEarlier:nextHasEarlier}:{}),
+            forcePublish:true,
+          });
+        }else if(hydrated&&!pendingReceipt&&record.cursor>lastCheckedFinishSeq){
+          const receipt=newFinish(record.all,lastCheckedFinishSeq,head.session);
+          if(receipt)pendingReceipt=receipt;
+        }
+        lastCheckedFinishSeq=record.cursor;
         if(pendingReceipt&&head.session.status==='idle'&&!head.session.pendingApprovalCount){
           showFinish(pendingReceipt);pendingReceipt=undefined;
         }else if(head.session.status!=='running')pendingReceipt=undefined;
         hydrated=true;
+        if(own())setEventsLoading(false);
       }catch(error){
         if(own()&&!canceled(error)){
           paused=denied(error);
           setSyncError(paused?'聊天同步被拒绝':`聊天同步暂不可用：${describe(error)}`);
+          if(!hydrated)setEventsLoading(false);
         }
       }finally{
         inflight=false;
-        if(own())setEventsLoading(false);
+        if(resyncPending&&own()){
+          resyncPending=false;
+          void poll();
+        }
       }
     };
 
@@ -382,30 +657,48 @@ export function useDeskApp(api:DeskApi) {
     const stream=subscribeSessionStream(id,{
       getAfterSeq:()=>record.cursor,
       onConnectionChange:(live)=>{wsLive=live;},
+      onStreamReset:()=>{
+        if(!own())return;
+        eventCacheRef.current.delete(id);
+        void deletePersistedSessionHistory(id);
+        record.all=[];record.cursor=0;record.earliestSeq=null;record.hasEarlier=false;
+        lastCheckedFinishSeq=0;initialBufferedWs=[];
+        setEvents([]);setHasMore(false);showFinish(undefined);pendingReceipt=undefined;hydrated=false;
+        setEventsLoading(true);
+        scheduleHeadSync();
+      },
       onEvents:(batch)=>{
         if(!own()||batch.length===0)return;
         setSyncError('');
         setConnected(true);
+        if(!hydrated){
+          initialBufferedWs=[...initialBufferedWs,...batch];
+          return;
+        }
+        const preSeq=record.cursor;
         applyIncomingEvents(batch);
         let derivedStatus:Session['status']|undefined;
         let needsHeadSync=false;
         for(const ev of batch){
+          const isNew=ev.seq>preSeq;
           if(ev.type==='session.status'&&typeof ev.payload.status==='string'){
-            derivedStatus=ev.payload.status as Session['status'];
+            if(hydrated&&isNew)derivedStatus=ev.payload.status as Session['status'];
             needsHeadSync=true;
           }else if(ev.type==='approval.requested'){
-            derivedStatus='awaiting_approval';
+            if(hydrated&&isNew)derivedStatus='awaiting_approval';
             needsHeadSync=true;
           }else if(ev.type==='approval.resolved'){
-            derivedStatus='running';
+            needsHeadSync=true;
+          }else if(ev.type==='turn.started'){
+            if(hydrated&&isNew)derivedStatus='running';
             needsHeadSync=true;
           }else if(ev.type==='turn.completed'||ev.type==='turn.cancelled'){
-            derivedStatus='idle';
+            if(hydrated&&isNew)derivedStatus='idle';
             needsHeadSync=true;
           }else if(ev.type==='turn.failed'){
-            derivedStatus='error';
+            if(hydrated&&isNew)derivedStatus='error';
             needsHeadSync=true;
-          }else if(ev.type==='message.user'||ev.type==='session.model_confirmed'||ev.type==='session.harness_switched'){
+          }else if(ev.type==='message.user'||ev.type==='session.model_confirmed'||ev.type==='session.harness_switched'||ev.type==='session.title_updated'){
             needsHeadSync=true;
           }
         }
@@ -432,6 +725,10 @@ export function useDeskApp(api:DeskApi) {
     return()=>{
       stream.close();
       if(headSyncTimer!==null)window.clearTimeout(headSyncTimer);
+      if(persistTimer!==null){
+        window.clearTimeout(persistTimer);
+        if(record.cursor>0&&record.all.length>0)void writePersistedSessionHistory(record);
+      }
       ctrl.abort(aborted());
       window.clearInterval(tick);
       if(eventHistory.current===record)lastPoll.current=undefined;
@@ -440,9 +737,37 @@ export function useDeskApp(api:DeskApi) {
 
   const loadMoreEvents=async()=>{
     const h=eventHistory.current;
-    if(!h||h.id!==selectedRef.current)return;
-    h.shown+=eventCap;
-    setEvents(h.all.slice(-h.shown));setHasMore(h.all.length>h.shown);
+    if(!h||h.id!==selectedRef.current||loadingMoreRef.current)return;
+    if(h.all.length>h.shown){
+      h.shown+=eventCap;
+      writeSessionHistoryCache(eventCacheRef.current,h);
+      setEvents(h.all.slice(-h.shown));
+      setHasMore(h.all.length>h.shown||Boolean(h.hasEarlier));
+      return;
+    }
+    if(!h.hasEarlier||!h.earliestSeq||h.earliestSeq<=1)return;
+    loadingMoreRef.current=true;
+    setEventsLoading(true);
+    try{
+      const page=await api.get<{events:CanonicalEvent[];earliestSeq?:number|null;hasEarlier?:boolean}>(
+        `/api/v1/sessions/${encodeURIComponent(h.id)}/events?beforeSeq=${h.earliestSeq}&limit=${eventCap}`,
+      );
+      if(eventHistory.current!==h||h.id!==selectedRef.current)return;
+      if(page.events.length>0){
+        h.all=reduceEvents(page.events,h.all,h.id);
+        h.shown=h.all.length;
+      }
+      h.earliestSeq=page.earliestSeq??(h.all[0]?.seq??null);
+      h.hasEarlier=Boolean(page.hasEarlier)&&page.events.length>0;
+      writeSessionHistoryCache(eventCacheRef.current,h);
+      setEvents(h.all.slice(-h.shown));
+      setHasMore(h.all.length>h.shown||Boolean(h.hasEarlier));
+    }catch(error){
+      notify(`加载更早记录失败：${describe(error)}`,'error');
+    }finally{
+      loadingMoreRef.current=false;
+      setEventsLoading(false);
+    }
   };
   const sendDraft=async()=>{
     if(!session||session.id!==selectedRef.current||!connected||session.importMode==='mirror'||

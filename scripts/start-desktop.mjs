@@ -39,8 +39,8 @@ function assertPortFree(port) {
 
 try {
   const args = process.argv.slice(2);
-  if (args.some((arg) => !['--rebuild', '--build-only', '--software-rendering'].includes(arg))) {
-    throw new Error('用法：Start-HarnessMate.cmd [--rebuild] [--build-only] [--software-rendering]');
+  if (args.some((arg) => !['--rebuild', '--build-only', '--software-rendering', '--agy-acp-worker'].includes(arg))) {
+    throw new Error('用法：Start-HarnessMate.cmd [--rebuild] [--build-only] [--software-rendering] [--agy-acp-worker]');
   }
   const rebuild = args.includes('--rebuild');
   const buildOnly = args.includes('--build-only');
@@ -56,6 +56,7 @@ try {
   const electronProfile = path.join(temp, 'electron', profileKey);
   const env = {
     ...process.env,
+    ...(args.includes('--agy-acp-worker') ? { HM_ENABLE_AGY_ACP_WORKER: '1' } : {}),
     TEMP: temp,
     TMP: temp,
     TMPDIR: temp,

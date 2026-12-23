@@ -7,7 +7,11 @@ import { DelegateSubagentRequestSchema, type Session, type SessionHandoffRecord,
 import { HandoffRedactionError, HandoffRedactor } from '../core/handoff-redactor.js';
 import { ORCHESTRATOR_PLUGIN_ID, type OrchestratorService } from '../core/orchestrator-service.js';
 import type { SessionDataClient } from '../core/session-data-client.js';
+import { isConsumerAgyTarget } from '../harnesses/agy/native/wiring/provenance.js';
+import { AgyAdapter } from '../harnesses/agy/agy-driver.js';
+import type { HarnessRegistry } from '../harnesses/registry.js';
 import { isLoopbackAddress } from '../server/auth.js';
+import { extractInteractionToolName, type ActionToolDescriptor } from './interaction/tools.js';
 import type { PluginCapabilities } from './plugin-capabilities.js';
 import type { PluginManager } from './plugin-manager.js';
 
@@ -272,7 +276,7 @@ async function shouldExposeRenderHtml(
 const hmDelegateTaskDescriptor = {
   name: 'hm_delegate_task',
   description:
-    'Delegate a parallel subtask to a target harness instance. Write tasks (isolation: "worktree_write") require a Git repository and are strictly isolated in a dedicated Git Worktree; approval policy is strictly capped by the parent session.',
+    'Delegate a parallel subtask to a target harness instance. Choose worktree_write for an isolated Git branch, or shared_write to intentionally edit the coordinator’s current workspace directly (one shared worker per workspace; review changes in place, no merge-back). Approval is capped by the parent session.',
   annotations: { readOnlyHint: false },
   inputSchema: {
     type: 'object',
@@ -280,7 +284,7 @@ const hmDelegateTaskDescriptor = {
       targetInstanceId: { type: 'string', minLength: 1 },
       roleTitle: { type: 'string', minLength: 1, maxLength: 160 },
       prompt: { type: 'string', minLength: 1, maxLength: 40000 },
-      isolation: { type: 'string', enum: ['read_only', 'worktree_write'], default: 'read_only' },
+      isolation: { type: 'string', enum: ['read_only', 'worktree_write', 'shared_write'], default: 'read_only' },
       cohortId: { type: 'string', minLength: 1, maxLength: 96 },
       requestedApprovalPolicy: { type: 'string', minLength: 1, maxLength: 32 },
       model: { type: ['string', 'null'] },
@@ -358,7 +362,23 @@ const hmStopSubagentDescriptor = {
   },
 };
 
+const hmListHarnessesDescriptor = {
+  name: 'hm_list_harnesses',
+  description:
+    'List registered HarnessMate engine instances (targetInstanceId), health, strict read-only sandbox support, delegation eligibility, default model, and optional cached model catalog (read-only, never probes remote quotas).',
+  annotations: { readOnlyHint: true },
+  inputSchema: {
+    type: 'object',
+    properties: {
+      harnessId: { type: 'string', minLength: 1, description: 'Optional specific targetInstanceId to inspect (returns its model list by default).' },
+      includeModels: { type: 'boolean', description: 'Include full cached model lists when listing multiple engines.' },
+    },
+    additionalProperties: false,
+  },
+};
+
 export const ORCHESTRATOR_MCP_DESCRIPTORS = [
+  hmListHarnessesDescriptor,
   hmDelegateTaskDescriptor,
   hmListSubagentsDescriptor,
   hmGetSubagentResultDescriptor,
@@ -367,6 +387,13 @@ export const ORCHESTRATOR_MCP_DESCRIPTORS = [
 ] as const;
 
 const ORCHESTRATOR_TOOL_NAMES = new Set<string>(ORCHESTRATOR_MCP_DESCRIPTORS.map((d) => d.name));
+
+const listHarnessesArgsSchema = z
+  .object({
+    harnessId: z.string().min(1).optional(),
+    includeModels: z.boolean().optional(),
+  })
+  .strict();
 
 const listSubagentsArgsSchema = z
   .object({
@@ -460,12 +487,15 @@ async function redactPayloadValue(
 }
 
 export interface RegisterPluginMcpOptions {
+  interactions?: import('./interaction/tools.js').InteractionRouter;
+  requestInteractionGrant?: (info: { descriptor: ActionToolDescriptor; sessionId: string; args: Record<string, unknown> }) => Promise<boolean>;
   dataClient?: SessionDataClient;
   dataPort?: PluginMcpDataPort;
   pluginManager?: PluginManager;
   redactor?: HandoffRedactor;
   getOrchestrator?: () => OrchestratorService | undefined;
   isOrchestratorEnabled?: () => boolean;
+  registry?: HarnessRegistry;
 }
 
 export function registerPluginMcp(
@@ -515,6 +545,24 @@ export function registerPluginMcp(
           annotations: { readOnlyHint: readOnly },
           inputSchema,
         }));
+        const exposedInteractionNames = new Set<string>();
+        for (const {name, description, inputSchema, generation} of lease.interactions ?? []) {
+          if (opts.interactions?.list(lease.sessionId).some(t => t.name === name && t.generation === generation)) {
+            tools.push({ name, description, inputSchema, annotations: { readOnlyHint: false } });
+            exposedInteractionNames.add(name);
+          }
+        }
+        if (opts.interactions) {
+          for (const desc of await opts.interactions.listAvailable(lease.sessionId)) {
+            if (!exposedInteractionNames.has(desc.name)) {
+              const grantHint = desc.kind === 'windows'
+                ? ' [If not yet armed, calling this requests one-time user approval and opens the Windows window picker.]'
+                : ' [If not yet armed, calling this requests one-time user approval and auto-opens the sidebar browser.]';
+              tools.push({ name: desc.name, description: desc.description + grantHint, inputSchema: desc.inputSchema, annotations: { readOnlyHint: false } });
+              exposedInteractionNames.add(desc.name);
+            }
+          }
+        }
         if (await shouldExposeSessionRead(dataPort, lease.sessionId)) {
           tools.push(hmSessionReadDescriptor);
         }
@@ -546,12 +594,63 @@ export function registerPluginMcp(
         if (dataPort && (!session || session.status === 'archived' || session.harnessId !== lease.harnessId)) {
           return respond({ content: [{ type: 'text', text: 'Harness lease mismatch' }], isError: true });
         }
+        const interaction = lease.interactions?.find(t => t.name === call.data.name);
+        if (interaction && opts.interactions) {
+          try {
+            const turnCurrent = lease.interactionCurrent;
+            const result = await opts.interactions.invoke(lease.sessionId, lease.harnessId, interaction,
+              call.data.arguments, () => Boolean(turnCurrent && turnCurrent === lease.interactionCurrent &&
+                turnCurrent() && capabilities.isLeaseActive(lease)));
+            return respond({ content: [{ type: 'text', text: result.text },
+              ...(result.jpeg ? [{ type:'image', mimeType:'image/jpeg', data:result.jpeg }] : [])] });
+          } catch (error) {
+            return respond({ isError:true, content:[{ type:'text', text:error instanceof Error ? error.message : String(error) }] });
+          }
+        }
+        const dynamicInteractionName = extractInteractionToolName(call.data.name);
+        if (dynamicInteractionName && opts.interactions) {
+          try {
+            const turnCurrent = lease.interactionCurrent;
+            const isCurrent = () => turnCurrent
+              ? Boolean(turnCurrent === lease.interactionCurrent && turnCurrent() && capabilities.isLeaseActive(lease))
+              : capabilities.isLeaseActive(lease);
+            const result = await opts.interactions.invokeWithGrant(
+              lease.sessionId,
+              lease.harnessId,
+              dynamicInteractionName,
+              call.data.arguments,
+              isCurrent,
+              opts.requestInteractionGrant,
+            );
+            return respond({ content: [{ type: 'text', text: result.text },
+              ...(result.jpeg ? [{ type:'image', mimeType:'image/jpeg', data:result.jpeg }] : [])] });
+          } catch (error) {
+            return respond({ isError:true, content:[{ type:'text', text:error instanceof Error ? error.message : String(error) }] });
+          }
+        }
         if (ORCHESTRATOR_TOOL_NAMES.has(call.data.name)) {
           if (!shouldExposeOrchestratorTools(capabilities, opts.isOrchestratorEnabled)) {
             return respond({
               content: [{ type: 'text', text: 'Multi-Harness Parallel Orchestrator plugin is disabled' }],
               isError: true,
             });
+          }
+          if (call.data.name === 'hm_list_harnesses') {
+            if (!opts.registry) {
+              return respond({
+                content: [{ type: 'text', text: 'Harness registry is unavailable' }],
+                isError: true,
+              });
+            }
+            try {
+              const text = await handleListHarnessesTool(opts.registry, call.data.arguments);
+              return respond({ content: [{ type: 'text', text }] });
+            } catch (error) {
+              return respond({
+                content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }],
+                isError: true,
+              });
+            }
           }
           const orchestrator = opts.getOrchestrator?.();
           if (!orchestrator) {
@@ -943,6 +1042,56 @@ async function handleSessionRead(
   });
 }
 
+async function handleListHarnessesTool(
+  registry: HarnessRegistry,
+  rawArgs: Record<string, unknown>,
+): Promise<string> {
+  const parsed = listHarnessesArgsSchema.safeParse(rawArgs);
+  if (!parsed.success) {
+    throw new Error(`Invalid hm_list_harnesses arguments: ${parsed.error.issues.map((i) => i.message).join('; ')}`);
+  }
+  const { harnessId, includeModels } = parsed.data;
+  const all = await registry.probeAll(false);
+  const selected = harnessId ? all.filter((info) => info.id === harnessId || info.instanceId === harnessId) : all;
+  const emitModels = includeModels ?? Boolean(harnessId);
+  const harnesses = await Promise.all(selected.map(async (info) => {
+    const adapter = registry.get(info.id, info.providerInstanceId);
+    const driverId = info.driverId ?? info.kind;
+    const isConsumerAgy = isConsumerAgyTarget({
+      instanceId: info.id,
+      driverId,
+      profile: adapter instanceof AgyAdapter ? adapter.getProfile() : null,
+    });
+    const officialAcpWorker = isConsumerAgy && adapter instanceof AgyAdapter && await adapter.canUseOfficialAcpWorker();
+    const models = info.models ?? [];
+    return {
+      targetInstanceId: info.id,
+      kind: info.kind,
+      driverId,
+      displayName: info.displayName,
+      health: info.health,
+      supportsStrictReadOnly: adapter?.supportsStrictReadOnly === true,
+      delegatable: !isConsumerAgy || officialAcpWorker,
+      ...(isConsumerAgy && !officialAcpWorker ? { delegationNote: 'Official signed Antigravity ACP worker is disabled or failed Google signature verification' } : {}),
+      defaultModelId: info.defaultModelId ?? null,
+      reasoningEfforts: info.capabilities?.reasoningEfforts ?? [],
+      modelCount: models.length,
+      ...(emitModels
+        ? {
+            models: models.map((m) => ({
+              id: m.id,
+              displayName: m.displayName,
+              group: m.group ?? null,
+              isDefault: Boolean(m.isDefault),
+              ...(m.supportedEfforts?.length ? { supportedEfforts: m.supportedEfforts } : {}),
+            })),
+          }
+        : {}),
+    };
+  }));
+  return JSON.stringify({ harnesses });
+}
+
 async function handleOrchestratorToolCall(
   orchestrator: OrchestratorService,
   parentSessionId: string,
@@ -975,6 +1124,13 @@ async function handleOrchestratorToolCall(
         activeCount: board.activeCount,
         maxConcurrent: board.maxConcurrent,
         maxDepth: board.maxDepth,
+        cohorts: board.cohorts.map(({ subagents: members, ...cohort }) => ({
+          ...cohort,
+          subagentIds: members.map((member) => member.subagentId),
+          continuation: members.some((member) => member.parentContinuation === 'manual') ? 'manual'
+            : cohort.wakeupDelivered ? 'acknowledged' : cohort.wakeupQueued ? 'queued_or_sending'
+            : cohort.status === 'running' ? 'waiting_for_workers' : 'not_confirmed',
+        })),
         subagents,
       });
     }

@@ -25,7 +25,7 @@ import type {
   TurnBlockRecord,
 } from '@harnessmate/protocol';
 import {
-  ContextCompiler,
+  ContextCompiler, estimateTokens, extractLastHandoffReceiptFromEvents,
   type CompiledContextPacket,
   type ContextCompilerStorePort,
 } from '../../core/context-compiler.js';
@@ -97,8 +97,10 @@ function mapDriverToDeliveryChannel(driver: string): HarnessHistoryInjectionMode
   switch (driver) {
     case 'codex_inject_items':
       return 'native_items';
+    case 'acp_embedded_context':
     case 'agy_embedded_context':
       return 'embedded_context';
+    case 'claude_sysfile_delta':
     case 'claude_sysfile':
       return 'sysfile_delta';
     default:
@@ -248,6 +250,21 @@ export function createSessionHandoffPlugin(params: {
         createHandoffRecord: (record) => handoffRepo.createHandoffRecord(record),
         updateHandoffDeliveryStatus: (handoffId, status, confirmedAt) =>
           handoffRepo.updateHandoffDeliveryStatus(handoffId, status, confirmedAt),
+        getLastHandoffReceipt: async (sessionId,harnessId,nativeSessionId,throughSeq)=>{
+          const client=getDataClient();
+          if(!client)return params.store?.getLastHandoffReceipt?.(sessionId,harnessId,nativeSessionId)
+            ?? extractLastHandoffReceiptFromEvents([...(params.store?.iterateEvents?.(sessionId,0,throughSeq)??[])],harnessId,nativeSessionId);
+          const rejected=new Set<string>();
+          let beforeSeq=(throughSeq??Number.MAX_SAFE_INTEGER-1)+1;
+          while(beforeSeq>1){
+            const page=await client.listEvents({sessionId,beforeSeq,tail:true,limit:500});
+            const receipt=extractLastHandoffReceiptFromEvents(page.events,harnessId,nativeSessionId,rejected);
+            if(receipt)return receipt;
+            const first=page.events[0]?.seq;
+            if(!first||first>=beforeSeq||page.hasEarlier===false)break;
+            beforeSeq=first;
+          }
+        },
         readEvents: async (sessionId, afterSeq, throughSeq) => {
           const dataClient = getDataClient();
           if (dataClient) {
@@ -363,7 +380,7 @@ export function createSessionHandoffPlugin(params: {
             ...packet.preview,
             compiledMarkdown: redactedCompiledMarkdown,
             ledgerMarkdown: redactedLedgerMarkdown,
-            estimatedTokens: Math.max(1, Math.ceil(redactedCompiledMarkdown.length / 4)),
+            estimatedTokens: Math.max(1, estimateTokens(redactedCompiledMarkdown)),
           },
         };
         if (allCategories.size > 0 || totalRedacted > 0) {

@@ -1,6 +1,5 @@
 import type { HarnessCommandInfo, HarnessKind, Session } from '@harnessmate/protocol';
-import { inspectAgyCommand } from '../harnesses/agy-commands.js';
-import { AgyAdapter } from '../harnesses/agy/agy-driver.js';
+import { inspectAgyCommand, requireAgyProfileLogin } from '../harnesses/agy-commands.js';
 import type { AgyLaunchContext } from '../harnesses/agy/agy-launch-context.js';
 import { AGY_QUOTA_UNAVAILABLE_MESSAGE } from '../harnesses/agy/agy-usage.js';
 import { execCliQuick, resolveBinary } from '../harnesses/process.js';
@@ -90,7 +89,7 @@ export class HarnessCommandTools {
     const requested = harnessId?.trim();
     const targetId = requested || 'agy';
     const adapter = this.registry?.get(targetId);
-    if (adapter instanceof AgyAdapter) {
+    if (adapter?.kind==='agy' && 'getLaunchContext' in adapter && typeof adapter.getLaunchContext==='function') {
       return adapter.getLaunchContext();
     }
     if (requested && this.registry) {
@@ -146,7 +145,8 @@ export class HarnessCommandTools {
     }
     if (kind === 'agy') {
       const launchContext = await this.resolveAgyLaunchContext(session.harnessId);
-      const executable = await this.getBinary('agy', launchContext?.binaryPath);
+      requireAgyProfileLogin(launchContext);
+    const executable = await this.getBinary('agy', launchContext?.binaryPath);
       const cliArgs = launchContext ? launchContext.buildCliArgs(args) : args;
       const { env, unsetEnv } = launchContext ? launchContext.buildEnv() : { env: undefined, unsetEnv: undefined };
       const result = await execCliQuick(executable, cliArgs, 60_000, { cwd: session.cwd, env, unsetEnv });

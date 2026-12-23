@@ -15,8 +15,18 @@ export function migrateLegacyPluginConfig(config: DaemonPersistedConfig): void {
   }
   const acp = owned['harness-acp'] ??= {};
   const agy = owned['harness-agy'] ??= {};
-  if (acp.customHarnesses === undefined) acp.customHarnesses = legacy.custom;
-  if (agy.profiles === undefined) agy.profiles = legacy.profiles;
+  if (
+    acp.customHarnesses === undefined ||
+    (Array.isArray(acp.customHarnesses) && acp.customHarnesses.length === 0 && legacy.custom.length > 0)
+  ) {
+    acp.customHarnesses = legacy.custom;
+  }
+  if (
+    agy.profiles === undefined ||
+    (Array.isArray(agy.profiles) && agy.profiles.length === 0 && legacy.profiles.length > 0)
+  ) {
+    agy.profiles = legacy.profiles;
+  }
   Object.defineProperties(config, {
     customAcpHarnesses: { configurable: true, enumerable: false, get: () => owned['harness-acp']?.customHarnesses ?? [], set: value => { (owned['harness-acp'] ??= {}).customHarnesses = value; } },
     agyProfiles: { configurable: true, enumerable: false, get: () => owned['harness-agy']?.profiles ?? [], set: value => { (owned['harness-agy'] ??= {}).profiles = value; } },

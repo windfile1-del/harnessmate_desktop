@@ -188,7 +188,7 @@ export const useAppStore = create<WorkbenchState>((set, get) => {
   const pushToast = (toast: Omit<ToastNotice, 'id'>) => {
     const id = `wb-toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     set((state) => ({ toasts: [...(state.toasts ?? []), { ...toast, id }].slice(-5) }));
-    void workbenchBridge?.call('shell.toast', toast).catch(() => {});
+    void workbenchBridge?.call('ui.toast', toast).catch(() => {});
   };
 
   const persistRoute = async (sessionId: string, route: WorkbenchRouteState) => {

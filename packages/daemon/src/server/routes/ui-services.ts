@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify';
-import { PEER_CONTRACTS, PluginApiError, type ResolveServiceSelectionOptions } from '@harnessmate/plugin-api';
+import { AGY_ACCOUNTS_CONTRACT, PEER_CONTRACTS, PluginApiError, type ResolveServiceSelectionOptions } from '@harnessmate/plugin-api';
 import type { PluginManager } from '../../plugins/plugin-manager.js';
 import {
   isCallablePeerMethod, isHostHarnessOperation, isHostPrivateService, requiresResourcePeerAuthorization,
@@ -8,6 +8,10 @@ import { SessionDataClient } from '../../core/session-data-client.js';
 import { getRequestPrincipal } from '../auth.js';
 
 const remoteUiMethods = new Set(['getStatus', 'updateConfig', 'createPairing', 'listDevices', 'revokeDevice']);
+const agyAccountsUiMethods = new Set([
+  'getProviderInfo', 'listInstances', 'upsertInstance', 'deleteInstance',
+  'getAuthState', 'startLogin', 'respondLogin', 'cancelLogin', 'logout',
+]);
 
 // A bound chat view only needs these operations on its session.
 function isChatSessionCall(
@@ -100,6 +104,16 @@ export function registerUiServices(app: FastifyInstance, plugins: PluginManager)
       if (body.instanceId !== instanceId || !remoteUiMethods.has(method)) {
         return reply.code(403).send({ code: 'E_PERMISSION_DENIED', error: '仅本机远程访问管理页可调用配对管理方法' });
       }
+      reply.header('cache-control', 'no-store');
+    }
+    if (contract === AGY_ACCOUNTS_CONTRACT) {
+      const caller = plugins.listInstalled().find((p) => (p.instanceId ?? p.id) === instanceId);
+      const hasSettingsSlot = Boolean(caller?.contributes?.slots?.some((s) => s.slot === 'harness.settings'));
+      if (getRequestPrincipal(request)?.kind !== 'local' || !hasSettingsSlot || !agyAccountsUiMethods.has(method)) {
+        return reply.code(403).send({ code: 'E_PERMISSION_DENIED', error: '仅本机 AGY 设置视图可管理隔离账号' });
+      }
+      // Allow resolving the active single AGY accounts provider without requiring hardcoded instance IDs in UI bundles.
+      if (!scope.explicitInstanceId) scope.allowSingleCandidate = true;
       reply.header('cache-control', 'no-store');
     }
     try {

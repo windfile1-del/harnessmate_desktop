@@ -1,0 +1,28 @@
+{
+  "id": "hm.plugin.computer-use",
+  "name": "电脑操作",
+  "description": "在 Windows 上授权当前会话操作指定窗口，支持随时停止。",
+  "version": "1.0.0",
+  "apiVersion": 4,
+  "category": "ui",
+  "executionMode": "in-process",
+  "main": "runtime/index.mjs",
+  "permissions": [],
+  "provides": [
+    "interaction.windows.v1",
+    "session.interaction.internal"
+  ],
+  "contributes": {
+    "slots": [
+      {
+        "slot": "inspector.tabs",
+        "id": "computer-use",
+        "title": "电脑操作",
+        "key": "interaction.windows",
+        "ui": "ui/index.html",
+        "module": "ui/module.mjs",
+        "order": 2
+      }
+    ]
+  }
+}

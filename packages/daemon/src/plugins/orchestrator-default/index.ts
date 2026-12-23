@@ -1,3 +1,5 @@
+import type { SessionManager } from '../../core/session-manager.js';
+import type { AgyDispatchProvenance } from '../../harnesses/agy/native/wiring/provenance.js';
 import crypto from 'node:crypto';
 import {
   PluginApiError,
@@ -130,10 +132,35 @@ export interface OrchestratorRuntimeBridge {
   sendTurn?: (
     sessionId: string,
     text: string,
-    opts?: { omitHandoff?: boolean; literalText?: boolean },
+    opts?: { omitHandoff?: boolean; literalText?: boolean; dispatchProvenance?: AgyDispatchProvenance },
   ) => Promise<{ turnId: string }>;
   interruptSession?: (sessionId: string) => Promise<void>;
   disposeSessionHandles?: (sessionId: string) => Promise<void>;
+}
+
+/**
+ * Resolves a safe initial `reasoningEffort` for a delegated child session.
+ * Only inherits the parent session's effort when targeting the same harness family
+ * and the effort is supported by both the target adapter and chosen model (if known).
+ * Cross-engine or unsupported efforts fall back to `null` (target engine default).
+ */
+export function resolveChildReasoningEffort(params: {
+  parentHarnessKind: string;
+  parentEffort: ReasoningEffort | null;
+  targetKind: string;
+  supportedEfforts?: readonly string[];
+  modelSupportedEfforts?: readonly string[];
+}): ReasoningEffort | null {
+  const { parentHarnessKind, parentEffort, targetKind, supportedEfforts, modelSupportedEfforts } = params;
+  if (!parentEffort) return null;
+  if (parentHarnessKind !== targetKind) return null;
+  if (supportedEfforts && supportedEfforts.length > 0 && !supportedEfforts.includes(parentEffort)) {
+    return null;
+  }
+  if (modelSupportedEfforts && modelSupportedEfforts.length > 0 && !modelSupportedEfforts.includes(parentEffort)) {
+    return null;
+  }
+  return parentEffort;
 }
 
 export function createOrchestratorPlugin(params: {
@@ -190,6 +217,7 @@ export function createOrchestratorPlugin(params: {
         updateSubagentRun: (id, p) => repo.updateSubagentRun(id, p),
         settleActiveSubagentRuns: (reason) => repo.settleActiveSubagentRuns(reason),
         hasRunningSubagents: (id) => repo.hasRunningSubagents(id),
+        deleteSubagentRun: (id) => repo.deleteSubagentRun(id),
         getSession: (id) => params.bridge?.getSessionSync?.(id) ?? params.store?.getSession?.(id) ?? sessionCache.get(id) ?? null,
         getWorkspace: (id) => params.bridge?.getWorkspaceSync?.(id) ?? params.store?.getWorkspace?.(id) ?? workspaceCache.get(id) ?? null,
         getTurnItem: (id) => params.store?.getTurnItem?.(id) ?? null,
@@ -329,6 +357,18 @@ export function createOrchestratorPlugin(params: {
           };
           const childId = `sess_${crypto.randomBytes(6).toString('hex')}`;
           const now = Date.now();
+          let modelSupportedEfforts: readonly string[] | undefined;
+          if (model && parentSession.harnessKind === adapter.kind && adapter.probePassive) {
+            const info = await adapter.probePassive().catch(() => null);
+            modelSupportedEfforts = info?.models?.find((m) => m.id === model)?.supportedEfforts;
+          }
+          const childReasoningEffort = resolveChildReasoningEffort({
+            parentHarnessKind: parentSession.harnessKind,
+            parentEffort: parentSession.reasoningEffort ?? null,
+            targetKind: adapter.kind,
+            supportedEfforts: adapter.capabilities?.reasoningEfforts,
+            modelSupportedEfforts,
+          });
 
           recordChildIsolation(childId);
           if (pm) {
@@ -355,7 +395,7 @@ export function createOrchestratorPlugin(params: {
                     model: model ?? null,
                     actualModel: null,
                     modelReroutedReason: null,
-                    reasoningEffort: parentSession.reasoningEffort,
+                    reasoningEffort: childReasoningEffort,
                     permissionMode,
                     lastSeq: 0,
                     usage: null,
@@ -399,7 +439,7 @@ export function createOrchestratorPlugin(params: {
             model: model ?? null,
             actualModel: null,
             modelReroutedReason: null,
-            reasoningEffort: parentSession.reasoningEffort,
+            reasoningEffort: childReasoningEffort,
             permissionMode,
             lastSeq: 0,
             usage: null,
@@ -420,6 +460,12 @@ export function createOrchestratorPlugin(params: {
           }
           const pm = resolvePluginManager();
           if (pm) {
+            if (opts?.dispatchProvenance?.channel === 'hm_official_acp_worker') {
+              // Host-only proof cannot cross the public peer DTO or plugin boundary.
+              const manager = pm.host.get<SessionManager>('session.manager.internal');
+              if (!manager) throw new OrchestratorError('E_ORCHESTRATOR_NOT_READY', 'Official ACP delegation requires the trusted local session runtime');
+              return manager.sendTurn(sessionId, text, undefined, opts);
+            }
             const session = (await findSessionWithProvider(pm, sessionId).catch(() => null))?.session;
             const runtimeProvider = resolveSessionRuntimeProvider(pm, {
               sessionId,

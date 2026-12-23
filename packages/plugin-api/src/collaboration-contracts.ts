@@ -248,7 +248,7 @@ export interface SessionOrchestrationServiceV1 {
     targetInstanceId: string;
     roleTitle: string;
     prompt: string;
-    isolation?: 'read_only' | 'worktree_write';
+    isolation?: 'read_only' | 'worktree_write' | 'shared_write';
     cohortId?: string;
     requestedApprovalPolicy?: string;
     model?: string | null;

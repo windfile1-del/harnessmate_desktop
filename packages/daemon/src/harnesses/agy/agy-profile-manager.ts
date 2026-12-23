@@ -173,64 +173,59 @@ function writeProfileSettings(appDataPath: string, profile: AgyProfileConfig): v
   fs.renameSync(tmpPath, settingsPath);
 }
 
-function linkGlobalSkillsIntoProfile(
-  geminiDir: string,
-  userHome: string,
+// Overlay individual skill directories. The profile root itself must always be
+// writable without following an old whole-directory junction into global data.
+function prepareSkills(
+  root: string,
+  userGemini: string,
+  globalRoot: string,
   platform: NodeJS.Platform,
+  inherit: boolean,
   warnings: string[],
-): void {
-  const userGemini = path.join(userHome, '.gemini');
-  const pairs: Array<[string, string]> = [
-    [path.join(geminiDir, 'config', 'skills'), path.join(userGemini, 'config', 'skills')],
-    [path.join(geminiDir, 'skills'), path.join(userGemini, 'skills')],
-  ];
-  const linkType = platform === 'win32' ? 'junction' : 'dir';
-
-  for (const [linkPath, targetPath] of pairs) {
-    try {
-      if (!fs.existsSync(targetPath)) {
-        try {
-          if (fs.lstatSync(linkPath).isSymbolicLink()) {
-            fs.unlinkSync(linkPath);
-          }
-        } catch {
-          // ignore missing link
-        }
-        continue;
+) {
+  const privateRoot=rulePath(root,['.hm-local','skills'],platform);
+  fs.mkdirSync(privateRoot,{recursive:true,mode:0o700});
+  const names=(dir:string)=>{
+    const st=fs.lstatSync(dir,{throwIfNoEntry:false});
+    if(!st)return [];
+    if(!st.isDirectory()||st.isSymbolicLink()||!sameCanonicalPath(fs.realpathSync(dir),dir,platform))throw Error('技能目录无法安全解析：'+dir);
+    return fs.readdirSync(dir,{withFileTypes:true}).filter(e=>e.isDirectory()).map(e=>e.name);
+  };
+  const privateNames=names(privateRoot);
+  const key=(name:string)=>platform==='win32'?name.toLowerCase():name;
+  const shadow=new Set(privateNames.map(key));
+  const dirs=[['config','skills'],['skills']];
+  for(const parts of dirs) {
+    let dest:string;
+    try { dest=rulePath(root,parts,platform); }
+    catch(error){warnings.push(String(error));continue;}
+    // The user's .gemini itself can be relocated. Validate descendants against
+    // its physical root, but recognize both spellings of links from old profiles.
+    const src = path.join(globalRoot, ...parts);
+    const sources = [src, path.join(userGemini, ...parts)];
+    const inheritedNames = inherit ? names(src) : [];
+    if(fs.lstatSync(dest,{throwIfNoEntry:false})?.isSymbolicLink()){
+      const target = path.resolve(path.dirname(dest), fs.readlinkSync(dest));
+      if (!sources.some(source => sameCanonicalPath(target, source, platform))) {
+        throw Error('技能目录链接指向未知位置');
       }
-
-      let existingStat: fs.Stats | undefined;
-      try {
-        existingStat = fs.lstatSync(linkPath);
-      } catch {
-        existingStat = undefined;
-      }
-
-      if (existingStat) {
-        if (existingStat.isSymbolicLink()) {
-          const currentTarget = path.resolve(path.dirname(linkPath), fs.readlinkSync(linkPath));
-          if (sameCanonicalPath(currentTarget, path.resolve(targetPath), platform)) {
-            continue;
-          }
-          fs.rmSync(linkPath, { recursive: true, force: true });
-        } else if (existingStat.isDirectory()) {
-          // Only replace empty placeholder directories created by the harness.
-          if (fs.readdirSync(linkPath).length === 0) {
-            fs.rmdirSync(linkPath);
-          } else {
-            continue;
-          }
-        } else {
-          continue;
-        }
-      }
-
-      fs.mkdirSync(path.dirname(linkPath), { recursive: true });
-      fs.symlinkSync(targetPath, linkPath, linkType);
-    } catch (err) {
-      warnings.push(
-        `无法链接全局 Skills 目录 ${linkPath} -> ${targetPath}: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      fs.unlinkSync(dest);
+    }
+    fs.mkdirSync(dest,{recursive:true,mode:0o700});
+    const desired=new Map<string,string>();
+    for(const name of inheritedNames)if(!shadow.has(key(name)))desired.set(name,path.join(src,name));
+    if(parts.length===1)for(const name of privateNames)desired.set(name,path.join(privateRoot,name));
+    for(const entry of fs.readdirSync(dest,{withFileTypes:true})){
+      const file=path.join(dest,entry.name);
+      if(!entry.isSymbolicLink())continue;
+      const target=path.resolve(dest,fs.readlinkSync(file));
+      if (![...sources, privateRoot].some(base => sameCanonicalPath(target, path.join(base, entry.name), platform))) continue;
+      const expected = desired.get(entry.name);
+      if (!expected || !sameCanonicalPath(expected, target, platform)) fs.unlinkSync(file);
+    }
+    for(const [name,source] of desired) {
+      const file=path.join(dest,name);
+      if(!fs.lstatSync(file,{throwIfNoEntry:false}))fs.symlinkSync(source,file,platform==='win32'?'junction':'dir');
     }
   }
 }
@@ -274,23 +269,18 @@ function writeRuleAtomically(file: string, content: string): void {
 }
 
 function syncGlobalRulesIntoProfile(
-  geminiDir: string,
-  userHome: string,
+  profileRoot: string,
+  userGemini: string,
+  globalRoot: string,
   platform: NodeJS.Platform,
   warnings: string[],
   sync: boolean,
 ): void {
-  const userGemini = path.resolve(userHome, '.gemini');
-  const profileRoot = fs.realpathSync(geminiDir);
-  const globalRoot = fs.existsSync(userGemini) ? fs.realpathSync(userGemini) : userGemini;
-  // An explicit configuration pointing to the global directory is not a separate copy.
-  if (sameCanonicalPath(profileRoot, globalRoot, platform)) return;
-
   const manifestPath = path.join(profileRoot, RULE_COPIES_MANIFEST);
   let prior: Record<string, unknown> = {};
   let legacy = false;
   try {
-    const raw = sync ? readRuleFile(manifestPath, platform) : undefined;
+    const raw = readRuleFile(manifestPath, platform);
     if (raw) {
       try {
         const parsed: unknown = JSON.parse(raw);
@@ -326,7 +316,7 @@ function syncGlobalRulesIntoProfile(
     try {
       destPath = rulePath(profileRoot, segments, platform);
       const stat = fs.lstatSync(destPath, { throwIfNoEntry: false });
-      if (!sync && !stat?.isSymbolicLink()) continue;
+
       const srcPath = rulePath(globalRoot, segments, platform);
       let legacyLink = false;
       if (stat?.isSymbolicLink()) {
@@ -344,7 +334,11 @@ function syncGlobalRulesIntoProfile(
         continue; // A profile-owned or edited rule stays independent of the global file.
       }
 
-      const source = readRuleFile(srcPath, platform);
+      const local = segments.length === 1
+        ? readRuleFile(rulePath(profileRoot,['.hm-local',...segments],platform),platform) : undefined;
+      const inherited = sync ? readRuleFile(srcPath, platform) : undefined;
+      const source = inherited !== undefined && local !== undefined
+        ? inherited + '\n\n' + local : local ?? inherited;
       if (source === undefined) {
         if (legacyLink || current !== undefined) fs.unlinkSync(destPath);
         continue;
@@ -362,7 +356,7 @@ function syncGlobalRulesIntoProfile(
     }
   }
 
-  if (!sync) return;
+  if (!sync && !Object.keys(hashes).length && !Object.keys(prior).length) return;
   try {
     writeRuleAtomically(manifestPath, JSON.stringify({ version: 2, hashes }, null, 2) + '\n');
   } catch (err) {
@@ -407,6 +401,14 @@ export function prepareAgyProfile(
   const appDataPath = path.join(geminiDir, appDataDirName);
   const runtimeTempDir = dirs.runtimeTempDir;
 
+  const userGemini = path.resolve(userHome, '.gemini');
+  const globalRoot = fs.existsSync(userGemini) ? fs.realpathSync(userGemini) : userGemini;
+  // Check identity before changing ACLs, settings or links in an existing directory.
+  const profileRoot = fs.existsSync(geminiDir) ? fs.realpathSync(geminiDir) : geminiDir;
+  if (sameCanonicalPath(profileRoot, globalRoot, platform)) {
+    throw new Error('独立账号不能使用全局技能目录');
+  }
+
   const aclResults = [
     ensurePrivateProfileDirectory(geminiDir, { platform, applyWindowsAcl: opts.applyWindowsAcl }),
     ensurePrivateProfileDirectory(appDataPath, { platform, applyWindowsAcl: opts.applyWindowsAcl }),
@@ -418,11 +420,10 @@ export function prepareAgyProfile(
 
   writeProfileSettings(appDataPath, profile);
 
-  if (profile.defaults?.linkGlobalSkills !== false) {
-    linkGlobalSkillsIntoProfile(geminiDir, userHome, platform, warnings);
-  }
+  const root = fs.realpathSync(geminiDir);
+  prepareSkills(root, userGemini, globalRoot, platform, profile.defaults?.linkGlobalSkills !== false, warnings);
   // Detach any old mutable aliases even when syncing future updates is disabled.
-  syncGlobalRulesIntoProfile(geminiDir, userHome, platform, warnings, profile.defaults?.syncGlobalRules !== false);
+  syncGlobalRulesIntoProfile(root, userGemini, globalRoot, platform, warnings, profile.defaults?.syncGlobalRules !== false);
 
   return {
     geminiDir,

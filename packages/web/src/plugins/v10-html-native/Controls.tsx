@@ -1,14 +1,15 @@
 import type { HarnessInfo, HarnessModelInfo, PermissionMode, ReasoningEffort, Session } from '@harnessmate/protocol';
 import { AtelierSelect } from './AtelierSelect';
 import { ReasoningEffortSchema } from '@harnessmate/protocol';
-import { formatCliModelFallbackLabel, getCliEngineVisual } from './engine-profiles';
+import { formatCliModelFallbackLabel } from './engine-profiles';
+import { EngineLogo, ModelLogo } from './brand-icons';
 import { Empty, Icon } from './blue-ui';
-import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react';
 import type { DeskApp } from './desk-types';
 import { readV10Preferences } from "./tools-preferences";
 
 type Kind = 'model' | 'effort' | 'engine' | 'context' | 'recipes' | 'new';
-const widths: Record<Kind, number> = { model: 310, effort: 388, engine: 498, context: 374, recipes: 462, new: 555 };
+const widths: Record<Kind, number> = { model: 264, effort: 264, engine: 292, context: 374, recipes: 462, new: 555 };
 const pctFormat = new Intl.NumberFormat('zh-CN');
 const href = (s: Session) => `/api/v1/sessions/${encodeURIComponent(s.id)}`;
 
@@ -76,8 +77,56 @@ function hasAmbiguousModelNames(models: readonly HarnessModelInfo[]) {
 const isReady = (h: HarnessInfo | undefined) => h?.health === 'ready';
 const health = (h: HarnessInfo) => ({ ready: '就绪', unavailable: '未就绪', unauthenticated: '需要登录', degraded: '探测异常' })[h.health];
 function EngineIcon({h, size=15}: {h?: Pick<HarnessInfo,'kind'> & { id?: string }; size?: number}) {
-  const { icon, toneClass } = getCliEngineVisual(h?.kind, h?.id);
-  return <span aria-hidden="true" className={`eng-icon ${toneClass}`} data-engine={h?.kind}><Icon name={icon} size={size}/></span>;
+  return <EngineLogo kind={h?.kind} id={h?.id} size={size} />;
+}
+type EffortTier = 'default' | 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+function effortTier(v: ReasoningEffort | null | undefined): EffortTier {
+  if (!v) return 'default';
+  if (v === 'none' || v === 'disabled') return 'none';
+  if (v === 'low') return 'low';
+  if (v === 'medium') return 'medium';
+  if (v === 'high') return 'high';
+  if (v === 'xhigh') return 'xhigh';
+  return 'max';
+}
+const SLIDER_PARTICLES: ReadonlyArray<{
+  y: number;
+  size: number;
+  dur: number;
+  delay: number;
+  drift: number;
+  layer: 1 | 2 | 3;
+  streak?: boolean;
+}> = [
+  // Layer 1 (sparse calm core — active from low+)
+  { y: 34, size: 3.0, dur: 1.00, delay: -0.20, drift: -5, layer: 1 },
+  { y: 66, size: 2.5, dur: 1.18, delay: -1.10, drift: 4, layer: 1 },
+  { y: 22, size: 3.4, dur: 0.92, delay: -2.05, drift: 6, layer: 1 },
+  { y: 52, size: 2.2, dur: 1.28, delay: -0.65, drift: -3, layer: 1 },
+  { y: 78, size: 2.8, dur: 1.06, delay: -1.60, drift: -5, layer: 1 },
+  // Layer 2 (steady current — active from medium+)
+  { y: 42, size: 2.4, dur: 0.86, delay: -0.42, drift: 5, layer: 2, streak: true },
+  { y: 20, size: 2.2, dur: 1.12, delay: -1.35, drift: 4, layer: 2 },
+  { y: 60, size: 3.2, dur: 0.94, delay: -2.40, drift: -6, layer: 2, streak: true },
+  { y: 76, size: 2.0, dur: 1.22, delay: -0.88, drift: -3, layer: 2 },
+  { y: 48, size: 2.8, dur: 0.80, delay: -1.92, drift: 4, layer: 2 },
+  // Layer 3 (dense starfield & plasma streaks — active from high/xhigh/max)
+  { y: 28, size: 2.6, dur: 0.74, delay: -0.15, drift: 6, layer: 3, streak: true },
+  { y: 68, size: 3.0, dur: 0.90, delay: -1.02, drift: -5, layer: 3 },
+  { y: 16, size: 2.0, dur: 1.08, delay: -1.78, drift: 5, layer: 3 },
+  { y: 56, size: 2.4, dur: 0.70, delay: -2.28, drift: -4, layer: 3, streak: true },
+  { y: 84, size: 2.6, dur: 0.96, delay: -0.52, drift: -6, layer: 3 },
+  { y: 38, size: 3.6, dur: 0.78, delay: -1.48, drift: 3, layer: 3 },
+  { y: 62, size: 2.0, dur: 0.66, delay: -0.32, drift: 5, layer: 3, streak: true },
+  { y: 26, size: 2.8, dur: 0.84, delay: -2.12, drift: -4, layer: 3 },
+];
+
+function EffortBolt({ size = 16 }: { size?: number }) {
+  return (
+    <svg viewBox="0 0 24 24" width={size} height={size} className="hm-effort-bolt" aria-hidden="true" focusable="false">
+      <path d="M13.5 2.2 5.2 13.4h5.6l-1.3 8.4L18.8 10.6h-5.6l1.3-8.4z" fill="currentColor" />
+    </svg>
+  );
 }
 function Meter({v, cls=''}:{v?: ReasoningEffort | null; cls?:string}) {
   return <span className={`p7-effort-meter ${cls}`} aria-hidden="true">
@@ -159,7 +208,7 @@ function PositionDialog({kind,title,description,anchor,onClose,children}:{
       const w=Math.min(window.innerWidth-16,widths[kind]);
       const narrow=window.innerWidth<=590;
       const up=narrow || !rect || rect.top >= window.innerHeight-rect.bottom;
-      const offset=narrow ? 8 : Math.max(8,Math.min(Math.round(up ? window.innerHeight-(rect?.top ?? window.innerHeight)+8 : (rect?.bottom ?? 0)+8),Math.max(8,window.innerHeight-245)));
+      const offset=narrow ? 8 : Math.max(8,Math.min(Math.round(up ? window.innerHeight-(rect?.top ?? window.innerHeight)+8 : (rect?.bottom ?? 0)+8),Math.max(8,window.innerHeight-190)));
       const x=narrow ? kind==='model'?Math.round((window.innerWidth-w)/2):8 :
         Math.max(8,Math.min(Math.round(rect?.left ?? (window.innerWidth-w)/2),window.innerWidth-w-8));
       dialog.style.setProperty('--p7-w',`${w}px`);
@@ -173,14 +222,16 @@ function PositionDialog({kind,title,description,anchor,onClose,children}:{
     window.addEventListener('resize',pos,{passive:true});
     return ()=>{cancelAnimationFrame(frame);window.removeEventListener('resize',pos);if(dialog.open){closed.current=true;dialog.close();}};
   },[kind,anchor]);
-  return <dialog ref={node} id="modal" className="m-menu" aria-labelledby={`${id}-title`} aria-describedby={description?`${id}-desc`:undefined}
+  return <dialog ref={node} id="modal" className={`m-menu${kind==='model'||kind==='effort'||kind==='engine'?' hm-unified-pop':''}`} aria-labelledby={`${id}-title`} aria-describedby={description?`${id}-desc`:undefined}
     data-picker={kind} onCancel={e=>{e.preventDefault();close();}} onClick={e=>{
       if(e.target!==e.currentTarget)return;
       const r=e.currentTarget.getBoundingClientRect();
       if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)close();
     }}>
-    <header className="modal-head"><div><h2 id={`${id}-title`}>{title}</h2>{description&&<p id={`${id}-desc`}>{description}</p>}</div>
-      <button type="button" className="iconbtn" aria-label="关闭" onClick={close}><Icon name="close" size={15}/></button></header>
+    {kind==='model'||kind==='effort'||kind==='engine'
+      ? <h2 id={`${id}-title`} className="hm-sr-only">{title}</h2>
+      : <header className="modal-head"><div><h2 id={`${id}-title`}>{title}</h2>{description&&<p id={`${id}-desc`}>{description}</p>}</div>
+          <button type="button" className="iconbtn" aria-label="关闭" onClick={close}><Icon name="close" size={15}/></button></header>}
     <div className="modal-body">{children}</div>
   </dialog>;
 }
@@ -233,18 +284,29 @@ export function ComposerControls({app}:{app:DeskApp}) {
   if(!s)return null;
   const h=app.harnesses.find(item=>item.id===s.harnessId);
   const activeEffort=effectiveSessionEffort(h,s), effort=depthInfo(activeEffort)[0];
+  const hasEfforts=getActualEfforts(h,s.model).length>0;
   const model=currentModel(h,s.model), engine=h?.displayName??s.harnessId, locked=!isMutable(app,s);
+  const activeModelEntry=resolveModelEntry(h?.models,s.model??h?.defaultModelId);
+  const combinedLabel=hasEfforts?`${model} · ${effort}`:model;
+  const expanded=app.dialog?.kind==='model'||app.dialog?.kind==='effort';
   return <>
     <div className="enginebar p7-enginebar" aria-label="发送参数">
       <button {...triggerProps(app,'engine',locked)} id="live-engine" className="switch-mini p7-live-engine" aria-label={`切换引擎：${engine}`} title="切换引擎，不丢会话">
-        <EngineIcon h={h}/><span className="switch-text">{engine}</span><span className="p9-short-engine" aria-hidden="true">{h?.presentation?.shortLabel??(h?.kind==='agy'?'AGY':engine)}</span><Icon name="down" size={11}/>
+        <EngineIcon h={h} size={14}/><span className="switch-text">{engine}</span><span className="p9-short-engine" aria-hidden="true">{h?.presentation?.shortLabel??(h?.kind==='agy'?'AGY':engine)}</span><Icon name="down" size={11}/>
       </button>
-      <button {...triggerProps(app,'model',locked||!h)} id="live-model" className="p7-live-choice" data-value={model} aria-label="当前模型" aria-description={model} title={`当前模型：${model}`}>
-        <span className="p9-full-model">{model}</span><svg className="p10-model-chevron" aria-hidden="true" viewBox="0 0 12 12"><path d="m2.5 4.5 3.5 3 3.5-3"/></svg>
-      </button>
-      <button {...triggerProps(app,'effort',locked||!getActualEfforts(h,s.model).length)} id="live-reason" className="p7-live-choice p7-live-effort"
-        data-value={effort} aria-label="当前推理档" aria-description={`思考强度：${effort}`} title={`思考强度：${effort}`}>
-        <Meter v={activeEffort}/><span>{effort}</span><Icon name="down" size={11}/>
+      <button {...triggerProps(app,'model',locked||!h)} id="live-model" className="p7-live-choice hm-live-combo"
+        data-value={model} data-effort={effort} data-tier={effortTier(activeEffort)} aria-expanded={expanded}
+        aria-label={hasEfforts?`当前模型与思考强度：${combinedLabel}`:`当前模型：${model}`}
+        aria-description={combinedLabel} title={hasEfforts?`模型：${model} · 思考强度：${effort}`:`当前模型：${model}`}>
+        <ModelLogo model={activeModelEntry??model} fallbackKind={h?.kind} fallbackId={h?.id} size={14}/>
+        <span className="p9-full-model">{model}</span>
+        {hasEfforts&&<>
+          <span className="hm-live-sep" aria-hidden="true"/>
+          <span className="hm-live-effort-chip" data-tier={effortTier(activeEffort)}>
+            <Meter v={activeEffort}/><span>{effort}</span>
+          </span>
+        </>}
+        <svg className="p10-model-chevron" aria-hidden="true" viewBox="0 0 12 12"><path d="m2.5 4.5 3.5 3 3.5-3"/></svg>
       </button>
     </div>
     <button {...triggerProps(app,'recipes',locked)} id="p8-recipes-open" className="iconbtn p8-recipes-open" title="常用配置：一起选引擎、模型和思考强度"
@@ -268,14 +330,17 @@ export function ContextControl({app}:{app:DeskApp}) {
       aria-label="查看当前上下文" aria-description={contextLabel} title={`当前上下文 · ${contextLabel}`}><Ring parts={parts} snapshot={snapshot}/></button>;
 }
 
-function ModelDialog({app,s,h}:{app:DeskApp;s:Session;h:HarnessInfo}) {
+function UnifiedModelEffortDialog({app,s,h,initialShowModels}:{app:DeskApp;s:Session;h:HarnessInfo;initialShowModels:boolean}) {
   const [catalog,setCatalog]=useState<{models:HarnessModelInfo[];defaultModelId?:string|null}>();
   const inFlight=useRef(false);
-  const [purpose,setPurpose]=useState<HarnessModelInfo>();
   const [busy,setBusy]=useState(false);
   const [refreshing,setRefreshing]=useState(false);
   const [query,setQuery]=useState('');
   const [search,setSearch]=useState(false);
+  const [showModels,setShowModels]=useState(initialShowModels);
+  const [dragIndex,setDragIndex]=useState<number|null>(null);
+  const draggingRef=useRef(false);
+
   useEffect(()=>{
     const ctrl=new AbortController();
     void app.api.get<{models:HarnessModelInfo[]; defaultModelId?:string|null; harnessInstanceId:string}>(`${href(s)}/model-candidates`,ctrl.signal)
@@ -283,6 +348,7 @@ function ModelDialog({app,s,h}:{app:DeskApp;s:Session;h:HarnessInfo}) {
       .catch(()=>{});
     return ()=>ctrl.abort();
   },[s.id,s.harnessId,app.api]);
+
   const refreshModels=async ()=>{
     if(refreshing||!app.connected)return;
     setRefreshing(true);
@@ -292,13 +358,27 @@ function ModelDialog({app,s,h}:{app:DeskApp;s:Session;h:HarnessInfo}) {
     }catch(error){app.notify(error instanceof Error?error.message:'刷新模型失败。','error');}
     finally{setRefreshing(false);}
   };
+
   const models=catalog?.models??h.models, def=catalog?catalog.defaultModelId:h.defaultModelId;
-  const resolvedId=resolveModelEntry(models,s.model??def)?.id??s.model??def;
+  const resolvedEntry=resolveModelEntry(models,s.model??def);
+  const resolvedId=resolvedEntry?.id??s.model??def;
+  const activeModelName=resolvedEntry?.displayName??formatCliModelFallbackLabel(s.model??def);
   const showGroup=hasAmbiguousModelNames(models);
   const filtered=models.filter(m=>!query.trim()||`${m.displayName}\n${m.id}\n${m.group??''}`.toLowerCase().includes(query.trim().toLowerCase()));
-  const selected=filtered.findIndex(m=>m.id===resolvedId);
-  const shown=purpose??filtered[selected]??filtered[0];
-  const apply=async (m:HarnessModelInfo|null)=>{
+  const selectedModelIdx=filtered.findIndex(m=>m.id===resolvedId);
+
+  const efforts=getActualEfforts({...h,models},resolvedId);
+  const activeEffort=effectiveSessionEffort({...h,models},s);
+  const committedIdx=activeEffort?Math.max(0,efforts.indexOf(activeEffort)):0;
+  const shownIdx=dragIndex!==null?Math.max(0,Math.min(efforts.length-1,dragIndex)):committedIdx;
+  const shownEffort=efforts[shownIdx]??activeEffort;
+  const [effortLabel,effortHint]=depthInfo(shownEffort);
+  const tier=effortTier(shownEffort);
+  const fillRatio=efforts.length<=1?(efforts.length===1?1:0):shownIdx/(efforts.length-1);
+  const atMax=efforts.length>0&&shownIdx===efforts.length-1;
+  const normalizeModelPatch=resolvedEntry&&s.model&&resolvedEntry.id!==s.model?{model:resolvedEntry.id}:{};
+
+  const applyModel=async (m:HarnessModelInfo|null)=>{
     if(inFlight.current||!isMutable(app,app.session)||app.session?.harnessId!==h.id||app.session.id!==s.id)return;
     inFlight.current=true;setBusy(true);
     const allowed=getActualEfforts({...h,models},m?.id??def);
@@ -308,51 +388,174 @@ function ModelDialog({app,s,h}:{app:DeskApp;s:Session;h:HarnessInfo}) {
     }catch(error){app.notify(error instanceof Error?error.message:'模型切换失败。','error');}
     finally{inFlight.current=false;setBusy(false);}
   };
-  return <>
-    <div className="p7-model-context p10-model-index"><div className="p7-model-current"><EngineIcon h={h}/><div><strong>{h.displayName}</strong><span className="p10-model-total">{models.length} 个</span></div></div>
-      <span className="p7-assurance" style={{display:'flex',alignItems:'center',gap:4}}>仅后续消息
-        <button className="text-btn" type="button" style={{minHeight:18,padding:1}} disabled={refreshing||!app.connected} aria-label="刷新模型" title="重新探测可用模型" onClick={()=>void refreshModels()}><Icon name="refresh" size={11}/></button>
-        <button className="text-btn" type="button" style={{minHeight:18,padding:1}} aria-expanded={search} aria-label="搜索模型" onClick={()=>{setSearch(!search);setQuery('');setPurpose(undefined);}}><Icon name="search" size={11}/></button></span></div>
-    {search&&<label className="search"><Icon name="search" size={12}/><input autoFocus type="search" aria-label="搜索模型" value={query} onChange={e=>{setQuery(e.target.value);setPurpose(undefined);}}/></label>}
-    {filtered.length ? <KeyboardList items={filtered} value={selected} label={`${h.displayName} 可用模型`} className="p7-model-list"
-      setPurpose={setPurpose} optionLabel={m=>showGroup&&m.group?`${m.displayName} (${m.group})`:m.displayName} onChange={m=>void apply(m)} render={(m,_,on)=>{
-        const {glyph,tag,ctx}=modelVisual(m);
-        const defTag=m.id===def?(showGroup&&m.group?`${m.group} · 默认`:'默认'):tag;
-        const curTag=showGroup&&m.group?`${m.group} · 当前`:'当前';
-        return <span className="p10-model-strip"><span className="p7-model-glyph"><Icon name={glyph} size={13}/></span><span className="p7-option-copy"><strong>{m.displayName}</strong>{ctx&&<small className="p7-model-ctx">{ctx}</small>}</span>
-          <span className="p7-option-state">{on?<span className="p7-current-dot"><Icon name="check" size={10}/>{curTag}</span>:<span className="p7-alt-tag">{defTag}</span>}</span></span>;
-      }}/> : <p>{query?'没有匹配的模型。':'当前引擎未返回模型列表。'}</p>}
-    <div className="p10-model-purpose"><Icon name="circle" size={11}/><span>{shown?modelVisual(shown).explanation:'保留当前引擎设置。'}</span></div>
-    <div className="p7-model-bottom"><button type="button" className="btn subtle p7-reset-model" disabled={busy||!s.model} onClick={()=>void apply(null)}><Icon name="back" size={12}/>恢复该引擎默认</button><span className="p10-model-hints"><kbd title="方向键移动，回车确认">↑ ↓ ↵</kbd></span></div>
-  </>;
-}
 
-function EffortDialog({app,s,h}:{app:DeskApp;s:Session;h:HarnessInfo}) {
-  const efforts=getActualEfforts(h,s.model), selected=effectiveSessionEffort(h,s);
-  const inFlight=useRef(false);
-  const info=depthInfo(selected), index=Math.max(0,info[3]-1);
-  const resolvedBase=resolveModelEntry(h.models,s.model);
-  const normalizeModelPatch=resolvedBase&&s.model&&resolvedBase.id!==s.model?{model:resolvedBase.id}:{};
-  const select=async (v:ReasoningEffort)=>{
+  const applyEffort=async (v:ReasoningEffort)=>{
     if(inFlight.current||!isMutable(app,app.session)||app.session?.id!==s.id||app.session.harnessId!==h.id)return;
-    inFlight.current=true;
+    if(v===activeEffort&&!Object.keys(normalizeModelPatch).length)return;
+    inFlight.current=true;setBusy(true);
     try{
-      await app.api.request(href(s),{method:'PATCH',body:{...normalizeModelPatch,reasoningEffort:v}}); app.closeDialog();await app.refresh();
+      await app.api.request(href(s),{method:'PATCH',body:{...normalizeModelPatch,reasoningEffort:v}});
+      await app.refresh();
       app.notify(`后续消息设为「${depthInfo(v)[0]}」思考强度。`,'ok');
     }catch(error){app.notify(error instanceof Error?error.message:'思考档切换失败。','error');}
-    finally{inFlight.current=false;}
+    finally{inFlight.current=false;setBusy(false);setDragIndex(null);}
   };
-  return <>
-    <div className="p7-effort-gauge"><div><span className="p7-picker-meta">DEPTH / {String(info[3]).padStart(2,'0')}</span><strong>{info[0]} · {info[1]}</strong></div>
-      <svg viewBox="0 0 140 42" aria-hidden="true"><path d="M0 37h140M0 25h140M0 13h140" opacity=".25" strokeDasharray="2 4"/><path d="M1 37c22-2 36-7 48-14 13-8 35-12 90-18" className="gauge-slope"/><circle cx={[14,47,82,133][index]} cy={[35,24,13,6][index]} r="3.8" className="gauge-dot"/></svg>
-    </div>
-    <KeyboardList items={efforts} value={selected?efforts.indexOf(selected):-1} label="推理档位" className="p7-effort-list" optionLabel={v=>depthInfo(v)[0]} onChange={v=>void select(v)}
-      render={(v,i,on)=>{
-        const [name,hint,description]=depthInfo(v);
-        return <><span className="p7-tier-mark">{String(i+1).padStart(2,'0')}</span><span className="p7-option-copy"><strong>{name} <small>{hint}</small></strong><span>{description}</span></span><Meter v={v} cls="p7-tier-meter"/><span className="p7-tier-check">{on&&<Icon name="check" size={15}/>}</span></>;
-      }}/>
-    <HeadHelp>当前会话设置，不表示实际费用或耗时。</HeadHelp>
-  </>;
+
+  const toggleInfinity=()=>{
+    if(!efforts.length||busy)return;
+    if(atMax){
+      const fallback=resolvedEntry?.defaultEffort&&efforts.includes(resolvedEntry.defaultEffort)&&resolvedEntry.defaultEffort!==efforts[efforts.length-1]
+        ? resolvedEntry.defaultEffort
+        : efforts[0]!;
+      void applyEffort(fallback);
+    }else{
+      void applyEffort(efforts[efforts.length-1]!);
+    }
+  };
+
+  const listOpen=showModels||efforts.length===0;
+
+  return <div className="hm-me-shell" data-tier={tier}>
+    <section className="hm-me-card" aria-label="思考强度与当前模型">
+      <div className="hm-me-top">
+        <span className="hm-me-bolt-wrap" data-tier={tier} title={effortHint}>
+          <EffortBolt size={14}/>
+        </span>
+        <strong className="hm-me-level" data-tier={tier} aria-live="polite">{effortLabel}</strong>
+        <button type="button" className="hm-me-close" aria-label="关闭" onClick={app.closeDialog}><Icon name="close" size={12}/></button>
+      </div>
+
+      <button type="button" className="hm-me-model-trigger" aria-expanded={listOpen} onClick={()=>setShowModels(v=>!v)}>
+        <ModelLogo model={resolvedEntry??resolvedId} fallbackKind={h.kind} fallbackId={h.id} size={14}/>
+        <span className="hm-me-model-name">{activeModelName}</span>
+        <span className={`hm-me-caret${listOpen?' is-open':''}`} aria-hidden="true"><Icon name="chevron" size={11}/></span>
+      </button>
+
+      {efforts.length>0?(
+        <div className="hm-me-slider-row">
+          <div
+            className="hm-effort-slider"
+            data-tier={tier}
+            data-dragging={dragIndex!==null?'true':'false'}
+            style={{'--fill-ratio':String(fillRatio)} as CSSProperties}
+          >
+            <div className="hm-slider-track" aria-hidden="true">
+              {efforts.map((ev,i)=>{
+                const pct=efforts.length<=1?1:i/(efforts.length-1);
+                return <span key={ev} className={`hm-slider-dot${i<=shownIdx?' is-passed':''}`} style={{left:`calc(13px + (100% - 26px) * ${pct})`}}/>;
+              })}
+              <div className="hm-slider-fill" data-tier={tier}>
+                <span className="hm-slider-ribbon r1"/>
+                <span className="hm-slider-ribbon r2"/>
+                <span className="hm-slider-stars">
+                  {SLIDER_PARTICLES.map((p,i)=>(
+                    <i
+                      key={i}
+                      className={`p-l${p.layer}${p.streak?' p-streak':''}`}
+                      style={{
+                        '--py':`${p.y}%`,
+                        '--ps':`${p.size}px`,
+                        '--pd':String(p.dur),
+                        '--pdelay':`${p.delay}s`,
+                        '--pdrift':`${p.drift}px`,
+                      } as CSSProperties}
+                    />
+                  ))}
+                </span>
+                <span className="hm-slider-sheen"/>
+                <span className="hm-slider-core-glow"/>
+              </div>
+              <span className="hm-slider-thumb" data-tier={tier}/>
+            </div>
+            <input
+              type="range"
+              data-initial={!initialShowModels?true:undefined}
+              className="hm-slider-input"
+              aria-label="思考强度滑块"
+              aria-valuetext={`${effortLabel} · ${effortHint}`}
+              min={0}
+              max={Math.max(0,efforts.length-1)}
+              step={1}
+              value={shownIdx}
+              disabled={busy||efforts.length<=1}
+              onPointerDown={()=>{draggingRef.current=true;}}
+              onChange={e=>{
+                const nextIdx=Number(e.currentTarget.value);
+                setDragIndex(nextIdx);
+                if(!draggingRef.current){
+                  const next=efforts[nextIdx];
+                  if(next)void applyEffort(next);
+                }
+              }}
+              onPointerUp={e=>{
+                draggingRef.current=false;
+                const next=efforts[Number(e.currentTarget.value)];
+                if(next)void applyEffort(next);
+                else setDragIndex(null);
+              }}
+              onPointerCancel={()=>{draggingRef.current=false;setDragIndex(null);}}
+              onKeyUp={e=>{
+                if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){
+                  const next=efforts[Number(e.currentTarget.value)];
+                  if(next)void applyEffort(next);
+                }
+              }}
+            />
+          </div>
+          <button
+            type="button"
+            className={`hm-me-max-btn${atMax?' is-active':''}`}
+            data-tier={tier}
+            disabled={busy||efforts.length<=1}
+            title={atMax?`当前已是最高档（${effortLabel}），点击回到默认/低档`:`切至最高档（${depthInfo(efforts[efforts.length-1])[0]}）`}
+            aria-label={atMax?'回到默认思考强度':'切至最高思考强度'}
+            aria-pressed={atMax}
+            onClick={toggleInfinity}
+          >∞</button>
+        </div>
+      ):(
+        <p className="hm-me-no-effort">当前模型使用引擎默认思考强度</p>
+      )}
+    </section>
+
+    {listOpen&&(
+      <section className="hm-me-dropdown" aria-label="选择模型">
+        <div className="hm-me-dd-head">
+          <span>选择模型</span>
+          <span className="hm-me-dd-tools">
+            <button className="hm-me-tool-btn" type="button" disabled={refreshing||!app.connected} aria-label="刷新模型" title="重新探测可用模型" onClick={()=>void refreshModels()}><Icon name="refresh" size={12}/></button>
+            <button className="hm-me-tool-btn" type="button" aria-expanded={search} aria-label="搜索模型" title="搜索模型" onClick={()=>{setSearch(v=>!v);setQuery('');}}><Icon name="search" size={12}/></button>
+          </span>
+        </div>
+        {search&&<label className="search hm-me-search"><Icon name="search" size={12}/><input autoFocus type="search" aria-label="搜索模型" placeholder="按名称、ID 或分组筛选…" value={query} onChange={e=>setQuery(e.target.value)}/></label>}
+        {filtered.length?(
+          <KeyboardList
+            items={filtered}
+            value={selectedModelIdx}
+            label={`${h.displayName} 可用模型`}
+            className="p7-model-list hm-me-model-list"
+            optionLabel={m=>showGroup&&m.group?`${m.displayName} (${m.group})`:m.displayName}
+            onChange={m=>void applyModel(m)}
+            render={(m,_,on)=>{
+              const {ctx}=modelVisual(m);
+              return <span className="hm-me-option-row">
+                <ModelLogo model={m} fallbackKind={h.kind} fallbackId={h.id} size={15}/>
+                <span className="hm-me-option-text">
+                  <strong>{m.displayName}</strong>
+                  {(showGroup&&m.group||ctx)&&<small>{[showGroup?m.group:'',ctx].filter(Boolean).join(' · ')}</small>}
+                </span>
+                {on&&<span className="hm-me-check" aria-hidden="true"><Icon name="check" size={13}/></span>}
+              </span>;
+            }}
+          />
+        ):<p className="hm-me-empty">{query?'没有匹配的模型。':'当前引擎未返回模型列表。'}</p>}
+        <div className="hm-me-dd-foot">
+          <span className="hm-me-engine-tag"><EngineLogo kind={h.kind} id={h.id} size={12}/><span>{h.displayName} · {models.length}</span></span>
+          <button type="button" className="text-btn hm-me-reset" disabled={busy||!s.model} onClick={()=>void applyModel(null)}>恢复默认</button>
+        </div>
+      </section>
+    )}
+  </div>;
 }
 
 interface Recipe { id:string; name:string; harnessId:string; model:string|null; effort:ReasoningEffort|null }
@@ -391,10 +594,10 @@ function SettingsPicks({h,pick,onChange,busy}:{h?:HarnessInfo;pick:Choice;onChan
     <fieldset className="p7-control p7-model-radio-group" aria-label="模型" disabled={busy||!h}><legend>模型</legend>
       <div className="p7-radio-lines">
         {models.map(m=>{
-          const {glyph,ctx}=modelVisual(m);
+          const {ctx}=modelVisual(m);
           return <label className="p7-model-radio" key={m.id} data-model={m.id}><input type="radio" name={`${id}-model`} value={m.id} aria-label={showGroup&&m.group?`${m.displayName} (${m.group})`:m.displayName}
             checked={m.id===pick.model} onChange={()=>onChange({...pick,model:m.id,effort:m.defaultEffort??null})}/>
-            <span className="p7-radio-main"><Icon name={glyph} size={14}/><span><strong>{m.displayName}</strong>{(showGroup&&m.group||ctx)&&<span className="p7-model-meta-row">{showGroup&&m.group&&<small className="p7-model-group">{m.group}</small>}{ctx&&<small className="p7-model-ctx">{ctx}</small>}</span>}</span>{m.id===h?.defaultModelId&&<small className="p7-model-default">默认</small>}<span className="p7-radio-tick" aria-hidden="true"><Icon name="check" size={13}/></span></span>
+            <span className="p7-radio-main"><ModelLogo model={m} fallbackKind={h?.kind} fallbackId={h?.id} size={15}/><span><strong>{m.displayName}</strong>{(showGroup&&m.group||ctx)&&<span className="p7-model-meta-row">{showGroup&&m.group&&<small className="p7-model-group">{m.group}</small>}{ctx&&<small className="p7-model-ctx">{ctx}</small>}</span>}</span>{m.id===h?.defaultModelId&&<small className="p7-model-default">默认</small>}<span className="p7-radio-tick" aria-hidden="true"><Icon name="check" size={13}/></span></span>
           </label>;
         })}
         {!models.length||!h?.defaultModelId||!models.some(m=>m.id===h.defaultModelId)?<label className="p7-model-radio">
@@ -412,49 +615,118 @@ function SettingsPicks({h,pick,onChange,busy}:{h?:HarnessInfo;pick:Choice;onChan
 }
 function EngineDialog({app,s,preset}:{app:DeskApp;s:Session;preset?:Recipe}) {
   const list=app.harnesses.filter(h=>h.id!==s.harnessId), origin=app.harnesses.find(h=>h.id===s.harnessId);
-  const [pick,setPick]=useState(()=>defaultChoice(list.find(h=>h.id===preset?.harnessId&&isReady(h))??list.find(isReady),preset));
-  const target=list.find(h=>h.id===pick.harnessId);
+  const ordered=[...list].sort((a,b)=>Number(isReady(b))-Number(isReady(a)));
+  const initialTarget=ordered.find(h=>h.id===preset?.harnessId&&isReady(h))??ordered.find(isReady);
+  const [targetId,setTargetId]=useState<string>(initialTarget?.id??'');
+  const [search,setSearch]=useState(false);
+  const [query,setQuery]=useState('');
   const [sync,setSync]=useState<'auto'|'delta_only'|'full_ledger'>('auto');
   const [busy,setBusy]=useState(false);
   const applying=useRef(false);
   const modesId=useId();
-  return <>
-    {preset&&<div className="p8-recipe-ready"><Icon name="check" size={14}/><span>准备套用配置：<strong>{preset.name}</strong> · 确认后生效</span></div>}
-    <div className="p7-engine-transfer">
-      <div><EngineIcon h={origin}/><span><small>当前引擎</small><strong>{origin?.displayName??s.harnessId}</strong></span></div>
-      <span className="p7-transfer-track" aria-hidden="true"><Icon name="switch" size={14}/></span>
-      <div><EngineIcon h={target}/><span><small>下一个引擎</small><strong>{target?.displayName??'待选择'}</strong></span></div>
-    </div>
-    <form className="modal-form" onSubmit={async e=>{
-      e.preventDefault();
-      if(applying.current||!target||!isReady(target)||!isMutable(app,app.session)||s.id!==app.session?.id||s.harnessId!==app.session.harnessId)return;
-      applying.current=true;setBusy(true);
-      try{
-        await app.api.request(`${href(s)}/switch-harness`,{method:'POST',body:{targetHarnessId:target.id,targetModel:pick.model,
-          reasoningEffort:pick.effort&&getActualEfforts(target,pick.model).includes(pick.effort)?pick.effort:null,syncMode:sync}});
-        app.closeDialog();await app.refresh();app.notify('已在当前会话切换引擎。','ok');
-      }catch(error){app.notify(error instanceof Error?error.message:'切换引擎失败。','error');}
-      finally{applying.current=false;setBusy(false);}
-    }}>
-      <EnginePicks title="目标引擎" list={list} value={pick.harnessId} busy={busy} onChange={h=>setPick(defaultChoice(h))}/>
-      <SettingsPicks h={target} pick={pick} busy={busy} onChange={setPick}/>
-      <fieldset className="p7-control p7-handoff" disabled={busy}><legend>怎样接着做？</legend>
-        <div className="p7-handoff-options">{([
-          ['auto','智能交接','按原生引擎支持的方式同步上下文。'],
-          ['delta_only','仅增量同步','保留会话，只同步还没交接的轮次。'],
-        ] as const).map(([value,title,description])=><label key={value} className="choice">
-          <input type="radio" name={modesId} checked={sync===value} onChange={()=>setSync(value)}/><span><strong>{title}</strong><small>{description}</small></span>
-        </label>)}</div>
-        <details><summary className="text-btn">高级交接</summary><label className="choice"><input type="radio" name={modesId} checked={sync==='full_ledger'}
-          onChange={()=>setSync('full_ledger')}/><span><strong>全量账本 + 最近窗口</strong><small>重新同步完整任务账本及最近上下文窗口。</small></span></label></details>
-      </fieldset>
-      <div className="modal-actions"><button type="button" className="btn subtle" onClick={app.closeDialog}>取消</button>
-        <button type="submit" className="btn primary" disabled={busy||!target||!isReady(target)||!isMutable(app,s)}>{busy?'正在切换…':'确认切换'}</button></div>
-    </form>
-  </>;
+  const target=ordered.find(h=>h.id===targetId);
+  const filtered=ordered.filter(h=>!query.trim()||`${h.displayName}\n${h.id}\n${h.kind}`.toLowerCase().includes(query.trim().toLowerCase()));
+  const usePreset=Boolean(preset&&target&&preset.harnessId===target.id&&recipeFits(preset,target));
+
+  return <form className="hm-me-shell hm-eng-shell" onSubmit={async e=>{
+    e.preventDefault();
+    if(applying.current||!target||!isReady(target)||!isMutable(app,app.session)||s.id!==app.session?.id||s.harnessId!==app.session.harnessId)return;
+    applying.current=true;setBusy(true);
+    const targetModel=usePreset?preset!.model:(target.defaultModelId??null);
+    const rawEffort=usePreset?preset!.effort:null;
+    const reasoningEffort=rawEffort&&getActualEfforts(target,targetModel).includes(rawEffort)?rawEffort:null;
+    try{
+      await app.api.request(`${href(s)}/switch-harness`,{method:'POST',body:{targetHarnessId:target.id,targetModel,reasoningEffort,syncMode:sync}});
+      app.closeDialog();await app.refresh();app.notify('已在当前会话切换引擎。','ok');
+    }catch(error){app.notify(error instanceof Error?error.message:'切换引擎失败。','error');}
+    finally{applying.current=false;setBusy(false);}
+  }}>
+    <section className="hm-me-card hm-eng-head-card" aria-label="切换引擎">
+      <div className="hm-eng-head-bar">
+        <strong>切换引擎</strong>
+        <button type="button" className="hm-me-close" aria-label="关闭" onClick={app.closeDialog}><Icon name="close" size={12}/></button>
+      </div>
+      <div className="hm-eng-transfer">
+        <span className="hm-eng-end">
+          <EngineIcon h={origin} size={14}/>
+          <span title={origin?.displayName??s.harnessId}>{origin?.displayName??s.harnessId}</span>
+        </span>
+        <span className="hm-eng-arrow" aria-hidden="true"><Icon name="switch" size={12}/></span>
+        <span className="hm-eng-end is-target">
+          <EngineIcon h={target} size={14}/>
+          <strong title={target?.displayName??'待选择'}>{target?.displayName??'待选择'}</strong>
+        </span>
+      </div>
+      <p className="hm-eng-subhint">
+        {preset
+          ? <>套用配置：<strong>{preset.name}</strong> · 确认后生效</>
+          : '保留会话与草稿 · 切换后自动使用目标引擎默认模型'}
+      </p>
+    </section>
+
+    <section className="hm-me-dropdown hm-eng-dropdown" aria-label="目标引擎列表">
+      <div className="hm-me-dd-head">
+        <span>选择引擎 · {ordered.length}</span>
+        <span className="hm-me-dd-tools">
+          <button className="hm-me-tool-btn" type="button" aria-expanded={search} aria-label="搜索引擎" title="搜索引擎" onClick={()=>{setSearch(v=>!v);setQuery('');}}><Icon name="search" size={12}/></button>
+        </span>
+      </div>
+      {search&&<label className="search hm-me-search"><Icon name="search" size={12}/><input autoFocus type="search" aria-label="搜索引擎" placeholder="按名称或 ID 筛选…" value={query} onChange={e=>setQuery(e.target.value)}/></label>}
+      {filtered.length?(
+        <div className="hm-me-model-list hm-eng-list" role="radiogroup" aria-label="目标引擎" data-initial>
+          {filtered.map(h=>{
+            const ok=isReady(h);
+            const selected=h.id===targetId;
+            return <button
+              key={h.id}
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              disabled={busy||!ok}
+              title={h.healthMessage??health(h)}
+              data-engine={h.kind}
+              className={`hm-eng-option${selected?' is-selected':''}${!ok?' is-disabled':''}`}
+              onClick={()=>setTargetId(h.id)}
+            >
+              <EngineIcon h={h} size={15}/>
+              <span className="hm-me-option-text">
+                <strong>{h.displayName}</strong>
+                <small className={ok?'hm-eng-ok':'hm-eng-off'}>{ok?'就绪':health(h)}</small>
+              </span>
+              {selected&&<span className="hm-me-check" aria-hidden="true"><Icon name="check" size={13}/></span>}
+            </button>;
+          })}
+        </div>
+      ):<p className="hm-me-empty">{query?'没有匹配的引擎。':'暂无其他引擎。'}</p>}
+
+      <div className="hm-eng-sync">
+        <div className="hm-eng-sync-seg" role="radiogroup" aria-label="上下文交接方式">
+          {([
+            ['auto','智能交接'],
+            ['delta_only','仅增量同步'],
+          ] as const).map(([value,label])=><label key={value} className={`hm-eng-sync-pill${sync===value?' is-active':''}`}>
+            <input type="radio" name={modesId} checked={sync===value} disabled={busy} onChange={()=>setSync(value)}/>
+            <span>{label}</span>
+          </label>)}
+        </div>
+        <details className="hm-eng-adv">
+          <summary>高级交接</summary>
+          <label className="hm-eng-adv-opt">
+            <input type="radio" name={modesId} checked={sync==='full_ledger'} disabled={busy} onChange={()=>setSync('full_ledger')}/>
+            <span>全量账本 + 最近窗口</span>
+          </label>
+        </details>
+      </div>
+
+      <div className="hm-eng-actions">
+        <button type="button" className="btn subtle" onClick={app.closeDialog}>取消</button>
+        <button type="submit" className="btn primary" disabled={busy||!target||!isReady(target)||!isMutable(app,s)}>{busy?'正在切换…':'确认切换'}</button>
+      </div>
+    </section>
+  </form>;
 }
 const permissionLabels:Record<PermissionMode,string>={
-  manual:'手动审批',plan:'规划模式',accept_edits:'接受编辑',auto:'自动审批',
+  manual:'手动审批',plan:'规划模式',accept_edits:'接受编辑（命令需审批）',auto:'自动审批（含普通命令）',
 };
 
 export function PermissionPicker({app,busy,onBusy}:{app:DeskApp;busy:boolean;onBusy:(value:boolean)=>void}) {
@@ -465,7 +737,7 @@ export function PermissionPicker({app,busy,onBusy}:{app:DeskApp;busy:boolean;onB
   async function change(mode:PermissionMode) {
     if(!s||!isMutable(app,s)||busy||!modes.includes(mode)||mode===s.permissionMode)return;
     if(!await app.confirm('修改会话权限',s.title+' 将切换到「'+permissionLabels[mode]+'」。'+
-      (mode==='auto'?'引擎可能直接执行操作，请确认项目可信。':'后续操作按新策略执行。')))return;
+      (mode==='auto'?'普通命令和编辑可自动执行，高风险操作仍需审阅。':mode==='accept_edits'?'允许普通文件编辑，Shell 命令仍需审批。':'后续操作按新策略执行。')))return;
     onBusy(true);
     try {
       const result=await app.api.request<{session:Session}>(href(s),{method:'PATCH',body:{permissionMode:mode}});
@@ -477,7 +749,7 @@ export function PermissionPicker({app,busy,onBusy}:{app:DeskApp;busy:boolean;onB
   return <AtelierSelect className="desk-permission" aria-label="会话权限模式" title="会话权限模式" value={s.permissionMode}
     disabled={!modes.length||busy||!isMutable(app,s)}
     onChange={e=>{const mode=modes.find(m=>m===e.target.value);if(mode)void change(mode);}}>
-    {[...new Set([s.permissionMode,...modes])].map(m=><option key={m} value={m}>{permissionLabels[m]}</option>)}
+    {[...new Set([s.permissionMode,...modes])].map(m=><option key={m} value={m}>{permissionLabels[m]??m}</option>)}
   </AtelierSelect>;
 }
 
@@ -638,7 +910,7 @@ export function ComposerDialogs({app}:{app:DeskApp}) {
   const kind=d.kind==='new_session'||d.kind==='new-session'?'new':d.kind;
   if(!Object.prototype.hasOwnProperty.call(widths,kind))return null;
   const s=app.session, h=app.harnesses.find(x=>x.id===s?.harnessId);
-  const anchor=d.payload?.anchor instanceof HTMLElement?d.payload.anchor:undefined;
+  const anchor=typeof HTMLElement!=='undefined'&&d.payload?.anchor instanceof HTMLElement?d.payload.anchor:undefined;
   const close=()=>{
     // A real backend write may finish after Escape and after another dialog opens.
     // Only this exact opening owns closing and restoring focus; its data refresh may still finish.
@@ -657,8 +929,8 @@ export function ComposerDialogs({app}:{app:DeskApp}) {
   };
   const body=kind==='new'?<NewDialog {...props} payload={d.payload}/>:
     !s?<p>请先打开会话。</p>:
-    kind==='model'&&h?<ModelDialog {...props} s={s} h={h}/>:
-    kind==='effort'&&h?<EffortDialog {...props} s={s} h={h}/>:
+    kind==='model'&&h?<UnifiedModelEffortDialog {...props} s={s} h={h} initialShowModels={true}/>:
+    kind==='effort'&&h?<UnifiedModelEffortDialog {...props} s={s} h={h} initialShowModels={false}/>:
     kind==='engine'?<EngineDialog {...props} s={s} preset={d.payload?.preset as Recipe | undefined}/>:
     kind==='recipes'?<RecipesDialog {...props} s={s} h={h} anchor={anchor}/>:
     kind==='context'?<ContextDialog {...props} s={s} h={h}/>:<p>当前引擎未提供设置。</p>;

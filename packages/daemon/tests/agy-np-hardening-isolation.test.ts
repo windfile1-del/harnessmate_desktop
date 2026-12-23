@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   type AgyProfileConfig,
 } from '@harnessmate/protocol';
@@ -393,28 +393,33 @@ describe('NP-16 T17 · Consumer OAuth Provenance Boundaries', () => {
       ),
     ).toThrowError(AgyConsumerProvenanceError);
 
-    // Orchestrator rejects consumer OAuth delegation
-    const orch = new OrchestratorService(store, registry);
-    orch.attachHooks({
-      isOrchestratorEnabled: () => true,
-      getGitService: () => undefined,
-      createChildSession: async () => {
-        throw new Error('must not create child');
-      },
-      sendTurn: async () => {},
-      stopSession: async () => {},
-      emitCanonical: () => {},
-      publishAttention: () => {},
-      getTaskLedger: () => undefined,
-    });
-    await expect(
-      orch.delegateTask('sess_parent_codex', {
-        targetInstanceId: 'agy-oauth',
-        roleTitle: 'Sub',
-        prompt: 'Inspect',
-        isolation: 'read_only',
-      }),
-    ).rejects.toMatchObject({ name: 'OrchestratorError', code: 'E_CONSUMER_PROVENANCE_BLOCKED' } satisfies Partial<OrchestratorError>);
+    // Orchestrator rejects consumer OAuth delegation when the official ACP worker switch is disabled
+    vi.stubEnv('HM_ENABLE_AGY_ACP_WORKER', '0');
+    try {
+      const orch = new OrchestratorService(store, registry);
+      orch.attachHooks({
+        isOrchestratorEnabled: () => true,
+        getGitService: () => undefined,
+        createChildSession: async () => {
+          throw new Error('must not create child');
+        },
+        sendTurn: async () => {},
+        stopSession: async () => {},
+        emitCanonical: () => {},
+        publishAttention: () => {},
+        getTaskLedger: () => undefined,
+      });
+      await expect(
+        orch.delegateTask('sess_parent_codex', {
+          targetInstanceId: 'agy-oauth',
+          roleTitle: 'Sub',
+          prompt: 'Inspect',
+          isolation: 'read_only',
+        }),
+      ).rejects.toMatchObject({ name: 'OrchestratorError', code: 'E_CONSUMER_PROVENANCE_BLOCKED' } satisfies Partial<OrchestratorError>);
+    } finally {
+      vi.unstubAllEnvs();
+    }
 
     // FailoverCoordinator downgrades auto_failover targeting consumer OAuth AGY
     const failover = new FailoverCoordinator(store, registry, () => undefined);

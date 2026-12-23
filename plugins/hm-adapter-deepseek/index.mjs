@@ -380,9 +380,12 @@ export async function apply(ctx, initialConfig) {
             emit({
               type: 'tool.call.delta',
               turnId: turn.turnId,
-              toolCallId: String(msg.toolCallId),
+              toolCallId: String(msg.toolCallId || ''),
               outputDelta: String(msg.outputDelta ?? ''),
               diffDelta: msg.diffDelta,
+              ...(typeof msg.summary === 'string' && msg.summary ? { summary: msg.summary } : {}),
+              ...(typeof msg.command === 'string' && msg.command ? { command: msg.command } : {}),
+              ...(typeof msg.status === 'string' && msg.status ? { status: msg.status } : {}),
             });
             break;
           case 'tool.call.completed':
@@ -595,7 +598,6 @@ export async function apply(ctx, initialConfig) {
             };
             stream.onChunk((chunk) => {
               parser.push(chunk);
-              if (streamDone) finish(null);
             });
             stream.onEnd(() => finish(null));
             stream.onError((msg) => finish(msg || 'SSE stream interrupted'));
@@ -606,6 +608,7 @@ export async function apply(ctx, initialConfig) {
               turnState.settled = true;
               flushDeltas(turnState);
               if (activeTurn === turnState) activeTurn = null;
+              if (apiMessages.at(-1)?.role === 'user') apiMessages.pop();
               emit({
                 type: 'turn.failed',
                 turnId: turnState.turnId,
@@ -623,8 +626,8 @@ export async function apply(ctx, initialConfig) {
             }
             if (turnState.assistantAccum) {
               apiMessages.push({ role: 'assistant', content: turnState.assistantAccum });
+              emit({ type: 'message.assistant.completed', turnId: turnState.turnId, text: turnState.assistantAccum });
             }
-            emit({ type: 'message.assistant.completed', turnId: turnState.turnId, text: turnState.assistantAccum });
             emitReasoningBudgetIfNeeded(turnState, streamUsage);
             const inputTokens = streamUsage?.inputTokens ?? Math.ceil(promptText.length / 4);
             const outputTokens = streamUsage?.outputTokens ?? Math.ceil(turnState.assistantAccum.length / 4);
@@ -705,20 +708,26 @@ export async function apply(ctx, initialConfig) {
           activeTurn = turnState;
 
           if (currentConfig.mode === 'cli') {
-            const proc = await ensureCliProcess();
-            emit({ type: 'turn.started', turnId: input.turnId });
-            await proc.writeStdin(
-              JSON.stringify({
-                type: 'user_turn',
-                turnId: input.turnId,
-                prompt: promptText,
-                model,
-                reasoningEffort: input.reasoningEffort ?? currentEffort,
-                permissionMode: input.permissionMode ?? currentPermissionMode,
-                turnOptions: { reasoningBudget, deepThink },
-                nativeSessionId,
-              }) + '\n',
-            );
+            try {
+              const proc = await ensureCliProcess();
+              emit({ type: 'turn.started', turnId: input.turnId });
+              await proc.writeStdin(
+                JSON.stringify({
+                  type: 'user_turn',
+                  turnId: input.turnId,
+                  prompt: promptText,
+                  model,
+                  reasoningEffort: input.reasoningEffort ?? currentEffort,
+                  permissionMode: input.permissionMode ?? currentPermissionMode,
+                  turnOptions: { reasoningBudget, deepThink },
+                  nativeSessionId,
+                }) + '\n',
+              );
+            } catch (err) {
+              if (activeTurn === turnState) activeTurn = null;
+              turnState.settled = true;
+              throw err;
+            }
           } else {
             emit({ type: 'turn.started', turnId: input.turnId });
             void runApiTurn(turnState, promptText);
@@ -735,16 +744,18 @@ export async function apply(ctx, initialConfig) {
           if (turn.mode === 'cli' && cliProc) {
             await cliProc.writeStdin(JSON.stringify({ type: 'interrupt', turnId: turn.turnId }) + '\n').catch(() => {});
           } else if (turn.streamHandle) {
+            if (apiMessages.at(-1)?.role === 'user') apiMessages.pop();
             await turn.streamHandle.close().catch(() => {});
           }
           emit({ type: 'turn.cancelled', turnId: turn.turnId });
         },
         async resolveApproval(nativeRequestId, decision, comment) {
-          if (cliProc) {
-            await cliProc.writeStdin(
-              JSON.stringify({ type: 'approval_response', nativeRequestId, decision, comment }) + '\n',
-            );
+          if (!cliProc) {
+            throw new Error('DeepSeek CLI process is not active; cannot deliver approval response.');
           }
+          await cliProc.writeStdin(
+            JSON.stringify({ type: 'approval_response', nativeRequestId, decision, comment }) + '\n',
+          );
         },
         async updateConfig(patch) {
           if (patch.model !== undefined && patch.model) currentModel = patch.model;

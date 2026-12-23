@@ -360,7 +360,19 @@ export class CodexAppServerAdapter implements HarnessAdapter {
       dailyBuckets: [],
     };
     try {
-      const snap = await this.probeAppServerMetadata(undefined, true);
+      // Quota is independent of model discovery and MCP startup. A failed
+      // limits request must not turn a successful account read into a logout.
+      const snap = await this.withAccountServer(process.cwd(), async rpc => {
+        const [identity, rateLimits, usage] = await Promise.all([
+          rpc.request<{ account?: CodexLiveProbeSnapshot['account'] }>('account/read', { refreshToken:false }, 8_000)
+            .catch(() => null),
+          rpc.request('account/rateLimits/read', undefined, 8_000).catch(() => null),
+          rpc.request('account/usage/read', undefined, 2_000).catch(() => null),
+        ]);
+        if (identity?.account === undefined) base.error = '账号状态暂时无法读取';
+        else if (identity.account?.type === 'chatgpt' && !rateLimits) base.error = '已登录，额度暂时无法读取';
+        return { account: identity?.account, rateLimits, usage };
+      }, AbortSignal.timeout(17_000));
       if (snap.account) {
         base.loggedIn = true;
         base.accountLabel = snap.account.email ?? snap.account.type ?? 'Signed In';
@@ -385,7 +397,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
             : `${mins} 分钟限额`;
       const clampPct = (v: number) => (Number.isFinite(v) ? Math.max(0, Math.min(100, Math.round(v))) : 0);
 
-      if (rlRoot?.rateLimits?.primary) {
+      if (rlRoot?.rateLimits?.primary && Number.isFinite(rlRoot.rateLimits.primary.usedPercent)) {
         const p = rlRoot.rateLimits.primary;
         windows.push({
           label: formatWindow(p.windowDurationMins ?? 300),
@@ -394,7 +406,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
           resetsAt: p.resetsAt ? p.resetsAt * 1000 : null,
         });
       }
-      if (rlRoot?.rateLimits?.secondary) {
+      if (rlRoot?.rateLimits?.secondary && Number.isFinite(rlRoot.rateLimits.secondary.usedPercent)) {
         const s = rlRoot.rateLimits.secondary;
         windows.push({
           label: formatWindow(s.windowDurationMins ?? 10080),
@@ -1057,21 +1069,32 @@ export class CodexSessionHandle implements AdapterSessionHandle {
       onServerRequest: (req) => this.handleServerRequest(req),
       onDiagnostic: (stream, message) =>
         this.emit({ type: 'diagnostic.log', level: 'info', stream, message }),
-      onExit: (code, signal) => {
+      onExit: (code, signal, stderrHint) => {
         this.account?.sessions.delete(this.isUsingAccount);
         this.pendingApprovals.clear();
         this.activeBackgroundProcessIds.clear();
         if (this.currentTurnId) {
-          const message = `Codex app-server exited unexpectedly (code=${code}, signal=${signal})`;
-          this.emit({
-            type: 'turn.failed',
-            turnId: this.currentTurnId,
-            message,
-            code: classifyCodexError(message),
-          });
+          const turnId = this.currentTurnId;
           this.currentTurnId = null;
           this.currentNativeTurnId = null;
           this.pendingEarlyInterrupt = false;
+          if (this.thinkingAccum) {
+            const text = this.thinkingAccum;
+            this.thinkingAccum = '';
+            this.emit({ type: 'thinking.completed', turnId, text });
+          }
+          if (this.assistantAccum) {
+            const text = this.assistantAccum;
+            this.assistantAccum = '';
+            this.emit({ type: 'message.assistant.completed', turnId, text });
+          }
+          const message = `Codex app-server exited unexpectedly (code=${code}, signal=${signal})${stderrHint ?? ''}`;
+          this.emit({
+            type: 'turn.failed',
+            turnId,
+            message,
+            code: classifyCodexError(message),
+          });
         }
       },
     });
@@ -2073,6 +2096,7 @@ export class CodexSessionHandle implements AdapterSessionHandle {
           this.emitActivity('review', 'Codex 代码审阅', item.review, 'completed', {});
         } else if (itemType === 'agentMessage') {
           const text = typeof item.text === 'string' ? item.text : this.assistantAccum;
+          this.assistantAccum = '';
           this.emit({
             type: 'message.assistant.completed',
             turnId,
@@ -2080,7 +2104,9 @@ export class CodexSessionHandle implements AdapterSessionHandle {
             messageId: itemId || undefined,
           });
         } else if (itemType === 'reasoning' && this.thinkingAccum) {
-          this.emit({ type: 'thinking.completed', turnId, text: this.thinkingAccum });
+          const text = this.thinkingAccum;
+          this.thinkingAccum = '';
+          this.emit({ type: 'thinking.completed', turnId, text });
         } else if (
           itemType === 'commandExecution' ||
           itemType === 'fileChange' ||
@@ -2107,7 +2133,7 @@ export class CodexSessionHandle implements AdapterSessionHandle {
             type: 'tool.call.completed',
             turnId,
             toolCallId: itemId,
-            toolName: String(item.tool ?? itemType),
+            toolName: String(item.tool ?? item.name ?? itemType),
             status,
             output,
             ...(diff ? { diff } : {}),
@@ -2285,7 +2311,7 @@ function classifyCommandRisk(cmd: string): RiskLevel {
   if (/\b(rm\s+-rf|del\s+\/s|format|shutdown|git\s+push\s+--force|git\s+reset\s+--hard|drop\s+table)\b/i.test(cmd)) {
     return 'high';
   }
-  if (/\b(git\s+status|git\s+diff|ls|dir|cat|type|head|tail|rg|grep|pwd)\b/i.test(cmd)) {
+  if (/^\s*(git\s+status|git\s+diff|ls|dir|cat|type|head|tail|rg|grep|pwd)\b/i.test(cmd) && !/[|;&`<>]|\$\(/.test(cmd)) {
     return 'low';
   }
   return 'medium';

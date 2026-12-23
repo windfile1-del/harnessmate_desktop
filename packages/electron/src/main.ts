@@ -30,6 +30,11 @@ if (SOURCE_RUN && process.env.HARNESSMATE_SOURCE_PROFILE) {
 }
 
 // Enforce single instance so re-launching the .exe brings the existing tray/window to focus
+if (process.platform === 'win32') {
+  app.setAppUserModelId('dev.wind.harnessmate.desktop');
+}
+// Allow our own synthesized notification audio to play without waiting for a user gesture
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
@@ -321,16 +326,112 @@ ipcMain.handle('dialog:pickDirectory', async (event) => {
   return res.canceled ? null : res.filePaths[0] ?? null;
 });
 
+const BLOCKED_OPEN_EXTS = new Set([
+  '.exe', '.bat', '.cmd', '.ps1', '.psm1', '.vbs', '.vbe', '.js', '.jse',
+  '.wsf', '.wsh', '.msi', '.msp', '.scr', '.com', '.hta', '.reg', '.lnk',
+  '.dll', '.sys', '.jar', '.cpl', '.msc', '.pif', '.inf', '.scf', '.url',
+]);
+
+function normalizeLocalTargetPath(raw: unknown): { ok: true; path: string } | { ok: false; error: string } {
+  if (typeof raw !== 'string') return { ok: false, error: '无效的本地路径' };
+  let value = raw.trim();
+  if (!value || value.length > 4096 || value.includes('\0')) {
+    return { ok: false, error: '无效的本地路径' };
+  }
+  if (/^file:\/\//i.test(value)) {
+    try {
+      const parsed = new URL(value);
+      if (parsed.protocol !== 'file:' || (parsed.host && parsed.host.toLowerCase() !== 'localhost')) {
+        return { ok: false, error: '不支持远程网络文件链接' };
+      }
+      value = decodeURIComponent(parsed.pathname);
+      if (process.platform === 'win32' && /^\/[a-z]:[\\/]/i.test(value)) {
+        value = value.slice(1);
+      }
+    } catch {
+      return { ok: false, error: '无法解析 file:// 路径' };
+    }
+  } else {
+    value = value.replace(/#L\d+(?:-L?\d+)?$/i, '');
+    if (process.platform === 'win32' && /^\/[a-z]:[\\/]/i.test(value)) {
+      value = value.slice(1);
+    }
+  }
+  if (!path.isAbsolute(value) || /^[/\\]{2}/.test(value) || /^\\\\[.?]\\/.test(value)) {
+    return { ok: false, error: '仅支持本机绝对路径' };
+  }
+  return { ok: true, path: path.resolve(value) };
+}
+
 ipcMain.handle('shell:openExternal', async (event, url: string) => {
   if (trustedOwner(event) && typeof url === 'string' && /^https?:\/\//i.test(url)) {
     await shell.openExternal(url);
   }
 });
 
-ipcMain.on('desktop:notify', (event, payload: { title: string; body: string }) => {
-  if (trustedOwner(event) && Notification.isSupported()) {
-    new Notification({ title: payload.title, body: payload.body }).show();
+ipcMain.handle('shell:showItemInFolder', async (event, rawPath: string): Promise<{ ok: boolean; error?: string }> => {
+  if (!trustedOwner(event)) return { ok: false, error: '无权调用本地文件管理器' };
+  const normalized = normalizeLocalTargetPath(rawPath);
+  if (!normalized.ok) return normalized;
+  if (!fs.existsSync(normalized.path)) {
+    return { ok: false, error: `文件或目录不存在：${normalized.path}` };
   }
+  shell.showItemInFolder(normalized.path);
+  return { ok: true };
+});
+
+ipcMain.handle('shell:openPath', async (event, rawPath: string): Promise<{ ok: boolean; error?: string }> => {
+  if (!trustedOwner(event)) return { ok: false, error: '无权调用系统打开程序' };
+  const normalized = normalizeLocalTargetPath(rawPath);
+  if (!normalized.ok) return normalized;
+  let realPath: string;
+  let stat: fs.Stats;
+  try {
+    realPath = fs.realpathSync(normalized.path);
+    stat = fs.statSync(realPath);
+  } catch {
+    return { ok: false, error: `文件或目录不存在：${normalized.path}` };
+  }
+  if (!stat.isFile() && !stat.isDirectory()) {
+    return { ok: false, error: '仅支持打开普通文件或目录' };
+  }
+  if (stat.isFile()) {
+    const extRaw = path.extname(normalized.path).toLowerCase();
+    const extReal = path.extname(realPath).toLowerCase();
+    if (BLOCKED_OPEN_EXTS.has(extRaw) || BLOCKED_OPEN_EXTS.has(extReal)) {
+      return { ok: false, error: '出于安全考虑，请先在文件管理器中定位后手动打开此类型文件' };
+    }
+  }
+  const err = await shell.openPath(realPath);
+  return err ? { ok: false, error: err } : { ok: true };
+});
+
+const activeNotifications = new Set<Notification>();
+ipcMain.on('desktop:notify', (event, payload: { title?: unknown; body?: unknown; silent?: unknown; sessionId?: unknown; approvalId?: unknown }) => {
+  if (!trustedOwner(event) || !Notification.isSupported() || !payload || typeof payload.title !== 'string') return;
+  const title = payload.title.slice(0, 120);
+  const body = typeof payload.body === 'string' ? payload.body.slice(0, 400) : '';
+  const iconPath = resolveAppIconPath();
+  const note = new Notification({
+    title,
+    body,
+    silent: payload.silent !== false,
+    ...(iconPath ? { icon: iconPath } : {}),
+  });
+  activeNotifications.add(note);
+  note.on('close', () => activeNotifications.delete(note));
+  note.on('failed', () => activeNotifications.delete(note));
+  note.on('click', () => {
+    activeNotifications.delete(note);
+    showOrCreateWindow();
+    if (typeof payload.sessionId === 'string' && payload.sessionId.length > 0 && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('desktop:notificationClick', {
+        sessionId: payload.sessionId,
+        ...(typeof payload.approvalId === 'string' && payload.approvalId.length > 0 ? { approvalId: payload.approvalId } : {}),
+      });
+    }
+  });
+  note.show();
 });
 
 async function attachDaemon(nextDaemon: ManagedDaemonProcess): Promise<number> {

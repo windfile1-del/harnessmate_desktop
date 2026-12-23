@@ -158,7 +158,16 @@ declare global {
       pickDirectory: () => Promise<string | null>;
       pluginLocalFolder?: (owner: string, method: string, data?: Record<string, unknown>) => Promise<unknown>;
       openExternal: (url: string) => Promise<void>;
-      notify: (title: string, body: string) => void;
+      revealInFolder?: (targetPath: string) => Promise<{ ok: boolean; error?: string }>;
+      openLocalPath?: (targetPath: string) => Promise<{ ok: boolean; error?: string }>;
+      notify: (
+        title: string,
+        body: string,
+        options?: { silent?: boolean; sessionId?: string; approvalId?: string },
+      ) => void;
+      onNotificationClick?: (
+        listener: (payload: { sessionId: string; approvalId?: string }) => void,
+      ) => () => void;
       restartApp?: (options?: { safeMode?: boolean }) => Promise<{ ok?: boolean; reason?: string }>;
       menu?: {
         syncContributions: (items: import('@harnessmate/protocol').DesktopMenuContributionDto[]) => void;

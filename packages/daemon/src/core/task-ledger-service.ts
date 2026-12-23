@@ -1,3 +1,4 @@
+import { nonzeroExit, workspacePath as normalizeRelativePath } from './tool-outcome.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -42,7 +43,7 @@ const READ_ONLY_EXECUTABLES = new Set([
   'get-location',
   'get-childitem',
   'get-content',
-  'select-string',
+  'select-string', 'select-object', 'where-object', 'sort-object', 'measure-object', 'out-string', 'format-list', 'format-table', 'get-item', 'test-path',
   'head',
   'tail',
   'less',
@@ -158,6 +159,7 @@ export class TaskLedgerService {
     patch: UpdateTaskStateRequest & { failedAttempts?: TaskFailedAttempt[] },
   ): SessionTaskState {
     const current = this.getOrCreate(session);
+    if (patch.objective!==undefined)this.store.setPluginStorageValue(session.id,this.instanceId,'manual-objective',Boolean(patch.objective.trim()));
     let nextFailedAttempts = current.failedAttempts;
     if (patch.failedAttempts !== undefined) {
       const normalized = patch.failedAttempts
@@ -274,10 +276,12 @@ export class TaskLedgerService {
     }
     const current = this.getOrCreate(session);
     let objective = current.objective;
-    const steps = [...current.steps];
+    const manualObjective=this.store.getPluginStorageValue(session.id,this.instanceId,'manual-objective')===true;
+    const steps = current.steps.filter(step=>!current.steps.some(other=>other!==step &&
+      step.title.replace(/\s+_\(by [^)]+\)_$/i,'')===other.title && step.title!==other.title)).map(step=>({...step}));
     const decisions = [...current.decisions];
-    const touchedFiles = new Set<string>(current.touchedFiles);
-    const verifications = [...current.verifications];
+    const touchedFiles = new Set(current.touchedFiles.map(file=>normalizeRelativePath(file,session.cwd)));
+    const verifications = current.verifications.map(v=>v.status==='pass'&&nonzeroExit(null,v.summary??'')?{...v,status:'fail' as const}:v);
     const blockers = [...current.blockers];
     const incomingFailedAttempts: TaskFailedAttempt[] = [];
     const turnTouchedFiles = new Set<string>();
@@ -293,7 +297,7 @@ export class TaskLedgerService {
 
       if (ev.type === 'message.user') {
         userText = String(p.text ?? '').trim();
-        if (!objective && userText) {
+        if (!manualObjective && userText && !/^(?:继续|好的?|可以|是|确认|ok|yes|continue|go on|keep going)[.!。！\s]*$/i.test(userText)) {
           objective = userText.replace(/\s+/g, ' ').slice(0, 280);
         }
       } else if (ev.type === 'message.assistant.delta') {
@@ -312,11 +316,11 @@ export class TaskLedgerService {
         }
       } else if (ev.type === 'tool.call.completed') {
         const toolName = String(p.toolName ?? '');
-        const status = String(p.status ?? 'success');
+        let status = String(p.status ?? 'unknown');
         const output = String(p.output ?? '');
         const diff = String(p.diff ?? '');
 
-        const diffFiles = extractFilePathsFromDiff(diff);
+        const diffFiles = extractFilePathsFromDiff(diff).map(file=>normalizeRelativePath(file,session.cwd));
         for (const f of diffFiles) {
           touchedFiles.add(f);
           turnTouchedFiles.add(f);
@@ -330,6 +334,7 @@ export class TaskLedgerService {
           toolName;
 
         const isShellTool = matchingStart?.payload.toolKind === 'shell';
+        if (isShellTool && nonzeroExit(p,output)) status='error';
         const isReadOnly = isShellTool && isAllReadOnlyShellCommand(cmdCandidate);
 
         if (isVerificationCommand(matchingStart, cmdCandidate)) {
@@ -346,16 +351,17 @@ export class TaskLedgerService {
             const failLine = `验证失败 (${normalizedCmd.slice(0, 80)}): ${compactSingleLine(output, 140) || '命令报错'}`;
             if (!blockers.includes(failLine)) blockers.push(failLine);
           } else if (status === 'success') {
-            const cmdKey = normalizedCmd.slice(0, 40);
             for (let i = blockers.length - 1; i >= 0; i--) {
-              if (blockers[i]!.includes(cmdKey)) {
+              if (blockers[i]!.startsWith('验证失败 ('+normalizedCmd.slice(0,80)+'):')) {
                 blockers.splice(i, 1);
               }
             }
           }
         }
 
-        if ((status === 'error' || status === 'failed') && !isReadOnly) {
+        const editMismatch=/edit|replace/i.test(String(matchingStart?.payload.toolKind)+' '+toolName) &&
+          /(?:target|old.?string|text|match|content).{0,80}(?:not found|not match|mismatch|not unique)|could not find|no match|未匹配/i.test(output);
+        if ((status === 'error' || status === 'failed') && !isReadOnly && !editMismatch) {
           const startFiles = matchingStart
             ? extractFilePathsFromTool(
                 String(matchingStart.payload.toolKind ?? 'other'),
@@ -397,6 +403,11 @@ export class TaskLedgerService {
       mergeMarkdownSteps(steps, assistantText, turnHarnessId);
     }
 
+    if (!turnFailedMessage && turnEvents.some(ev=>ev.turnId===turnId && ev.type==='turn.completed')) {
+      for(let i=blockers.length-1;i>=0;i--){
+        if(blockers[i]!.startsWith('['+turnHarnessId+'] 轮次中断:'))blockers.splice(i,1);
+      }
+    }
     if (turnFailedMessage) {
       const b = `[${turnHarnessId}] 轮次中断: ${compactSingleLine(turnFailedMessage, 160)}`;
       if (!blockers.includes(b)) blockers.push(b);
@@ -689,7 +700,7 @@ export function renderTaskLedgerMarkdown(
         : '## Failed Attempts (DO NOT REPEAT)',
       '',
     );
-    for (const fa of state.failedAttempts!.slice(-8)) {
+    for (const fa of state.failedAttempts!.slice(-4)) {
       const files = fa.relatedFiles?.length
         ? ` (files: ${fa.relatedFiles.slice(0, 5).map((f) => `\`${f}\``).join(', ')})`
         : '';
@@ -700,7 +711,7 @@ export function renderTaskLedgerMarkdown(
 
   if (state.touchedFiles.length > 0) {
     lines.push('## Touched Files', '');
-    for (const f of state.touchedFiles) {
+    for (const f of new Set(state.touchedFiles.map(file=>normalizeRelativePath(file,session.cwd)))) {
       lines.push(`- \`${f}\``);
     }
     lines.push('');
@@ -709,7 +720,7 @@ export function renderTaskLedgerMarkdown(
   if (state.verifications.length > 0) {
     lines.push('## Verification Results', '');
     for (const v of state.verifications.slice(-8)) {
-      const icon = v.status === 'pass' ? 'PASS' : v.status === 'fail' ? 'FAIL' : 'INFO';
+      const icon = nonzeroExit(null,v.summary??'')?'FAIL':v.status === 'pass' ? 'PASS' : v.status === 'fail' ? 'FAIL' : 'INFO';
       const by = v.harnessId ? ` [${v.harnessId}]` : '';
       lines.push(`- **${icon}**${by} \`${v.command}\`${v.summary ? ` — ${v.summary}` : ''}`);
     }
@@ -849,7 +860,8 @@ function extractExecutableBasename(cleaned: string): string {
 }
 
 function isReadOnlyCommandSegment(segment: string): boolean {
-  const cleaned = stripCommandWrappers(segment);
+  const cleaned = stripCommandWrappers(segment).replace(/^\$\w+\s*=\s*/, '');
+  if (/^\$\w+$/.test(cleaned)||/^(['"])[^$()]*\1$/.test(cleaned))return true;
   if (!cleaned) return true;
   const exe = extractExecutableBasename(cleaned);
   if (!exe) return true;
@@ -1095,8 +1107,8 @@ export function readRecordedTurnEvidence(events: CanonicalEvent[], cwd: string) 
     starts.delete(payload.toolCallId);
     if (event.type !== 'tool.call.completed') continue;
 
-    const status = payload.status;
     const tool = start?.payload;
+    const status = tool?.toolKind==='shell' && nonzeroExit(payload,String(payload.output??''))?'error':payload.status;
     const command = extractShellCommand(tool?.input, String(tool?.summary ?? ''));
     if (isVerificationCommand(start, command)) {
       const normalizedCmd = compactSingleLine(command, 160);
@@ -1192,25 +1204,14 @@ function extractFilePathsFromDiff(diff: string): string[] {
   return files;
 }
 
-function normalizeRelativePath(rawPath: string, cwd: string): string {
-  const normalizedCwd = path.resolve(cwd);
-  let target = rawPath;
-  if (path.isAbsolute(rawPath)) {
-    const rel = path.relative(normalizedCwd, rawPath);
-    if (!rel.startsWith('..')) {
-      target = rel;
-    }
-  }
-  return target.replace(/\\/g, '/').replace(/^\.\//, '');
-}
-
 function mergeMarkdownSteps(steps: TaskStep[], assistantText: string, harnessId: string): void {
+  assistantText=assistantText.replace(/^\s*```[\s\S]*?^\s*```\s*$/gm,'').replace(/^# HarnessMate Task State Ledger[\s\S]*/m,'');
   const regex = /^\s*[-*]\s+\[([ xX~])\]\s+(.+)$/gm;
   let m: RegExpExecArray | null;
   while ((m = regex.exec(assistantText)) !== null) {
     const mark = m[1]!;
     const title = m[2]!.trim().slice(0, 160);
-    if (!title) continue;
+    if (!title || /\s+_\(by [^)]+\)_$/i.test(title)) continue;
     const status: TaskStep['status'] =
       mark === 'x' || mark === 'X' ? 'done' : mark === '~' ? 'in_progress' : 'pending';
 

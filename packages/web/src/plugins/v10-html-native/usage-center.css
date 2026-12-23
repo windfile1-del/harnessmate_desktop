@@ -1,0 +1,98 @@
+.v10-root .uc {
+  display: grid;
+  grid-template-columns: minmax(0,1fr);
+  gap: 16px;
+  color: var(--ink);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  margin: 14px 0 32px;
+  container-type: inline-size;
+}
+.v10-root .uc :is(input,select,button) {
+  color: var(--ink);
+  font: inherit;
+  background: var(--card);
+  border: 1px solid var(--line);
+  padding: 6px 10px;
+  border-radius: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.v10-root .uc select { max-width: min(100%,190px) }
+.v10-root .uc button { cursor:pointer }
+.v10-root .uc button:disabled { opacity:.55; cursor:default }
+.v10-root .uc button:enabled:hover { background: var(--hover); color:var(--accent-ink) }
+.v10-root .uc button[aria-pressed] { background:transparent; border-color:transparent; color:var(--muted) }
+.v10-root .uc button[aria-pressed=true], .v10-root .uc em {
+  font-weight:600; background:var(--accent-soft); color:var(--accent-ink);
+}
+.v10-root .uc em { font-size:11px; padding:3px 7px; border-radius:6px; font-style:normal }
+.v10-root .uc .uc-primary { background:var(--accent);color:var(--card) }
+.v10-root .uc nav { border-bottom:1px solid var(--line); padding-bottom:12px }
+.v10-root .uc small { display:block; font-size:12px; line-height:1.6; color:var(--muted); overflow-wrap:anywhere }
+.uc-row { display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px }
+.uc-row strong { font-size:14px; overflow-wrap:anywhere }
+.uc-push { margin-left:auto }
+.uc-cards,.uc-columns,.uc-kpis { display:grid; gap:12px; grid-template-columns:repeat(auto-fit,minmax(min(100%,285px),1fr)) }
+.uc-columns { grid-template-columns:repeat(2,minmax(0,1fr)) }
+.uc-box,.uc-kpis {
+  border:1px solid var(--line);
+  background:var(--card);
+  border-radius:14px;
+  min-width:0;
+  padding:16px;
+}
+.uc-box { display:flex;flex-direction:column;gap:12px }
+.uc-kpis { grid-template-columns:repeat(auto-fit,minmax(min(100%,155px),1fr));gap:0;padding:0 }
+.uc-kpis > div { padding:14px 16px; border-inline-end:1px solid var(--hair);color:var(--muted) }
+.uc-kpis > div:last-child { border:0 }
+.uc-kpis strong { color:var(--ink);font-size:23px;display:block;margin:4px 0;overflow-wrap:anywhere }
+.uc-windows { display:grid;gap:8px;flex:1 }
+.uc-track { height:6px; background:var(--soft); border-radius:8px; margin:6px 0; overflow:hidden }
+.uc-track i { display:block; height:100%; background:var(--accent);border-radius:inherit }
+.uc .uc-warn,.uc [role=alert] { color:#ce632d }
+.uc-warn .uc-track i { background:currentColor }
+.uc-list { grid-template-columns:minmax(0,1fr) }
+.uc-list .uc-account { flex-direction:row; align-items:center;flex-wrap:wrap }
+.uc-list .uc-account > div { flex:1 1 220px }
+.uc-list .uc-windows { grid-template-columns:repeat(auto-fit,minmax(140px,1fr)) }
+.uc-profile { border-top:1px solid var(--hair); padding-top:10px;overflow-wrap:anywhere }
+.uc-login { overflow-wrap:anywhere; line-height:1.8;user-select:text }
+.uc-bars {
+  position:relative; height:150px; display:flex; gap:2px;
+  background:repeating-linear-gradient(0deg,var(--hair) 0 1px,transparent 1px 25%);
+  border-bottom:1px solid var(--line);
+  margin:6px 10px 23px;
+}
+.uc-bars > div { flex:1; position:relative; display:flex; align-items:flex-end; justify-content:center }
+.uc-bars > div:hover { background:var(--hover) }
+.uc-bars i { background:linear-gradient(var(--accent),color-mix(in srgb,var(--accent) 45%,var(--card))); width:100%;max-width:72px;border-radius:4px 4px 0 0 }
+.uc-bars svg { position:absolute; inset:0; width:100%; height:100%; color:var(--accent); pointer-events:none; z-index:1 }
+.uc-bars small { position:absolute; top:100%; white-space:nowrap; padding-top:4px }
+.uc-ranks,.uc-scroll { overflow:auto;max-height:480px }
+.uc-ranks { max-height:215px }
+.uc-ranks > div { display:grid;grid-template-columns:minmax(0,1fr) 36% auto;gap:10px; align-items:center;padding:5px 0 }
+.uc-ranks span,.uc td button { overflow:hidden;white-space:nowrap;text-overflow:ellipsis }
+.uc-heat { display:grid;gap:3px }
+.uc-heat > div { display:grid;grid-template-columns:32px repeat(24,1fr);gap:3px }
+.uc-heat i { border-radius:3px }
+.uc-axis { display:flex;justify-content:space-between;margin-left:34px }
+.v10-root .uc table { width:100%;border-collapse:collapse;text-align:left;font-size:12px;white-space:nowrap }
+.v10-root .uc :is(th,td) { border-bottom:1px solid var(--hair);padding:10px 8px; text-align:left }
+.v10-root .uc th { background:var(--soft);position:sticky;top:0;z-index:1 }
+.v10-root .uc td button { text-align:left;padding:0;border:none;color:var(--accent-ink);max-width:200px;background:none }
+.v10-root .uc tr:hover { background:var(--soft) }
+@container (max-width: 680px) {
+  .uc-columns { grid-template-columns:minmax(0,1fr) }
+  .uc-box { padding:12px }
+  .uc-bars > div:nth-child(even) small { display:none }
+  .uc-heat > div { gap:1px }
+}
+
+.uc-spark { display:block; width:100%; height:32px; color:var(--accent); background:var(--soft); border-radius:4px }
+.uc-calendar summary { font-weight:600; cursor:pointer }
+.uc-calendar .uc-row { margin:14px 0 8px }
+.uc-weeks { display:grid; grid-template-columns:repeat(53,1fr); min-width:720px; gap:3px; padding:0 18px 8px 0 }
+.uc-weeks div { min-width:0; display:flex;flex-direction:column;gap:3px }
+.uc-weeks small { white-space:nowrap; min-height:20px }
+.uc-weeks i { aspect-ratio:1; border-radius:3px }

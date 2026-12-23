@@ -19,6 +19,7 @@ import {
   type SessionRecordDto,
   type SessionRunRecordDto,
   type SessionUsageAggregateDto,
+  type UsageHistoryHint,
   type SessionWorkspaceDto,
 } from '@harnessmate/plugin-api';
 import type {
@@ -223,6 +224,22 @@ export function createDefaultSessionDataPlugin(
       repo.backfillResourceOwners(instanceId, SESSION_DATA_CONTRACT);
 
       const readLatestChangeSeq = (): number => repo.getLatestSessionChangeSeq();
+
+      function usageReport() {
+        const hints: UsageHistoryHint[] = [];
+        const map = repo.getUsageAggregatesByInstance(hints);
+        const aggregates: SessionUsageAggregateDto[] = [...map.values()].map((agg) => ({
+          harnessId: agg.harnessId,
+          instanceId: agg.instanceId,
+          sessionCount: agg.sessionCount,
+          inputTokens: agg.inputTokens,
+          outputTokens: agg.outputTokens,
+          cachedTokens: agg.cachedTokens,
+          costUsd: agg.costUsd,
+          dailyBuckets: agg.dailyUsage,
+        }));
+        return { aggregates, hints };
+      }
 
       const dataService: SessionDataServiceV1 = {
         async getStreamInfo() {
@@ -966,21 +983,22 @@ export function createDefaultSessionDataPlugin(
           });
         },
 
+        async listUsageLog(req) {
+          const disabled = assertActive();
+          if (disabled) return disabled;
+          return peerOk(repo.listUsageLog(req));
+        },
+
         async getUsageAggregatesByInstance() {
           const disabled = assertActive();
           if (disabled) return disabled;
-          const map = repo.getUsageAggregatesByInstance();
-          const aggregates: SessionUsageAggregateDto[] = [...map.values()].map((agg) => ({
-            harnessId: agg.harnessId,
-            instanceId: agg.instanceId,
-            sessionCount: agg.sessionCount,
-            inputTokens: agg.inputTokens,
-            outputTokens: agg.outputTokens,
-            cachedTokens: agg.cachedTokens,
-            costUsd: agg.costUsd,
-            dailyBuckets: agg.dailyUsage,
-          }));
-          return peerOk({ aggregates });
+          return peerOk({ aggregates: usageReport().aggregates });
+        },
+
+        async readUsageReport() {
+          const disabled = assertActive();
+          if (disabled) return disabled;
+          return peerOk(usageReport());
         },
 
         async getLatestCompletedTurnSeq(req) {

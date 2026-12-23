@@ -262,6 +262,85 @@ describe('AgyProfileManager', () => {
     };
   }
 
+  it('combines global rules and per-account overrides and removes inherited skills independently',()=>{
+    const tmp=makeTempDir('hm-profile-overlay-');
+    const opts={profilesRootDir:path.join(tmp,'profiles'),userHome:path.join(tmp,'home'),applyWindowsAcl:false};
+    const global=path.join(opts.userHome,'.gemini');
+    const profile=ownProfile('mixed');
+    profile.defaults.linkGlobalSkills=true;
+    const skill=(root:string,name:string,value:string)=>{
+      fs.mkdirSync(path.join(root,'skills',name),{recursive:true});
+      fs.writeFileSync(path.join(root,'skills',name,'SKILL.md'),value);
+    };
+    skill(global,'shared','shared');
+    skill(global,'override','global');
+    fs.writeFileSync(path.join(global,'AGENTS.md'),'Global');
+    const {geminiDir}=prepareAgyProfile(profile,opts);
+    const local=path.join(geminiDir,'.hm-local');
+    skill(local,'override','private');
+    fs.writeFileSync(path.join(local,'AGENTS.md'),'Private');
+    prepareAgyProfile(profile,opts);
+    expect(fs.readFileSync(path.join(geminiDir,'AGENTS.md'),'utf8')).toBe('Global\n\nPrivate');
+    expect(fs.readFileSync(path.join(geminiDir,'skills','override','SKILL.md'),'utf8')).toBe('private');
+    profile.defaults.linkGlobalSkills=false;
+    profile.defaults.syncGlobalRules=false;
+    prepareAgyProfile(profile,opts);
+    expect(fs.readFileSync(path.join(geminiDir,'AGENTS.md'),'utf8')).toBe('Private');
+    expect(fs.existsSync(path.join(geminiDir,'skills','shared'))).toBe(false);
+    expect(fs.readFileSync(path.join(global,'skills','override','SKILL.md'),'utf8')).toBe('global');
+  });
+
+  it('supports a relocated .gemini root across isolated accounts and legacy skill junctions', () => {
+    const tmp = makeTempDir('hm-agy-relocated-');
+    const opts = { profilesRootDir: path.join(tmp, 'profiles'), userHome: path.join(tmp, 'home'), applyWindowsAcl: false };
+    const alias = path.join(opts.userHome, '.gemini');
+    const real = path.join(tmp, 'AppDataCache', '.gemini');
+    const link = process.platform === 'win32' ? 'junction' : 'dir';
+    fs.mkdirSync(opts.userHome);
+    fs.mkdirSync(path.join(real, 'config', 'skills', 'shared'), { recursive: true });
+    fs.writeFileSync(path.join(real, 'config', 'skills', 'shared', 'SKILL.md'), 'global');
+    fs.writeFileSync(path.join(real, 'GEMINI.md'), 'global rule');
+    fs.symlinkSync(real, alias, link);
+
+    for (const [id, source] of [['legacy', alias], ['physical', real], ['fresh', '']] as const) {
+      const profile = ownProfile(id);
+      profile.defaults.linkGlobalSkills = true;
+      const { geminiDir } = resolveAgyProfileDirectories(opts.profilesRootDir, id);
+      const dest = path.join(geminiDir, 'config', 'skills');
+      if (source) {
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.symlinkSync(path.join(source, 'config', 'skills'), dest, link);
+      }
+      expect(prepareAgyProfile(profile, opts).warnings).toEqual([]);
+      expect(fs.lstatSync(dest).isSymbolicLink()).toBe(false);
+      expect(fs.readFileSync(path.join(dest, 'shared', 'SKILL.md'), 'utf8')).toBe('global');
+      expect(fs.readFileSync(path.join(geminiDir, 'GEMINI.md'), 'utf8')).toBe('global rule');
+      profile.defaults.linkGlobalSkills = false;
+      prepareAgyProfile(profile, opts);
+      expect(fs.existsSync(path.join(dest, 'shared'))).toBe(false);
+    }
+    expect(fs.readFileSync(path.join(real, 'config', 'skills', 'shared', 'SKILL.md'), 'utf8')).toBe('global');
+    expect(() => prepareAgyProfile({ ...ownProfile('invalid'), geminiDir: real }, opts)).toThrow(/全局/);
+    expect(fs.existsSync(path.join(real, 'antigravity-cli'))).toBe(false);
+  });
+
+  it('still rejects a nested skills junction outside a relocated .gemini root', () => {
+    const tmp = makeTempDir('hm-agy-nested-');
+    const opts = { profilesRootDir: path.join(tmp, 'profiles'), userHome: path.join(tmp, 'home'), applyWindowsAcl: false };
+    const real = path.join(tmp, 'cache');
+    const outside = path.join(tmp, 'outside');
+    const link = process.platform === 'win32' ? 'junction' : 'dir';
+    fs.mkdirSync(opts.userHome);
+    fs.mkdirSync(path.join(real, 'config'), { recursive: true });
+    fs.mkdirSync(outside);
+    fs.symlinkSync(real, path.join(opts.userHome, '.gemini'), link);
+    fs.symlinkSync(outside, path.join(real, 'config', 'skills'), link);
+    const profile = ownProfile('nested');
+    profile.defaults.linkGlobalSkills = true;
+    expect(() => prepareAgyProfile(profile, opts)).toThrow(/技能目录无法安全解析/);
+    expect(fs.readdirSync(outside)).toEqual([]);
+  });
+
   it('upgrades a previous Windows text manifest without resynchronizing local edits', () => {
     const tmp = makeTempDir('hm-agy-rule-manifest-');
     const profilesRootDir = path.join(tmp, 'profiles');

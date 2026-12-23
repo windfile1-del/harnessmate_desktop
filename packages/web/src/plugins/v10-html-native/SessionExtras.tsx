@@ -215,7 +215,7 @@ function formatCompactTokens(n: number): string {
   return String(Math.round(n));
 }
 
-function downloadBlob(filename: string, content: string, mime: string) {
+export function downloadBlob(filename: string, content: string, mime: string) {
   try {
     const blob = new Blob([content], { type: mime });
     const url = URL.createObjectURL(blob);
@@ -240,7 +240,7 @@ export function LocalUsage({app}:{app:DeskApp}) {
   useEffect(()=>{
     const ctl=new AbortController();
     setError('');setBusy(true);
-    void app.api.invoke<HarnessAccountUsage[]>('harness.usage.v1','listAccounts',[{}],{signal:ctl.signal}).then(value=>{
+    void app.api.invoke<HarnessAccountUsage[]>('harness.usage.v1','listAccounts',[{localOnly:true}],{signal:ctl.signal}).then(value=>{
       if(!ctl.signal.aborted)setAccounts(Array.isArray(value)?value:[]);
     },e=>{if(!ctl.signal.aborted)setError(problem(e));})
       .finally(()=>{if(!ctl.signal.aborted)setBusy(false);});
@@ -257,7 +257,7 @@ export function LocalUsage({app}:{app:DeskApp}) {
     const cached = a.localCachedTokens || 0;
     // Anthropic reports uncached input separately from cache-read tokens (cached > inp),
     // whereas OpenAI/Codex reports total input tokens including cached tokens.
-    return sum + (cached > inp ? inp + cached : inp);
+    return sum + ((a.driverId ?? a.harnessKind) === 'claude' ? inp + cached : Math.max(inp, cached));
   }, 0);
   const totalTokens = totalInput + totalOutput;
   const cacheHitRate = totalEffectivePromptInput > 0 ? Math.min(100, Math.round((totalCached / totalEffectivePromptInput) * 100)) : 0;
@@ -282,7 +282,10 @@ export function LocalUsage({app}:{app:DeskApp}) {
   const exportCsv = () => {
     const header = ['engine', 'harnessId', 'sessions', 'inputTokens', 'outputTokens', 'cachedTokens', 'cacheHitPct'];
     const rows = list.map((a) => {
-      const hit = a.localInputTokens > 0 ? Math.min(100, Math.round((a.localCachedTokens / a.localInputTokens) * 100)) : 0;
+      const inp = a.localInputTokens || 0;
+      const cached = a.localCachedTokens || 0;
+      const effectiveInp = cached > inp ? inp + cached : inp;
+      const hit = effectiveInp > 0 ? Math.min(100, Math.round((cached / effectiveInp) * 100)) : 0;
       const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
       return [esc(a.displayName), esc(a.harnessId), a.localSessionCount, a.localInputTokens, a.localOutputTokens, a.localCachedTokens, `${hit}%`].join(',');
     });

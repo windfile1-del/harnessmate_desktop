@@ -30,17 +30,33 @@ export interface JsonRpcHandlers {
   onNotification: (method: string, params: unknown, meta?: { connectionId: string; ingressOrdinal: number }) => void;
   onServerRequest: (req: JsonRpcServerRequest) => void;
   onDiagnostic: (stream: 'stdout' | 'stderr' | 'protocol', message: string) => void;
-  onExit: (code: number | null, signal: NodeJS.Signals | null) => void;
+  onExit: (code: number | null, signal: NodeJS.Signals | null, stderrHint?: string) => void;
   onMessageActivity?: (msg: Record<string, unknown>) => void;
   onTransportFrame?: (frame: NativeTransportFrame) => void;
+}
+
+export interface JsonRpcRequestOptions {
+  /** Fixed wall-clock timeout in ms (used when idleTimeoutMs is not specified). */
+  timeoutMs?: number;
+  /** Activity-renewed idle timeout in ms; resets on any incoming CLI message, stdout, or stderr activity. */
+  idleTimeoutMs?: number;
+  /** Optional absolute wall-clock ceiling in ms when idleTimeoutMs is used (0 or undefined = unlimited). */
+  maxDurationMs?: number;
+  /** Optional hook invoked right before rejecting a timed-out request (e.g. send session/cancel). */
+  onTimeout?: () => void;
 }
 
 interface PendingRequest {
   rpcId: string | number;
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
-  timer: NodeJS.Timeout;
+  timer: NodeJS.Timeout | null;
+  maxTimer: NodeJS.Timeout | null;
+  idleTimeoutMs?: number;
   method: string;
+  onTimeout?: () => void;
+  resetIdle: () => void;
+  clearTimers: () => void;
 }
 
 function rpcPendingKey(id: string | number): string {
@@ -87,10 +103,14 @@ export class StdioJsonRpcClient {
     });
 
     child.stdout?.on('data', (chunk: Buffer) => {
+      this._lastIncomingMessageAt = Date.now();
+      this.resetIdleTimers();
       this.parser.feed(chunk);
     });
 
     child.stderr?.on('data', (chunk: Buffer) => {
+      this._lastIncomingMessageAt = Date.now();
+      this.resetIdleTimers();
       const text = chunk.toString('utf8').trim();
       if (text) {
         for (const line of text.split(/\r?\n/)) {
@@ -124,8 +144,9 @@ export class StdioJsonRpcClient {
         exitCode: code,
         exitSignal: signal,
       });
-      this.rejectAllPending(new Error(`CLI process exited (code=${code}, signal=${signal})${this.formatStderrHint()}`));
-      this.handlers.onExit(code, signal);
+      const stderrHint = this.formatStderrHint();
+      this.rejectAllPending(new Error(`CLI process exited (code=${code}, signal=${signal})${stderrHint}`));
+      this.handlers.onExit(code, signal, stderrHint);
     });
   }
 
@@ -137,11 +158,23 @@ export class StdioJsonRpcClient {
     return this.ingressOrdinal;
   }
 
+  private resetIdleTimers(): void {
+    for (const entry of this.pending.values()) {
+      if (entry.idleTimeoutMs !== undefined) {
+        entry.resetIdle();
+      }
+    }
+  }
+
   requestWithMeta<T = unknown>(
     method: string,
     params?: unknown,
-    timeoutMs = 60_000,
+    timeoutOrOptions: number | JsonRpcRequestOptions = 60_000,
   ): { rpcId: number; requestOrdinal: number; promise: Promise<T> } {
+    const opts: JsonRpcRequestOptions =
+      typeof timeoutOrOptions === 'number'
+        ? { timeoutMs: timeoutOrOptions }
+        : timeoutOrOptions;
     const id = this.nextId++;
     const requestOrdinal = ++this.egressOrdinal;
     if (this.disposed) {
@@ -153,18 +186,67 @@ export class StdioJsonRpcClient {
     }
     const key = rpcPendingKey(id);
     const promise = new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(key);
-        reject(new Error(`JSON-RPC request "${method}" timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+      const clearTimers = () => {
+        if (entry.timer) {
+          clearTimeout(entry.timer);
+          entry.timer = null;
+        }
+        if (entry.maxTimer) {
+          clearTimeout(entry.maxTimer);
+          entry.maxTimer = null;
+        }
+      };
 
-      this.pending.set(key, {
+      const failTimeout = (reason: string) => {
+        if (!this.pending.has(key)) return;
+        this.pending.delete(key);
+        clearTimers();
+        try {
+          entry.onTimeout?.();
+        } catch {
+          // timeout notification hook must not mask the timeout error
+        }
+        reject(new Error(reason));
+      };
+
+      const resetIdle = () => {
+        if (!this.pending.has(key) || opts.idleTimeoutMs === undefined) return;
+        if (entry.timer) clearTimeout(entry.timer);
+        entry.timer = setTimeout(() => {
+          failTimeout(
+            `JSON-RPC request "${method}" idle-timed out after ${opts.idleTimeoutMs}ms with no CLI activity`,
+          );
+        }, opts.idleTimeoutMs);
+      };
+
+      const entry: PendingRequest = {
         rpcId: id,
         resolve: resolve as (v: unknown) => void,
         reject,
-        timer,
+        timer: null,
+        maxTimer: null,
+        idleTimeoutMs: opts.idleTimeoutMs,
         method,
-      });
+        onTimeout: opts.onTimeout,
+        resetIdle,
+        clearTimers,
+      };
+
+      this.pending.set(key, entry);
+
+      if (opts.idleTimeoutMs !== undefined) {
+        resetIdle();
+        if (opts.maxDurationMs !== undefined && opts.maxDurationMs > 0) {
+          entry.maxTimer = setTimeout(() => {
+            failTimeout(`JSON-RPC request "${method}" exceeded max duration ${opts.maxDurationMs}ms`);
+          }, opts.maxDurationMs);
+        }
+      } else {
+        const timeoutMs = opts.timeoutMs ?? 60_000;
+        entry.timer = setTimeout(() => {
+          failTimeout(`JSON-RPC request "${method}" timed out after ${timeoutMs}ms`);
+        }, timeoutMs);
+      }
 
       const wirePayload = {
         jsonrpc: '2.0',
@@ -183,7 +265,7 @@ export class StdioJsonRpcClient {
 
       const ok = this.writeLine(wirePayload);
       if (!ok) {
-        clearTimeout(timer);
+        clearTimers();
         this.pending.delete(key);
         reject(new Error(`Cannot send JSON-RPC request "${method}": CLI stdin is closed${this.formatStderrHint()}`));
       }
@@ -191,8 +273,12 @@ export class StdioJsonRpcClient {
     return { rpcId: id, requestOrdinal, promise };
   }
 
-  request<T = unknown>(method: string, params?: unknown, timeoutMs = 60_000): Promise<T> {
-    return this.requestWithMeta<T>(method, params, timeoutMs).promise;
+  request<T = unknown>(
+    method: string,
+    params?: unknown,
+    timeoutOrOptions: number | JsonRpcRequestOptions = 60_000,
+  ): Promise<T> {
+    return this.requestWithMeta<T>(method, params, timeoutOrOptions).promise;
   }
 
   notify(method: string, params?: unknown): boolean {
@@ -294,6 +380,7 @@ export class StdioJsonRpcClient {
 
   private handleMessage(msg: Record<string, unknown>): void {
     this._lastIncomingMessageAt = Date.now();
+    this.resetIdleTimers();
     const ordinal = ++this.ingressOrdinal;
     this.handlers.onMessageActivity?.(msg);
 
@@ -314,7 +401,7 @@ export class StdioJsonRpcClient {
       const entry = this.pending.get(key);
       if (!entry) return;
       this.pending.delete(key);
-      clearTimeout(entry.timer);
+      entry.clearTimers();
 
       if (msg.error && typeof msg.error === 'object') {
         const errObj = msg.error as { message?: string; code?: number; data?: unknown };
@@ -371,7 +458,7 @@ export class StdioJsonRpcClient {
 
   private rejectAllPending(err: Error): void {
     for (const [key, entry] of this.pending.entries()) {
-      clearTimeout(entry.timer);
+      entry.clearTimers();
       entry.reject(err);
       this.pending.delete(key);
     }

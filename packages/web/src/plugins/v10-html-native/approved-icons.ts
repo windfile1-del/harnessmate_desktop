@@ -36,5 +36,6 @@ export const approvedIcons: Record<string,string> = {
   "phone": "M7 3h10v18H7zM10 18h4",
   "plugin": "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 17h6m-3-3v6",
   "play": "m8 5 12 7-12 7z",
-  "download": "M12 4v11m-4-4 4 4 4-4M5 17v3h14v-3"
+  "download": "M12 4v11m-4-4 4 4 4-4M5 17v3h14v-3",
+  "refresh": "M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5"
 };

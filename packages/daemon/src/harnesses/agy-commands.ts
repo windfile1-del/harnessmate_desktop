@@ -70,6 +70,17 @@ function resolveExecutionEnv(opts?: AgyCommandExecutionOptions): {
   return { env: opts?.env, unsetEnv: opts?.unsetEnv };
 }
 
+export function requireAgyProfileLogin(ctx?: AgyLaunchContext): void {
+  if (
+    ctx &&
+    ctx.isolationMode === 'profile_isolated' &&
+    ctx.authMethod === 'oauth-personal' &&
+    !ctx.hasLocalTokenFile()
+  ) {
+    throw new AgyAuthRequiredError('AGY 隔离账号尚未登录，请先完成官方 Google 登录');
+  }
+}
+
 export async function inspectAgyCommand(
   binary: string,
   cwd: string,
@@ -81,14 +92,7 @@ export async function inspectAgyCommand(
     throw new Error(`仅允许只读独立查询 /usage 或 /skills，已拒绝: ${String(command)}`);
   }
   const ctx = opts?.launchContext;
-  if (
-    ctx &&
-    ctx.isolationMode === 'profile_isolated' &&
-    ctx.authMethod === 'oauth-personal' &&
-    !ctx.hasLocalTokenFile()
-  ) {
-    throw new AgyAuthRequiredError('AGY 隔离账号尚未登录，请先完成官方 Google 登录');
-  }
+  requireAgyProfileLogin(ctx);
 
   // Strictly read-only print JSON query: never passes `--conversation` and never mutates conversation history.
   const baseArgs = ['-p', command, '--output-format', 'json', '--print-timeout', '20s'];
@@ -143,6 +147,7 @@ export async function runAgyCommand(
   ) {
     throw new AgyInteractiveWorkflowFallbackError(slashName);
   }
+  requireAgyProfileLogin(opts?.launchContext);
   const compact = command === '/compact';
   if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)) {
     throw new Error('AGY 原生命令需要直接配置 agy.exe');
@@ -150,7 +155,7 @@ export async function runAgyCommand(
   const inputFormat = compact
     ? ['-p', command, '--output-format', 'json']
     : ['--input-format', 'stream-json', '--output-format', 'stream-json'];
-  const baseArgs = [...inputFormat, '--print-timeout', '15m', '--settings', '{"disableSlashCommands":false}'];
+  const baseArgs = [...inputFormat, '--print-timeout', '120m', '--settings', '{"disableSlashCommands":false}'];
   if (nativeSessionId) baseArgs.push('--conversation', nativeSessionId);
   if (compact || config.permissionMode === 'plan') baseArgs.push('--mode', 'plan');
   else if (config.permissionMode === 'accept_edits') baseArgs.push('--mode', 'accept-edits');

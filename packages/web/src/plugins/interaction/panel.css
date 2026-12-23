@@ -1,0 +1,32 @@
+.panel { --bg:#fff;--fg:#16342f;--muted:#526e66;--line:#d8e6df;--soft:#eff6f3;--accent:#086c5c; color:var(--fg);font:13px/1.55 system-ui,"Microsoft YaHei",sans-serif;display:grid;gap:12px;min-width:0;grid-template-columns:minmax(0,1fr) }
+.panel[data-theme=dark]{--fg:#e3efe9;--bg:#162422;--muted:#a1beb6;--line:#354c45;--soft:#243934;--accent:#63d1ba}
+*{box-sizing:border-box}
+header,form,.mode,button{display:flex;align-items:center;gap:6px;min-width:0}
+header{justify-content:space-between;flex-wrap:wrap}
+.mode{color:var(--muted);font-size:12px}
+.mode[data-armed=true]{color:var(--accent);font-weight:600}
+form{padding:4px;border:1px solid var(--line);border-radius:11px;background:var(--bg);gap:2px}
+input,button{font:inherit;color:inherit;border:0;background:transparent;height:32px}
+button{cursor:pointer;border-radius:8px;padding:0 9px;justify-content:center}
+button:hover{background:var(--soft)}
+button:disabled{opacity:.45;cursor:default}
+.primary{background:#086c5c;color:white;padding-inline:14px}
+.primary:hover{background:#135748}
+.stop{color:#b82e24;background:#fff0ec}
+form svg{width:15px;height:15px}
+input{flex:1;min-width:40px;padding:0 6px;background:var(--soft);border-radius:7px}
+p{color:var(--muted);font-size:12px;margin:0;overflow-wrap:anywhere}
+[role=alert]{color:#cd5a46}
+.viewport,.empty{background:var(--soft);border-radius:12px;position:relative;overflow:hidden;outline:1px solid var(--line)}
+.empty{min-height:270px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;padding:22px;color:var(--muted);overflow-wrap:anywhere}
+.empty strong{color:var(--fg);font-size:15px}
+.empty svg{color:var(--accent)}
+kbd{border:1px solid var(--line);background:var(--bg);border-radius:6px;padding:2px 9px}
+.viewport:focus{outline:2px solid var(--accent)}
+img{display:block;width:100%;object-fit:fill;pointer-events:none}
+.pointer{position:absolute;color:#087964;pointer-events:none;transition:left .15s ease-out,top .15s ease-out;filter:drop-shadow(0 2px 3px #12292340)}
+.pointer svg{stroke:#fff;transform:translate(-4px,-4px)}
+.pointer span{position:absolute;top:18px;left:14px;padding:6px 10px;border-radius:3px 11px 11px 11px;background:#086c5c;color:white;font-size:12px;width:max-content;max-width:145px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.pointer[data-left=true] span{left:auto;right:24px}
+.pointer[data-above=true] span{top:auto;bottom:30px}
+@media(prefers-reduced-motion:reduce){.pointer{transition:none}}

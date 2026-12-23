@@ -102,13 +102,73 @@ const preview = (x: unknown) => {
   return JSON.stringify(x, null, 2)?.slice(0, 16000) ?? '';
 };
 
+export interface LiveToolActivity {
+  startSeq?: number;
+  toolCallId: string;
+  stepId: string;
+  title: string;
+  toolKind: string;
+  kindLabel: string;
+  icon: Step['icon'];
+  command?: string;
+  path?: string;
+  startedAt: number;
+  lastUpdatedAt: number;
+  outputPreview?: string;
+  statusLabel?: string;
+  synthetic?: boolean;
+}
+
 export interface LiveTurnActivity {
   turnId?: string;
   phase: 'starting' | 'thinking' | 'tool' | 'responding' | 'waiting';
   thinkingText: string;
   activeToolTitle?: string;
+  activeTools: LiveToolActivity[];
+  pendingApprovalSummary?: string;
   startedAt?: number;
   lastEventAt?: number;
+}
+
+const GENERIC_TOOL_LABEL_RE = /^(?:tool|execute|shell|command|run_command|bash|powershell|terminal|执行工具|工具记录)$/i;
+
+function extractCommandString(input: Record<string, unknown>, payload?: Record<string, unknown>): string {
+  for (const key of ['CommandLine', 'commandLine', 'command_line', 'command', 'cmd', 'script', 'shellCommand']) {
+    const val = input[key];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+    if (Array.isArray(val) && val.every((v) => typeof v === 'string')) {
+      const joined = val.join(' ').trim();
+      if (joined) return joined;
+    }
+  }
+  if (payload) {
+    const direct = str(payload.command);
+    if (direct.trim()) return direct.trim();
+  }
+  return '';
+}
+
+function liveToolMeta(kind: string, name: string, command: string): { icon: Step['icon']; kindLabel: string } {
+  if (command || kind === 'shell' || kind === 'command' || kind === 'execute') {
+    return { icon: 'terminal', kindLabel: '执行命令' };
+  }
+  if (kind === 'file_edit' || name === 'FileChange') {
+    return { icon: 'git', kindLabel: '修改文件' };
+  }
+  if (kind === 'file_read' || name === 'Read') {
+    return { icon: 'paper', kindLabel: '读取文件' };
+  }
+  if (kind === 'search' || kind === 'web') {
+    return { icon: 'search', kindLabel: '搜索检索' };
+  }
+  const icon = info(kind || name.toLowerCase());
+  const kindLabel =
+    icon === 'terminal' ? '执行命令'
+      : icon === 'git' ? '修改文件'
+        : icon === 'paper' ? '读取文件'
+          : icon === 'search' ? '搜索检索'
+            : '执行工具';
+  return { icon, kindLabel };
 }
 
 export function extractLiveActivity(
@@ -118,19 +178,25 @@ export function extractLiveActivity(
   const ordered = [...events].filter((e) => e.sessionId === source).sort((a, b) => a.seq - b.seq);
   let lastUserIdx = -1;
   for (let i = ordered.length - 1; i >= 0; i--) {
-    if (ordered[i]!.type === 'message.user') {
+    if (ordered[i]!.type === 'message.user' && !ordered[i]!.payload.steered) {
       lastUserIdx = i;
       break;
     }
   }
-  const slice = lastUserIdx >= 0 ? ordered.slice(lastUserIdx) : ordered.slice(-40);
+  const slice = lastUserIdx >= 0 ? ordered.slice(lastUserIdx) : ordered;
   let turnId: string | undefined;
   let startedAt: number | undefined;
   let lastEventAt: number | undefined;
   let phase: LiveTurnActivity['phase'] = 'starting';
   let thinkingText = '';
-  const openTools = new Map<string, string>();
-  const pendingApprovals = new Set<string>();
+  const openTools = new Map<string, LiveToolActivity>();
+  const pendingApprovals = new Map<string, { summary: string; command?: string; toolKind: string }>();
+
+  const clearSyntheticTools = () => {
+    for (const [k, v] of openTools) {
+      if (v.synthetic) openTools.delete(k);
+    }
+  };
 
   for (const ev of slice) {
     if (ev.turnId) turnId = ev.turnId;
@@ -138,16 +204,39 @@ export function extractLiveActivity(
     if (lastEventAt === undefined || ev.createdAt > lastEventAt) lastEventAt = ev.createdAt;
     const p = ev.payload;
     switch (ev.type as string) {
-      case 'message.user': {
-        startedAt = ev.createdAt;
-        if (!p.steered) {
+      case 'turn.started': {
+        if (ev.turnId && ev.turnId !== turnId) {
+          turnId = ev.turnId;
+          startedAt = ev.createdAt;
           thinkingText = '';
           openTools.clear();
+          pendingApprovals.clear();
+          phase = 'starting';
+        }
+        break;
+      }
+      case 'turn.completed':
+      case 'turn.failed':
+      case 'turn.cancelled': {
+        thinkingText = '';
+        openTools.clear();
+        pendingApprovals.clear();
+        startedAt = undefined;
+        phase = 'starting';
+        break;
+      }
+      case 'message.user': {
+        if (!p.steered) {
+          startedAt = ev.createdAt;
+          thinkingText = '';
+          openTools.clear();
+          pendingApprovals.clear();
           phase = 'starting';
         }
         break;
       }
       case 'thinking.delta': {
+        clearSyntheticTools();
         const chunk = str(p.text);
         if (chunk) {
           thinkingText = (thinkingText + chunk).slice(-12_000);
@@ -156,19 +245,81 @@ export function extractLiveActivity(
         break;
       }
       case 'thinking.completed': {
+        clearSyntheticTools();
         const full = str(p.text);
         if (full) thinkingText = full.slice(-12_000);
         if (openTools.size === 0 && pendingApprovals.size === 0 && phase === 'starting') phase = 'thinking';
         break;
       }
       case 'tool.call.started': {
+        clearSyntheticTools();
         const key = str(p.toolCallId) || String(ev.seq);
-        const title = str(p.summary) || str(p.toolName) || '执行工具';
-        openTools.set(key, title);
+        const input = record(p.input);
+        const kind = str(p.toolKind);
+        const name = str(p.toolName);
+        const rawSummary = str(p.summary);
+        const command = extractCommandString(input, p) || (kind === 'shell' && rawSummary && !GENERIC_TOOL_LABEL_RE.test(rawSummary.trim()) ? rawSummary : '');
+        const targetPath = str(input.path) || str(input.file_path) || str(input.filePath) || str(input.relativePath) || str(input.Path) || str(input.TargetFile) || str(input.AbsolutePath) || str(input.FilePath) || undefined;
+        const meta = liveToolMeta(kind, name, command);
+        const title = rawSummary || name || meta.kindLabel;
+        openTools.set(key, {
+          startSeq: ev.seq,
+          toolCallId: key,
+          stepId: `${ev.turnId ?? ''}:${key}`,
+          title,
+          toolKind: kind || (command ? 'shell' : 'other'),
+          kindLabel: meta.kindLabel,
+          icon: meta.icon,
+          command: command || undefined,
+          path: targetPath,
+          startedAt: ev.createdAt,
+          lastUpdatedAt: ev.createdAt,
+        });
+        if (pendingApprovals.size === 0) phase = 'tool';
+        break;
+      }
+      case 'tool.call.delta': {
+        clearSyntheticTools();
+        const key = str(p.toolCallId);
+        if (!key) break;
+        const deltaOutput = str(p.outputDelta) || str(p.delta) || str(p.text);
+        const deltaCommand = str(p.command);
+        const deltaSummary = str(p.summary);
+        const deltaStatus = str(p.status);
+        let cur = openTools.get(key);
+        if (!cur) {
+          const meta = liveToolMeta(deltaCommand ? 'shell' : 'other', deltaSummary || 'tool', deltaCommand);
+          cur = {
+            toolCallId: key,
+            stepId: `${ev.turnId ?? ''}:${key}`,
+            title: deltaSummary || deltaCommand || meta.kindLabel,
+            toolKind: deltaCommand ? 'shell' : 'other',
+            kindLabel: meta.kindLabel,
+            icon: meta.icon,
+            command: deltaCommand || undefined,
+            startedAt: ev.createdAt,
+            lastUpdatedAt: ev.createdAt,
+          };
+          openTools.set(key, cur);
+        }
+        cur.lastUpdatedAt = ev.createdAt;
+        if (deltaCommand && (!cur.command || GENERIC_TOOL_LABEL_RE.test(cur.command.trim()))) {
+          cur.command = deltaCommand;
+          cur.icon = 'terminal';
+          cur.kindLabel = '执行命令';
+        }
+        if (deltaSummary && (!cur.title || GENERIC_TOOL_LABEL_RE.test(cur.title.trim()))) {
+          cur.title = deltaSummary;
+        }
+        if (deltaStatus) cur.statusLabel = deltaStatus;
+        if (deltaOutput) {
+          cur.outputPreview = `${cur.outputPreview ?? ''}${deltaOutput}`.slice(-2_000);
+        }
         if (pendingApprovals.size === 0) phase = 'tool';
         break;
       }
       case 'tool.call.completed': {
+        clearSyntheticTools();
         const key = str(p.toolCallId) || String(ev.seq);
         openTools.delete(key);
         if (pendingApprovals.size === 0) {
@@ -179,25 +330,84 @@ export function extractLiveActivity(
       case 'approval.requested': {
         const ap = record(p.approval);
         const aid = str(ap.id);
+        const apInput = record(ap.input);
+        const apCommand = extractCommandString(apInput) || (str(ap.kind) === 'command_approval' || str(ap.toolKind) === 'shell' ? str(ap.summary) : '');
+        const apSummary = str(ap.summary) || str(ap.toolName) || '待审批操作';
         if (aid && ap.status === 'pending') {
-          pendingApprovals.add(aid);
+          pendingApprovals.set(aid, {
+            summary: apSummary,
+            command: apCommand || undefined,
+            toolKind: str(ap.toolKind) || (apCommand ? 'shell' : 'other'),
+          });
           phase = 'waiting';
         }
         break;
       }
       case 'approval.resolved': {
         const aid = str(p.approvalId);
+        const resolvedApproval = aid ? pendingApprovals.get(aid) : undefined;
         if (aid) pendingApprovals.delete(aid);
+        const resolvedStatus = str(p.status);
+        const wasRejected = p.decision === 'deny' || ['denied', 'expired', 'cancelled'].includes(resolvedStatus);
         if (pendingApprovals.size === 0) {
-          phase = openTools.size > 0 ? 'tool' : 'thinking';
+          if (openTools.size > 0) {
+            phase = 'tool';
+          } else if (resolvedApproval && !wasRejected) {
+            const meta = liveToolMeta(resolvedApproval.toolKind, resolvedApproval.summary, resolvedApproval.command ?? '');
+            openTools.set(`approved:${aid}`, {
+              toolCallId: `approved:${aid}`,
+              stepId: `approval:${aid}`,
+              title: resolvedApproval.summary,
+              toolKind: resolvedApproval.toolKind,
+              kindLabel: meta.kindLabel,
+              icon: meta.icon,
+              command: resolvedApproval.command,
+              startedAt: ev.createdAt,
+              lastUpdatedAt: ev.createdAt,
+              statusLabel: '已批准，执行中',
+              synthetic: true,
+            });
+            phase = 'tool';
+          } else {
+            phase = 'thinking';
+          }
+        }
+        break;
+      }
+      case 'turn_block.ext': {
+        const itemId = str(p.itemId) || `ext:${ev.seq}`;
+        const key = `ext:${itemId}`;
+        const title = str(p.title) || str(p.blockType) || '后台任务';
+        const summary = str(p.fallbackSummary);
+        const rawStatus = str(p.status);
+        if (['completed', 'failed', 'error', 'cancelled', 'done'].includes(rawStatus)) {
+          openTools.delete(key);
+        } else {
+          const prev = openTools.get(key);
+          openTools.set(key, {
+            toolCallId: key,
+            stepId: `${ev.turnId ?? ''}:${key}`,
+            title,
+            toolKind: 'task',
+            kindLabel: '运行任务',
+            icon: 'nodes',
+            command: prev?.command,
+            startedAt: prev?.startedAt ?? ev.createdAt,
+            lastUpdatedAt: ev.createdAt,
+            outputPreview: summary ? summary.slice(-4_000) : prev?.outputPreview,
+            statusLabel: rawStatus === 'waiting' ? '等待中' : '运行中',
+          });
+          if (pendingApprovals.size === 0) phase = 'tool';
         }
         break;
       }
       case 'message.assistant.delta': {
+        clearSyntheticTools();
         if (str(p.text) && pendingApprovals.size === 0) phase = 'responding';
         break;
       }
       case 'message.assistant.completed': {
+        clearSyntheticTools();
         if (pendingApprovals.size === 0 && openTools.size > 0) phase = 'tool';
         break;
       }
@@ -206,8 +416,10 @@ export function extractLiveActivity(
     }
   }
 
-  const activeToolTitle = openTools.size > 0 ? [...openTools.values()].at(-1) : undefined;
-  return { turnId, phase, thinkingText, activeToolTitle, startedAt, lastEventAt };
+  const activeTools = [...openTools.values()];
+  const activeToolTitle = activeTools.at(-1)?.title;
+  const pendingApprovalSummary = [...pendingApprovals.values()].at(-1)?.summary;
+  return { turnId, phase, thinkingText, activeToolTitle, activeTools, pendingApprovalSummary, startedAt, lastEventAt };
 }
 
 export function buildTimeline(events: readonly CanonicalEvent[], source: string,cwd?:string): TimelineRecord[] {
@@ -279,7 +491,7 @@ export function buildTimeline(events: readonly CanonicalEvent[], source: string,
         if (!tool) {
           const input=record(p.input);
           const kind=str(p.toolKind),name=str(p.toolName);
-          const command=str(input.command)||str(input.CommandLine)||str(input.commandLine)||str(input.cmd)||str(p.command);
+          const command=extractCommandString(input,p);
           const changes=Array.isArray(input.changes)?input.changes:[];
           const patch=changes.map(c=>str(record(c).diff)||str(record(c).patch)).filter(Boolean).join('\n');
           const icon=kind==='file_edit'||name==='FileChange'||input.type==='fileChange'?'git':command?'terminal':info(kind||name.toLowerCase());
@@ -289,17 +501,39 @@ export function buildTimeline(events: readonly CanonicalEvent[], source: string,
             input:args,diff:patch.slice(0,16000),clipped:patch.length>16000||args.length===16000,
             ...toolFile(kind,name,input,cwd)};
           const run=getRun();run.steps.push(tool);steps.set(scoped,tool);
+        } else if (ev.type === 'tool.call.started') {
+          const input=record(p.input);
+          const kind=str(p.toolKind),name=str(p.toolName);
+          const command=extractCommandString(input,p);
+          const changes=Array.isArray(input.changes)?input.changes:[];
+          const patch=changes.map(c=>str(record(c).diff)||str(record(c).patch)).filter(Boolean).join('\n');
+          const args=preview(p.input);
+          if(tool.started===undefined)tool.started=ev.createdAt;
+          if(command&&(!tool.command||GENERIC_TOOL_LABEL_RE.test(tool.command.trim()))){tool.command=command;tool.icon='terminal';}
+          const summary=str(p.summary)||name;
+          if(summary&&(!tool.title||GENERIC_TOOL_LABEL_RE.test(tool.title.trim())))tool.title=summary;
+          if(args&&!tool.input)tool.input=args;
+          if(patch&&!tool.diff)tool.diff=patch.slice(0,16000);
+          if(!tool.path){const tf=toolFile(kind,name,input,cwd);if(tf.path)tool.path=tf.path;if(tf.gitReview)tool.gitReview=true;}
         }
         if (ev.type==='tool.call.completed') {
           tool.outcome=str(p.status);
           tool.state=['error','failed','cancelled','declined','denied'].includes(tool.outcome)?'blocking':'ok';
           if(tool.started!==undefined)tool.duration=Math.max(0,ev.createdAt-tool.started);
-          if(p.output!==undefined&&p.output!==null&&p.output!=='')tool.output=preview(p.output);
+          if(p.output!==undefined&&p.output!==null&&p.output!==''){
+            const formatted=preview(p.output);
+            tool.output=formatted;
+            if(formatted.length>=16000)tool.clipped=true;
+          }
           if(str(p.diff))tool.diff=str(p.diff).slice(0,16000);
           tool.clipped ||= p.outputOmitted===true||p.diffOmitted===true||str(p.output).length>16000||str(p.diff).length>16000;
         }else if(ev.type==='tool.call.delta'){
           const output=(tool.output??'')+str(p.outputDelta||p.delta||p.text);
           const delta=str(p.diffDelta);
+          const deltaCmd=str(p.command);
+          const deltaSummary=str(p.summary);
+          if(deltaCmd&&(!tool.command||GENERIC_TOOL_LABEL_RE.test(tool.command.trim()))){tool.command=deltaCmd;tool.icon='terminal';}
+          if(deltaSummary&&(!tool.title||GENERIC_TOOL_LABEL_RE.test(tool.title.trim()))){tool.title=deltaSummary;}
           // Some engines send a proposed change with the input, then stream
           // the actual patch. The first chunk replaces the proposal.
           const diff=(delta&&!streamedDiff.has(scoped)?'':tool.diff??'')+delta;
@@ -312,12 +546,34 @@ export function buildTimeline(events: readonly CanonicalEvent[], source: string,
       }
       case 'approval.requested': {
         const ap=record(p.approval), id=str(ap.id);if (!id) break;
-        const item: Step={id:'approval:'+id,title:str(ap.toolName)||str(ap.summary)||'请求审批',icon:'shield',state:ap.status==='pending'?'wait':'ok',detail:str(ap.summary),requestId:id};
+        const apInput=record(ap.input);
+        const apCommand=str(apInput.command)||str(apInput.CommandLine)||str(apInput.commandLine)||str(apInput.cmd);
+        const apSummary=str(ap.summary);
+        const apDiff=str(ap.diffPreview);
+        const rawTool=str(ap.toolName);
+        const isCmdApproval=str(ap.kind)==='command_approval'||str(ap.toolKind)==='command'||str(ap.toolKind)==='shell';
+        const command=apCommand||(isCmdApproval&&apSummary?apSummary:undefined);
+        const detail=apSummary||apCommand||rawTool;
+        const apStatus=str(ap.status);
+        const item: Step={
+          id:'approval:'+id,
+          title:rawTool||apSummary||'请求审批',
+          icon:'shield',
+          state:apStatus==='pending'?'wait':['denied','expired','cancelled'].includes(apStatus)?'blocking':'ok',
+          outcome:apStatus&&apStatus!=='pending'?apStatus:undefined,
+          detail,
+          command,
+          diff:apDiff?apDiff.slice(0,16000):undefined,
+          requestId:id,
+        };
         const run=getRun();if(item.state==='wait')run.state='waiting';run.steps.push(item);requests.set(id,{run,item});break;
       }
       case 'approval.resolved': {
         const req=requests.get(str(p.approvalId));if (!req) break;
-        req.item.state=p.decision==='deny'||['expired','cancelled'].includes(str(p.status))?'blocking':'ok';
+        const resolvedStatus=str(p.status);
+        const rejected=p.decision==='deny'||['denied','expired','cancelled'].includes(resolvedStatus);
+        req.item.state=rejected?'blocking':'ok';
+        req.item.outcome=resolvedStatus||(p.decision==='deny'?'denied':'approved');
         if(req.run.state==='waiting'&&!req.run.steps.some(x=>x.state==='wait'))req.run.state='running'; break;
       }
       case 'turn_block.ext': {
@@ -363,7 +619,14 @@ export function buildTimeline(events: readonly CanonicalEvent[], source: string,
           run.state=ev.type==='turn.failed'?'failed':ev.type==='turn.cancelled'?'cancelled':'ready';
           for(const step of run.steps)if(step.state==='running'){step.state='blocking';step.outcome='unfinished';}
         }
-        if(ev.type==='turn.failed')out.push({kind:'event',id:'error:'+ev.seq,at:ev.createdAt,text:str(p.message)||str(p.errorMessage)||'本轮执行失败'});
+        if(ev.type==='turn.failed'){
+          const baseMsg=str(p.message)||str(p.errorMessage)||'本轮执行失败';
+          const code=str(p.code)||str(p.failureClass);
+          const text=code&&!baseMsg.includes(code)?`${baseMsg} (${code})`:baseMsg;
+          out.push({kind:'event',id:'error:'+ev.seq,at:ev.createdAt,text});
+        }else if(ev.type==='turn.cancelled'&&!(groups.get(turn)?.length)){
+          out.push({kind:'event',id:'cancelled:'+ev.seq,at:ev.createdAt,text:'本轮已手动停止'});
+        }
         break;
       }
       case 'session.harness_switched': {

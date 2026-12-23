@@ -18,8 +18,8 @@ import {
 } from '../src/plugins/v10-html-native/session-tags';
 import { ToolsPages } from '../src/plugins/v10-html-native/ToolsPages';
 import { findEntries } from '../src/plugins/v10-html-native/QuickFind';
-import { RecordIndex } from '../src/plugins/v10-html-native/Activity';
-import { buildTimeline, type TimelineRecord } from '../src/plugins/v10-html-native/RoomProjection';
+import { RecordIndex, StepReader, stepLabel } from '../src/plugins/v10-html-native/Activity';
+import { buildTimeline, extractLiveActivity, type TimelineRecord } from '../src/plugins/v10-html-native/RoomProjection';
 
 function stubStorage() {
   const store = new Map<string, string>();
@@ -272,5 +272,140 @@ describe('Phase 2 desktop features', () => {
     expect(run && run.kind === 'run' ? run.steps[0]?.output : '').toContain('ALL_TESTS_PASSED');
     expect(run && run.kind === 'run' ? run.steps[0]?.output : '').toContain('[exit_code: 0]');
     expect(run && run.kind === 'run' ? run.steps[0]?.output : '').not.toContain('{"output"');
+  });
+
+  it('compacts long approval commands to a single-line header and avoids duplicating command in StepReader', () => {
+    const longCmd = '$scratch = "C:\\\\Users\\\\demo\\\\scratch";\n$html = Get-Content -Raw "D:\\\\app\\\\index.html";\nnode --check $jsPath';
+    const timeline = buildTimeline(
+      [
+        {
+          seq: 1,
+          sessionId: 'sess-1',
+          turnId: 't1',
+          type: 'approval.requested',
+          createdAt: 1000,
+          payload: {
+            approval: {
+              id: 'ap-1',
+              kind: 'command_approval',
+              toolName: longCmd,
+              summary: longCmd,
+              status: 'approved',
+            },
+          },
+        },
+      ] as unknown as Parameters<typeof buildTimeline>[0],
+      'sess-1',
+    );
+    const run = timeline.find((r) => r.kind === 'run');
+    const step = run && run.kind === 'run' ? run.steps[0] : undefined;
+    expect(step?.command).toBe(longCmd);
+    const label = stepLabel(step!);
+    expect(label.title).toBe('请求审批');
+    expect(label.hint).not.toContain('\n');
+    expect(label.hint).toContain('$scratch =');
+
+    const readerHtml = renderToStaticMarkup(<StepReader step={step!} />);
+    expect(readerHtml).toContain('>命令<');
+    expect(readerHtml).not.toContain('>输入<');
+  });
+
+  it('extracts live tool commands, streaming output tails, and approved-command execution state', () => {
+    const events = [
+      { seq: 1, sessionId: 'sess-1', turnId: 't1', type: 'message.user', createdAt: 1000, payload: { text: '截图复核' } },
+      {
+        seq: 2,
+        sessionId: 'sess-1',
+        turnId: 't1',
+        type: 'tool.call.started',
+        createdAt: 2000,
+        payload: { toolCallId: 'tc-1', toolName: 'run_command', toolKind: 'shell', summary: 'run_command', input: {} },
+      },
+      {
+        seq: 3,
+        sessionId: 'sess-1',
+        turnId: 't1',
+        type: 'tool.call.delta',
+        createdAt: 3500,
+        payload: {
+          toolCallId: 'tc-1',
+          command: 'chrome.exe --headless=new --screenshot=v2_hero.png ai-chat.html',
+          outputDelta: 'Launching headless chrome...\nWriting v2_hero.png\n',
+          status: 'in_progress',
+        },
+      },
+    ] as unknown as Parameters<typeof extractLiveActivity>[0];
+
+    const live = extractLiveActivity(events, 'sess-1');
+    expect(live.phase).toBe('tool');
+    expect(live.activeTools).toHaveLength(1);
+    expect(live.activeTools[0]?.kindLabel).toBe('执行命令');
+    expect(live.activeTools[0]?.command).toContain('chrome.exe --headless=new');
+    expect(live.activeTools[0]?.outputPreview).toContain('Writing v2_hero.png');
+
+    const tl = buildTimeline(events, 'sess-1');
+    const run = tl.find((r) => r.kind === 'run');
+    expect(run && run.kind === 'run' ? run.steps[0]?.command : '').toContain('chrome.exe --headless=new');
+
+    // After approval is granted (before next tool event arrives), stay in tool execution state rather than falsely flipping to thinking
+    const postApproval = extractLiveActivity(
+      [
+        { seq: 1, sessionId: 'sess-2', turnId: 't2', type: 'message.user', createdAt: 1000, payload: { text: '运行检查' } },
+        {
+          seq: 2,
+          sessionId: 'sess-2',
+          turnId: 't2',
+          type: 'approval.requested',
+          createdAt: 1500,
+          payload: { approval: { id: 'ap-2', kind: 'command_approval', summary: 'node --check app.js', status: 'pending' } },
+        },
+        {
+          seq: 3,
+          sessionId: 'sess-2',
+          turnId: 't2',
+          type: 'approval.resolved',
+          createdAt: 2500,
+          payload: { approvalId: 'ap-2', decision: 'allow_once', status: 'approved' },
+        },
+      ] as unknown as Parameters<typeof extractLiveActivity>[0],
+      'sess-2',
+    );
+    expect(postApproval.phase).toBe('tool');
+    expect(postApproval.activeTools[0]?.command).toBe('node --check app.js');
+    expect(postApproval.activeTools[0]?.synthetic).toBe(true);
+
+    // Terminal turn events must clear stale previous-turn tools/thinking/timestamps
+    const afterDone = extractLiveActivity(
+      [
+        ...events,
+        { seq: 4, sessionId: 'sess-1', turnId: 't1', type: 'turn.completed', createdAt: 4000, payload: {} },
+      ] as unknown as Parameters<typeof extractLiveActivity>[0],
+      'sess-1',
+    );
+    expect(afterDone.activeTools).toHaveLength(0);
+    expect(afterDone.startedAt).toBeUndefined();
+
+    // Denied approval via status='denied' (without decision='deny') must NOT inject a fake running tool
+    const afterDenied = extractLiveActivity(
+      [
+        { seq: 1, sessionId: 'sess-3', turnId: 't3', type: 'message.user', createdAt: 1000, payload: { text: 'test' } },
+        { seq: 2, sessionId: 'sess-3', turnId: 't3', type: 'approval.requested', createdAt: 1500, payload: { approval: { id: 'ap-3', kind: 'command_approval', summary: 'rm -rf tmp', status: 'pending' } } },
+        { seq: 3, sessionId: 'sess-3', turnId: 't3', type: 'approval.resolved', createdAt: 2000, payload: { approvalId: 'ap-3', status: 'denied' } },
+      ] as unknown as Parameters<typeof extractLiveActivity>[0],
+      'sess-3',
+    );
+    expect(afterDenied.activeTools).toHaveLength(0);
+
+    // Early tool.call.delta before tool.call.started must backfill started metadata cleanly
+    const earlyDeltaTl = buildTimeline(
+      [
+        { seq: 1, sessionId: 'sess-4', turnId: 't4', type: 'tool.call.delta', createdAt: 1000, payload: { toolCallId: 'tc-early', outputDelta: 'line 1\n' } },
+        { seq: 2, sessionId: 'sess-4', turnId: 't4', type: 'tool.call.started', createdAt: 1100, payload: { toolCallId: 'tc-early', toolName: 'run_command', toolKind: 'shell', summary: 'npm test', input: { command: 'npm test' } } },
+      ] as unknown as Parameters<typeof buildTimeline>[0],
+      'sess-4',
+    );
+    const earlyRun = earlyDeltaTl.find((r) => r.kind === 'run');
+    expect(earlyRun && earlyRun.kind === 'run' ? earlyRun.steps[0]?.command : '').toBe('npm test');
+    expect(earlyRun && earlyRun.kind === 'run' ? earlyRun.steps[0]?.output : '').toContain('line 1');
   });
 });

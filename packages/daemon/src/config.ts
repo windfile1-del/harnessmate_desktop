@@ -91,8 +91,15 @@ export function loadOrCreateConfig(configPath: string, portOverride?: number): D
       migrateLegacyPluginConfig(merged);
       saveConfig(configPath, merged);
       return merged;
-    } catch {
-      // Corrupt config fallback
+    } catch (err) {
+      // Preserve unreadable/corrupt config for recovery instead of silently wiping user accounts.
+      const backupPath = `${configPath}.corrupt-${Date.now()}`;
+      try {
+        fs.copyFileSync(configPath, backupPath);
+      } catch {
+        // best-effort backup
+      }
+      console.error(`[config] Failed to load ${configPath}; backed up to ${backupPath}:`, err);
     }
   }
 
@@ -103,9 +110,18 @@ export function loadOrCreateConfig(configPath: string, portOverride?: number): D
 
 export function saveConfig(configPath: string, config: DaemonPersistedConfig): void {
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
-  const tmpPath = `${configPath}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(withB4ConfigMirror(config), null, 2), 'utf8');
-  fs.renameSync(tmpPath, configPath);
+  const tmpPath = `${configPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(withB4ConfigMirror(config), null, 2), 'utf8');
+    fs.renameSync(tmpPath, configPath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err;
+  }
 }
 
 export function discoverNetworkAddresses(): {

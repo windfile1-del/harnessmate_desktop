@@ -42,8 +42,41 @@ contextBridge.exposeInMainWorld('harnessMateBridge', {
   pluginLocalFolder: (owner: string, method: string, data?: Record<string, unknown>): Promise<unknown> =>
     ipcRenderer.invoke('plugin-local-folder:call', owner, method, data),
   openExternal: (url: string): Promise<void> => ipcRenderer.invoke('shell:openExternal', url),
-  notify: (title: string, body: string): void => {
-    ipcRenderer.send('desktop:notify', { title, body });
+  revealInFolder: (targetPath: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('shell:showItemInFolder', targetPath),
+  openLocalPath: (targetPath: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('shell:openPath', targetPath),
+  notify: (
+    title: string,
+    body: string,
+    options?: { silent?: boolean; sessionId?: string; approvalId?: string },
+  ): void => {
+    ipcRenderer.send('desktop:notify', {
+      title,
+      body,
+      silent: options?.silent ?? true,
+      ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
+      ...(options?.approvalId ? { approvalId: options.approvalId } : {}),
+    });
+  },
+  onNotificationClick: (
+    listener: (payload: { sessionId: string; approvalId?: string }) => void,
+  ) => {
+    const dispatch = (
+      _event: Electron.IpcRendererEvent,
+      payload: { sessionId?: unknown; approvalId?: unknown },
+    ) => {
+      if (typeof payload?.sessionId === 'string' && payload.sessionId.length > 0) {
+        listener({
+          sessionId: payload.sessionId,
+          ...(typeof payload.approvalId === 'string' && payload.approvalId.length > 0 ? { approvalId: payload.approvalId } : {}),
+        });
+      }
+    };
+    ipcRenderer.on('desktop:notificationClick', dispatch);
+    return () => {
+      ipcRenderer.off('desktop:notificationClick', dispatch);
+    };
   },
   restartApp: (options?: { safeMode?: boolean }): Promise<{ ok?: boolean; reason?: string }> =>
     ipcRenderer.invoke('desktop:restartApp', options ?? {}),
@@ -67,7 +100,7 @@ contextBridge.exposeInMainWorld('harnessMateBridge', {
     },
   },
   desktopView: {
-    call: (viewId: string, method: string, data?: unknown): Promise<void> =>
+    call: (viewId: string, method: string, data?: unknown): Promise<unknown> =>
       ipcRenderer.invoke('desktop-view:call', viewId, method, data),
     subscribe: (viewId: string, listener: (payload: { frame: DesktopViewFrame } | { status: DesktopViewStatus }) => void) => {
       const dispatch = (_event: Electron.IpcRendererEvent, payload: { viewId: string } & ({ frame: DesktopViewFrame } | { status: DesktopViewStatus })) => {

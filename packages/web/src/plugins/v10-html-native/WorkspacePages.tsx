@@ -40,6 +40,7 @@ export function useWorkspacePages(
   const actions=useMemo(()=>bridge?.surfaces?.listSlots('composer.actions',{hasSession,harnessKind})??[],[bridge,hasSession,harnessKind,revision]);
   const tools=useMemo(()=>bridge?.surfaces?.listSlots('sidebar.tools',{hasSession})??[],[bridge,hasSession,revision]);
   const inspectorTabs=useMemo(()=>bridge?.surfaces?.listSlots('inspector.tabs',{hasSession,harnessKind})??[],[bridge,hasSession,harnessKind,revision]);
+  const chatBlocks=useMemo(()=>bridge?.surfaces?.listSlots('chat.block',{hasSession,harnessKind})??[],[bridge,hasSession,harnessKind,revision]);
   const current=useRef(app);current.current=app;
   const inspectRef=useRef(onOpenInspect);inspectRef.current=onOpenInspect;
   useEffect(()=>bridge?.surfaces?.onSlotsChanged(()=>refresh(n=>n+1)),[bridge]);
@@ -120,7 +121,7 @@ export function useWorkspacePages(
       return {requestId,status:'accepted',placement:'primary'};
     });
   },[bridge]);
-  return {context,pages,actions,tools,inspectorTabs};
+  return {context,pages,actions,tools,inspectorTabs,chatBlocks};
 }
 
 export function MountedPage({bridge,page,app,context,minHeight}:{

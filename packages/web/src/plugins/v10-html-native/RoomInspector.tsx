@@ -1,11 +1,16 @@
+import { EditDirectories } from './EditDirectories';
+import { TaskLog } from './TaskLog';
+import type { LiveToolActivity } from './RoomProjection';
 import { FileView, fileViewUrl, type SessionFileViewResponse } from './FileView';
+import { publicDaemonOrigin } from './desk-api';
+import { classifyPreviewKind, type PreviewKind } from './file-links';
 import { formatCliModelFallbackLabel, getCliEngineVisual } from './engine-profiles';
 import { AtelierSelect } from './AtelierSelect';
 import { listDataPanels } from './data-panels';
 import { DataPanel } from './DataPanel';
 import { FailoverPanel } from './Failover';
 import { CheckpointReview, GitWorkspaceActions } from './GitActions';
-import { TerminalPanel } from './TerminalPanel';
+import { TerminalPanel, cleanOutput } from './TerminalPanel';
 import { useEffect,useRef,useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import type { CanonicalEvent, GitStatusSummary, GitFileDiffResult, SessionCheckpointRecord, SessionTaskState, WorkspaceFileEntry } from '@harnessmate/protocol';
 import type { TrustedModulePageBridge } from '../../slots/TrustedPluginModuleHost';
@@ -18,8 +23,19 @@ import { RoomReviewCard } from './WorkPages';
 import { buildTimeline,type Step } from './RoomProjection';
 import { MountedPage } from './WorkspacePages';
 
-export type InspectTab=`panel:${string}`|`slot:${string}`|'side-chat'|'rules'|'compression'|'git'|'files'|'terminal'|'tasks'|'usage'|'overview'|'split'|'relay-marks'|'review'|'file-detail'|'checkpoint';
-export interface InspectView {tab:InspectTab; path?:string; diff?:boolean; staged?:boolean; checkpoint?:SessionCheckpointRecord; requestId?:string}
+export type InspectTab=`panel:${string}`|`slot:${string}`|'side-chat'|'rules'|'compression'|'git'|'files'|'terminal'|'task-log'|'tasks'|'usage'|'overview'|'split'|'relay-marks'|'review'|'file-detail'|'checkpoint';
+export interface InspectView {tab:InspectTab; log?:LiveToolActivity; path?:string; line?:number; endLine?:number; diff?:boolean; staged?:boolean; checkpoint?:SessionCheckpointRecord; requestId?:string}
+interface LocalPathInfo {
+  exists: boolean;
+  path: string;
+  relativePath: string;
+  isFile: boolean;
+  isDirectory: boolean;
+  outsideWorkspace: boolean;
+  previewKind: PreviewKind;
+  line?: number;
+  endLine?: number;
+}
 const nativeTabs=[['git','审查'],['files','文件'],['terminal','终端'],['tasks','任务'],['usage','用量'],['overview','概览'],['split','对照'],['relay-marks','步骤标记'],['side-chat','侧聊'],['rules','规则与技能'],['compression','上下文压缩']] as const;
 export const humanError=(err:unknown)=>err instanceof Error?err.message:String(err);
 const enc=encodeURIComponent;
@@ -64,7 +80,7 @@ const localTime=(at:number)=>new Date(at).toLocaleString('zh-CN');
 type Result={stdout:string;stderr:string;exitCode:number;timedOut:boolean};
 
 const INSPECTOR_SLOT_CONTEXT = { slotPresentation: 'inspector' };
-export function RoomInspector({app,bridge,inspectorSlots=[],view,choose,close,marks,jump,openFile,onTasksChanged}:{app:DeskApp;bridge?:TrustedModulePageBridge;inspectorSlots?:readonly PublicSlotItemSummary[];view:InspectView;choose:(v:InspectView)=>void;close:()=>void;marks:readonly Step[];jump:(id:string)=>void;openFile:(path:string,diff?:boolean,staged?:boolean)=>void;onTasksChanged:()=>void}) {
+export function RoomInspector({app,bridge,inspectorSlots=[],activity,autoLaunch,view,choose,close,marks,jump,openFile,onTasksChanged}:{app:DeskApp;bridge?:TrustedModulePageBridge;inspectorSlots?:readonly PublicSlotItemSummary[];activity?:string;autoLaunch?:{kind:'web'|'windows';grantId:string;url?:string};view:InspectView;choose:(v:InspectView)=>void;close:()=>void;marks:readonly Step[];jump:(id:string)=>void;openFile:(path:string,diff?:boolean,staged?:boolean)=>void;onTasksChanged:()=>void}) {
   const {session:s,workspace:w}=app;
   const id=s?.id||'';const root=sessionUrl(id);
   const panel=useRef<HTMLElement>(null);
@@ -74,7 +90,8 @@ export function RoomInspector({app,bridge,inspectorSlots=[],view,choose,close,ma
   const [checkpointLabel,setCheckpointLabel]=useState('');
   const tab=view.tab;
   const panels=listDataPanels(app.plugins).filter(entry=>entry.title!=='任务账本');
-  const coreTabs=[...nativeTabs];
+  const coreTabs: Array<readonly [InspectTab,string]>=[...nativeTabs];
+ if(view.log)coreTabs.splice(3,0,['task-log','任务日志']);
   const extTabs=[
     ...panels.map(entry=>[entry.tab,entry.title] as const),
     ...inspectorSlots.map(item=>[`slot:${item.registrationKey}` as const,item.title] as const),
@@ -144,7 +161,11 @@ export function RoomInspector({app,bridge,inspectorSlots=[],view,choose,close,ma
   const git=useInspection<{git:GitStatusSummary}>(app,tab==='git'&&id?root+'/git':undefined,revision);
   const checkpoints=useInspection<{checkpoints:SessionCheckpointRecord[]}>(app,tab==='git'&&id?root+'/checkpoints':undefined,revision);
   const ledger=usePeerLedger(app,id,s?.workspaceId,tab==='tasks'||tab==='overview',revision);
-  const text=useInspection<SessionFileViewResponse>(app,tab==='file-detail'&&id&&view.path&&!view.diff?fileViewUrl(id,view.path):undefined);
+  const rawKind:PreviewKind=view.path?classifyPreviewKind(view.path):'text';
+  const localInfo=useInspection<LocalPathInfo>(app,tab==='file-detail'&&id&&view.path&&!view.diff?root+'/resolve-local-path?path='+enc(view.path):undefined);
+  const effectiveKind:PreviewKind=localInfo.data?.previewKind??rawKind;
+  const needTextView=tab==='file-detail'&&id&&view.path&&!view.diff&&(effectiveKind==='text'||(effectiveKind==='html'&&previewMode==='source'));
+  const text=useInspection<SessionFileViewResponse>(app,needTextView?fileViewUrl(id,view.path!):undefined);
   const diff=useInspection<GitFileDiffResult>(app,tab==='file-detail'&&view.path&&view.diff?root+'/git/file-diff?path='+enc(view.path)+'&staged='+(view.staged?'1':'0'):undefined);
   const options=app.sessions.filter(x=>x.id!==id&&x.status!=='archived');
   const option=options.find(x=>x.id===compare)??options[0];
@@ -194,37 +215,77 @@ export function RoomInspector({app,bridge,inspectorSlots=[],view,choose,close,ma
       const data=view.diff?diff:text; const value=view.diff?diff.data?.diff:undefined;
       const lines=value?.split('\n')??[];
       const basename=view.path?.split(/[\\/]/).at(-1);
-      const isHtmlPreviewable=Boolean(!view.diff&&view.path&&/\.(?:html?|svg)$/i.test(view.path));
-      const encodedRel=(view.path??'').replace(/\\/g,'/').replace(/^\/+/,'').split('/').map(encodeURIComponent).join('/');
-      const previewRelUrl=id&&encodedRel?`${root}/preview/${encodedRel}`:'';
-      const previewIframeUrl=previewRelUrl?`${previewRelUrl}${previewNonce?`?v=${previewNonce}`:''}`:'';
+      const isOutside=localInfo.data?localInfo.data.outsideWorkspace:/^(?:\/)?[a-z]:[\\/]/i.test(view.path??'');
+      const isMissing=Boolean(!view.diff&&localInfo.data&&!localInfo.data.exists);
+      const kind:PreviewKind=view.diff?'text':effectiveKind;
+      const isHtmlPreviewable=!view.diff&&kind==='html';
+      const targetLocalPath=localInfo.data?.path??view.path??'';
+      const desktopBridge=typeof window!=='undefined'?window.harnessMateBridge:undefined;
+      const canReveal=Boolean(targetLocalPath&&desktopBridge?.revealInFolder);
+      const canOpenLocal=Boolean(targetLocalPath&&desktopBridge?.openLocalPath);
+      const encodedRel=(localInfo.data&&!localInfo.data.outsideWorkspace?localInfo.data.relativePath:(view.path??'')).replace(/\\/g,'/').replace(/^\/+/,'').split('/').map(encodeURIComponent).join('/');
+      const previewRelUrl=id&&view.path
+        ? (isOutside?`${root}/local-preview?path=${enc(localInfo.data?.path??view.path)}`:(encodedRel?`${root}/preview/${encodedRel}`:''))
+        : '';
+      const daemonOrigin=(()=>{try{return publicDaemonOrigin();}catch{return window.location.origin;}})();
+      const previewFullUrl=previewRelUrl?new URL(previewRelUrl,daemonOrigin).href:'';
+      const previewIframeUrl=previewFullUrl?`${previewFullUrl}${previewNonce?(previewFullUrl.includes('?')?'&':'?')+`v=${previewNonce}`:''}`:'';
+      const revealTarget=async()=>{
+        if(!desktopBridge?.revealInFolder||!targetLocalPath)return;
+        const res=await desktopBridge.revealInFolder(targetLocalPath);
+        if(!res.ok)app.notify(res.error??'无法在文件管理器中定位','error');
+      };
+      const openLocally=async()=>{
+        if(!desktopBridge?.openLocalPath||!targetLocalPath)return;
+        const res=await desktopBridge.openLocalPath(targetLocalPath);
+        if(!res.ok)app.notify(res.error??'无法用系统默认程序打开','error');
+      };
       const openInBuiltInBrowser=async()=>{
-        if(!previewRelUrl)return;
-        const fullUrl=new URL(previewRelUrl,window.location.origin).href;
+        if(!previewFullUrl||isOutside)return;
         await execute(async()=>{
           try{
-            await app.api.invoke('browser.v1','open',[fullUrl,id],{sessionId:id,workspaceId:s.workspaceId});
+            await app.api.invoke('browser.v1','open',[previewFullUrl,id],{sessionId:id,workspaceId:s.workspaceId});
             app.notify('已在内置桌面浏览器打开页面预览','ok');
             app.go('plugin-pages');
           }catch{
-            window.open(fullUrl,'_blank','noopener,noreferrer');
+            window.open(previewFullUrl,'_blank','noopener,noreferrer');
           }
         });
       };
-      body=<article className="p6-file-view"><div className="p6-drawer-hero"><span className="p6-surface-symbol"><Icon name={view.diff?'git':'paper'} size={19}/></span><div className="fit"><p className="p6-annotation">{view.diff?'逐行差异 / DIFF':isHtmlPreviewable?'页面预览 / LIVE HTML':'文件预览 / SOURCE'}</p><h2 aria-label={view.diff?'逐行差异':'文件预览'}>{basename}</h2></div></div><div className="p6-file-path"><Icon name="folder" size={13}/><code>{view.path}</code></div>{isHtmlPreviewable?<div className="p6-code-frame"><div className="p6-preview-bar"><div className="p6-preview-seg" role="group" aria-label="预览模式"><button type="button" aria-pressed={previewMode==='render'} onClick={()=>setPreviewMode('render')}>页面预览</button><button type="button" aria-pressed={previewMode==='source'} onClick={()=>setPreviewMode('source')}>源码</button></div><div className="flex">{previewMode==='render'&&<button type="button" className="text-btn" onClick={()=>setPreviewNonce(n=>n+1)}>刷新</button>}<button type="button" className="text-btn" disabled={busy} onClick={()=>void openInBuiltInBrowser()}>在内置浏览器打开</button></div></div>{previewMode==='render'?<div className="p6-html-frame-wrap"><iframe key={previewIframeUrl} className="p6-html-frame" title={`${basename??'HTML'} 实时预览`} src={previewIframeUrl} sandbox="allow-scripts allow-forms allow-modals allow-popups"/></div>:text.data?<FileView key={text.url} result={text.data}/>:<Loading error={text.error}/>}</div>:!view.diff&&text.data?<div className="p6-code-frame"><FileView key={text.url} result={text.data}/></div>:
-        value===undefined?<Loading error={data.error}/>:<div className="p6-code-frame"><div className="p6-code-head"><Icon name={view.diff?'git':'paper'} size={13}/><span>{basename}</span><span className="badge">{lines.length} 行</span></div><div className="p6-code-grid" aria-label={view.diff?'文件差异':'文件内容'}>{lines.slice(0,lineLimit).map((line,idx)=><div className={'p6-code-line'+(view.diff&&line.startsWith('+')?' add':view.diff&&line.startsWith('-')?' del':'')} key={idx}><span>{idx+1}</span><code>{line||' '}</code></div>)}</div>{lines.length>lineLimit&&<button className="text-btn" type="button" onClick={()=>setLineLimit(n=>n+800)}>继续显示（剩余 {lines.length-lineLimit} 行）</button>}</div>}<div className="p6-drawer-actions"><button type="button" className="btn subtle" onClick={()=>choose({tab:view.diff?'git':'files'})}><Icon name="back" size={13}/>{view.diff?'返回审查':'返回文件列表'}</button>{isHtmlPreviewable&&<button type="button" className="btn" disabled={busy} onClick={()=>void openInBuiltInBrowser()}><Icon name="play" size={13}/>内置浏览器打开</button>}{view.diff&&view.path&&!locked&&<button type="button" className="btn caution" disabled={busy} onClick={()=>void execute(async()=>{if(!await app.confirm('还原文件改动',`将丢弃 ${view.path} 的未提交更改，此操作不可撤销。`))return;await app.api.request(root+'/git/discard',{method:'POST',body:{filePath:view.path}});app.notify('已还原文件改动','ok');setRevision(i=>i+1);choose({tab:'git'});})}>还原改动</button>}{view.path&&!view.diff&&text.data&&!locked&&<button className="btn primary" type="button" disabled={busy} onClick={()=>void execute(async()=>{await attachPath(app,id,view.path!);app.notify('已加入上下文','ok');close();})}><Icon name="plus" size={13}/>加入上下文</button>}</div></article>;break;
+      const previewTag=view.diff?'逐行差异 / DIFF'
+        :kind==='html'?'页面预览 / LIVE HTML'
+        :kind==='video'?'视频预览 / VIDEO'
+        :kind==='audio'?'音频预览 / AUDIO'
+        :kind==='image'?'图片预览 / IMAGE'
+        :kind==='pdf'?'文档预览 / PDF'
+        :kind==='binary'?'本地文件 / FILE'
+        :'文件预览 / SOURCE';
+      const localActionButtons=(canReveal||canOpenLocal)?<div className="p6-file-local-actions">
+        {canReveal&&<button type="button" className="btn subtle" onClick={()=>void revealTarget()}><Icon name="folder" size={13}/>在文件管理器中定位</button>}
+        {canOpenLocal&&<button type="button" className="btn subtle" onClick={()=>void openLocally()}><Icon name="play" size={13}/>系统默认程序打开</button>}
+      </div>:null;
+      body=<article className="p6-file-view"><div className="p6-drawer-hero"><span className="p6-surface-symbol"><Icon name={view.diff?'git':'paper'} size={19}/></span><div className="fit"><p className="p6-annotation">{previewTag}{isOutside?' · 工作区外':''}</p><h2 aria-label={view.diff?'逐行差异':'文件预览'}>{basename}</h2></div></div><div className="p6-file-path"><Icon name="folder" size={13}/><code>{localInfo.data?.path??view.path}</code></div>{localActionButtons}{isMissing?<div className="p6-code-frame"><p role="status" className="aside-note" style={{padding:'12px'}}>文件不存在或已移动，无法预览。</p></div>:isHtmlPreviewable?<div className="p6-code-frame"><div className="p6-preview-bar"><div className="p6-preview-seg" role="group" aria-label="预览模式"><button type="button" aria-pressed={previewMode==='render'} onClick={()=>setPreviewMode('render')}>页面预览</button><button type="button" aria-pressed={previewMode==='source'} onClick={()=>setPreviewMode('source')}>源码</button></div><div className="flex">{previewMode==='render'&&<button type="button" className="text-btn" onClick={()=>setPreviewNonce(n=>n+1)}>刷新</button>}{!isOutside&&<button type="button" className="text-btn" disabled={busy} onClick={()=>void openInBuiltInBrowser()}>在内置浏览器打开</button>}</div></div>{previewMode==='render'?<div className="p6-html-frame-wrap"><iframe key={previewIframeUrl} className="p6-html-frame" title={`${basename??'HTML'} 实时预览`} src={previewIframeUrl} sandbox="allow-scripts allow-forms allow-modals allow-popups"/></div>:text.data?<FileView key={text.url} result={text.data} highlightLine={view.line} endLine={view.endLine}/>:<Loading error={text.error}/>}</div>
+        :!view.diff&&kind==='video'?<div className="p6-code-frame"><div className="p6-media-video-wrap"><video key={previewFullUrl} className="p6-media-video" controls preload="metadata" src={previewFullUrl}>当前视图不支持播放此视频格式。</video></div></div>
+        :!view.diff&&kind==='audio'?<div className="p6-code-frame"><div className="p6-media-audio-wrap"><audio key={previewFullUrl} className="p6-media-audio" controls preload="metadata" src={previewFullUrl}>当前视图不支持播放此音频格式。</audio></div></div>
+        :!view.diff&&kind==='image'?<div className="p6-code-frame"><div className="p6-media-image-wrap"><img key={previewFullUrl} className="p6-media-image" src={previewFullUrl} alt={basename??'图片预览'}/></div></div>
+        :!view.diff&&kind==='pdf'?<div className="p6-code-frame"><div className="p6-html-frame-wrap"><iframe key={previewFullUrl} className="p6-html-frame" title={`${basename??'PDF'} 预览`} src={previewFullUrl}/></div></div>
+        :!view.diff&&kind==='binary'?<div className="p6-code-frame"><p className="aside-note" style={{padding:'12px'}}>{localInfo.data?.isDirectory?'这是一个目录，请点击上方「在文件管理器中定位」打开查看。':'此文件类型暂不支持在侧边栏直接预览，可使用上方按钮到本地查看。'}</p></div>
+        :!view.diff&&text.data?<div className="p6-code-frame"><FileView key={text.url} result={text.data} highlightLine={view.line} endLine={view.endLine}/></div>:
+        value===undefined?<Loading error={data.error}/>:<div className="p6-code-frame"><div className="p6-code-head"><Icon name={view.diff?'git':'paper'} size={13}/><span>{basename}</span><span className="badge">{lines.length} 行</span>{diff.data?.binary&&<span className="badge warn">二进制文件</span>}{diff.data?.truncated&&<span className="badge warn">差异已截断</span>}</div>{diff.data?.binary?<p className="aside-note" style={{padding:'12px'}}>此文件为二进制内容，无法逐行展示文本差异。</p>:<div className="p6-code-grid" aria-label={view.diff?'文件差异':'文件内容'}>{lines.slice(0,lineLimit).map((line,idx)=><div className={'p6-code-line'+(view.diff&&line.startsWith('+')&&!line.startsWith('+++')?' add':view.diff&&line.startsWith('-')&&!line.startsWith('---')?' del':'')} key={idx}><span>{idx+1}</span><code>{line||' '}</code></div>)}</div>}{lines.length>lineLimit&&<button className="text-btn" type="button" onClick={()=>setLineLimit(n=>n+800)}>继续显示（剩余 {lines.length-lineLimit} 行）</button>}</div>}<div className="p6-drawer-actions"><button type="button" className="btn subtle" onClick={()=>choose({tab:view.diff?'git':'files'})}><Icon name="back" size={13}/>{view.diff?'返回审查':'返回文件列表'}</button>{isHtmlPreviewable&&!isOutside&&<button type="button" className="btn" disabled={busy} onClick={()=>void openInBuiltInBrowser()}><Icon name="play" size={13}/>内置浏览器打开</button>}{view.diff&&view.path&&!locked&&<button type="button" className="btn caution" disabled={busy} onClick={()=>void execute(async()=>{if(!await app.confirm('还原文件改动',`将丢弃 ${view.path} 的未提交更改，此操作不可撤销。`))return;await app.api.request(root+'/git/discard',{method:'POST',body:{filePath:view.path}});app.notify('已还原文件改动','ok');setRevision(i=>i+1);choose({tab:'git'});})}>还原改动</button>}{view.path&&!view.diff&&!isOutside&&text.data&&!locked&&<button className="btn primary" type="button" disabled={busy} onClick={()=>void execute(async()=>{await attachPath(app,id,view.path!);app.notify('已加入上下文','ok');close();})}><Icon name="plus" size={13}/>加入上下文</button>}</div></article>;break;
     }
     case 'review':
-      body=view.requestId?<RoomReviewCard app={app} requestId={view.requestId}/>:<p className="aside-note">未找到当前请求。</p>;break;
+      body=view.requestId?<><RoomReviewCard app={app} requestId={view.requestId}/><EditDirectories app={app} id={id}/></>:<p className="aside-note">未找到当前请求。</p>;break;
     case 'checkpoint':
       body=view.checkpoint&&<CheckpointReview key={view.checkpoint.checkpointId} app={app} checkpoint={view.checkpoint} root={root} locked={locked} back={()=>choose({tab:'git'})} changed={()=>setRevision(i=>i+1)}/>;break;
     case 'tasks':
       body=<Card title="任务账本" top={<span className="badge good">{done} / {steps.length}</span>}>{ledger.data?<>{steps.map((x,i)=><label key={x.id} className={'task-item'+(x.status==='done'?' done':'')}><input type="checkbox" checked={x.status==='done'} disabled={locked||busy} onChange={e=>void updateTask(i,'',e.target.checked)}/><span>{x.title}</span></label>)}<form className="inline-form" onSubmit={e=>{e.preventDefault();if(newTask.trim())void updateTask(-1,newTask.trim(),false);}}><input aria-label="新增任务标题" placeholder="添加一个任务" maxLength={80} value={newTask} onChange={e=>setNewTask(e.target.value)} disabled={locked||busy}/><button className="btn" aria-label="添加任务" disabled={locked||busy||!newTask.trim()}><Icon name="plus" size={14}/></button></form></>:<Loading error={ledger.error}/>}</Card>;break;
+    case 'task-log':
+      body=view.log?<TaskLog key={view.log.stepId} app={app} id={id} tool={view.log} openFile={p=>openFile(p)}/>:null;break;
     case 'terminal':
       if(disabledProvider(app,'terminal.workspace.v1')){
         body=<ServiceNotice app={app} service="terminal.workspace.v1" label="会话终端"/>;break;
       }
-      body=<div className="p6-terminal"><TerminalPanel key={id} app={app} session={s}/><details><summary>单次命令</summary><Card title="会话终端" icon="terminal"><pre className="console" aria-label="命令输出">{terminalOutput?[terminalOutput.stdout,terminalOutput.stderr,`退出码：${terminalOutput.exitCode}${terminalOutput.timedOut?' · 超时':''}`].filter(Boolean).join('\n'):'尚未运行命令。'}</pre><form className="inline-form" onSubmit={e=>{e.preventDefault();const value=command.trim();if(!value||locked)return;void execute(async()=>{if(!await app.confirm('运行本地终端命令',`将在当前会话工作区执行：\n${value}`))return;const {result}=await app.api.request<{result:Result}>(root+'/terminal',{method:'POST',body:{command:value}});setTerminalOutput(result);});}}><input aria-label="本地终端命令" placeholder="输入命令" value={command} onChange={e=>setCommand(e.target.value)} disabled={busy||locked}/><button className="btn" aria-label="运行终端命令" disabled={!command.trim()||busy||locked}><Icon name="play" size={13}/></button></form><p className="aside-note">只在你确认后通过已有终端服务执行当前输入。</p></Card></details></div>;break;
+      body=<div className="p6-terminal"><TerminalPanel key={id} app={app} session={s}/><details><summary>单次命令</summary><Card title="会话终端" icon="terminal"><pre className="console" aria-label="命令输出">{terminalOutput?[cleanOutput(terminalOutput.stdout),cleanOutput(terminalOutput.stderr),`退出码：${terminalOutput.exitCode}${terminalOutput.timedOut?' · 超时':''}`].filter(Boolean).join('\n'):'尚未运行命令。'}</pre><form className="inline-form" onSubmit={e=>{e.preventDefault();const value=command.trim();if(!value||locked)return;void execute(async()=>{if(!await app.confirm('运行本地终端命令',`将在当前会话工作区执行：\n${value}`))return;const {result}=await app.api.request<{result:Result}>(root+'/terminal',{method:'POST',body:{command:value}});setTerminalOutput(result);});}}><input aria-label="本地终端命令" placeholder="输入命令" value={command} onChange={e=>setCommand(e.target.value)} disabled={busy||locked}/><button className="btn" aria-label="运行终端命令" disabled={!command.trim()||busy||locked}><Icon name="play" size={13}/></button></form><p className="aside-note">只在你确认后通过已有终端服务执行当前输入。</p></Card></details></div>;break;
     case 'usage':
       body=<><Card title="会话用量" top={<span className="badge">{usage?'引擎报告':'未提供'}</span>}><Fact name="消息回合">{app.events.filter(e=>e.sessionId===id&&e.type==='message.user').length}{app.eventsMore?'（已载入）':''}</Fact><Fact name="上下文占用">{usage?`${usage.contextTokens.toLocaleString()} / ${usage.modelContextWindow.toLocaleString()} Token`:'当前引擎未提供可验证数据'}</Fact>{usage&&<div className="meter"><i style={{width:`${Math.min(100,100*usage.contextTokens/usage.modelContextWindow)}%`}}/></div>}<p className="aside-note">不是供应商账号余额或累计用量。</p></Card><FailoverPanel key={id+s.harnessId} app={app} root={root} locked={locked&&(s.importMode==='mirror'||!['failed','error'].includes(s.status))}/></>;break;
     case 'split':
@@ -236,7 +297,7 @@ export function RoomInspector({app,bridge,inspectorSlots=[],view,choose,close,ma
         const key=tab.slice(5);
         const slotItem=inspectorSlots.find(item=>item.registrationKey===key);
         body=slotItem&&bridge
-          ?<MountedPage key={slotItem.registrationKey} bridge={bridge} page={slotItem} app={app} context={INSPECTOR_SLOT_CONTEXT} minHeight={360}/>
+          ?<MountedPage key={slotItem.registrationKey} bridge={bridge} page={slotItem} app={app} context={slotItem.key?.startsWith('interaction.')?{...INSPECTOR_SLOT_CONTEXT,activity,canControl:s.permissionMode!=='plan'&&s.status!=='archived'&&s.importMode!=='mirror',...(slotItem.key==='interaction.web'&&autoLaunch?.kind==='web'?{autoConnectGrant:autoLaunch.grantId,...(autoLaunch.url?{autoUrl:autoLaunch.url}:{})}:{})}:INSPECTOR_SLOT_CONTEXT} minHeight={360}/>
           :<p role="status">插件检视页已停用或不可用。</p>;
         break;
       }
@@ -245,7 +306,7 @@ export function RoomInspector({app,bridge,inspectorSlots=[],view,choose,close,ma
         body=entry?<DataPanel app={app} entry={entry} onOpen={close}/>:<p role="status">插件面板已停用或不可用。</p>;
         break;
       }
-      body=<><Card title="当前接力点" icon="switch"><Fact name="当前引擎">{app.harnesses.find(h=>h.id===s.harnessId)?.displayName??s.harnessId}</Fact><Fact name="当前模型">{formatCliModelFallbackLabel(s.actualModel??s.model)??'引擎默认值'}</Fact><Fact name="连接"><span className={'badge '+(app.connected?'good':'bad')}>{app.connected?'本地在线':'本地离线'}</span></Fact></Card><Card title="任务进展" top={<button className="text-btn" type="button" onClick={()=>choose({tab:'tasks'})}>看账本 <Icon name="chevron" size={11}/></button>}><div className="meter"><i style={{width:steps.length? `${Math.floor(100*done/steps.length)}%`:'0%'}}/></div><p className="meter-label"><span>会话任务</span><span className="mono">{done} / {steps.length}</span></p>{steps.slice(0,3).map(x=><p className="task-mini" key={x.id}><Icon name={x.status==='done'?'check':'circle'} size={12}/>{x.title}</p>)}</Card><Card title="等待你处理" icon="shield"><button type="button" className="text-btn" onClick={()=>app.go('approval')}>打开审批队列 ({s.pendingApprovalCount}) <Icon name="chevron" size={11}/></button></Card></>;
+      body=<><EditDirectories app={app} id={id}/><Card title="当前接力点" icon="switch"><Fact name="当前引擎">{app.harnesses.find(h=>h.id===s.harnessId)?.displayName??s.harnessId}</Fact><Fact name="当前模型">{formatCliModelFallbackLabel(s.actualModel??s.model)??'引擎默认值'}</Fact><Fact name="连接"><span className={'badge '+(app.connected?'good':'bad')}>{app.connected?'本地在线':'本地离线'}</span></Fact></Card><Card title="任务进展" top={<button className="text-btn" type="button" onClick={()=>choose({tab:'tasks'})}>看账本 <Icon name="chevron" size={11}/></button>}><div className="meter"><i style={{width:steps.length? `${Math.floor(100*done/steps.length)}%`:'0%'}}/></div><p className="meter-label"><span>会话任务</span><span className="mono">{done} / {steps.length}</span></p>{steps.slice(0,3).map(x=><p className="task-mini" key={x.id}><Icon name={x.status==='done'?'check':'circle'} size={12}/>{x.title}</p>)}</Card><Card title="等待你处理" icon="shield"><button type="button" className="text-btn" onClick={()=>app.go('approval')}>打开审批队列 ({s.pendingApprovalCount}) <Icon name="chevron" size={11}/></button></Card></>;
   }
   return <aside ref={panel} id="inspector" className="inspector open" aria-label="会话侧录" onKeyDown={e=>{if(e.key==='Escape'&&!e.nativeEvent.isComposing){e.stopPropagation();close();}else if(e.key==='ArrowLeft'||e.key==='ArrowRight'){if(!(e.target instanceof HTMLButtonElement)||!e.target.classList.contains('inspect-tab'))return;const idx=tabs.findIndex(t=>t[0]===tab);const next=(idx+(e.key==='ArrowRight'?1:tabs.length-1)+tabs.length)%tabs.length;const nextTab=tabs[next];if(!nextTab)return;e.preventDefault();choose({tab:nextTab[0]});panel.current?.querySelector<HTMLButtonElement>('[data-tab="'+CSS.escape(nextTab[0])+'"]')?.focus();}}}><div role="separator" aria-orientation="vertical" aria-label="调整右侧工具面板宽度" title="拖拽调整宽度（双击还原）" className={`inspector-resizer${draggingInspect?' is-dragging':''}`} onPointerDown={startInspectResize} onDoubleClick={resetInspectWidth}/><div className="inspect-head"><div className="inspect-title"><div className="inspect-title-copy"><span className="inspect-kicker">INSPECTOR</span><h2>会话工具</h2></div><div className="inspect-head-actions">{(tab==='git'||tab==='files'||tab==='tasks'||tab==='overview')&&<button type="button" className="iconbtn inspect-icon-btn" aria-label="刷新" title="刷新" onClick={()=>setRevision(i=>i+1)}><Icon name="history" size={14}/></button>}<button type="button" className="iconbtn inspect-icon-btn close-inspect" aria-label="关闭侧窗" title="关闭侧窗" onClick={close}><Icon name="close" size={15}/></button></div></div><nav className="inspect-tabs" aria-label="侧录分类"><div className="inspect-tabs-row inspect-tabs-core">{coreTabs.map(([key,label])=><button type="button" className={'inspect-tab'+(key===tab?' current':'')} data-tab={key} aria-pressed={key===tab} key={key} onClick={()=>choose({tab:key})}>{label}</button>)}</div>{extTabs.length>0&&<div className="inspect-tabs-row inspect-tabs-ext" aria-label="扩展视图"><span className="inspect-ext-label">扩展</span>{extTabs.map(([key,label])=><button type="button" className={'inspect-tab inspect-tab-ext'+(key===tab?' current':'')} data-tab={key} aria-pressed={key===tab} key={key} onClick={()=>choose({tab:key})}>{label}</button>)}</div>}</nav></div><div className="inspect-body" key={tab}>{!app.connected?<p className="aside-note">本地服务未连接。</p>:body}</div></aside>;
 }

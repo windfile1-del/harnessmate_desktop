@@ -1078,24 +1078,38 @@ export class SessionManager {
     return page.events;
   }
 
-  async getSessionEventsPageAsync(sessionId: string, afterSeq = 0): Promise<{
+  async getSessionEventsPageAsync(
+    sessionId: string,
+    afterSeq = 0,
+    options?: { beforeSeq?: number; tail?: boolean; limit?: number },
+  ): Promise<{
     events: CanonicalEvent[];
     lastSeq: number;
     hasMore: boolean;
+    earliestSeq: number | null;
+    hasEarlier: boolean;
     stream: SessionDataStreamIdentity | null;
   }> {
     await this.pluginManager.ensureBootstrapped();
     const found = await findSessionWithProvider(this.pluginManager, sessionId);
     if (!found) {
-      return { events: [], lastSeq: 0, hasMore: false, stream: null };
+      return { events: [], lastSeq: 0, hasMore: false, earliestSeq: null, hasEarlier: false, stream: null };
     }
     const res = unwrapPeerServiceResult(
-      await found.provider.service.listEvents({ sessionId, afterSeq }),
+      await found.provider.service.listEvents({
+        sessionId,
+        afterSeq,
+        ...(options?.beforeSeq !== undefined ? { beforeSeq: options.beforeSeq } : {}),
+        ...(options?.tail ? { tail: true } : {}),
+        ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+      }),
     );
     return {
       events: res.events.map(eventDtoToModel),
       lastSeq: res.lastSeq,
       hasMore: res.hasMore,
+      earliestSeq: res.earliestSeq ?? (res.events.length > 0 ? res.events[0]!.seq : null),
+      hasEarlier: res.hasEarlier ?? afterSeq > 0,
       stream: res.stream,
     };
   }
@@ -1375,6 +1389,7 @@ export class SessionManager {
     if (deletedRes.deleted) {
       removeResourceOwner(this.kernelDb, 'session', id);
       this.kernelDb.deleteResourceOwner('session', id, ORCHESTRATOR_READ_ONLY_CONTRACT);
+      this.getActiveOrchestrator()?.onSessionDeleted(id);
     }
     return deletedRes.deleted;
   }

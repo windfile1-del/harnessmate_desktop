@@ -232,6 +232,7 @@ export function ParallelExecutionBoardView({
                 className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2 py-1 text-[11.5px] text-[var(--text-primary)]"
               >
                 <option value="worktree_write">Worktree 隔离写入</option>
+                <option value="shared_write">共享工作区直接写入（不隔离）</option>
                 <option value="read_only">只读调研 / 审查</option>
               </select>
             </label>
@@ -350,7 +351,7 @@ export function ParallelExecutionBoardView({
                     <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
                       <span className="font-mono-code">{sub.targetInstanceId}</span>
                       <span>·</span>
-                      <span>{sub.isolation === 'worktree_write' ? 'Worktree 隔离' : '只读模式'}</span>
+                      <span>{sub.isolation === 'worktree_write' ? 'Worktree 隔离' : sub.isolation === 'shared_write' ? '共享工作区写入' : '只读模式'}</span>
                       <span>·</span>
                       <span>权限: {PERMISSION_LABEL[sub.effectiveApprovalPolicy] ?? sub.effectiveApprovalPolicy}</span>
                     </div>

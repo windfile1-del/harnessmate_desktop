@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +15,11 @@ if (args.length && (args.length !== 2 || args[0] !== '--output-root' || !args[1]
 }
 const outputRoot = args.length ? path.resolve(args[1]) : root;
 const bundledOutDir = path.join(outputRoot, 'plugins/bundled');
+// A verification build must use current workspace contracts without overwriting production dist.
+const stagedAliases = outputRoot === root ? undefined : {
+  '@harnessmate/protocol': path.join(root, 'packages/protocol/src/index.ts'),
+  '@harnessmate/plugin-api': path.join(root, 'packages/plugin-api/src/index.ts'),
+};
 
 const banner = {
   js: 'import { createRequire as __createRequire } from "node:module"; const require = __createRequire(import.meta.url);',
@@ -45,6 +51,7 @@ const devToolsBuild = await build({
   format: 'esm',
   banner,
   bundle: true,
+  alias: stagedAliases,
   metafile: true,
   external: ['node:*'],
   logLevel: 'warning',
@@ -58,6 +65,7 @@ await build({
   format: 'esm',
   banner,
   bundle: true,
+  alias: stagedAliases,
   external: ['node:*'],
   logLevel: 'warning',
 });
@@ -87,6 +95,17 @@ for (const file of entryFiles) {
   entryPoints[path.join(pluginId, 'runtime', 'index')] = path.join(entriesDir, file);
 }
 
+if (process.platform === 'win32') {
+  const framework = path.join(process.env.SystemRoot, 'Microsoft.NET', 'Framework64', 'v4.0.30319');
+  const out = path.join(bundledOutDir, 'hm.plugin.computer-use/runtime/WindowAgent.exe');
+  execFileSync(path.join(framework, 'csc.exe'), [
+    '/nologo', '/target:winexe', '/codepage:65001', '/optimize+', '/out:' + out,
+    '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Web.Extensions.dll',
+    ...['UIAutomationClient', 'UIAutomationTypes', 'WindowsBase'].map(name => '/r:' + path.join(framework, 'WPF', name + '.dll')),
+    path.join(root, 'packages/daemon/src/plugins/interaction/WindowAgent.cs'),
+  ], { stdio: 'inherit', windowsHide: true });
+}
+
 const bundledBuild = await build({
   absWorkingDir: root,
   entryPoints,
@@ -97,6 +116,7 @@ const bundledBuild = await build({
   format: 'esm',
   banner,
   bundle: true,
+  alias: stagedAliases,
   metafile: true,
   external: ['node:*', 'node-pty'],
   logLevel: 'warning',

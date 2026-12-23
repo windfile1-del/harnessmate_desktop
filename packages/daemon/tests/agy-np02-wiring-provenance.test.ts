@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import {
   AGY_NATIVE_CONTRACT_VERSION,
@@ -216,31 +216,36 @@ describe('AGY consumer provenance policy & unforgeable guardrails (NP-02)', () =
       updatedAt: Date.now(),
     });
 
-    const orch = new OrchestratorService(store, registry);
-    orch.attachHooks({
-      isOrchestratorEnabled: () => true,
-      getGitService: () => undefined,
-      createChildSession: async () => {
-        throw new Error('should not create child session');
-      },
-      sendTurn: async () => {},
-      stopSession: async () => {},
-      emitCanonical: () => {},
-      publishAttention: () => {},
-      getTaskLedger: () => undefined,
-    });
+    vi.stubEnv('HM_ENABLE_AGY_ACP_WORKER', '0');
+    try {
+      const orch = new OrchestratorService(store, registry);
+      orch.attachHooks({
+        isOrchestratorEnabled: () => true,
+        getGitService: () => undefined,
+        createChildSession: async () => {
+          throw new Error('should not create child session');
+        },
+        sendTurn: async () => {},
+        stopSession: async () => {},
+        emitCanonical: () => {},
+        publishAttention: () => {},
+        getTaskLedger: () => undefined,
+      });
 
-    await expect(
-      orch.delegateTask('sess_parent', {
-        targetInstanceId: 'agy-personal',
-        roleTitle: 'Background Worker',
-        prompt: 'Inspect repo',
-        isolation: 'read_only',
-      }),
-    ).rejects.toMatchObject({
-      name: 'OrchestratorError',
-      code: 'E_CONSUMER_PROVENANCE_BLOCKED',
-    } satisfies Partial<OrchestratorError>);
+      await expect(
+        orch.delegateTask('sess_parent', {
+          targetInstanceId: 'agy-personal',
+          roleTitle: 'Background Worker',
+          prompt: 'Inspect repo',
+          isolation: 'read_only',
+        }),
+      ).rejects.toMatchObject({
+        name: 'OrchestratorError',
+        code: 'E_CONSUMER_PROVENANCE_BLOCKED',
+      } satisfies Partial<OrchestratorError>);
+    } finally {
+      vi.unstubAllEnvs();
+    }
 
     const failover = new FailoverCoordinator(store, registry, () => undefined);
     failover.setPolicy({
@@ -1145,3 +1150,61 @@ describe('AGY REST/WS contracts: R2 concurrent idempotency & control/approval lo
     expect(nativeNewer.json().code).toBe('NATIVE_SCHEMA_NEWER_THAN_READER');
   }, 20_000);
 });
+
+describe("official ACP worker provenance", () => {
+  it("preserves verified worker origin and binds it to a target instance", () => {
+    const agy = { instanceId: "agy-worker", driverId: "agy", authMethod: "oauth-personal" };
+    const worker = mintAgyDispatchProvenance("hm_official_acp_worker", "system", "test", agy.instanceId);
+    expect(evaluateAgyConsumerProvenance(agy, worker)).toMatchObject({ allowed: true, channel: "hm_official_acp_worker" });
+    expect(evaluateAgyConsumerProvenance({ ...agy, instanceId: "other" }, worker).allowed).toBe(false);
+    expect(evaluateAgyConsumerProvenance(agy, { ...worker }).allowed).toBe(false);
+    expect(evaluateAgyConsumerProvenance(agy, mintAgyDispatchProvenance("auto_failover", "system")).allowed).toBe(false);
+    expect(evaluateAgyConsumerProvenance(agy, mintAgyDispatchProvenance("hm_orchestrator_delegation", "system")).allowed).toBe(false);
+  });
+  it("enables signed official ACP worker by default on Windows and respects HM_ENABLE_AGY_ACP_WORKER=0", async () => {
+    if (process.platform !== 'win32') return;
+    const tmp = makeTempDir('hm-acp-default-');
+    const fakeExe = path.join(tmp, 'agy.exe');
+    fs.writeFileSync(fakeExe, 'stub');
+    const prototype = AgyAdapter.prototype as unknown as {
+      verifyOfficialAgySignature(binary: string, identity: string): Promise<boolean>;
+    };
+    const spy = vi.spyOn(prototype, 'verifyOfficialAgySignature').mockResolvedValue(true);
+    const originalEnv = process.env.HM_ENABLE_AGY_ACP_WORKER;
+    delete process.env.HM_ENABLE_AGY_ACP_WORKER;
+    try {
+      const adapter = makeAgyAdapter(tmp, 'default-on', 'oauth-personal', fakeExe);
+      expect(await adapter.canUseOfficialAcpWorker()).toBe(true);
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      vi.stubEnv('HM_ENABLE_AGY_ACP_WORKER', '0');
+      expect(await adapter.canUseOfficialAcpWorker()).toBe(false);
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+      vi.unstubAllEnvs();
+      if (originalEnv === undefined) delete process.env.HM_ENABLE_AGY_ACP_WORKER;
+      else process.env.HM_ENABLE_AGY_ACP_WORKER = originalEnv;
+    }
+  });
+});
+
+it.skipIf(process.platform !== 'win32' || process.env.HM_VERIFY_INSTALLED_AGY_SIGNATURE !== '1')(
+  'verified installed AGY signature shares one cold check across profiles and warm calls', async () => {
+    const binary = path.join(process.env.LOCALAPPDATA ?? '', 'agy', 'bin', 'agy.exe');
+    const prototype = AgyAdapter.prototype as unknown as { verifyOfficialAgySignature(binary: string, identity: string): Promise<boolean> };
+    const observe = vi.spyOn(prototype, 'verifyOfficialAgySignature');
+    vi.stubEnv('HM_ENABLE_AGY_ACP_WORKER', '1');
+    try {
+      const a = makeAgyAdapter(os.tmpdir(), 'verify-sig-a', 'oauth-personal', binary);
+      const b = makeAgyAdapter(os.tmpdir(), 'verify-sig-b', 'oauth-personal', binary);
+      const started = Date.now();
+      expect(await Promise.all([a.canUseOfficialAcpWorker(), b.canUseOfficialAcpWorker(), a.canUseOfficialAcpWorker()])).toEqual([true, true, true]);
+      const cold = Date.now() - started;
+      const warmStarted = Date.now();
+      expect(await b.canUseOfficialAcpWorker()).toBe(true);
+      console.log('Signed AGY verification: cold ' + cold + ' ms; warm ' + (Date.now() - warmStarted) + ' ms');
+      expect(observe).toHaveBeenCalledTimes(1);
+    } finally { observe.mockRestore(); vi.unstubAllEnvs(); }
+  }, 25_000,
+);

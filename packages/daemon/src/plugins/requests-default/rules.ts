@@ -1,3 +1,4 @@
+import { EditGrants } from './edit-grants.js';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import type {
@@ -336,6 +337,8 @@ export class ApprovalCenterService {
   private readonly externalAnnotators = new Map<string, ExternalApprovalAnnotator>();
 
   constructor(private readonly store: KernelKvStore, private readonly owner = APPROVAL_CENTER_PLUGIN_ID, private readonly config: Readonly<Record<string, unknown>> = {}) {}
+
+  get editGrants() { return new EditGrants(this.store,this.owner); }
 
   registerAnnotator(annotator: ExternalApprovalAnnotator): () => void {
     this.externalAnnotators.set(annotator.pluginId, annotator);

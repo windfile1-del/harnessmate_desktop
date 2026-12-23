@@ -1,4 +1,6 @@
 import { createProviderRecovery } from './provider-recovery.js';
+import { TextToolTurn } from '../interaction/text-tools.js';
+import { modelToolsContract, selectedHarnessService, type ModelToolRouter } from '../../plugin-host/builtin/harness-integration.js';
 import crypto from 'node:crypto';
 import {
   PluginApiError,
@@ -175,6 +177,8 @@ interface LiveHandleEntry {
 }
 
 interface ActiveTurnMeta {
+  textTools?: TextToolTurn;
+  interrupting?: boolean;
   runId: string;
   turnId: string;
   harnessId: string;
@@ -374,6 +378,152 @@ export function createDefaultSessionRuntimePlugin(
 
       const pendingDeltaBatches = new Map<string, Promise<unknown>>();
 
+      interface PendingToolDelta {
+        sessionId: string;
+        dataInstanceId?: string;
+        turnId: string;
+        toolCallId: string;
+        outputDelta: string;
+        diffDelta?: string;
+        summary?: string;
+        command?: string;
+        status?: string;
+        firstReceivedAt: number;
+        timer: ReturnType<typeof setTimeout> | null;
+      }
+
+      const TOOL_DELTA_WINDOW_MS = 220;
+      const MAX_TOOL_DELTA_PERSIST_CHARS = 32_768;
+      const pendingToolDeltas = new Map<string, PendingToolDelta>();
+      const persistedToolDeltaChars = new Map<string, number>();
+
+      const toolDeltaKey = (sessionId: string, toolCallId: string): string => `${sessionId}::${toolCallId}`;
+
+      const flushToolDeltaKey = (key: string): void => {
+        const entryDelta = pendingToolDeltas.get(key);
+        if (!entryDelta) return;
+        pendingToolDeltas.delete(key);
+        if (entryDelta.timer) clearTimeout(entryDelta.timer);
+        if (!active) return;
+
+        const usedChars = persistedToolDeltaChars.get(key) ?? 0;
+        const remaining = Math.max(0, MAX_TOOL_DELTA_PERSIST_CHARS - usedChars);
+        let outputDelta = entryDelta.outputDelta;
+        if (outputDelta.length > remaining) {
+          outputDelta = remaining > 0 ? outputDelta.slice(0, remaining) : '';
+        }
+        const diffDelta = entryDelta.diffDelta
+          ? entryDelta.diffDelta.slice(0, 8_192)
+          : undefined;
+        const hasMeta = Boolean(entryDelta.summary || entryDelta.command || entryDelta.status);
+        if (!outputDelta && !diffDelta && !hasMeta) return;
+
+        persistedToolDeltaChars.set(key, usedChars + outputDelta.length);
+        const meta = activeTurnMeta.get(entryDelta.sessionId);
+        const targetDataInstanceId = entryDelta.dataInstanceId ?? meta?.dataInstanceId;
+        const payload: Record<string, unknown> = {
+          toolCallId: entryDelta.toolCallId,
+          outputDelta,
+        };
+        if (diffDelta) payload.diffDelta = diffDelta;
+        if (entryDelta.summary) payload.summary = entryDelta.summary;
+        if (entryDelta.command) payload.command = entryDelta.command;
+        if (entryDelta.status) payload.status = entryDelta.status;
+
+        const task = enqueueSessionCommit(entryDelta.sessionId, async () => {
+          if (!active) return;
+          try {
+            await commitToData(entryDelta.sessionId, targetDataInstanceId, {
+              sessionId: entryDelta.sessionId,
+              events: [{ type: 'tool.call.delta', turnId: entryDelta.turnId, payload }],
+              trace: { runtimeReceivedAt: entryDelta.firstReceivedAt },
+            });
+          } catch {
+            // Best-effort live tool progress delivery
+          }
+        });
+        pendingDeltaBatches.set(entryDelta.sessionId, task);
+        void task.finally(() => {
+          if (pendingDeltaBatches.get(entryDelta.sessionId) === task) {
+            pendingDeltaBatches.delete(entryDelta.sessionId);
+          }
+        });
+      };
+
+      const pushToolDelta = (params: {
+        sessionId: string;
+        dataInstanceId?: string;
+        turnId: string;
+        toolCallId: string;
+        outputDelta?: string;
+        diffDelta?: string;
+        summary?: string;
+        command?: string;
+        status?: string;
+        receivedAt: number;
+      }): void => {
+        if (!params.toolCallId) return;
+        const key = toolDeltaKey(params.sessionId, params.toolCallId);
+        const existing = pendingToolDeltas.get(key);
+        if (existing) {
+          if (params.outputDelta) {
+            existing.outputDelta = (existing.outputDelta + params.outputDelta).slice(-4_096);
+          }
+          if (params.diffDelta) {
+            existing.diffDelta = ((existing.diffDelta ?? '') + params.diffDelta).slice(-8_192);
+          }
+          if (params.summary) existing.summary = params.summary;
+          if (params.command) existing.command = params.command;
+          if (params.status) existing.status = params.status;
+          if (params.command || params.summary || existing.outputDelta.length >= 4_096) {
+            flushToolDeltaKey(key);
+          }
+          return;
+        }
+        const created: PendingToolDelta = {
+          sessionId: params.sessionId,
+          dataInstanceId: params.dataInstanceId,
+          turnId: params.turnId,
+          toolCallId: params.toolCallId,
+          outputDelta: (params.outputDelta ?? '').slice(-4_096),
+          diffDelta: params.diffDelta?.slice(-8_192),
+          summary: params.summary,
+          command: params.command,
+          status: params.status,
+          firstReceivedAt: params.receivedAt,
+          timer: null,
+        };
+        pendingToolDeltas.set(key, created);
+        // Metadata enrichment (command/summary) flushes promptly so live status updates immediately
+        if (created.command || created.summary) {
+          flushToolDeltaKey(key);
+          return;
+        }
+        created.timer = setTimeout(() => flushToolDeltaKey(key), TOOL_DELTA_WINDOW_MS);
+        created.timer.unref?.();
+      };
+
+      const flushSessionToolDeltas = (sessionId: string, clearCounters = false): void => {
+        const prefix = `${sessionId}::`;
+        for (const key of [...pendingToolDeltas.keys()]) {
+          if (key.startsWith(prefix)) flushToolDeltaKey(key);
+        }
+        if (clearCounters) {
+          for (const key of [...persistedToolDeltaChars.keys()]) {
+            if (key.startsWith(prefix)) persistedToolDeltaChars.delete(key);
+          }
+        }
+      };
+
+      const disposeToolDeltas = (): void => {
+        for (const key of [...pendingToolDeltas.keys()]) {
+          const item = pendingToolDeltas.get(key);
+          if (item?.timer) clearTimeout(item.timer);
+        }
+        pendingToolDeltas.clear();
+        persistedToolDeltaChars.clear();
+      };
+
       const deltaCoalescer = new TextDeltaCoalescer({
         windowMs: 20,
         onFlush: (batch) => {
@@ -413,6 +563,7 @@ export function createDefaultSessionRuntimePlugin(
 
       const flushSessionDeltasAndWait = async (sessionId: string): Promise<void> => {
         deltaCoalescer.flushSession(sessionId);
+        flushSessionToolDeltas(sessionId, false);
         const pending = pendingDeltaBatches.get(sessionId);
         if (pending) await pending.catch(() => {});
       };
@@ -429,9 +580,12 @@ export function createDefaultSessionRuntimePlugin(
         }
       };
 
+      const handleDriverGeneration = (entry: LiveHandleEntry): string =>
+        `${entry.providerRunId ?? 'local'}:${runtimeRunId}:${entry.generation}`;
+
       const disposeLiveHandleEntry = async (entry: LiveHandleEntry): Promise<void> => {
         if (entry.disposed) return;
-        try { deps.requestPort.cancelSessionApprovals(entry.sessionId, 'driver_connection_stopped', undefined, `${entry.providerRunId ?? 'local'}:${entry.generation}`); } catch {}
+        try { deps.requestPort.cancelSessionApprovals(entry.sessionId, 'driver_connection_stopped', undefined, handleDriverGeneration(entry)); } catch {}
         entry.disposed = true;
         if (liveHandles.get(entry.key) === entry) {
           liveHandles.delete(entry.key);
@@ -559,17 +713,41 @@ export function createDefaultSessionRuntimePlugin(
 
         if (ev.type === 'tool.call.delta') {
           if (ev.outputDelta) deps.commandOutputHub.append(sessionId, ev.toolCallId, ev.outputDelta, 'stdout');
-          if (ev.diffDelta) deps.commandOutputHub.append(sessionId, ev.toolCallId, ev.diffDelta, 'stdout');
+          if (currentMeta || opts?.bypassNativeHold) {
+            pushToolDelta({
+              sessionId,
+              dataInstanceId: entry.dataInstanceId,
+              turnId: currentMeta?.turnId ?? ev.turnId,
+              toolCallId: ev.toolCallId,
+              outputDelta: ev.outputDelta,
+              diffDelta: ev.diffDelta,
+              summary: ev.summary,
+              command: ev.command,
+              status: ev.status,
+              receivedAt: runtimeReceivedAt,
+            });
+          }
           return;
         }
 
         if (ev.type === 'command.output.delta') {
           deps.commandOutputHub.append(sessionId, ev.toolCallId, ev.chunk, ev.stream ?? 'stdout');
+          if (currentMeta || opts?.bypassNativeHold) {
+            pushToolDelta({
+              sessionId,
+              dataInstanceId: entry.dataInstanceId,
+              turnId: currentMeta?.turnId ?? ev.turnId,
+              toolCallId: ev.toolCallId,
+              outputDelta: ev.chunk,
+              receivedAt: runtimeReceivedAt,
+            });
+          }
           return;
         }
 
         if (ev.type === 'tool.call.completed') {
-          deps.commandOutputHub.complete(sessionId, ev.toolCallId);
+          flushToolDeltaKey(toolDeltaKey(sessionId, ev.toolCallId));
+          persistedToolDeltaChars.delete(toolDeltaKey(sessionId, ev.toolCallId));
         }
 
         if (ev.type === 'model.confirmed') {
@@ -610,6 +788,10 @@ export function createDefaultSessionRuntimePlugin(
           ev.type === 'turn_block.ext'
         ) {
           deltaCoalescer.flushSession(sessionId);
+          flushSessionToolDeltas(
+            sessionId,
+            ev.type === 'turn.completed' || ev.type === 'turn.cancelled' || ev.type === 'turn.failed',
+          );
         }
 
         await enqueueSessionCommit(sessionId, async () => {
@@ -968,13 +1150,17 @@ export function createDefaultSessionRuntimePlugin(
             case 'tool.call.completed': {
               deps.commandOutputHub.complete(sessionId, ev.toolCallId);
               const hubSnap = deps.commandOutputHub.getSnapshot(sessionId, ev.toolCallId);
-              const rawOutput = ev.output ?? hubSnap?.text ?? null;
+              const rawOutput = (ev.output !== undefined && ev.output !== '' ? ev.output : undefined) ?? hubSnap?.text ?? null;
               const outputBytes = rawOutput ? Buffer.byteLength(rawOutput, 'utf8') : 0;
               const existingRes = await dataServiceRef.service.getTurnItem({
                 sessionId,
                 itemId: `tool:${ev.toolCallId}`,
               });
               const existingItem = existingRes.ok ? existingRes.value?.item ?? null : null;
+              const resolvedTitle =
+                ev.toolName && ev.toolName !== 'tool'
+                  ? ev.toolName
+                  : (existingItem?.title || ev.toolName || 'tool');
               const outputOmitted = Boolean(rawOutput && rawOutput.length > MAX_STORED_TOOL_OUTPUT_CHARS);
               const storedOutput = outputOmitted && rawOutput
                 ? rawOutput.slice(0, MAX_STORED_TOOL_OUTPUT_CHARS)
@@ -992,7 +1178,7 @@ export function createDefaultSessionRuntimePlugin(
                     turnId: ev.turnId,
                     payload: {
                       toolCallId: ev.toolCallId,
-                      toolName: ev.toolName,
+                      toolName: resolvedTitle,
                       status: ev.status,
                       output: storedOutput,
                       diff: ev.diff ?? null,
@@ -1011,13 +1197,13 @@ export function createDefaultSessionRuntimePlugin(
                     instanceId: activeTurnHarness,
                     driverId: eventHarnessKind,
                     blockType: existingItem?.blockType ?? 'tool_call',
-                    status: ev.status === 'error' ? 'error' : 'completed',
-                    title: ev.toolName,
+                    status: ev.status === 'error' ? 'error' : ev.status === 'cancelled' ? 'cancelled' : 'completed',
+                    title: resolvedTitle,
                     textBody: turnItemBody,
                     payload: {
                       ...(existingItem?.payload ?? {}),
                       toolCallId: ev.toolCallId,
-                      toolName: ev.toolName,
+                      toolName: resolvedTitle,
                       status: ev.status,
                       diff: ev.diff ?? null,
                     },
@@ -1073,7 +1259,14 @@ export function createDefaultSessionRuntimePlugin(
                   {
                     type: 'usage.updated',
                     turnId: ev.turnId ?? null,
-                    payload: { usage: merged, harnessId: eventHarnessId, contextSnapshot },
+                    payload: {
+                      usage: merged, harnessId: eventHarnessId, contextSnapshot,
+                      // Keep the additive report alongside the session snapshot for per-turn accounting.
+                      delta: {
+                        inputTokens: ev.usage.inputTokens, outputTokens: ev.usage.outputTokens,
+                        cachedTokens: ev.usage.cachedTokens, costUsd: ev.usage.costUsd,
+                      },
+                    },
                   },
                 ],
               });
@@ -1142,6 +1335,7 @@ export function createDefaultSessionRuntimePlugin(
                 (ev.supportedDecisions ??
                   entry.adapter.capabilitiesV2?.supportedApprovalDecisions ??
                   ['allow_once', 'deny']) as ApprovalDecision[];
+              const driverGeneration = handleDriverGeneration(entry);
               const approval = deps.requestPort.createAndEmitApproval({
                 session: sessionModel,
                 harnessId: eventHarnessId,
@@ -1157,7 +1351,7 @@ export function createDefaultSessionRuntimePlugin(
                 supportedDecisions,
                 questionSpec: ev.questionSpec ?? null,
                 secretSpec: ev.secretSpec ?? null,
-                driverGeneration: `${entry.providerRunId ?? 'local'}:${entry.generation}`,
+                driverGeneration,
                 providerInstanceId: entry.providerInstanceId,
                 deliver: async input => {
                   if (entry.disposed || liveHandles.get(entry.key) !== entry || !entry.nativeToGlobalApprovalId.has(ev.nativeRequestId)) return 'unavailable';
@@ -1171,6 +1365,25 @@ export function createDefaultSessionRuntimePlugin(
                   return 'acknowledged';
                 },
               });
+              if (approval.status !== 'pending' && !entry.nativeToGlobalApprovalId.has(ev.nativeRequestId)) {
+                const msg = `[session-runtime] 审批请求发生幂等冲突或未进入 pending 状态 (nativeRequestId=${ev.nativeRequestId}, driverGeneration=${driverGeneration}, approvalId=${approval.id}, status=${approval.status})`;
+                console.warn(msg);
+                await commitToData(sessionId, entry.dataInstanceId, {
+                  sessionId,
+                  events: [
+                    {
+                      type: 'diagnostic.log',
+                      turnId: ev.turnId ?? null,
+                      payload: {
+                        level: 'error',
+                        stream: 'protocol',
+                        message: msg,
+                      },
+                    },
+                  ],
+                });
+                break;
+              }
               entry.nativeToGlobalApprovalId.set(ev.nativeRequestId, approval.id);
               deps.collabPort.notifyOrchestratorChildApproval(sessionModel.id, approval.id, approval.toolName);
               break;
@@ -1206,10 +1419,6 @@ export function createDefaultSessionRuntimePlugin(
               if (meta?.settled || settledTurnIds.has(ev.turnId)) break;
               if (meta) meta.settled = true;
               recordSettledTurn(ev.turnId);
-              deps.requestPort.expireSessionApprovals(sessionId, (expired) => {
-                entry.nativeToGlobalApprovalId.delete(expired.nativeRequestId);
-                void entry.handle.resolveApproval(expired.nativeRequestId, 'deny', '轮次已结束').catch(() => {});
-              });
               const bindingRes = await dataServiceRef.service.getHarnessBinding({
                 sessionId,
                 harnessId: eventHarnessId,
@@ -1265,6 +1474,10 @@ export function createDefaultSessionRuntimePlugin(
                       },
                     }
                   : {}),
+              });
+              deps.requestPort.expireSessionApprovals(sessionId, (expired) => {
+                entry.nativeToGlobalApprovalId.delete(expired.nativeRequestId);
+                void entry.handle.resolveApproval(expired.nativeRequestId, 'deny', '轮次已结束').catch(() => {});
               });
               const completedEv = commitOut.committedEvents[0];
               if (completedEv) {
@@ -1356,10 +1569,6 @@ export function createDefaultSessionRuntimePlugin(
               if (meta?.settled || settledTurnIds.has(ev.turnId)) break;
               if (meta) meta.settled = true;
               recordSettledTurn(ev.turnId);
-              deps.requestPort.cancelSessionApprovals(sessionId, '轮次已取消', (denied) => {
-                entry.nativeToGlobalApprovalId.delete(denied.nativeRequestId);
-                void entry.handle.resolveApproval(denied.nativeRequestId, 'deny', '轮次已取消').catch(() => {});
-              });
               const now = Date.now();
               await commitToData(sessionId, entry.dataInstanceId, {
                 sessionId,
@@ -1396,6 +1605,10 @@ export function createDefaultSessionRuntimePlugin(
                     }
                   : {}),
               });
+              deps.requestPort.cancelSessionApprovals(sessionId, '轮次已取消', (denied) => {
+                entry.nativeToGlobalApprovalId.delete(denied.nativeRequestId);
+                void entry.handle.resolveApproval(denied.nativeRequestId, 'deny', '轮次已取消').catch(() => {});
+              });
               if (meta) meta.terminalStatus = 'cancelled';
               activeTurnMeta.delete(sessionId);
               if (meta?.reloadHandle) void disposeLiveHandleEntry(entry);
@@ -1408,10 +1621,6 @@ export function createDefaultSessionRuntimePlugin(
               if (meta?.settled || settledTurnIds.has(ev.turnId)) break;
               if (meta) meta.settled = true;
               recordSettledTurn(ev.turnId);
-              deps.requestPort.cancelSessionApprovals(sessionId, '轮次执行失败', (denied) => {
-                entry.nativeToGlobalApprovalId.delete(denied.nativeRequestId);
-                void entry.handle.resolveApproval(denied.nativeRequestId, 'deny', '轮次执行失败').catch(() => {});
-              });
               const failureClass = ev.failureClass || classifyTerminalFailure(ev.code, ev.message);
               const cooldownResetsAt = FAILOVER_TRIGGER_CLASSES.has(failureClass)
                 ? deps.collabPort.recordFailoverFailure(sessionId, eventHarnessId, failureClass, ev.resetAt ?? undefined)
@@ -1466,8 +1675,19 @@ export function createDefaultSessionRuntimePlugin(
                     }
                   : {}),
               });
+              deps.requestPort.cancelSessionApprovals(sessionId, '轮次执行失败', (denied) => {
+                entry.nativeToGlobalApprovalId.delete(denied.nativeRequestId);
+                void entry.handle.resolveApproval(denied.nativeRequestId, 'deny', '轮次执行失败').catch(() => {});
+              });
               if (meta) meta.terminalStatus = 'failed';
               activeTurnMeta.delete(sessionId);
+              if (meta?.reloadHandle) void disposeLiveHandleEntry(entry);
+              if (deps.collabPort.notifyOrchestratorTurnFailed) {
+                deps.collabPort.notifyOrchestratorTurnFailed(sessionId, ev.message);
+              } else {
+                deps.collabPort.notifyOrchestratorTurnCancelled(sessionId);
+              }
+              deps.collabPort.notifyOrchestratorParentIdle(sessionId);
               if (ev.code === 'invalid_thinking_signature') {
                 const bRes = await dataServiceRef.service.getHarnessBinding({
                   sessionId,
@@ -1710,6 +1930,7 @@ export function createDefaultSessionRuntimePlugin(
         // pass the liveHandles ownership fence instead of being dropped.
         liveHandles.set(key, entry);
         entry.unsubscribe = handle.onEvent((ev) => {
+          if (activeTurnMeta.get(entry.sessionId)?.textTools?.consume(ev)) return;
           void handleAdapterEvent(entry, ev).catch(error => {
             const meta = activeTurnMeta.get(entry.sessionId);
             if (meta && 'turnId' in ev && ev.turnId === meta.turnId) {
@@ -2263,6 +2484,32 @@ export function createDefaultSessionRuntimePlugin(
             legacyOpts?.verifyNativeDispatch?.();
 
             const bufferedPreSendEvents: Array<{ type: string; payload: Record<string, unknown> }> = [];
+            let toolHint = '';
+            if (!strictReadOnly && !cliCmd && !nativeSkill && !isMaintenance && !expectedNativeHandle &&
+                sessionDto.permissionMode !== 'plan' && sessionDto.importMode !== 'mirror') {
+              const sessionId = sessionDto.id;
+              const getRouter = () => selectedHarnessService<ModelToolRouter>(pluginManager, modelToolsContract, { sessionId })?.interactions;
+              const router = getRouter();
+              const tools = entry.pluginToolLease?.interactions ?? router?.list(sessionId);
+              if (router && tools?.length) {
+                const current = () => active && !turnMeta.settled && !turnMeta.interrupting &&
+                  activeTurnMeta.get(sessionId) === turnMeta && !entry.disposed &&
+                  liveHandles.get(entry.key) === entry;
+                const authorized = () => current() && getRouter() === router;
+                if (entry.pluginToolLease?.interactions) {
+                  entry.pluginToolLease.interactionCurrent = authorized;
+                  toolHint = '\n\n[HarnessMate] For the user-authorized sidebar use MCP tool ' + tools.map(t=>t.name).join(', ') + '.';
+                } else {
+                  turnMeta.textTools = new TextToolTurn(tools, router, sessionId, entry.harnessId, turnId, current, authorized,
+                    event => handleAdapterEvent(entry, event),
+                    async text => {
+                      if (current()) await entry.handle.sendTurn({ turnId, text, model: turnMeta.model,
+                        permissionMode: sessionDto.permissionMode as PermissionMode });
+                    });
+                  toolHint = turnMeta.textTools.prompt();
+                }
+              }
+            }
             const releaseDispatch = entry.handle.acquireTurnDispatch?.();
             dispatchStarted = true;
             const finalDriver = await dispatchTurn(
@@ -2270,7 +2517,7 @@ export function createDefaultSessionRuntimePlugin(
               { id: sessionDto.harnessId, kind: sessionDto.harnessKind },
               {
                 turnId,
-                text: effectiveText,
+                text: effectiveText + toolHint,
                 attachments: req.attachments as never,
                 ...(expectedNativeHandle
                   ? {}
@@ -2493,6 +2740,8 @@ export function createDefaultSessionRuntimePlugin(
           if (!active) {
             return peerErr('plugin_disabled', `默认会话运行插件 (${runtimeInstanceId}) 已停用`);
           }
+          const cancelling = activeTurnMeta.get(req.sessionId);
+          if (cancelling) cancelling.interrupting = true;
           await Promise.race([
             flushSessionDeltasAndWait(req.sessionId),
             new Promise<void>((r) => { const t = setTimeout(r, 1000); t.unref?.(); }),
@@ -3046,6 +3295,7 @@ export function createDefaultSessionRuntimePlugin(
           }
           entry.handle.releaseHeldTurn?.(turnId);
           deltaCoalescer.flushSession(binding.sessionId);
+          flushSessionToolDeltas(binding.sessionId, true);
 
           let dataServiceRef;
           try {
@@ -3154,7 +3404,15 @@ export function createDefaultSessionRuntimePlugin(
               entry.nativeToGlobalApprovalId.delete(denied.nativeRequestId);
               void entry.handle.resolveApproval(denied.nativeRequestId, 'deny', '轮次已结束').catch(() => {});
             });
-            deps.collabPort.notifyOrchestratorTurnCancelled(binding.sessionId);
+            const isFailed = settlement.kind === 'disconnected' || settlement.outcome === 'failed';
+            if (isFailed && deps.collabPort.notifyOrchestratorTurnFailed) {
+              const failMsg = settlement.kind === 'disconnected'
+                ? settlement.reason
+                : (settlement.message ?? 'Native turn failed');
+              deps.collabPort.notifyOrchestratorTurnFailed(binding.sessionId, failMsg);
+            } else {
+              deps.collabPort.notifyOrchestratorTurnCancelled(binding.sessionId);
+            }
             deps.collabPort.notifyOrchestratorParentIdle(binding.sessionId);
           } else {
             deps.requestPort.expireSessionApprovals(binding.sessionId, (expired) => {
@@ -3175,6 +3433,7 @@ export function createDefaultSessionRuntimePlugin(
         getActiveTurnId: (sessionId) => activeTurnMeta.get(sessionId)?.turnId,
         flushSessionDeltas: (sessionId) => {
           deltaCoalescer.flushSession(sessionId);
+          flushSessionToolDeltas(sessionId, false);
         },
         getLiveHandleInfo: (sessionId, harnessId) => {
           const entry = liveHandles.get(handleKey(sessionId, harnessId));
@@ -3238,6 +3497,7 @@ export function createDefaultSessionRuntimePlugin(
         deps.onControllerReady?.(null);
         deltaCoalescer.flushAll();
         deltaCoalescer.dispose();
+        disposeToolDeltas();
         deps.requestPort.expireSessionApprovals();
         const entries = [...liveHandles.values()];
         liveHandles.clear();

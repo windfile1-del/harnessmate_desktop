@@ -61,6 +61,8 @@
 - `history.import.v1`
 - `history.source.v1`
 - `hm.session-data.v1`
+- `interaction.web.v1`
+- `interaction.windows.v1`
 - `ledger`
 - `legacy.compat.v1`
 - `management.view.v1`
@@ -83,6 +85,7 @@
 - `session.failover.v1`
 - `session.handoff.v1`
 - `session.inbox.v1`
+- `session.interaction.internal`
 - `session.ledger.v1`
 - `session.manager.internal`
 - `session.model-tools.v1`

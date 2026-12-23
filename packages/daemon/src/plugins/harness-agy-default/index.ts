@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -271,8 +272,6 @@ function wrapAgyAdapterLifecycle(
 export function createAgyDriverPlugin(
   params: CreateAgyDriverPluginParams,
 ): Omit<HostPlugin, 'id' | 'enabled' | 'revision'> {
-  let runSeq = 0;
-
   return {
     provides: [
       HARNESS_DRIVER_CONTRACT,
@@ -291,7 +290,7 @@ export function createAgyDriverPlugin(
       const isPrimaryInstance =
         providerInstanceId === HARNESS_AGY_DEFAULT_INSTANCE_ID ||
         providerInstanceId === HARNESS_AGY_PLUGIN_ID;
-      const runId = `agy-run-${++runSeq}`;
+      const runId = ctx.runId ?? `agy-run-${randomUUID()}`;
       let accepting = true;
       let configRevision = 1;
 
@@ -1729,7 +1728,9 @@ export function createAgyDriverPlugin(
             const authState = authService.getState(entry.profileInstanceId);
             instances.push({
               identity: buildIdentityFor(entry.harnessId),
-              profile: toProfileSummaryDto(profile),
+              profile: toProfileSummaryDto(profile.isolationMode==='profile_isolated' && !profile.geminiDir
+                ? {...profile,geminiDir:resolveAgyProfileDirectories(instanceProfilesRootDir,profile.instanceId).geminiDir}
+                : profile),
               authState: toAuthStateDto(authState, providerInstanceId, entry.profileInstanceId),
               configRevision,
             });

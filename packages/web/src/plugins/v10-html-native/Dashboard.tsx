@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { Session } from '@harnessmate/protocol';
-import { getCliEngineVisual } from './engine-profiles';
+import { EngineLogo } from './brand-icons';
 import { sceneFor } from './WorkSignal';
 import { Landscape } from './Landscape';
 import { AtelierSelect } from './AtelierSelect';
@@ -12,12 +12,16 @@ const filters = ['最近', '运行中', '草稿', '置顶'] as const;
 const actions: ReadonlyArray<readonly [PageId, string, string, string?, string?]> = [
   ['tool-detail', 'switch', '多引擎对比', 'arena'],
   ['tool-detail', 'paper', '提示词模板', 'templates'],
-  ['import', 'download', '导入会话'],
   ['parallel', 'git', '并行工作台'],
-  ['ledger', 'paper', '任务账本'],
-  ['tools', 'plugin', '工作工具'],
+  ['import', 'download', '导入会话'],
+  ['tool-detail', 'git', 'Git 工作树', 'worktrees'],
+  ['tool-detail', 'wave', '账号与用量', 'usage'],
+  ['connect', 'spark', 'AGY 工作台', undefined, 'agy'],
+  ['tool-detail', 'columns', '桌面浏览器', 'desktop'],
   ['connect', 'nodes', 'MCP 服务', undefined, 'mcp'],
   ['connect', 'phone', '移动配对', undefined, 'mobile'],
+  ['connect', 'plugin', '插件管理', undefined, 'plugins'],
+  ['tools', 'settings', '全部工具'],
 ];
 const needsReview = (s: Session) => s.pendingApprovalCount > 0 || s.status === 'awaiting_approval';
 const time = new Intl.DateTimeFormat('zh-CN', {month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
@@ -117,9 +121,8 @@ export function Dashboard({app, draftIds, open, onNew}: {
           <section className="desk-panel"><header><h2>引擎 <small>{app.connected?ready.length+' 个就绪':'离线'}</small></h2>
             <button className="text-btn" onClick={()=>app.go('connect')}>管理引擎 <Icon name="chevron" size={12}/></button></header>
             <div className="desk-engine-list">{[...app.harnesses].sort((a,b)=>Number(b.health==='ready')-Number(a.health==='ready')).map(h=>{
-              const visual = getCliEngineVisual(h.kind, h.id);
               return <button key={h.id} className="desk-row" onClick={()=>app.go('engine-detail',h.id)}>
-                <span className={`eng-icon ${visual.toneClass}`} data-engine={h.kind}><Icon name={visual.icon} size={13}/></span>
+                <EngineLogo kind={h.kind} id={h.id} size={16}/>
                 <span className="desk-label"><strong>{h.displayName}</strong></span>
                 <small className={app.connected&&h.health==='ready'?'desk-good':''}>{!app.connected?'离线':h.health==='ready'?'已就绪':'查看状态'}</small>
                 <Icon name="chevron" size={12}/>

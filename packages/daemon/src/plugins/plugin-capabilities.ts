@@ -32,6 +32,8 @@ export type ToolDescriptor =
     };
 
 export interface PluginToolLease {
+  interactions?: import('./interaction/tools.js').ActionTool[];
+  interactionCurrent?: () => boolean;
   readonly sessionId: string;
   readonly workspaceId: string;
   readonly harnessId: string;
