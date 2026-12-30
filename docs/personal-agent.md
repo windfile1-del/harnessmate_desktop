@@ -81,3 +81,16 @@ bash mobile/personal-agent/build.sh
 java -jar "$ANDROID_TEST_TOOLS/ecj.jar" -proc:none -1.8 -d "$ANDROID_TEST_TOOLS/jvm" -cp "$ANDROID_TEST_TOOLS/android-json.jar" mobile/personal-agent/src/dev/wind/mate/sync/MateSync.java mobile/personal-agent/test/LinkSmoke.java
 node scripts/personal-agent/android.mjs "$pkg"
 ~~~
+
+## Android 界面回环
+
+从上面的宿主与 Android 工具构建完成后，在仓库根目录运行以下命令。第一次从 Maven Central 和 Google Maven 拉取约 540 MB 测试依赖，逐项校验 SHA-256。使用专用缓存目录，重复运行可离线复用。
+
+~~~bash
+export ROBO_TOOLS="$TMPDIR/robo"
+bash mobile/personal-agent/test/activity.sh "$pkg"
+~~~
+
+脚本通过 ZIP 收件箱安装插件，在 Robolectric API 34 中运行伴侣的 MateActivity、Cache 和 MateSync 代码。测试依次操作配对页、历史、发送框、任务和断开按钮。在本地回环转发器上切断网络，离线发送并销毁重建 Activity，验证离线历史、恢复后的单次派发和回复、手机停止任务及桌面撤销连接。两端通过 HTTPS 通信。临时邀请只经测试进程的标准输入传递。
+
+本项使用模拟模型与 JVM 上的 Android 框架。测试中只用临时 AES 密钥替代平台 Keystore 的取钥方法，运行伴侣实际的加解密和 SQLite 读写。测试文件不进入 APK。这个结果不覆盖真机安装、Android Keystore 实现、物理网络、原版 Mate 应用或真实模型。
