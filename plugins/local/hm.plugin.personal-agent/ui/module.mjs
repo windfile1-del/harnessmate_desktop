@@ -308,26 +308,27 @@ export function mount({container,bridge}) {
     button(line,'打开网页',async()=>{const r=await local({op:'open',url:link.value});notice('已打开 · '+JSON.parse(r.snapshot).title)})
     button(line,'关闭浏览器',async()=>{await local({op:'close'});notice('已关闭')})
     const mobile=card(feed,'手机同步')
-    hint(mobile,'用手机浏览器扫码后，可查看完整共享对话并派发和停止任务。二维码两分钟内单次有效，请勿转发。网页授权有效期 30 天。')
+    hint(mobile,'手机浏览器扫码，或将链接粘贴到 Mate 伴侣。可查看完整共享对话、派发和停止任务。邀请两分钟内单次有效，请勿转发。授权有效期 30 天。')
     const devices=admin.devices.map(d=>[d.id,check(mobile,'允许已配对设备使用原生同步接口 · '+d.name,p.devices.includes(d.id))])
     if(devices.length)hint(mobile,'原生接口需要手机 App 支持该协议。当前版本可用下方网页入口。')
     if(admin.remoteUrl) {
       const box=node(mobile,'div')
       button(box,'生成手机二维码',async()=>{
-        const {url,cells,expiry}=await local({op:'invite'})
+        const {url,cells,expiry,fingerprint}=await local({op:'invite'})
         qr.replaceChildren()
         const canvas=node(qr,'canvas'),n=cells.length
         canvas.width=canvas.height=(n+8)*5
         const g=canvas.getContext('2d')
         g.fillStyle='white';g.fillRect(0,0,canvas.width,canvas.height);g.fillStyle='black'
         cells.forEach((r,i)=>r.forEach((v,j)=>{if(v)g.fillRect((j+4)*5,(i+4)*5,5,5)}))
+        hint(qr,'核对桌面证书 SHA-256 · '+fingerprint)
         const copy=node(qr,'input',null,'wide')
         copy.readOnly=true;copy.value=url;copy.setAttribute('aria-label','一次性配对链接')
         copy.onclick=()=>copy.select()
         clearTimeout(expiryTimer);expiryTimer=setTimeout(()=>qr.replaceChildren(),Math.max(0,expiry-Date.now()))
       })
       const qr=node(box,'div')
-    }else hint(mobile,'需要在「移动配对」启用手机信任的 HTTPS 地址，启用后刷新。')
+    }else hint(mobile,'需要在「移动配对」启用 HTTPS 地址，启用后刷新。')
     for(const device of admin.links) {
       const r=row(mobile)
       node(r,'span',device.label+' · '+date(device.expiry)+' 到期')
@@ -379,7 +380,7 @@ export function mount({container,bridge}) {
   }
   async function init() {
     if(phone&&location.hash) {
-      const code=location.hash.slice(1)
+      const code=location.hash.slice(1).split('.')[0]
       history.replaceState(null,'',location.pathname)
       try{await api('/link',{code})}catch(e){notice(e.message);lock();return}
     }

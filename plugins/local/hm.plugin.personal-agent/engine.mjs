@@ -50,6 +50,7 @@ export class Engine {
     this.db=db
     this.browser=browser
     this.inFlight=new Set()
+    this.sending=new Set()
     this.closed=false
     this.lastError=''
     this.data=(method,arg)=>call(ctx,'session.data.v1',method,arg)
@@ -98,7 +99,7 @@ export class Engine {
       const id=j.target.id
       if(j.due>Date.now() || j.state==='waiting' || seen.has(id)) continue
       seen.add(id)
-      if(this.inFlight.has(id)) continue
+      if(this.inFlight.has(id)||(!j.request && this.sending.has(id))) continue
       if(profile.paused && ['queued','scheduled','tool'].includes(j.state)) continue
       this.inFlight.add(id)
       this.process(j).catch(e=>{
@@ -190,7 +191,8 @@ export class Engine {
     if(!request)return
     // Some drivers settle sendTurn only after generation. The polling loop
     // must remain free to interrupt the recorded turn in the meantime.
-    void this.dispatch(j,request).catch(e=>{if(!this.closed)this.lastError=note(e)})
+    this.sending.add(id)
+    void this.dispatch(j,request).catch(e=>{if(!this.closed)this.lastError=note(e)}).finally(()=>this.sending.delete(id))
   }
   async dispatch(j,request) {
     const id=j.target.id

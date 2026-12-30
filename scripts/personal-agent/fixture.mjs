@@ -1,5 +1,4 @@
-import os from "node:os"
-try { os.networkInterfaces() } catch { console.log("Fixture only: unavailable interface enumeration, using empty list"); os.networkInterfaces=()=>({}) }
+import "./cloud-test.cjs"
 import { createDaemon } from '../../packages/daemon/dist/server/app.js'
 import { mkdtempSync, rmSync, mkdirSync, copyFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'

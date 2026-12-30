@@ -127,12 +127,14 @@ export function apply(ctx) {
         check(p.home && info?.remoteUrl?.startsWith('https://'),'请先创建个人会话，并在移动配对启用可信 HTTPS')
         const code=token()
         invitation={digest:hash(code),expiry:Date.now()+120000}
-        const url=new URL(prefix+'/phone',info.remoteUrl).href+'#'+code
+        const fingerprint=String(info.tlsFingerprint256||'').replaceAll(':','').toLowerCase()
+        check(/^[a-f0-9]{64}$/.test(fingerprint),'无法获取桌面证书指纹')
+        const url=new URL(prefix+'/phone',info.remoteUrl).href+'#'+code+'.'+fingerprint
         const qr=qrcode(0,'M')
         qr.addData(url)
         qr.make()
         const cells=Array.from({length:qr.getModuleCount()},(_,r)=>Array.from({length:qr.getModuleCount()},(_,c)=>qr.isDark(r,c)))
-        return {url,cells,expiry:invitation.expiry}
+        return {url,cells,fingerprint,expiry:invitation.expiry}
       }
       case 'revoke':
         invitation=null
