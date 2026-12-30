@@ -1,3 +1,4 @@
+import { backfill } from './archive.mjs'
 import { qrcode } from './qr.mjs'
 import { readFileSync } from 'node:fs'
 import { randomBytes, randomUUID } from 'node:crypto'
@@ -73,7 +74,7 @@ export function apply(ctx) {
     const b=req.body,p=db.read(s=>s.profile)
     switch(b.op) {
       case 'create': {
-        check(!creating && (!b.home||!p.home),'正在创建或已绑定',409)
+        check(typeof b.home==='boolean' && !creating && (!b.home||!p.home),'正在创建或已绑定',409)
         creating=true
         try {
           const session=await engine.create(string(b.template,180),b.home?'Mate · 个人 Agent':b.title)
@@ -83,6 +84,23 @@ export function apply(ctx) {
           })
           return {session}
         } finally {creating=false}
+      }
+      case 'inspect': {
+        const target=allowed(p,string(b.sessionId,180))
+        check(target,'未授权的目标',403)
+        const session=await engine.validate(target)
+        const {active}=await engine.runtime('getTurnStatus',{sessionId:target.id})
+        return {sessionId:target.id,status:session.status,pending:session.pendingApprovalCount,turnId:active?.turnId}
+      }
+      case 'interrupt': {
+        const target=allowed(p,string(b.sessionId,180))
+        check(target,'未授权的目标',403)
+        await engine.validate(target)
+        const {active}=await engine.runtime('getTurnStatus',{sessionId:target.id})
+        check(active && active.turnId===b.turnId,'原轮次已结束，请刷新',409)
+        const receipt=await engine.runtime('interrupt',{sessionId:target.id,reason:'desktop-user'})
+        db.write(s=>s.message('system','已向 '+target.title+' 请求停止当前轮次'))
+        return receipt
       }
       case 'configure': {
         const [catalog,info]=await Promise.all([engine.catalog(),remote()])
@@ -97,7 +115,10 @@ export function apply(ctx) {
         const memory=b.memory?string(b.memory,4000):''
         db.write(s=>{
           check(s.profile.version===b.version,'设置已变化，请刷新后重试',409)
-          s.configure({targets,devices,origins,memory,autoWake:b.autoWake===true})
+          s.configure({targets,devices,origins,memory,autoWake:b.autoWake===true,allowHistory:b.allowHistory===true})
+          if(!s.profile.autoWake)for(const j of s.jobs()){
+            if(j.wakeDepth>0 && ['scheduled','queued'].includes(j.state))engine.cancel(s,j)
+          }
         })
         if(JSON.stringify(origins)!==JSON.stringify(p.origins))browser.close()
         break
@@ -146,6 +167,13 @@ export function apply(ctx) {
     return {ok:true}
   })
 
+  route('POST','/history','authenticated',req=>{
+    const actor=who(req,db)
+    return db.write(s=>{
+      check(actor==='desktop'||(actor.startsWith('device:')&&s.profile.allowHistory),'尚未授权导入历史',403)
+      return backfill(s,req.body)
+    })
+  })
   function sync(req) {
     const actor=who(req,db)
     const after=Number(req.query?.after||0)

@@ -71,11 +71,11 @@ export function repository(db) {
       return {events,more:events.length<rows.length,cursor:events.at(-1)?.seq??after}
     }
     function recent(n) {
-      return tx.query("SELECT body FROM pa_feed WHERE json_extract(body,'$.kind')='message' ORDER BY seq DESC LIMIT ?",[n]).map(parse).reverse()
+      return tx.query("SELECT f.body FROM pa_feed f LEFT JOIN pa_jobs j ON j.id=json_extract(f.body,'$.taskId') WHERE json_extract(f.body,'$.kind')='message' AND (j.state IS NULL OR j.state IN ('done','failed','uncertain')) ORDER BY f.seq DESC LIMIT ?",[n]).map(parse).reverse()
     }
     function once(who, command, run) {
       const key = who + ':' + string(command.id,100)
-      const digest = hash(JSON.stringify(command))
+      const digest = hash(JSON.stringify(command,Object.keys(command).sort()))
       const prior = tx.get('SELECT * FROM pa_receipts WHERE id=?',[key])
       if(prior) {
         check(prior.digest===digest,'此请求 ID 已用于不同操作',409)

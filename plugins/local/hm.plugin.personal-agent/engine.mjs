@@ -23,7 +23,7 @@ function prompt({profile:p,recent},j) {
   if(j.target.id!==p.home.id) return j.text
   const ops = [
     '只在需要使用下列专属能力时，整个回答只输出一个 JSON 对象，不附代码围栏。每轮仅一步，等结果后再汇报。通用格式 {"mate":"'+j.nonce+'","action":"..."}。',
-    'action=recall，字段 query 可搜索历史。action=status 可列出委派任务。action=stop 加 taskId 仅能停止本次或先前由你委派的任务。',
+    'action=recall，字段 query 可搜索历史。action=status 可列出活动任务、授权会话和审批状态。action=stop 加 taskId 可停止经个人 Agent 派发到工作会话的未完成任务。',
     p.targets.length?'action=dispatch，字段 sessionId 和 text，限以下会话 '+JSON.stringify(p.targets.map(({id,title})=>({id,title})))+'，自动等待结果。':'',
     p.origins.length?'action=browser，加 op=open(url)、read、click(index)、type(index,text)、enter(index)、scroll 或 back。括号内参数是独立字段。仅操作以下站点 '+JSON.stringify(p.origins):'',
     p.autoWake && j.wakeDepth<3?'action=wake，字段 minutes(1至43200整数) 和 text 安排后续检查。每个任务只允许安排一次。':'',
@@ -146,6 +146,15 @@ export class Engine {
       }
       if(!j.turnId) this.db.write(s=>{const current=s.job(j.id);if(!current.turnId)this.record(s,current,receipt)})
       if(receipt.status==='running') {
+        if(active?.turnId===receipt.turnId && j.state!=='stopping') {
+          const session=await this.data('getSession',{sessionId:id}).catch(()=>null)
+          if(this.closed)return
+          const approval=session?.session?.status==='awaiting_approval'||session?.session?.pendingApprovalCount>0
+          if(!!j.approval!==approval)this.db.write(s=>{
+            const current=s.job(j.id)
+            if(current.state==='running')s.save({...current,approval})
+          })
+        }
         if(j.state==='stopping' && active?.turnId===receipt.turnId && active.requestId===requestId) {
           await this.runtime('interrupt',{sessionId:id,reason:'personal-agent-stop'})
         }
@@ -254,6 +263,7 @@ export class Engine {
     if(!j || terminal.includes(j.state))return
     const result=String(text).slice(0,500000)
     j.state=state
+    j.approval=false
     j.request=null
     j.output=null
     j.input=null
@@ -279,6 +289,17 @@ export class Engine {
   async tool(j) {
     const o=j.output
     const profile=this.db.read(s=>s.profile)
+    if(o.action==='status') {
+      const sessions=(await this.catalog()).filter(t=>allowed(profile,t.id))
+      if(this.closed)return
+      this.db.write(s=>{
+        const now=s.job(j.id)
+        if(now?.state!=='tool')return
+        const tasks=s.jobs().filter(a=>a.target.id!==s.profile.home.id).map(a=>({taskId:a.id,state:a.state,text:a.text.slice(0,240)}))
+        this.next(s,now,JSON.stringify({sessions,tasks}))
+      })
+      return
+    }
     if(o.action==='browser') {
       check(profile.origins.length,'尚未授权浏览器站点')
       this.db.write(s=>{
@@ -304,11 +325,9 @@ export class Engine {
         const wake=s.enqueue({text:string(o.text),source:'mate',due:Date.now()+o.minutes*60000,wakeDepth:j.wakeDepth+1})
         j.wakeId=wake.id
         this.next(s,j,'已安排唤醒 '+wake.id+' '+new Date(wake.due).toISOString())
-      } else if(o.action==='status') {
-        this.next(s,j,JSON.stringify(s.jobs().filter(a=>a.parent).map(a=>[a.id,a.state,a.text.slice(0,240)])))
       } else if(o.action==='stop') {
         const task=s.job(string(o.taskId,80))
-        check(task?.parent,'只可停止由 Mate 委派的任务')
+        check(task && !terminal.includes(task.state) && p.targets.some(t=>same(t,task.target)),'只可停止 Mate 派发到已授权工作会话的活动任务')
         this.cancel(s,task)
         this.next(s,j,'已请求停止 '+task.id)
       } else if(o.action==='recall') {

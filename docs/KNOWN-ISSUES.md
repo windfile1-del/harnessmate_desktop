@@ -36,3 +36,11 @@
 
 - **范围**：`core.harness.hm`（排查未收尾于 `2026-12-26`）
 - **根因**：产物已含 `fetchCompatibleModels` 且独立 Node 请求 `http://127.0.0.1:3425/v1/models` 可返回 63 个模型，但 Electron daemon 内 `GET /api/v1/harnesses?refresh=1` 仍返回兜底 `modelCount: 1`，待排查回退分支。
+
+## #15 受限 Linux 环境中读取网络接口失败
+
+- 受限容器禁止 uv_interface_addresses 时，远程插件读取网卡地址会抛错，移动配对和 TLS 设置可能返回 500。仅在个人 Agent 测试进程中将无权枚举的网卡列表置空。正式环境需要允许宿主读取网卡，未改动原有远程插件。
+
+## #16 个人 Agent 尚未接入私有 Android 主工程
+
+- 独立伴侣和原生配对协议已交付。缺少当前私有移动端源码，原 App 聊天入口、历史适配和升级签名仍需在该工程接入。参考 [personal-agent.md](personal-agent.md)。

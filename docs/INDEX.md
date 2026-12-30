@@ -27,6 +27,7 @@
 
 | 主题 | 文档 | 说明 |
 | --- | --- | --- |
+| 个人 Agent | [personal-agent.md](personal-agent.md) | 专属会话、任务、手机与 Android 接入及复现 |
 | 插件自定义与热更新 | [plugin-api/desktop-plugin-customization.md](plugin-api/desktop-plugin-customization.md) | `plugin-inbox` 一键热更新（`pnpm publish:plugin-update`）及 `hm_plugin_project` 定制/回退 |
 | 插件源码监听热重载 | [plugin-api/plugin-development-watch.md](plugin-api/plugin-development-watch.md) | `--watch-plugins` / `Start-HarnessMate-Dev.cmd` 自动增量构建 |
 | 插件管理与开发工具 | [plugin-api/management-development.md](plugin-api/management-development.md) | Management / Developer Tools API 与示例 |

@@ -101,6 +101,7 @@ export function mount({container,bridge}) {
   }
   function lock() {
     locked=true
+    $('text').value='';$('search').value='';$('target').replaceChildren();$('run').replaceChildren()
     for(const id of pending.keys())forget(id)
     jobs.clear();messages.length=0
     $('control').replaceChildren();$('box').hidden=true;root.querySelector('nav').hidden=true
@@ -143,7 +144,7 @@ export function mount({container,bridge}) {
         if(dead)return
         if(page&&(page.agentId!==res.agentId||page.client!==res.client)){location.reload();return}
         const start=!page
-        const settings=start||page.version!==res.version
+        const settings=start||page.version!==res.version||(!phone&&!admin)
         page=res
         if(start) {
           try{for(const k of Object.keys(localStorage))if(k.startsWith(key())){
@@ -206,7 +207,7 @@ export function mount({container,bridge}) {
     const run=$('run');run.replaceChildren()
     const first=active.find(j=>j.state!=='scheduled')
     if(first) {
-      node(run,'span',labels[first.state]+' · '+first.text,'muted')
+      node(run,'span',(first.approval?'等待审批，请打开原会话':labels[first.state])+' · '+first.text,'muted')
       button(run,'停止',()=>cancel(first),'bad')
     }
     if(tab==='jobs') {
@@ -215,7 +216,7 @@ export function mount({container,bridge}) {
       for(const j of list.slice(0,limit)) {
         const c=node(feed,'div',null,'card')
         const r=row(c)
-        node(r,'span',labels[j.state],j.state==='done'?'ok':j.state==='failed'||j.state==='uncertain'?'bad':'tag')
+        node(r,'span',j.approval?'等待审批':labels[j.state],j.state==='done'?'ok':j.state==='failed'||j.state==='uncertain'?'bad':'tag')
         node(r,'b',j.target.title)
         node(r,'small',date(j.due)+(j.repeat?' · 每 '+j.repeat/60000+' 分钟':'')+(j.parent?' · 委派':''))
         node(c,'p',j.text,'bubble')
@@ -237,7 +238,7 @@ export function mount({container,bridge}) {
     for(const m of history.slice(-limit)) {
       const a=node(feed,'article',null,m.role)
       const j=jobs.get(m.taskId)
-      const label=m.role==='user'?({phone:'我 · 手机',desktop:'我 · 桌面',harness:'我 · 原会话'}[m.source]||'我'):m.role==='assistant'?(j?.target.id===page.home.id||!j?'Mate':j.target.title):'动态'
+      const label=m.role==='user'?({phone:'我 · 手机',desktop:'我 · 桌面',harness:'我 · 原会话',archive:'我 · 导入记录'}[m.source]||'我'):m.role==='assistant'?(j?.target.id===page.home.id||!j?'Mate':j.target.title):'动态'
       node(a,'span',label+'   '+date(m.at)+(j&&m.role==='user'?'   '+labels[j.state]+(j.state==='scheduled'?' · '+date(j.due):''):''),'label')
       node(a,'div',m.text,'bubble')
     }
@@ -278,6 +279,21 @@ export function mount({container,bridge}) {
     memory.rows=3;memory.placeholder='例如：用中文回答。汇报任务时先写结论。';memory.maxLength=4000;memory.value=p.memory
     const auto=check(a,'允许 Mate 主动安排后续检查',p.autoWake)
     hint(a,'每个任务最多一次，连续最多三次，可在任务页取消。定时任务仍由你手动设置。')
+    const monitor=card(feed,'已授权会话')
+    for(const session of [p.home,...p.targets]) {
+      const r=row(monitor)
+      node(r,'span',session.title,'spacer')
+      button(r,'查看',()=>openSession(session.id))
+      button(r,'检查状态',async()=>{
+        r.querySelectorAll('.status').forEach(el=>el.remove())
+        const t=await local({op:'inspect',sessionId:session.id})
+        node(r,'span',t.status+(t.pending?' · 等待审批':''),'status tag')
+        if(t.turnId)button(r,'停止当前轮次',async()=>{
+          await local({op:'interrupt',sessionId:session.id,turnId:t.turnId})
+          notice('已请求停止，请检查原会话')
+        },'status bad')
+      })
+    }
     const sessions=card(feed,'可委派的会话')
     hint(sessions,'勾选后，Mate 和已连接的手机都可在这些会话派发新任务。新任务和结果会出现在共享记录里。')
     const chosen=[]
@@ -286,7 +302,7 @@ export function mount({container,bridge}) {
     }
     const add=row(sessions),title=node(add,'input',null,'spacer');title.placeholder='新工作会话名称'
     button(add,'新建会话',async()=>{
-      const result=await local({op:'create',title:title.value,template:p.home.id})
+      const result=await local({op:'create',home:false,title:title.value,template:p.home.id})
       const t=result.session
       chosen.push([t.id,check(sessions,t.title+' · '+t.harnessId,true)])
       title.value=''
@@ -334,11 +350,29 @@ export function mount({container,bridge}) {
       node(r,'span',device.label+' · '+date(device.expiry)+' 到期')
       button(r,'撤销',async()=>{await local({op:'revoke',link:device.id});r.remove()},'bad')
     }
+    const archive=card(feed,'接入旧记录')
+    hint(archive,'可导入约定格式的 JSON 记录。导入内容会同步至所有已连接设备，并用于上下文。历史任务不会重跑。')
+    const history=check(archive,'允许已勾选的原生设备写入历史记录',p.allowHistory)
+    const upload=node(archive,'input')
+    upload.type='file';upload.accept='.json'
+    button(archive,'导入历史',async()=>{
+      const file=upload.files[0]
+      if(!file||file.size>5000000)throw Error('请选择不超过 5 MB 的 JSON 文件')
+      const data=JSON.parse(await file.text())
+      if(!Array.isArray(data.records)||!data.source)throw Error('需要 source 和 records')
+      let total=0
+      for(const record of data.records) {
+        const r=await api('/history',{agentId:page.agentId,source:data.source,records:[record]})
+        total+=r.added
+      }
+      notice('新增 '+total+' 条记录，重复内容已跳过')
+      await sync()
+    })
     const selected=items=>items.filter(([,el])=>el.checked).map(([id])=>id)
     const bar=row(feed)
     button(bar,'保存设置',async()=>{
       await local({op:'configure',memory:memory.value.trim(),autoWake:auto.checked,targets:selected(chosen),devices:selected(devices),
-        origins:origins.value.split(/\s+/).filter(Boolean),version:p.version})
+        allowHistory:history.checked,origins:origins.value.split(/\s+/).filter(Boolean),version:p.version})
       await refresh()
       await sync()
       notice('设置已保存')
@@ -372,7 +406,7 @@ export function mount({container,bridge}) {
     $('text').value=''
     const cmd={op:'send',text,sessionId:$('target').value,due,repeat:scheduled?Number($('repeat').value):0}
     if(scheduled)$('clock').click()
-    await enqueue(cmd)
+    try{await enqueue(cmd)}catch(e){notice(e.message);if(!$('text').value)$('text').value=text}
     body.scrollTop=body.scrollHeight
   }
   $('text').onkeydown=e=>{

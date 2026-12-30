@@ -68,6 +68,12 @@ public final class MateSync {
         return transport.request(BASE+"/commands",savedCommand).getString("taskId");
     }
 
+    // Intended for a locally approved native paired client only. Backfill does not run tasks.
+    public JSONObject backfill(String agentId,String source,JSONArray records)throws Exception{
+        return transport.request(BASE+"/history",new JSONObject().put("agentId",agentId)
+            .put("source",source).put("records",records));
+    }
+
     // Separate companion transport. Uses only a revocable agent link and exact leaf
     // pin plus platform hostname verification. No redirects, cleartext, userinfo or token in URLs.
     public static final class Link implements Transport {
