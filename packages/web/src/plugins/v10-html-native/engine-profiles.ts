@@ -2,6 +2,9 @@ import type { HarnessInfo } from '@harnessmate/protocol';
 
 export interface V10CliEngineConfigField {
   key:
+    | 'apiBaseUrl'
+    | 'authToken'
+    | 'model'
     | 'binaryPath'
     | 'homeDir'
     | 'profile'
@@ -15,7 +18,7 @@ export interface V10CliEngineConfigField {
     | 'agentEngine'
     | 'agentName';
   label: string;
-  kind: 'text' | 'select' | 'lines';
+  kind: 'text' | 'password' | 'select' | 'lines';
   placeholder?: string;
   options?: readonly { value: string; label: string }[];
 }
@@ -34,6 +37,21 @@ export interface V10CliEngineProfile {
 }
 
 const PROFILES: Record<string, V10CliEngineProfile> = {
+  hm: {
+    kind: 'hm',
+    displayNameFallback: 'HarnessMate CLI',
+    v10Icon: 'terminal',
+    toneClass: 'hm',
+    cliCommand: 'hm worker --stdio',
+    protocolSummary: 'HarnessMate CLI · JSON-RPC stdio',
+    installHint: '使用随插件提供的本地进程，无需另行安装命令行工具。',
+    loginHint: '需要密钥时，在启动服务前设置 HM_BASE_URL 与 HM_API_KEY。',
+    configHint: '使用支持工具调用的模型。密钥仅发送给与 HM_BASE_URL 一致的端点，请勿在地址中填写密钥。保存后只检查本地配置。',
+    configFields: [
+      { key: 'apiBaseUrl', label: '兼容 API 地址', kind: 'text', placeholder: '例如 http://127.0.0.1:11434/v1，留空使用 HM_BASE_URL' },
+      { key: 'model', label: '模型 ID', kind: 'text', placeholder: '留空使用 HM_MODEL' },
+    ],
+  },
   deepseekharness: {
     kind: 'deepseekharness',
     displayNameFallback: 'DeepSeek Harness',
@@ -42,12 +60,14 @@ const PROFILES: Record<string, V10CliEngineProfile> = {
     cliCommand: 'dsh --profile acp',
     protocolSummary: 'Agent Client Protocol v1 (dsh --profile acp)',
     installHint: '可通过 npm i -g @deepseek-ai/dsh 安装，或在下方指定本机 dsh 可执行路径。',
-    loginHint: '请先在本机通过 dsh 配置模型提供方与凭据，再回到此处重新检测。',
-    configHint: '支持自定义 profile（默认 acp）、DSH_HOME 独立目录与额外 --patch 配置文件。',
+    loginHint: '上游 dsh --profile acp 未暴露 ACP authMethods / 浏览器登录入口：如需使用 deepseek-account 账号登录，请先运行 dsh web（Settings → Account）或在 DSH Desktop 中使用同一 DSH_HOME 目录完成登录（注意 DSH_HOME 环境变量会覆盖默认 ~/.dsh）；若使用 API Key 模式，可在下方直接配置 DEEPSEEK_BASE_URL 与 DEEPSEEK_API_KEY。',
+    configHint: '支持自定义 profile（默认 acp）、DSH_HOME 独立目录（注意 DSH_HOME 环境变量会覆盖 ~/.dsh）、额外 --patch 配置文件，以及 API 模式的 DEEPSEEK_BASE_URL 与 DEEPSEEK_API_KEY（密钥仅安全保存，绝不回显明文）。',
     configFields: [
       { key: 'binaryPath', label: 'dsh 可执行路径', kind: 'text', placeholder: '留空自动从 PATH 查找 dsh' },
       { key: 'profile', label: 'DSH Profile', kind: 'text', placeholder: '默认 acp' },
-      { key: 'homeDir', label: 'DSH_HOME 目录', kind: 'text', placeholder: '可选：独立的 DSH_HOME 配置根目录' },
+      { key: 'homeDir', label: 'DSH_HOME 目录', kind: 'text', placeholder: '可选：独立的 DSH_HOME 配置根目录（留空遵循环境变量或 ~/.dsh）' },
+      { key: 'apiBaseUrl', label: 'API 地址 (DEEPSEEK_BASE_URL)', kind: 'text', placeholder: '可选：例如 https://api.deepseek.com，留空使用默认或环境变量' },
+      { key: 'authToken', label: 'API Key (DEEPSEEK_API_KEY)', kind: 'password', placeholder: '可选：填入 DEEPSEEK_API_KEY（安全保存，不回显明文）' },
       { key: 'patchPaths', label: '额外 --patch 路径（每行一个）', kind: 'lines', placeholder: '例如：D:/configs/dsh-extra.yml' },
     ],
   },

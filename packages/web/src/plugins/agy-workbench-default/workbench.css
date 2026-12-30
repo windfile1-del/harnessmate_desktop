@@ -1,3 +1,79 @@
 @import '../../styles/theme.css';
 
 @source '../../components/agy';
+
+/* Antigravity Desktop Workbench & Swarm Hive visual system */
+.hm-native-workbench {
+  background: linear-gradient(180deg, var(--bg-rail) 0%, var(--bg-app, var(--bg-rail)) 100%);
+}
+
+.agy-desktop-topbar {
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.1), rgba(14, 165, 233, 0.05) 55%, transparent);
+  backdrop-filter: blur(10px);
+}
+
+.agy-mode-pill {
+  transition: transform 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
+}
+
+.agy-mode-pill:hover {
+  transform: translateY(-1px);
+}
+
+.agy-hive-header {
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.1), rgba(56, 189, 248, 0.05));
+}
+
+.agy-hive-stage {
+  background:
+    radial-gradient(circle at 50% 48%, rgba(99, 102, 241, 0.12), transparent 62%),
+    var(--bg-surface);
+}
+
+.agy-hive-worker {
+  transition: transform 0.18s ease, filter 0.18s ease;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.agy-hive-worker:hover {
+  filter: brightness(1.08);
+  transform: scale(1.05);
+}
+
+.agy-hive-pulse-ring {
+  animation: agyHivePulse 2.4s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.agy-hive-filament-active {
+  animation: agyFilamentDash 1.4s linear infinite;
+}
+
+@keyframes agyHivePulse {
+  0%, 100% {
+    opacity: 0.28;
+    transform: scale(0.98);
+  }
+  50% {
+    opacity: 0.72;
+    transform: scale(1.045);
+  }
+}
+
+@keyframes agyFilamentDash {
+  from {
+    stroke-dashoffset: 18;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agy-hive-pulse-ring,
+  .agy-hive-filament-active {
+    animation: none;
+  }
+}

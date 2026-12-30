@@ -143,7 +143,6 @@ describe('AGY consumer provenance policy & unforgeable guardrails (NP-02)', () =
 
     for (const ch of [
       'hm_orchestrator_delegation',
-      'hm_orchestrator_wakeup',
       'auto_failover',
       'plugin_automated',
     ] as const) {
@@ -153,6 +152,54 @@ describe('AGY consumer provenance policy & unforgeable guardrails (NP-02)', () =
       );
       expect(dec.allowed).toBe(false);
       expect(dec.code).toBe('CONSUMER_PROVENANCE_BLOCKED');
+    }
+
+    // Targeted hm_orchestrator_wakeup: allowed ONLY when sealed, actor==='system', matching targetInstanceId, and not opted out.
+    expect(
+      evaluateAgyConsumerProvenance(
+        consumerTarget,
+        mintAgyDispatchProvenance('hm_orchestrator_wakeup', 'system', 'orchestrator.drainPendingWakeups', consumerTarget.instanceId),
+      ),
+    ).toMatchObject({ allowed: true, channel: 'hm_orchestrator_wakeup' });
+
+    // Missing targetInstanceId, mismatched targetInstanceId, non-system actor, or forged plain object remain strictly blocked.
+    expect(
+      evaluateAgyConsumerProvenance(
+        consumerTarget,
+        mintAgyDispatchProvenance('hm_orchestrator_wakeup', 'system'),
+      ),
+    ).toMatchObject({ allowed: false, code: 'CONSUMER_PROVENANCE_BLOCKED', channel: 'hm_orchestrator_wakeup' });
+    expect(
+      evaluateAgyConsumerProvenance(
+        consumerTarget,
+        mintAgyDispatchProvenance('hm_orchestrator_wakeup', 'system', 'mismatch', 'other-agy'),
+      ),
+    ).toMatchObject({ allowed: false, code: 'CONSUMER_PROVENANCE_BLOCKED', channel: 'hm_orchestrator_wakeup' });
+    expect(
+      evaluateAgyConsumerProvenance(
+        consumerTarget,
+        mintAgyDispatchProvenance('hm_orchestrator_wakeup', 'plugin', 'spoof-actor', consumerTarget.instanceId),
+      ),
+    ).toMatchObject({ allowed: false, code: 'CONSUMER_PROVENANCE_BLOCKED', channel: 'hm_orchestrator_wakeup' });
+    expect(
+      evaluateAgyConsumerProvenance(consumerTarget, {
+        channel: 'hm_orchestrator_wakeup',
+        actor: 'system',
+        targetInstanceId: consumerTarget.instanceId,
+        issuedAt: Date.now(),
+      }),
+    ).toMatchObject({ allowed: false, code: 'CONSUMER_PROVENANCE_BLOCKED', channel: 'unverified_forged' });
+
+    vi.stubEnv('HM_ENABLE_AGY_COHORT_WAKEUP', '0');
+    try {
+      expect(
+        evaluateAgyConsumerProvenance(
+          consumerTarget,
+          mintAgyDispatchProvenance('hm_orchestrator_wakeup', 'system', 'opt-out', consumerTarget.instanceId),
+        ),
+      ).toMatchObject({ allowed: false, code: 'CONSUMER_PROVENANCE_BLOCKED', channel: 'hm_orchestrator_wakeup' });
+    } finally {
+      vi.unstubAllEnvs();
     }
 
     for (const ch of ['human_direct', 'manual_user_switch', 'agy_native_internal'] as const) {
@@ -362,6 +409,7 @@ rl.on('line', (line) => {
     }
 
     const daemon = createDaemon({
+      bundledPluginsDir: process.env.HM_ORCHESTRATION_TEST_BUNDLE_ROOT,
       dataDir: path.join(tmp, 'data'),
       port: 0,
       webDistDir: null,
@@ -1167,9 +1215,9 @@ describe("official ACP worker provenance", () => {
     const fakeExe = path.join(tmp, 'agy.exe');
     fs.writeFileSync(fakeExe, 'stub');
     const prototype = AgyAdapter.prototype as unknown as {
-      verifyOfficialAgySignature(binary: string, identity: string): Promise<boolean>;
+      verifyOfficialAgySignature(binary: string, identity: string): Promise<{ allowed: boolean; reason?: string }>;
     };
-    const spy = vi.spyOn(prototype, 'verifyOfficialAgySignature').mockResolvedValue(true);
+    const spy = vi.spyOn(prototype, 'verifyOfficialAgySignature').mockResolvedValue({ allowed: true });
     const originalEnv = process.env.HM_ENABLE_AGY_ACP_WORKER;
     delete process.env.HM_ENABLE_AGY_ACP_WORKER;
     try {
@@ -1189,22 +1237,155 @@ describe("official ACP worker provenance", () => {
   });
 });
 
+describe.skipIf(process.platform !== 'win32')('AGY signature warmup', () => {
+  function fixture() {
+    vi.stubEnv('HM_ENABLE_AGY_ACP_WORKER', '1');
+    vi.stubEnv('HM_AGY_SIGNATURE_PREWARM', '1');
+    const tmp = makeTempDir('hm-prewarm-');
+    const binary = path.join(tmp, 'agy.exe');
+    fs.writeFileSync(binary, 'synthetic executable');
+    const a = makeAgyAdapter(tmp, 'warm-a', 'oauth-personal', binary);
+    const b = makeAgyAdapter(tmp, 'warm-b', 'oauth-personal', binary);
+    const spy = vi.spyOn(AgyAdapter.prototype as unknown as {
+      verifyOfficialAgySignature(binary: string, identity: string): Promise<
+        { allowed: true } | { allowed: false; reason: 'unsigned_or_invalid' | 'verification_timeout' }
+      >;
+    }, 'verifyOfficialAgySignature');
+    return { binary, a, b, spy, tmp };
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    vi.useRealTimers();
+  });
+
+  it('starts warmup during plugin registration and cancels it on disposal', async () => {
+    const { tmp, binary, spy } = fixture();
+    spy.mockResolvedValue({ allowed: true });
+    const adapter = makeAgyAdapter(tmp, 'agy', 'oauth-personal', binary);
+    const begin = adapter.startOfficialAcpWorkerWarmup.bind(adapter);
+    const stopped = vi.fn();
+    const start = vi.spyOn(adapter, 'startOfficialAcpWorkerWarmup').mockImplementation(() => {
+      const stop = begin();
+      return () => { stop(); stopped(); };
+    });
+    const daemon = createDaemon({
+      dataDir: path.join(tmp, 'data'), port: 0, webDistDir: null, customAdapters: [adapter],
+      bundledPluginsDir: process.env.HM_ORCHESTRATION_TEST_BUNDLE_ROOT,
+    });
+    activeDaemons.push(daemon);
+    await daemon.pluginManager.ensureBootstrapped();
+    expect(start).toHaveBeenCalled();
+    await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+    expect(await adapter.canUseOfficialAcpWorker()).toBe(true);
+    expect(spy).toHaveBeenCalledTimes(1);
+    await daemon.stop();
+    activeDaemons.pop();
+    expect(stopped).toHaveBeenCalledTimes(start.mock.calls.length);
+  });
+
+  it('schedules without blocking, shares the pending check and never authorizes early', async () => {
+    const { a, b, spy } = fixture();
+    let resolve!: (value: { allowed: true }) => void;
+    const pending = new Promise<{ allowed: true }>(done => { resolve = done; });
+    spy.mockReturnValue(pending);
+    const stopA = a.startOfficialAcpWorkerWarmup();
+    const stopB = b.startOfficialAcpWorkerWarmup();
+    try {
+      expect(spy).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+      let settled = false;
+      const call = b.canUseOfficialAcpWorker().then(ok => { settled = true; return ok; });
+      await new Promise(done => setTimeout(done, 40));
+      expect(settled).toBe(false);
+      stopA();
+      resolve({ allowed: true });
+      expect(await call).toBe(true);
+      expect(await a.canUseOfficialAcpWorker()).toBe(true);
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally { resolve({ allowed: true }); stopA(); stopB(); }
+  });
+
+  it('rejects a replacement binary and retries transient verification failures on demand', async () => {
+    const { a, b, binary, spy } = fixture();
+    spy.mockResolvedValueOnce({ allowed: true })
+      .mockResolvedValueOnce({ allowed: false, reason: 'verification_timeout' })
+      .mockResolvedValue({ allowed: false, reason: 'unsigned_or_invalid' });
+    const stop = a.startOfficialAcpWorkerWarmup();
+    try {
+      await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+      expect(await b.canUseOfficialAcpWorker()).toBe(true);
+      fs.writeFileSync(binary, 'changed synthetic executable');
+      expect(await b.getOfficialAcpWorkerStatus()).toEqual({ allowed: false, reason: 'verification_timeout' });
+      expect(await b.getOfficialAcpWorkerStatus()).toEqual({ allowed: false, reason: 'unsigned_or_invalid' });
+      expect(await a.canUseOfficialAcpWorker()).toBe(false);
+      expect(spy).toHaveBeenCalledTimes(3);
+    } finally { stop(); }
+  });
+
+  it('refreshes before expiry, drops trust after a failed refresh and stops with the plugin', async () => {
+    const { a, b, spy } = fixture();
+    spy.mockResolvedValueOnce({ allowed: true }).mockResolvedValue({ allowed: false, reason: 'unsigned_or_invalid' });
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const stopA = a.startOfficialAcpWorkerWarmup();
+    const stopB = b.startOfficialAcpWorkerWarmup();
+    try {
+      await vi.advanceTimersByTimeAsync(1);
+      await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(vi.getTimerCount()).toBe(2));
+      stopA();
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(29 * 60_000);
+      await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(2));
+      expect(await b.canUseOfficialAcpWorker()).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { stopA(); stopB(); }
+  });
+
+  it('skips disabled, cancelled and non-consumer profiles and keeps on-demand verification', async () => {
+    const { a, b, spy, tmp, binary } = fixture();
+    spy.mockResolvedValue({ allowed: true });
+    const api = makeAgyAdapter(tmp, 'warm-api', 'gemini-api-key', binary);
+    const cancelled = a.startOfficialAcpWorkerWarmup();
+    cancelled();
+    api.startOfficialAcpWorkerWarmup();
+    vi.stubEnv('HM_ENABLE_AGY_ACP_WORKER', '0');
+    b.startOfficialAcpWorkerWarmup();
+    vi.stubEnv('HM_ENABLE_AGY_ACP_WORKER', '1');
+    vi.stubEnv('HM_AGY_SIGNATURE_PREWARM', '0');
+    a.startOfficialAcpWorkerWarmup();
+    await new Promise(done => setTimeout(done, 50));
+    expect(spy).not.toHaveBeenCalled();
+    expect(await b.canUseOfficialAcpWorker()).toBe(true);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+});
+
 it.skipIf(process.platform !== 'win32' || process.env.HM_VERIFY_INSTALLED_AGY_SIGNATURE !== '1')(
   'verified installed AGY signature shares one cold check across profiles and warm calls', async () => {
     const binary = path.join(process.env.LOCALAPPDATA ?? '', 'agy', 'bin', 'agy.exe');
-    const prototype = AgyAdapter.prototype as unknown as { verifyOfficialAgySignature(binary: string, identity: string): Promise<boolean> };
+    const prototype = AgyAdapter.prototype as unknown as { verifyOfficialAgySignature(binary: string, identity: string): Promise<{ allowed: boolean }> };
     const observe = vi.spyOn(prototype, 'verifyOfficialAgySignature');
     vi.stubEnv('HM_ENABLE_AGY_ACP_WORKER', '1');
     try {
       const a = makeAgyAdapter(os.tmpdir(), 'verify-sig-a', 'oauth-personal', binary);
       const b = makeAgyAdapter(os.tmpdir(), 'verify-sig-b', 'oauth-personal', binary);
-      const started = Date.now();
-      expect(await Promise.all([a.canUseOfficialAcpWorker(), b.canUseOfficialAcpWorker(), a.canUseOfficialAcpWorker()])).toEqual([true, true, true]);
-      const cold = Date.now() - started;
-      const warmStarted = Date.now();
-      expect(await b.canUseOfficialAcpWorker()).toBe(true);
-      console.log('Signed AGY verification: cold ' + cold + ' ms; warm ' + (Date.now() - warmStarted) + ' ms');
-      expect(observe).toHaveBeenCalledTimes(1);
+      vi.stubEnv('HM_AGY_SIGNATURE_PREWARM', '1');
+      const started = performance.now();
+      const stop = a.startOfficialAcpWorkerWarmup();
+      const scheduled = performance.now() - started;
+      try {
+        await vi.waitFor(() => expect(observe).toHaveBeenCalledTimes(1));
+        expect(await observe.mock.results[0]!.value).toMatchObject({ allowed: true });
+        const cold = performance.now() - started;
+        const warmStarted = performance.now();
+        expect(await b.canUseOfficialAcpWorker()).toBe(true);
+        const warm = performance.now() - warmStarted;
+        expect(await Promise.all([a.canUseOfficialAcpWorker(), b.canUseOfficialAcpWorker()])).toEqual([true, true]);
+        console.log('AGY warmup (ms)', { scheduled, cold, warm });
+        expect(observe).toHaveBeenCalledTimes(1);
+      } finally { stop(); }
     } finally { observe.mockRestore(); vi.unstubAllEnvs(); }
   }, 25_000,
 );

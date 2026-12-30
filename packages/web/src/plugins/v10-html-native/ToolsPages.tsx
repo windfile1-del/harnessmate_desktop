@@ -5,6 +5,7 @@ import type {
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import type { TrustedModulePageBridge } from '../../slots/TrustedPluginModuleHost';
 import { MountedPage } from './WorkspacePages';
+import { PluginCustomization, PluginInbox, PluginProjects } from './PluginCustomization';
 import {
   formatCliModelFallbackLabel,
   getCliEngineProfile,
@@ -19,6 +20,7 @@ import { confirmedPairingQr } from './paired-qr';
 import { PolicyEditor } from './Failover';
 import { Worktrees } from './SessionExtras';
 import { UsageCenter } from './UsageCenter';
+import { CodexAccountsPanel } from './CodexAccountsPanel';
 import { ArenaPage } from './ArenaPage';
 import { PromptLibrary } from './PromptLibrary';
 import { DiagnosticsPanel } from './DiagnosticsPanel';
@@ -482,6 +484,8 @@ function Connections({app,bridge,forcedTab}:{app:DeskApp;bridge?:TrustedModulePa
     </>}
     {tab==='agy'&&<AgyPanel app={app} bridge={bridge}/>}
     {tab==='plugins'&&<>
+      <PluginProjects app={app}/>
+      <PluginInbox app={app}/>
       {app.plugins.length>0&&<div className="filters" style={{marginBottom:12,gap:10}}>
         <label className="search" style={{maxWidth:360}}><Icon name="search" size={14}/><input type="search" aria-label="搜索已安装插件" placeholder="搜索插件名称、ID 或说明…" value={pluginQuery} onChange={(e)=>setPluginQuery(e.target.value)}/></label>
         <div className="engine-filter-bar" role="group" aria-label="筛选插件状态" style={{marginBottom:0}}>
@@ -596,7 +600,7 @@ function AgyPanel({app,bridge}:{app:DeskApp;bridge?:TrustedModulePageBridge}) {
   </>;
 }
 
-function EngineConfigSurface({
+export function EngineConfigSurface({
   app,
   harness,
   fields,
@@ -618,6 +622,7 @@ function EngineConfigSurface({
     `engine-settings:${instanceId ?? ''}:${app.connected}`,
   );
   const [draft, setDraft] = useState<Record<string, string>>({});
+  const [clearSecrets, setClearSecrets] = useState<Record<string, boolean>>({});
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
@@ -628,6 +633,11 @@ function EngineConfigSurface({
     if (!cfg || dirty) return;
     const next: Record<string, string> = {};
     for (const f of fields) {
+      if (f.kind === 'password') {
+        // Never prefill or echo saved secrets back into the DOM.
+        next[f.key] = '';
+        continue;
+      }
       const val = cfg[f.key];
       if (f.kind === 'lines') {
         next[f.key] = Array.isArray(val) ? val.filter((v): v is string => typeof v === 'string').join('\n') : '';
@@ -638,10 +648,12 @@ function EngineConfigSurface({
       }
     }
     setDraft(next);
+    setClearSecrets({});
   }, [loaded.value, fields, dirty]);
 
   useEffect(() => {
     setDirty(false);
+    setClearSecrets({});
     setStatusMsg('');
     setSaveError('');
   }, [instanceId]);
@@ -658,7 +670,17 @@ function EngineConfigSurface({
       const nextConfig: Record<string, unknown> = { ...loaded.value.config };
       for (const f of fields) {
         const raw = draft[f.key] ?? '';
-        if (f.kind === 'lines') {
+        if (f.kind === 'password') {
+          delete nextConfig[`${f.key}Configured`];
+          const trimmed = raw.trim();
+          if (clearSecrets[f.key]) {
+            nextConfig[f.key] = '';
+          } else if (trimmed) {
+            nextConfig[f.key] = trimmed;
+          } else {
+            delete nextConfig[f.key];
+          }
+        } else if (f.kind === 'lines') {
           const lines = raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
           if (lines.length > 0) nextConfig[f.key] = lines;
           else delete nextConfig[f.key];
@@ -677,6 +699,14 @@ function EngineConfigSurface({
         },
       });
       setDirty(false);
+      setClearSecrets({});
+      setDraft((prev) => {
+        const cleared = { ...prev };
+        for (const f of fields) {
+          if (f.kind === 'password') cleared[f.key] = '';
+        }
+        return cleared;
+      });
       setStatusMsg('CLI 参数已保存并应用，正在重新探测…');
       loaded.refresh();
       await onSaved();
@@ -693,49 +723,97 @@ function EngineConfigSurface({
       <Surface title="CLI 启动与目录配置">
         <p className="p6-inline-note">{configHint}</p>
         <form className="detail-form" data-form="engine-cli-config" onSubmit={(e) => void submit(e)}>
-        {fields.map((f) => (
-          <label className="field" key={f.key}>
-            {f.label}
-            {f.kind === 'select' ? (
-              <AtelierSelect
-                aria-label={f.label}
-                value={draft[f.key] ?? f.options?.[0]?.value ?? ''}
-                disabled={!app.connected || saving || !loaded.value}
-                onChange={(e) => {
-                  setDraft((prev) => ({ ...prev, [f.key]: e.target.value }));
-                  setDirty(true);
-                }}
-              >
-                {(f.options ?? []).map((opt) => (
-                  <option key={opt.value} value={opt.value}>{opt.label}</option>
-                ))}
-              </AtelierSelect>
-            ) : f.kind === 'lines' ? (
-              <textarea
-                aria-label={f.label}
-                rows={3}
-                placeholder={f.placeholder}
-                value={draft[f.key] ?? ''}
-                disabled={!app.connected || saving || !loaded.value}
-                onChange={(e) => {
-                  setDraft((prev) => ({ ...prev, [f.key]: e.target.value }));
-                  setDirty(true);
-                }}
-              />
-            ) : (
-              <input
-                aria-label={f.label}
-                placeholder={f.placeholder}
-                value={draft[f.key] ?? ''}
-                disabled={!app.connected || saving || !loaded.value}
-                onChange={(e) => {
-                  setDraft((prev) => ({ ...prev, [f.key]: e.target.value }));
-                  setDirty(true);
-                }}
-              />
-            )}
-          </label>
-        ))}
+        {fields.map((f) => {
+          const secretConfigured =
+            f.kind === 'password' && Boolean(loaded.value?.config?.[`${f.key}Configured`]);
+          const clearingSecret = Boolean(clearSecrets[f.key]);
+          return (
+            <label className="field" key={f.key}>
+              <span>
+                {f.label}
+                {secretConfigured && !clearingSecret && (
+                  <> <Badge style="good">已配置</Badge></>
+                )}
+              </span>
+              {f.kind === 'select' ? (
+                <AtelierSelect
+                  aria-label={f.label}
+                  value={draft[f.key] ?? f.options?.[0]?.value ?? ''}
+                  disabled={!app.connected || saving || !loaded.value}
+                  onChange={(e) => {
+                    setDraft((prev) => ({ ...prev, [f.key]: e.target.value }));
+                    setDirty(true);
+                  }}
+                >
+                  {(f.options ?? []).map((opt) => (
+                    <option key={opt.value} value={opt.value}>{opt.label}</option>
+                  ))}
+                </AtelierSelect>
+              ) : f.kind === 'lines' ? (
+                <textarea
+                  aria-label={f.label}
+                  rows={3}
+                  placeholder={f.placeholder}
+                  value={draft[f.key] ?? ''}
+                  disabled={!app.connected || saving || !loaded.value}
+                  onChange={(e) => {
+                    setDraft((prev) => ({ ...prev, [f.key]: e.target.value }));
+                    setDirty(true);
+                  }}
+                />
+              ) : f.kind === 'password' ? (
+                <>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    spellCheck={false}
+                    aria-label={f.label}
+                    placeholder={
+                      secretConfigured
+                        ? '已保存密钥（留空保持不变，输入新值可覆盖）'
+                        : f.placeholder
+                    }
+                    value={draft[f.key] ?? ''}
+                    disabled={!app.connected || saving || !loaded.value || clearingSecret}
+                    onChange={(e) => {
+                      setDraft((prev) => ({ ...prev, [f.key]: e.target.value }));
+                      setDirty(true);
+                    }}
+                  />
+                  {secretConfigured && (
+                    <label className="p6-inline-note" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginTop: 4 }}>
+                      <input
+                        type="checkbox"
+                        checked={clearingSecret}
+                        disabled={!app.connected || saving}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setClearSecrets((prev) => ({ ...prev, [f.key]: checked }));
+                          if (checked) {
+                            setDraft((prev) => ({ ...prev, [f.key]: '' }));
+                          }
+                          setDirty(true);
+                        }}
+                      />
+                      <span>保存时清除已配置的密钥</span>
+                    </label>
+                  )}
+                </>
+              ) : (
+                <input
+                  aria-label={f.label}
+                  placeholder={f.placeholder}
+                  value={draft[f.key] ?? ''}
+                  disabled={!app.connected || saving || !loaded.value}
+                  onChange={(e) => {
+                    setDraft((prev) => ({ ...prev, [f.key]: e.target.value }));
+                    setDirty(true);
+                  }}
+                />
+              )}
+            </label>
+          );
+        })}
         {saveError && <p className="p6-inline-note" role="alert">{saveError}</p>}
         {statusMsg && <p className="p6-inline-note" role="status">{statusMsg}</p>}
         <div className="side-footer">
@@ -834,6 +912,7 @@ function EngineDetail({app,bridge}:{app:DeskApp;bridge?:TrustedModulePageBridge}
   const passLead = defLabel !== '未提供' ? defLabel : (h.version ? `v${h.version}` : '');
   const passProto = h.protocolLabel || profile?.protocolSummary || '当前目录';
   const passDesc = passLead ? `${passLead} · ${passProto}` : passProto;
+  const isCodex = h.kind === 'codex' || h.driverId === 'codex' || h.providerPluginId === 'core.harness.codex';
   return <Page page="engine-detail" title={h.displayName+' 引擎设置'} description="查看本机已注册的启动档案和实际探测结果。"
     returnTo={{label:'返回引擎中心',onClick:()=>app.go('connect',undefined,'engines')}}>
     <Pass icon={engineIcon(h)} tone={engineTone(h)} customIcon={<EngineLogo kind={h.kind} id={h.id} size={22}/>} kicker="ADAPTER PROFILE / 启动档案" title={h.displayName} description={passDesc}
@@ -863,11 +942,19 @@ function EngineDetail({app,bridge}:{app:DeskApp;bridge?:TrustedModulePageBridge}
         ...(permModes.length>0?[['权限模式',permModes.join(' · ')] as const]:[]),
         ...(efforts.length>0?[['推理强度',efforts.join(' · ')] as const]:[]),
         ...(nativeCmds.length>0?[['原生命令',nativeCmds.map((c)=>`/${c.replace(/^\//,'')}`).join(' ')] as const]:[]),
-        ['登录凭据','使用引擎自带工具，不在此界面管理']]}/>
+        ['登录凭据',isCodex?'支持下方独立多账号与浏览器 / 设备码登录管理':'使用引擎自带工具，不在此界面管理']]}/>
         {!ready(h)&&<p className="p6-inline-note">{engineGuidance(h)}</p>}
         <div className="side-footer"><Btn style="primary" disabled={!app.connected||busy} onClick={()=>void detect()}>
           {busy?'正在探测…':'检测引擎'}</Btn></div></Surface></div>
     <NativeConfigSurface app={app} harness={h} />
+    {isCodex && (
+      <CodexAccountsPanel
+        app={app}
+        providerInstanceId={h.providerInstanceId}
+        focusHarnessId={h.id}
+        variant="surface"
+      />
+    )}
     {profile && profile.configFields.length > 0 && h.providerInstanceId && (
       <EngineConfigSurface
         app={app}
@@ -909,6 +996,7 @@ function PluginDetail({app}:{app:DeskApp}) {
       <div className="p6-annotation">扩展通行证 / LOCAL PLUGIN</div><h2>{plugin.name}</h2><p>{plugin.description??plugin.id}</p>
     </div><Badge style={isActive(plugin)?'good':''}>{pluginStatus(plugin)}</Badge></div>
     <Tabs entries={[['readme','插件详情'],['instances','实例设置']]} value={tab} onChange={setTab} label="插件详情"/>
+    {tab==='readme'&&<PluginCustomization key={plugin.id} app={app} plugin={plugin}/>}
     <div className="detail-cols">{tab==='readme'?<>
       <Surface title="功能与权限"><Facts rows={[[ '声明的权限',plugin.permissions?.join('、')||'无显式声明'],
         ['运行方式',({in_process:'进程内',isolated:'隔离沙箱',hybrid:'混合模式',trusted:'受信任进程内'} as Record<string,string>)[plugin.runtimeMode??'']??plugin.runtimeMode??'未提供'],['实例',String(peers.length)],['版本',plugin.version],

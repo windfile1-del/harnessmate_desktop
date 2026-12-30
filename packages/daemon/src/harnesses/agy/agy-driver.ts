@@ -1,4 +1,5 @@
 import { readAgyGenerations } from './agy-local-generations.js';
+import { summarizeAgyLocalTranscripts } from '../../core/local-usage-scanner.js';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -554,14 +555,35 @@ export interface AgyAdvertisedCommand {
 }
 
 // Each bundled peer has its own module copy, but must recognize host-created AGY adapters.
-const AGY_SIGNATURE_TTL_MS = 30_000;
+export type OfficialAcpWorkerStatus =
+  | { allowed: true }
+  | {
+      allowed: false;
+      reason:
+        | 'non_windows'
+        | 'disabled'
+        | 'non_consumer'
+        | 'missing_binary'
+        | 'unsigned_or_invalid'
+        | 'verification_timeout'
+        | 'verification_error';
+      detail?: string;
+    };
+
+const AGY_SIGNATURE_TTL_MS = 30 * 60_000;
+const AGY_SIGNATURE_REFRESH_LEAD_MS = 60_000;
+const AGY_SIGNATURE_NEGATIVE_TTL_MS = 5_000;
+const AGY_SIGNATURE_TIMEOUT_MS = 45_000;
 const AGY_SIGNATURE_MAX_CACHE = 32;
-const agySignatureCache = new Map<string, { verified: boolean; expiresAt: number }>();
-const agySignatureInFlight = new Map<string, Promise<boolean>>();
+type SignatureCheck = { status: OfficialAcpWorkerStatus; expiresAt?: number };
+const agySignatureCache = new Map<string, SignatureCheck>();
+const agySignatureInFlight = new Map<string, Promise<SignatureCheck>>();
 async function agyBinaryIdentity(binary: string): Promise<string> {
-  const info = await stat(binary);
+  const info = await stat(binary, { bigint: true });
   if (!info.isFile()) throw new Error('AGY executable is not a regular file');
-  return JSON.stringify([binary.toLowerCase(), info.size, info.mtimeMs, info.ctimeMs]);
+  return JSON.stringify([binary.toLowerCase(), ...[
+    info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs,
+  ].map(String)]);
 }
 const AGY_ADAPTERS_KEY = Symbol.for('hm.agy.adapter.instances.v1');
 const adapterGlobals = globalThis as Record<symbol, unknown>;
@@ -624,6 +646,9 @@ export class AgyAdapter extends AcpAdapter {
     return {
       ...super.capabilitiesV2,
       supportsActiveSteering: supportsAgyActiveSteering(this.lastObservedVersion),
+      // Verified on local agy.exe 1.6.3: /btw is TUI/Remote-Control only and is NOT advertised
+      // in ACP available_commands_update or agentCapabilities; keep honest fallback until exposed.
+      supportsNativeSideChat: false,
     };
   }
 
@@ -658,41 +683,98 @@ export class AgyAdapter extends AcpAdapter {
 
   // Official Google-signed Antigravity ACP worker is enabled by default on Windows;
   // set HM_ENABLE_AGY_ACP_WORKER=0 to disable explicitly.
-  async canUseOfficialAcpWorker(): Promise<boolean> {
-    if (process.platform !== 'win32' || process.env.HM_ENABLE_AGY_ACP_WORKER === '0' ||
-        this.profileConfig.authMethod !== 'oauth-personal') return false;
-    try {
-      const binary = await resolveBinary(this.command, this.binaryOverride);
-      if (!binary || !path.isAbsolute(binary) || path.basename(binary).toLowerCase() !== 'agy.exe') return false;
-      const identity = await agyBinaryIdentity(binary);
-      const cached = agySignatureCache.get(identity);
-      if (cached && cached.expiresAt > Date.now()) return cached.verified;
-      const existing = agySignatureInFlight.get(identity);
-      if (existing) return existing;
-      const verifying = this.verifyOfficialAgySignature(binary, identity);
-      agySignatureInFlight.set(identity, verifying);
-      return await verifying.finally(() => agySignatureInFlight.delete(identity));
-    } catch { return false; }
+  async getOfficialAcpWorkerStatus(): Promise<OfficialAcpWorkerStatus> {
+    return (await this.checkWorkerSignature(false)).status;
   }
 
-  private async verifyOfficialAgySignature(binary: string, identity: string): Promise<boolean> {
+  // Registration must never wait on PowerShell. A simultaneous dispatch still
+  // waits on the same verification. Retire timers with the owning registration.
+  startOfficialAcpWorkerWarmup(): () => void {
+    if (process.platform !== 'win32' || process.env.HM_ENABLE_AGY_ACP_WORKER === '0' ||
+        this.profileConfig.authMethod !== 'oauth-personal' || !this.profileConfig.enabled ||
+        process.env.HM_AGY_SIGNATURE_PREWARM === '0') return () => {};
+    let stopped = false;
+    const warm = async () => {
+      if (stopped) return;
+      const { status, expiresAt } = await this.checkWorkerSignature(true);
+      if (stopped || !status.allowed || !expiresAt) return;
+      const delay = Math.max(1_000, expiresAt - Date.now() - AGY_SIGNATURE_REFRESH_LEAD_MS);
+      timer = setTimeout(warm, delay);
+      timer.unref();
+    };
+    let timer = setTimeout(warm, 0);
+    timer.unref();
+    return () => { stopped = true; clearTimeout(timer); };
+  }
+
+  private async checkWorkerSignature(background: boolean): Promise<SignatureCheck> {
+    if (process.platform !== 'win32') return { status: { allowed: false, reason: 'non_windows' } };
+    if (process.env.HM_ENABLE_AGY_ACP_WORKER === '0') return { status: { allowed: false, reason: 'disabled' } };
+    if (this.profileConfig.authMethod !== 'oauth-personal') return { status: { allowed: false, reason: 'non_consumer' } };
     try {
-      const ps = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const binary = await resolveBinary(this.command, this.binaryOverride);
+      if (!binary || !path.isAbsolute(binary) || path.basename(binary).toLowerCase() !== 'agy.exe') {
+        return { status: { allowed: false, reason: 'missing_binary' } };
+      }
+      const identity = await agyBinaryIdentity(binary);
+      const cached = agySignatureCache.get(identity);
+      const lead = background && cached?.status.allowed ? AGY_SIGNATURE_REFRESH_LEAD_MS : 0;
+      if (cached?.expiresAt && cached.expiresAt > Date.now() + lead) return cached;
+      const existing = agySignatureInFlight.get(identity);
+      if (existing) return await existing;
+      const verifying = this.verifyOfficialAgySignature(binary, identity).then(status => {
+        agySignatureCache.delete(identity);
+        if (!status.allowed && status.reason !== 'unsigned_or_invalid') return { status };
+        const entry = {
+          status,
+          expiresAt: Date.now() + (status.allowed ? AGY_SIGNATURE_TTL_MS : AGY_SIGNATURE_NEGATIVE_TTL_MS),
+        };
+        agySignatureCache.set(identity, entry);
+        while (agySignatureCache.size > AGY_SIGNATURE_MAX_CACHE) {
+          const oldest = agySignatureCache.keys().next();
+          if (oldest.done) break;
+          agySignatureCache.delete(oldest.value);
+        }
+        return entry;
+      });
+      agySignatureInFlight.set(identity, verifying);
+      return await verifying.finally(() => agySignatureInFlight.delete(identity));
+    } catch (err) {
+      return { status: {
+        allowed: false,
+        reason: 'missing_binary',
+        detail: err instanceof Error ? err.message : String(err),
+      } };
+    }
+  }
+
+  async canUseOfficialAcpWorker(): Promise<boolean> {
+    return (await this.getOfficialAcpWorkerStatus()).allowed;
+  }
+
+  private async verifyOfficialAgySignature(binary: string, identity: string): Promise<OfficialAcpWorkerStatus> {
+    try {
+      const ps = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell\\v1.0', 'powershell.exe');
       const { stdout } = await promisify(execFile)(ps, ['-NoProfile', '-NonInteractive', '-Command',
         "$ErrorActionPreference = 'Stop'; Import-Module (Join-Path $PSHOME 'Modules\\Microsoft.PowerShell.Security\\Microsoft.PowerShell.Security.psd1'); $s = Get-AuthenticodeSignature -LiteralPath $env:HM_AGY_SIGNATURE_FILE; if ($s.Status -eq 'Valid' -and $s.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -eq 'Google LLC') { 'valid-google' }"
-      ], { env: { ...process.env, HM_AGY_SIGNATURE_FILE: binary }, timeout: 15_000, windowsHide: true });
-      if (await agyBinaryIdentity(binary) !== identity) return false;
-      const verified = stdout.trim() === 'valid-google';
-      agySignatureCache.delete(identity);
-      agySignatureCache.set(identity, { verified, expiresAt: Date.now() + (verified ? AGY_SIGNATURE_TTL_MS : 5_000) });
-      while (agySignatureCache.size > AGY_SIGNATURE_MAX_CACHE) {
-        const oldest = agySignatureCache.keys().next();
-        if (oldest.done) break;
-        agySignatureCache.delete(oldest.value);
+      ], { env: { ...process.env, HM_AGY_SIGNATURE_FILE: binary }, timeout: AGY_SIGNATURE_TIMEOUT_MS, windowsHide: true });
+      if (await agyBinaryIdentity(binary) !== identity) {
+        return { allowed: false, reason: 'verification_error', detail: 'AGY executable changed during signature verification' };
       }
-      return verified;
-    } catch {
-      return false;
+      const verified = stdout.trim() === 'valid-google';
+      return verified
+        ? { allowed: true }
+        : { allowed: false, reason: 'unsigned_or_invalid' };
+    } catch (err) {
+      const e = err as { killed?: boolean; signal?: string; code?: string | number; message?: string };
+      const timedOut = Boolean(e?.killed) || e?.signal === 'SIGTERM' || /timed?\s*out/i.test(String(e?.message ?? ''));
+      return {
+        allowed: false,
+        reason: timedOut ? 'verification_timeout' : 'verification_error',
+        detail: timedOut
+          ? `Signature check timed out after ${AGY_SIGNATURE_TIMEOUT_MS}ms`
+          : (e?.message ?? String(err)),
+      };
     }
   }
 
@@ -809,12 +891,24 @@ export class AgyAdapter extends AcpAdapter {
 
   override async readUsageLimits(): Promise<AdapterUsageLimitResult> {
     const ctx = this.getLaunchContextSync();
-    return probeAgyUsageViaCli(ctx, {
-      loggedIn: !this.authRequired && Boolean(this.cachedSessionProbe),
+    const loggedIn = !this.authRequired && (Boolean(this.cachedSessionProbe) || ctx.hasLocalTokenFile());
+    const base = await probeAgyUsageViaCli(ctx, {
+      loggedIn,
       accountLabel: this.profileConfig.identity?.emailLabel ?? null,
       fallbackTierName:
         this.cachedSessionProbe?.snapshot.tierName ?? this.profileConfig.identity?.tierName ?? null,
     });
+    const local = summarizeAgyLocalTranscripts(ctx.appDataPath, this.id);
+    if (local.callCount > 0) {
+      base.lifetimeTokens = local.lifetimeTokens;
+      base.peakDailyTokens = local.peakDailyTokens;
+      base.currentStreakDays = local.currentStreakDays;
+      base.longestStreakDays = local.longestStreakDays;
+      base.dailyBuckets = local.dailyBuckets;
+      base.loggedIn = true;
+      base.error = null;
+    }
+    return base;
   }
 
   override async createSession(config: AdapterSessionConfig) {

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
+import type { SideChatMessage } from '@harnessmate/protocol';
 import { SessionDataClient } from '../../core/session-data-client.js';
 import { resolveDriverForScope } from '../../core/driver-peer-router.js';
 import type { SessionManager } from '../../core/session-manager.js';
@@ -109,6 +110,47 @@ export function apply(ctx: HostPluginContext, config: Readonly<Record<string, un
           if (trimmed && !/\s/.test(trimmed)) return trimmed;
         }
         return null;
+      },
+      getLiveHandle: (sessionId, harnessId) => {
+        const sm = getSm();
+        return sm?.getRuntimeController()?.getLiveHandle(sessionId, harnessId) ?? null;
+      },
+      sideChatStore: {
+        get: (sessionId) => {
+          try {
+            const raw = kernel.kernelDb.getPluginStorageValue(
+              `session:${sessionId}`,
+              SESSION_COLLABORATION_DEFAULT_PLUGIN_ID,
+              'side_chat_messages',
+            );
+            return Array.isArray(raw) ? (raw as SideChatMessage[]) : [];
+          } catch {
+            return [];
+          }
+        },
+        set: (sessionId, messages) => {
+          try {
+            kernel.kernelDb.setPluginStorageValue(
+              `session:${sessionId}`,
+              SESSION_COLLABORATION_DEFAULT_PLUGIN_ID,
+              'side_chat_messages',
+              messages.slice(-40),
+            );
+          } catch {
+            // Keep in-memory state intact if DB is closing/unavailable
+          }
+        },
+        delete: (sessionId) => {
+          try {
+            kernel.kernelDb.deletePluginStorageValue(
+              `session:${sessionId}`,
+              SESSION_COLLABORATION_DEFAULT_PLUGIN_ID,
+              'side_chat_messages',
+            );
+          } catch {
+            // Best-effort cleanup
+          }
+        },
       },
       onSessionImported: (importedSession, meta) => {
         kernel.eventBus.publishAttention({

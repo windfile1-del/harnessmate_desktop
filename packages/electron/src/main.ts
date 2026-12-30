@@ -18,6 +18,7 @@ import { startManagedDaemon, type ManagedDaemonProcess } from './daemon-process'
 import { registerPluginBrowser } from './plugin-browser';
 import { restoreInputFocus } from './input-focus';
 import { registerPluginLocalFolder } from './plugin-local-folder';
+import { registerPluginCustomization, listenForPluginConfirmations } from './plugin-customization';
 
 const DEV_WEB_URL = process.env.HARNESSMATE_DEV_URL || 'http://127.0.0.1:5173';
 const IS_DEV = !app.isPackaged && process.env.HARNESSMATE_DEV === '1';
@@ -84,6 +85,7 @@ function trustedOwner(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
 }
 
 registerPluginLocalFolder(trustedOwner);
+registerPluginCustomization(trustedOwner, () => ({ child: daemonProcess?.child, win: mainWindow }));
 
 function resolveDaemonEntry(): string {
   if (app.isPackaged) {
@@ -102,6 +104,9 @@ function resolveWebDistDir(): string {
 function resolveBundledPluginsDir(): string {
   if (app.isPackaged) {
     return path.join(process.resourcesPath, 'bundled-plugins');
+  }
+  if (SOURCE_RUN && !SAFE_MODE && process.env.HARNESSMATE_PLUGIN_DEV_DIR) {
+    return path.join(process.env.HARNESSMATE_PLUGIN_DEV_DIR, 'base');
   }
   return path.resolve(__dirname, '../../../plugins/bundled');
 }
@@ -130,6 +135,7 @@ function startDesktopDaemon(): ManagedDaemonProcess {
     env: {
       ...process.env,
       ELECTRON_RUN_AS_NODE: '1',
+      HARNESSMATE_PLUGIN_DEV_DIR: SOURCE_RUN && !SAFE_MODE ? process.env.HARNESSMATE_PLUGIN_DEV_DIR : undefined,
       HARNESSMATE_APP_VERSION: app.getVersion(),
       HARNESSMATE_DEV: IS_DEV ? '1' : '0',
       ...(fs.existsSync(webDist) ? { HARNESSMATE_WEB_DIST: webDist } : {}),
@@ -326,6 +332,16 @@ ipcMain.handle('dialog:pickDirectory', async (event) => {
   return res.canceled ? null : res.filePaths[0] ?? null;
 });
 
+ipcMain.handle('dialog:pickFiles', async (event) => {
+  if (!trustedOwner(event)) return [];
+  const win = mainWindow ?? BrowserWindow.getFocusedWindow();
+  const res = await dialog.showOpenDialog(win ?? undefined!, {
+    properties: ['openFile', 'multiSelections'],
+    title: '选择本地文件（仅发送路径引用，不复制文件）',
+  });
+  return res.canceled ? [] : res.filePaths;
+});
+
 const BLOCKED_OPEN_EXTS = new Set([
   '.exe', '.bat', '.cmd', '.ps1', '.psm1', '.vbs', '.vbe', '.js', '.jse',
   '.wsf', '.wsh', '.msi', '.msp', '.scr', '.com', '.hta', '.reg', '.lnk',
@@ -436,6 +452,7 @@ ipcMain.on('desktop:notify', (event, payload: { title?: unknown; body?: unknown;
 
 async function attachDaemon(nextDaemon: ManagedDaemonProcess): Promise<number> {
   daemonProcess = nextDaemon;
+  listenForPluginConfirmations(nextDaemon.child,()=>daemonProcess===nextDaemon?mainWindow:null);
   const port = await nextDaemon.ready;
   if (isQuitting || daemonProcess !== nextDaemon) return port;
   const localUrl = `http://127.0.0.1:${port}`;

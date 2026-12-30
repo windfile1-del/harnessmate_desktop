@@ -45,6 +45,7 @@
     "harness.driver.copilot.v1": "harness-copilot",
     "harness.driver.goose.v1": "harness-goose",
     "harness.driver.kiro.v1": "harness-kiro",
+    "harness.driver.hm.v1": "harness-hm",
     "agy.runtime.v1": "harness-agy",
     "agy.accounts.v1": "harness-agy",
     "agy.workbench.v1": "hm.plugin.agy-workbench-default",
@@ -80,6 +81,7 @@
     "core.harness.qwen": "harness-qwen",
     "core.harness.copilot": "harness-copilot",
     "core.harness.goose": "harness-goose",
-    "core.harness.kiro": "harness-kiro"
+    "core.harness.kiro": "harness-kiro",
+    "core.harness.hm": "harness-hm"
   }
 }

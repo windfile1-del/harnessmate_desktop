@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isSafePluginModulePath, isSafePluginUiPath } from '@harnessmate/plugin-api';
 import { PluginManifestSchema, type PluginManifest } from '@harnessmate/protocol';
+import { MAX_UI_ASSET_BYTES } from './plugin-ui.js';
 
 export const MANIFEST_FILE = 'harnessmate-plugin.json';
 const POINTER_FILE = '.harnessmate-active.json';
@@ -22,6 +23,9 @@ export interface RevisionPointer {
   previousDigest?: string;
   currentTrusted?: boolean;
   previousTrusted?: boolean;
+  // Explicit desktop approval of host access, separate from ordinary code consent.
+  currentLocal?: boolean;
+  previousLocal?: boolean;
 }
 
 export function manifestPluginPackage(manifest: PluginManifest): PluginPackage {
@@ -63,13 +67,21 @@ function validatePackageReferencedFiles(manifest: PluginManifest, files: Map<str
   }
   for (const slot of manifest.contributes.slots ?? []) {
     const uiPath = slot.ui.replace(/\\/g, '/').replace(/^\.\//, '');
-    if (!isSafePluginUiPath(uiPath) || !files.has(uiPath)) {
+    const uiBuf = files.get(uiPath);
+    if (!isSafePluginUiPath(uiPath) || !uiBuf) {
       throw new Error(`插件 UI 插槽 ${slot.id} 指向的入口文件不存在或路径无效: ${slot.ui}`);
+    }
+    if (uiBuf.length > MAX_UI_ASSET_BYTES) {
+      throw new Error(`插件 UI 插槽 ${slot.id} 入口文件超过 ${Math.round(MAX_UI_ASSET_BYTES / (1024 * 1024))} MiB 上限: ${slot.ui}`);
     }
     if (slot.module) {
       const modulePath = slot.module.replace(/^\.\//, '');
-      if (!isSafePluginModulePath(modulePath) || !files.has(modulePath)) {
+      const moduleBuf = files.get(modulePath);
+      if (!isSafePluginModulePath(modulePath) || !moduleBuf) {
         throw new Error(`插件 UI 插槽 ${slot.id} 指向的模块文件不存在或路径无效: ${slot.module}`);
+      }
+      if (moduleBuf.length > MAX_UI_ASSET_BYTES) {
+        throw new Error(`插件 UI 插槽 ${slot.id} 模块文件超过 ${Math.round(MAX_UI_ASSET_BYTES / (1024 * 1024))} MiB 上限: ${slot.module}`);
       }
     }
   }
@@ -151,7 +163,7 @@ export function readRevisionPointer(root: string): RevisionPointer | undefined {
   for (const digest of [pointer.currentDigest, pointer.previousDigest]) {
     if (digest !== undefined && !/^[a-f0-9]{64}$/.test(digest)) throw new Error('插件版本摘要无效');
   }
-  for (const trusted of [pointer.currentTrusted, pointer.previousTrusted]) {
+  for (const trusted of [pointer.currentTrusted, pointer.previousTrusted, pointer.currentLocal, pointer.previousLocal]) {
     if (trusted !== undefined && typeof trusted !== 'boolean') throw new Error('插件版本信任记录无效');
   }
   return pointer;

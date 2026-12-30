@@ -19,7 +19,9 @@ import type {
   SessionSearchResponse,
   SessionStatus,
   SessionTaskState,
+  SideChatContextMeta,
   SideChatMessage,
+  SideChatMode,
   SideChatPromoteRequest,
   SideChatRequest,
   TurnBlockRecord,
@@ -41,7 +43,7 @@ import {
 } from '../harnesses/history-scanner.js';
 import type { HarnessRegistry } from '../harnesses/registry.js';
 import { redactHandoffTextSync } from './handoff-redactor.js';
-import type { TaskLedgerService } from './task-ledger-service.js';
+import { isLikelyFilePath, type TaskLedgerService } from './task-ledger-service.js';
 
 export interface SessionExplorerDataPort {
   getSession(sessionId: string): Promise<Session | null>;
@@ -55,6 +57,7 @@ export interface SessionExplorerDataPort {
     meta: { parentSessionId: string | null; forkedFromTurnSeq: number | null; forkMode: 'native' | 'portable' | null },
   ): Promise<void>;
   getEventsAfter(sessionId: string, afterSeq: number, limit?: number): Promise<CanonicalEvent[]>;
+  getEventsTail?(sessionId: string, limit: number, beforeSeq?: number): Promise<CanonicalEvent[]>;
   appendEvent(
     sessionId: string,
     type: CanonicalEvent['type'],
@@ -345,6 +348,15 @@ export function createSessionExplorerDataPortFromClient(
       }
       return out;
     },
+    async getEventsTail(sessionId, limit, beforeSeq) {
+      const page = await dataClient.listEvents({
+        sessionId,
+        tail: true,
+        limit,
+        ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+      });
+      return page.events.map(dtoToEvent);
+    },
     async appendEvent(sessionId, type, payload, turnId = null) {
       const ev = await dataClient.appendEvent({ sessionId, type, payload, turnId });
       return dtoToEvent(ev);
@@ -425,6 +437,9 @@ function normalizeExplorerDataPort(
     createSession: async (s) => await probe.createSession(s),
     updateSessionForkMeta: async (id, meta) => { await probe.updateSessionForkMeta(id, meta); },
     getEventsAfter: async (id, afterSeq, limit) => await probe.getEventsAfter(id, afterSeq, limit),
+    getEventsTail: probe.getEventsTail
+      ? async (id, limit, beforeSeq) => await probe.getEventsTail!(id, limit, beforeSeq)
+      : undefined,
     appendEvent: async (id, type, payload, turnId) => await probe.appendEvent(id, type, payload, turnId),
     listTurnItems: async (id, opts) => await probe.listTurnItems(id, opts),
     listTurnItemsThrough: probe.listTurnItemsThrough?.bind(probe),
@@ -455,6 +470,26 @@ export interface SessionExplorerQueryOptions {
   forceLikeFallback?: boolean;
 }
 
+export interface SideChatModelHookOptions {
+  userText: string;
+  priorSideTurns: readonly SideChatMessage[];
+  reasoningEffort?: ReasoningEffort | null;
+  contextMeta: SideChatContextMeta;
+}
+
+export interface SideChatModelHookResult {
+  text: string | null;
+  mode?: SideChatMode;
+  model?: string | null;
+  reasoningEffort?: ReasoningEffort | null;
+}
+
+export interface SideChatStorePort {
+  get(sessionId: string): SideChatMessage[];
+  set(sessionId: string, messages: SideChatMessage[]): void;
+  delete(sessionId: string): void;
+}
+
 export interface SessionExplorerHooks {
   emitCanonical(
     sessionId: string,
@@ -478,7 +513,14 @@ export interface SessionExplorerHooks {
   deleteSession?: (sessionId: string) => Promise<boolean>;
   tryNativeFork?: (session: Session, fromTurnSeq?: number, explicitBoundary?: boolean) => Promise<string | null>;
   getTaskLedger?: () => TaskLedgerService | undefined;
-  askSideChatModel?: (session: Session, prompt: string, harnessId?: string, model?: string | null) => Promise<string | null>;
+  sideChatStore?: SideChatStorePort;
+  askSideChatModel?: (
+    session: Session,
+    prompt: string,
+    harnessId?: string,
+    model?: string | null,
+    options?: SideChatModelHookOptions,
+  ) => Promise<string | SideChatModelHookResult | null>;
   onSessionImported?: (session: Session, meta: Record<string, unknown>) => void;
 }
 
@@ -1624,11 +1666,300 @@ export class SessionExplorerService {
   // ── Ephemeral Side Chat (Zero Main-Timeline Pollution) ───────────────
 
   getSideChat(sessionId: string): SideChatMessage[] {
-    return [...(this.sideChats.get(sessionId) ?? [])];
+    const cached = this.sideChats.get(sessionId);
+    if (cached) return [...cached];
+    const loaded = this.hooks?.sideChatStore?.get(sessionId);
+    if (loaded && loaded.length > 0) {
+      const bounded = loaded.slice(-40);
+      this.sideChats.set(sessionId, bounded);
+      return [...bounded];
+    }
+    return [];
   }
 
   clearSideChat(sessionId: string): void {
     this.sideChats.delete(sessionId);
+    this.hooks?.sideChatStore?.delete(sessionId);
+  }
+
+  private async buildSideChatMainContext(
+    session: Session,
+    ledger: SessionTaskState | null,
+  ): Promise<{
+    contextMeta: SideChatContextMeta;
+    earlySummaryText: string;
+    recentTurnsText: string;
+    recentHeading: string;
+    cleanTouchedFiles: string[];
+  }> {
+    const PAGE_SIZE = 1000;
+    const MAX_SCAN_PAGES = 60;
+    const EARLY_TURN_LIMIT = 3;
+    const RECENT_TURN_LIMIT = 8;
+    const EARLY_SUMMARY_BUDGET_CHARS = 1_600;
+    const RECENT_TURNS_BUDGET_CHARS = 7_500;
+
+    interface CompactMainTurn {
+      index: number;
+      user: string;
+      assistant: string;
+      seq: number;
+    }
+
+    const extractFromEvents = (events: readonly CanonicalEvent[]) => {
+      const turns: CompactMainTurn[] = [];
+      let count = 0;
+      let open: { user: string; assistant: string; delta: string; seq: number } | null = null;
+      const flush = () => {
+        if (!open) return;
+        const user = open.user.trim();
+        const assistant = (open.assistant || open.delta).trim();
+        if (user || assistant) {
+          count += 1;
+          turns.push({
+            index: count,
+            user: user.slice(0, 700),
+            assistant: assistant.slice(0, 1_000),
+            seq: open.seq,
+          });
+        }
+        open = null;
+      };
+      for (const ev of events) {
+        if (ev.type === 'message.user') {
+          const text = typeof ev.payload.text === 'string' ? ev.payload.text.trim() : '';
+          if (!text) continue;
+          flush();
+          open = { user: text, assistant: '', delta: '', seq: ev.seq };
+        } else if (ev.type === 'message.assistant.delta') {
+          const text = typeof ev.payload.text === 'string' ? ev.payload.text : '';
+          if (!text) continue;
+          if (!open) open = { user: '', assistant: '', delta: '', seq: ev.seq };
+          if (open.delta.length < 1_200) {
+            open.delta += text.slice(0, 1_200 - open.delta.length);
+          }
+          open.seq = ev.seq;
+        } else if (ev.type === 'message.assistant.completed') {
+          const text = typeof ev.payload.text === 'string' ? ev.payload.text.trim() : '';
+          if (!text) continue;
+          if (!open) {
+            open = { user: '', assistant: text, delta: '', seq: ev.seq };
+          } else {
+            if (!open.assistant || text.length >= open.assistant.length) {
+              open.assistant = text;
+            } else if (open.assistant.length < 1_000) {
+              open.assistant = `${open.assistant}\n${text}`;
+            }
+            open.seq = ev.seq;
+          }
+        } else if (ev.type === 'turn.completed' && open && (open.assistant || open.delta)) {
+          flush();
+        }
+      }
+      flush();
+      return turns;
+    };
+
+    // Bounded streaming scan through to latest lastSeq: keeps only O(1) compact turns in RAM
+    let totalTurns = 0;
+    const earlyTurns: CompactMainTurn[] = [];
+    let recentTurns: CompactMainTurn[] = [];
+    let openTurn: { user: string; assistant: string; delta: string; seq: number } | null = null;
+    const flushOpen = () => {
+      if (!openTurn) return;
+      const user = openTurn.user.trim();
+      const assistant = (openTurn.assistant || openTurn.delta).trim();
+      if (user || assistant) {
+        totalTurns += 1;
+        const entry: CompactMainTurn = {
+          index: totalTurns,
+          user: user.slice(0, 700),
+          assistant: assistant.slice(0, 1_000),
+          seq: openTurn.seq,
+        };
+        if (earlyTurns.length < EARLY_TURN_LIMIT) {
+          earlyTurns.push({
+            index: totalTurns,
+            user: user.slice(0, 220),
+            assistant: assistant.slice(0, 260),
+            seq: openTurn.seq,
+          });
+        }
+        recentTurns.push(entry);
+        if (recentTurns.length > RECENT_TURN_LIMIT) {
+          recentTurns.shift();
+        }
+      }
+      openTurn = null;
+    };
+
+    let cursor = 0;
+    let pages = 0;
+    let reachedEnd = false;
+    let highestSeq = session.lastSeq;
+    while (pages < MAX_SCAN_PAGES) {
+      const page = await this.data.getEventsAfter(session.id, cursor, PAGE_SIZE);
+      pages += 1;
+      if (page.length === 0) {
+        reachedEnd = true;
+        break;
+      }
+      let advanced = false;
+      for (const ev of page) {
+        if (ev.seq <= cursor) continue;
+        advanced = true;
+        cursor = ev.seq;
+        if (ev.seq > highestSeq) highestSeq = ev.seq;
+        if (ev.type === 'message.user') {
+          const text = typeof ev.payload.text === 'string' ? ev.payload.text.trim() : '';
+          if (!text) continue;
+          flushOpen();
+          openTurn = { user: text, assistant: '', delta: '', seq: ev.seq };
+        } else if (ev.type === 'message.assistant.delta') {
+          const text = typeof ev.payload.text === 'string' ? ev.payload.text : '';
+          if (!text) continue;
+          if (!openTurn) openTurn = { user: '', assistant: '', delta: '', seq: ev.seq };
+          if (openTurn.delta.length < 1_200) {
+            openTurn.delta += text.slice(0, 1_200 - openTurn.delta.length);
+          }
+          openTurn.seq = ev.seq;
+        } else if (ev.type === 'message.assistant.completed') {
+          const text = typeof ev.payload.text === 'string' ? ev.payload.text.trim() : '';
+          if (!text) continue;
+          if (!openTurn) {
+            openTurn = { user: '', assistant: text, delta: '', seq: ev.seq };
+          } else {
+            if (!openTurn.assistant || text.length >= openTurn.assistant.length) {
+              openTurn.assistant = text;
+            } else if (openTurn.assistant.length < 1_000) {
+              openTurn.assistant = `${openTurn.assistant}\n${text}`;
+            }
+            openTurn.seq = ev.seq;
+          }
+        } else if (ev.type === 'turn.completed' && openTurn && (openTurn.assistant || openTurn.delta)) {
+          flushOpen();
+        }
+      }
+      if (!advanced || (page.length < PAGE_SIZE && cursor >= session.lastSeq)) {
+        reachedEnd = true;
+        break;
+      }
+    }
+    flushOpen();
+
+    // If an extraordinarily long session exceeded the bounded scan cap, jump straight to tail
+    let approximate = false;
+    if (!reachedEnd && (highestSeq > cursor || Boolean(this.data.getEventsTail))) {
+      approximate = true;
+      if (this.data.getEventsTail) {
+        const tailEvents = await this.data.getEventsTail(session.id, 3000);
+        if (tailEvents.length > 0) {
+          const lastTailSeq = tailEvents[tailEvents.length - 1]!.seq;
+          if (lastTailSeq > highestSeq) highestSeq = lastTailSeq;
+          const tailTurns = extractFromEvents(tailEvents);
+          if (tailTurns.length > 0) {
+            recentTurns = tailTurns.slice(-RECENT_TURN_LIMIT);
+          }
+        }
+      }
+    }
+
+    // Apply character budget to recent turns from newest backward so the newest turns always survive
+    const formatRecentTurn = (t: CompactMainTurn): string => {
+      const label = approximate ? '近期轮次' : `第 ${t.index} 轮`;
+      const parts: string[] = [];
+      if (t.user) parts.push(`- [${label}] 用户: ${t.user}`);
+      if (t.assistant) parts.push(`- [${label}] 助手: ${t.assistant}`);
+      return parts.join('\n');
+    };
+
+    const keptRecent: Array<{ turn: CompactMainTurn; text: string }> = [];
+    let recentChars = 0;
+    for (let i = recentTurns.length - 1; i >= 0; i--) {
+      const turn = recentTurns[i]!;
+      const formatted = formatRecentTurn(turn);
+      if (keptRecent.length > 0 && recentChars + formatted.length + 1 > RECENT_TURNS_BUDGET_CHARS) {
+        break;
+      }
+      const bounded = formatted.length > RECENT_TURNS_BUDGET_CHARS
+        ? `${formatted.slice(0, RECENT_TURNS_BUDGET_CHARS - 1)}…`
+        : formatted;
+      keptRecent.push({ turn, text: bounded });
+      recentChars += bounded.length + 1;
+    }
+    keptRecent.reverse();
+
+    const injectedRecentStart = !approximate && keptRecent.length > 0 ? keptRecent[0]!.turn.index : null;
+    const injectedRecentEnd = !approximate && keptRecent.length > 0 ? keptRecent[keptRecent.length - 1]!.turn.index : null;
+
+    // Build early turns + task ledger milestone summary within EARLY_SUMMARY_BUDGET_CHARS
+    const earlyParts: string[] = [];
+    const earlierTurns = approximate
+      ? earlyTurns
+      : earlyTurns.filter((t) => injectedRecentStart === null || t.index < injectedRecentStart);
+    for (const t of earlierTurns) {
+      const userPart = t.user ? `用户: ${t.user.replace(/\s+/g, ' ').slice(0, 160)}` : '';
+      const assistantPart = t.assistant ? `助手: ${t.assistant.replace(/\s+/g, ' ').slice(0, 180)}` : '';
+      const combined = [userPart, assistantPart].filter(Boolean).join(' → ');
+      if (combined) earlyParts.push(`- [第 ${t.index} 轮] ${combined}`);
+    }
+    if (ledger?.steps?.length) {
+      const doneSteps = ledger.steps.filter((s) => s.status === 'done').slice(-4).map((s) => `[完成] ${s.title}`);
+      const activeSteps = ledger.steps.filter((s) => s.status === 'in_progress' || s.status === 'blocked').slice(-3)
+        .map((s) => `[${s.status === 'blocked' ? '阻塞' : '进行中'}] ${s.title}`);
+      const stepItems = [...doneSteps, ...activeSteps];
+      if (stepItems.length > 0) {
+        earlyParts.push(`- 账本里程碑: ${stepItems.join('；')}`);
+      }
+    }
+    if (ledger?.decisions?.length) {
+      earlyParts.push(`- 关键决策: ${ledger.decisions.slice(-4).join(' | ')}`);
+    }
+    if (ledger?.rollingSummary?.trim()) {
+      earlyParts.push(`- 历史摘要: ${ledger.rollingSummary.trim().replace(/\s+/g, ' ').slice(0, 480)}`);
+    }
+    const rawEarlySummary = earlyParts.join('\n');
+    const earlySummaryText = rawEarlySummary.length > EARLY_SUMMARY_BUDGET_CHARS
+      ? `${rawEarlySummary.slice(0, EARLY_SUMMARY_BUDGET_CHARS - 1)}…`
+      : rawEarlySummary;
+
+    const includedEarlySummary = earlySummaryText.length > 0;
+    let summaryLabel: string;
+    if (totalTurns === 0 && keptRecent.length === 0) {
+      summaryLabel = '主会话尚无历史对话轮次';
+    } else if (approximate) {
+      summaryLabel = `会话较长（最新 seq #${highestSeq}）；已注入${includedEarlySummary ? '早期要点 + ' : ''}尾部最近 ${keptRecent.length} 轮`;
+    } else if (keptRecent.length === totalTurns && injectedRecentStart !== null && injectedRecentEnd !== null) {
+      summaryLabel = `共 ${totalTurns} 轮；已完整注入全部 ${keptRecent.length} 轮 [第 ${injectedRecentStart}–${injectedRecentEnd} 轮]`;
+    } else if (injectedRecentStart !== null && injectedRecentEnd !== null) {
+      summaryLabel = `共 ${totalTurns} 轮；已注入${includedEarlySummary ? '早期要点 + ' : ''}最近 ${keptRecent.length} 轮 [第 ${injectedRecentStart}–${injectedRecentEnd} 轮]`;
+    } else {
+      summaryLabel = `共 ${totalTurns} 轮`;
+    }
+
+    const recentHeading = approximate
+      ? `尾部最近 ${keptRecent.length} 轮`
+      : injectedRecentStart !== null && injectedRecentEnd !== null
+        ? `第 ${injectedRecentStart}–${injectedRecentEnd} 轮 / 共 ${totalTurns} 轮`
+        : `共 ${totalTurns} 轮`;
+
+    const cleanTouchedFiles = (ledger?.touchedFiles ?? []).filter((f) => isLikelyFilePath(f));
+
+    return {
+      contextMeta: {
+        totalTurns,
+        injectedRecentStart,
+        injectedRecentEnd,
+        includedEarlySummary,
+        sourceLastSeq: highestSeq,
+        ...(approximate ? { approximate: true } : {}),
+        summaryLabel,
+      },
+      earlySummaryText,
+      recentTurnsText: keptRecent.map((item) => item.text).join('\n'),
+      recentHeading,
+      cleanTouchedFiles,
+    };
   }
 
   async sendSideChat(
@@ -1638,59 +1969,92 @@ export class SessionExplorerService {
     const session = await this.data.getSession(sessionId);
     if (!session) throw new Error(`Session not found: ${sessionId}`);
 
-    const list = this.sideChats.get(sessionId) ?? [];
+    const list = this.getSideChat(sessionId);
     const targetHarnessId = req.harnessId || session.harnessId;
+    const isSameEngine = targetHarnessId === session.harnessId;
+    const requestedModel =
+      req.model !== undefined
+        ? req.model
+        : isSameEngine
+          ? session.model
+          : null;
+    const requestedEffort =
+      req.reasoningEffort !== undefined
+        ? req.reasoningEffort
+        : isSameEngine && requestedModel === session.model
+          ? (session.reasoningEffort ?? null)
+          : null;
+
     const now = Date.now();
     const userMsg: SideChatMessage = {
       id: `sc_${crypto.randomBytes(5).toString('hex')}`,
       role: 'user',
       text: req.text.trim(),
       harnessId: targetHarnessId,
-      model: req.model ?? session.model,
+      model: requestedModel,
+      ...(requestedEffort ? { reasoningEffort: requestedEffort } : {}),
       createdAt: now,
     };
+    const priorHistory = [...list];
     list.push(userMsg);
 
     const ledger = await this.data.getTaskState(sessionId);
-    const mainEvents = await this.data.getEventsAfter(sessionId, 0, 200);
-    const recentMainTurns: string[] = [];
-    for (const ev of mainEvents) {
-      if (ev.type === 'message.user' && typeof ev.payload.text === 'string' && ev.payload.text.trim()) {
-        recentMainTurns.push(`- 用户: ${ev.payload.text.trim().slice(0, 600)}`);
-      } else if (ev.type === 'message.assistant.completed' && typeof ev.payload.text === 'string' && ev.payload.text.trim()) {
-        recentMainTurns.push(`- 助手: ${ev.payload.text.trim().slice(0, 800)}`);
-      }
-    }
-    const mainExcerpt = recentMainTurns.slice(-14).join('\n').slice(-6000);
-    const priorSideTurns = list
-      .slice(0, -1)
+    const {
+      contextMeta,
+      earlySummaryText,
+      recentTurnsText,
+      recentHeading,
+      cleanTouchedFiles,
+    } = await this.buildSideChatMainContext(session, ledger);
+
+    const priorSideTurns = priorHistory
       .slice(-8)
       .map((m) => `- ${m.role === 'user' ? '用户' : '助手'}: ${m.text.slice(0, 600)}`)
-      .join('\n');
+      .join('\n')
+      .slice(-3_000);
 
     const contextLines = [
       `[HarnessMate Side Chat — 只读旁路讨论]`,
-      `你正在主会话的「侧聊」中直接回答用户问题。请勿修改任何文件或执行破坏性操作；请直接基于以下上下文回答用户最新提问。`,
+      `你正在主会话的「侧聊」中直接回答用户问题。请勿修改任何文件或执行破坏性操作；即使当前处于只读/plan 权限模式，也请直接简明回答用户问题，无需输出 /plan 规划模板或正式实施方案，除非用户明确要求制定计划。`,
+      `[主会话上下文覆盖范围] ${contextMeta.summaryLabel}${contextMeta.sourceLastSeq ? `（最新事件 seq #${contextMeta.sourceLastSeq}）` : ''}`,
       `工作区: ${session.cwd}`,
       `会话标题: ${session.title}`,
       ledger?.objective ? `当前目标: ${ledger.objective}` : '',
-      ledger?.touchedFiles.length ? `近期涉及文件: ${ledger.touchedFiles.slice(-8).join(', ')}` : '',
+      cleanTouchedFiles.length ? `近期涉及文件: ${cleanTouchedFiles.slice(-8).join(', ')}` : '',
       ledger?.pinnedFacts.length ? `固定约束: ${ledger.pinnedFacts.join(' | ')}` : '',
-      mainExcerpt ? `\n[主会话近期对话记录]\n${mainExcerpt}` : '',
+      earlySummaryText ? `\n[主会话早期要点与里程碑]\n${earlySummaryText}` : '',
+      recentTurnsText ? `\n[主会话近期对话记录（${recentHeading}）]\n${recentTurnsText}` : '',
       priorSideTurns ? `\n[侧聊历史记录]\n${priorSideTurns}` : '',
       `\n[用户最新提问]\n${userMsg.text}`,
     ].filter(Boolean);
 
     let replyText: string | null = null;
+    let replyMode: SideChatMode = 'context_injection';
+    let replyModel: string | null = requestedModel;
+    let replyEffort: ReasoningEffort | null = requestedEffort;
     let modelError: string | null = null;
     if (this.hooks?.askSideChatModel) {
       try {
-        replyText = await this.hooks.askSideChatModel(
+        const rawResult = await this.hooks.askSideChatModel(
           session,
           contextLines.join('\n'),
           targetHarnessId,
           req.model,
+          {
+            userText: userMsg.text,
+            priorSideTurns: priorHistory.slice(-8),
+            reasoningEffort: req.reasoningEffort,
+            contextMeta,
+          },
         );
+        if (typeof rawResult === 'string' || rawResult === null) {
+          replyText = rawResult;
+        } else if (rawResult && typeof rawResult === 'object') {
+          replyText = rawResult.text;
+          if (rawResult.mode) replyMode = rawResult.mode;
+          if (rawResult.model !== undefined) replyModel = rawResult.model;
+          if (rawResult.reasoningEffort !== undefined) replyEffort = rawResult.reasoningEffort;
+        }
       } catch (err) {
         modelError = err instanceof Error ? err.message : String(err);
         replyText = null;
@@ -1704,17 +2068,26 @@ export class SessionExplorerService {
       replyText = `（侧聊未能从模型获取回答 · ${reason}。请确认所选引擎已就绪并已登录，或切换其他引擎重试。）`;
     }
 
+    const effectiveContextMeta: SideChatContextMeta = replyMode === 'native'
+      ? { ...contextMeta, summaryLabel: '原生侧聊 · 复用主会话原生上下文' }
+      : contextMeta;
+
     const assistantMsg: SideChatMessage = {
       id: `sc_${crypto.randomBytes(5).toString('hex')}`,
       role: 'assistant',
       text: replyText,
       harnessId: targetHarnessId,
-      model: req.model ?? session.model,
+      model: replyModel,
+      ...(replyEffort ? { reasoningEffort: replyEffort } : {}),
+      mode: replyMode,
+      contextMeta: effectiveContextMeta,
       createdAt: Date.now(),
     };
     list.push(assistantMsg);
-    this.sideChats.set(sessionId, list.slice(-40));
-    return { messages: [...list], reply: assistantMsg };
+    const trimmed = list.slice(-40);
+    this.sideChats.set(sessionId, trimmed);
+    this.hooks?.sideChatStore?.set(sessionId, trimmed);
+    return { messages: [...trimmed], reply: assistantMsg };
   }
 
   async promoteSideChatToFork(

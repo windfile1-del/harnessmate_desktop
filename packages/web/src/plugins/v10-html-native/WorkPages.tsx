@@ -138,10 +138,16 @@ function Archive({app}: Props) {
       }) : <Empty title="没有匹配的会话"/>) : rows.map(s => search ? (
         <Row key={s.id} title={s.title} detail={workspaceName(app,s.workspaceId)+' · '+engineName(app,s)} action={<div className="flex">
           <B run={()=>inspect(s.id)}>预览</B><B primary run={()=>app.openSession(s.id)}>打开</B></div>}/>
-      ) : <button type="button" className="hist-row" key={s.id} onClick={()=>inspect(s.id)}>
-        <span className="eng-icon"><Icon name="terminal" size={14}/></span><span><strong>{s.title}</strong><small>{workspaceName(app,s.workspaceId)} · {engineName(app,s)}</small></span>
-        <small>{dateText(s.updatedAt)}</small><small>{s.importMode==='mirror'?'镜像':s.importMode==='attach'?'接管':s.status==='archived'?'归档':'会话'}</small><Icon name="chevron" size={12}/>
-      </button>)}
+      ) : <div className="hm-hist-item" key={s.id}>
+        <button type="button" className="hist-row" onClick={()=>inspect(s.id)}>
+          <span className="eng-icon"><Icon name="terminal" size={14}/></span><span><strong>{s.title}</strong><small>{workspaceName(app,s.workspaceId)} · {engineName(app,s)}</small></span>
+          <small>{dateText(s.updatedAt)}</small><small>{s.importMode==='mirror'?'镜像':s.importMode==='attach'?'接管':s.status==='archived'?'归档':'会话'}</small><Icon name="chevron" size={12}/>
+        </button>
+        <div className="hm-hist-actions">
+          <B disabled={s.status==='running'||s.status==='awaiting_approval'||!app.connected} run={()=>{void (app.archiveSession?app.archiveSession(s.id,s.status!=='archived'):app.api.request(sessionUrl(s.id),{method:'PATCH',body:{archived:s.status!=='archived'}}).then(()=>app.refresh()));}}>{s.status==='archived'?'恢复':'归档'}</B>
+          <button type="button" className="btn danger" disabled={s.status==='running'||s.status==='awaiting_approval'||!app.connected||!app.deleteSession} onClick={()=>{void app.deleteSession?.(s.id);}}>删除</button>
+        </div>
+      </div>)}
       {!result && !rows.length && <Empty title="没有匹配的会话" detail="可更换关键词，或切换项目和引擎筛选。"/>}
     </div>
     {result&&(pageOffset>0||result.nextOffset!=null)&&<nav className="desk-pages" aria-label="搜索结果分页">
@@ -159,15 +165,24 @@ function RecordPage({app}: Props) {
   const load = useLoad(id, signal=>app.api.get<{events: CanonicalEvent[];hasMore?:boolean}>(sessionUrl(id,'/events'),signal));
   const [busy,setBusy]=useState(false);
   const archive = async () => {
-    if(!s || busy || !await app.confirm(s.status==='archived'?'恢复会话':'归档会话','历史记录不会被删除。'))return;
+    if(!s || busy)return;
     setBusy(true);
-    try {await app.api.request(sessionUrl(s.id),{method:'PATCH',body:{archived:s.status!=='archived'}}); await app.refresh(); }
+    try {
+      if(app.archiveSession){await app.archiveSession(s.id,s.status!=='archived');return;}
+      if(!await app.confirm(s.status==='archived'?'恢复会话':'归档会话','历史记录不会被删除。'))return;
+      await app.api.request(sessionUrl(s.id),{method:'PATCH',body:{archived:s.status!=='archived'}}); await app.refresh();
+    }
     catch(e){app.notify(errorText(e),'error');} finally{setBusy(false);}
+  };
+  const remove = async () => {
+    if(!s || busy || !app.deleteSession)return;
+    setBusy(true);
+    try{await app.deleteSession(s.id);}finally{setBusy(false);}
   };
   const selected = (load.data?.events ?? []).filter(e => e.type === 'message.user' || e.type === 'message.assistant.completed').slice(-20);
   return <Page page="archive-detail" title={s?.title ?? '会话档案'} description={s ? '会话档案 · '+workspaceName(app,s.workspaceId) : '找不到当前会话。'}
     returnTo={<B run={()=>app.go(from?.page??(app.route.tab==='search'?'search':'history'),undefined,from ? app.route.tab : undefined)}>返回会话档案</B>}
-    actions={s && <div className="flex"><B disabled={busy} run={()=>void archive()}>{s.status==='archived'?'恢复到项目栏':'归档会话'}</B><B primary run={()=>app.openSession(s.id)}>打开原会话</B></div>}>
+    actions={s && <div className="flex"><B disabled={busy||s.status==='running'||s.status==='awaiting_approval'} run={()=>void archive()}>{s.status==='archived'?'恢复到项目栏':'归档会话'}</B><button type="button" className="btn danger" disabled={busy||s.status==='running'||s.status==='awaiting_approval'||!app.deleteSession} onClick={()=>void remove()}>彻底删除</button><B primary run={()=>app.openSession(s.id)}>打开原会话</B></div>}>
     <Surface title="会话原始记录">{load.data?.hasMore&&<p>此处展示当前已加载的最近 {selected.length} 条对话；打开原会话可浏览完整记录。</p>}{load.error ? <p role="alert">{load.error}</p> : load.data ? (selected.length ? selected.map(e=><article className="route-row" key={e.seq} style={{alignItems:'flex-start'}}><div style={{minWidth:0,flex:1}}><strong>{e.type==='message.user'?'你':'引擎'}</strong>{e.type==='message.user'?<p style={{whiteSpace:'pre-wrap',marginTop:4}}>{String((e.payload as Record<string,unknown>).text??'')}</p>:<div style={{marginTop:4}}><Answer text={String((e.payload as Record<string,unknown>).text??'')}/></div>}</div></article>) : <Empty title="这一页没有可展示的对话消息"/>) : <p role="status">读取会话记录…</p>}</Surface>
   </Page>;
 }

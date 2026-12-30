@@ -6,7 +6,22 @@ import { readV10Preferences, type V10Preferences } from './tools-preferences';
 
 const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000] as const;
 const MAX_DEDUPE_KEYS = 256;
+const COHORT_FOLLOWUP_DEDUPE_MS = 5000;
 const deliveredKeys = new Set<string>();
+const recentCohortNoticeBySession = new Map<string, number>();
+
+export const V10_IN_APP_ATTENTION_EVENT = 'hm:v10-attention-banner';
+
+export function resetAttentionNotifierDedupeForTest(): void {
+  deliveredKeys.clear();
+  recentCohortNoticeBySession.clear();
+}
+
+export function isActionableWakeupNotice(summary: string | null | undefined): boolean {
+  const text = (summary ?? '').trim();
+  if (!text) return false;
+  return /跳过自动唤醒|consumer_agy_policy|automatic follow-up was not confirmed/i.test(text);
+}
 
 function resolveLocalWsUrl(): string | null {
   try {
@@ -24,6 +39,7 @@ export interface FormattedAttentionNotice {
   body: string;
   sessionId: string;
   approvalId?: string;
+  eventKind?: 'approval_needed' | 'cohort_finished' | 'turn_completed' | 'wakeup_skipped';
 }
 
 export function formatAttentionNotice(item: AttentionItem): FormattedAttentionNotice | null {
@@ -37,7 +53,28 @@ export function formatAttentionNotice(item: AttentionItem): FormattedAttentionNo
       title: 'HarnessMate · 需要审批',
       body: `${sessionTitle} · ${summary}`,
       sessionId: item.sessionId,
+      eventKind: 'approval_needed',
       ...(item.approvalId ? { approvalId: item.approvalId } : {}),
+    };
+  }
+  if (item.kind === 'cohort_finished') {
+    return {
+      key: `cohort:${item.sessionId}:${item.timestamp}:${item.summary}`,
+      sound: 'completed',
+      title: 'HarnessMate · 子任务已结束',
+      body: sessionTitle + ' · ' + item.summary,
+      sessionId: item.sessionId,
+      eventKind: 'cohort_finished',
+    };
+  }
+  if (item.kind === 'session_updated' && isActionableWakeupNotice(item.summary)) {
+    return {
+      key: `wakeup_skipped:${item.sessionId}:${Math.floor(item.timestamp / 5000)}:${item.summary}`,
+      sound: 'completed',
+      title: 'HarnessMate · 子任务完成（需手动继续）',
+      body: `${sessionTitle} · ${item.summary}`,
+      sessionId: item.sessionId,
+      eventKind: 'wakeup_skipped',
     };
   }
   if (item.kind === 'turn_completed') {
@@ -49,6 +86,7 @@ export function formatAttentionNotice(item: AttentionItem): FormattedAttentionNo
       title: 'HarnessMate · 任务已完成',
       body: engineLabel ? `${sessionTitle}（${engineLabel}）已回复完成` : `${sessionTitle} 已回复完成`,
       sessionId: item.sessionId,
+      eventKind: 'turn_completed',
     };
   }
   return null;
@@ -75,12 +113,28 @@ function isWindowBackground(): boolean {
 export function dispatchAttentionNotice(
   notice: FormattedAttentionNotice,
   prefs: V10Preferences = readV10Preferences(),
-  opts?: { force?: boolean },
+  opts?: { force?: boolean; now?: number },
 ): void {
+  const now = opts?.now ?? Date.now();
   if (!opts?.force) {
+    if (!recordDelivered(notice.key)) return;
+    if (
+      typeof window !== 'undefined' &&
+      (notice.eventKind === 'cohort_finished' || notice.eventKind === 'wakeup_skipped')
+    ) {
+      window.dispatchEvent(new CustomEvent(V10_IN_APP_ATTENTION_EVENT, { detail: { notice } }));
+    }
+    if (notice.eventKind === 'cohort_finished' && notice.sessionId) {
+      recentCohortNoticeBySession.set(notice.sessionId, now);
+    }
+    if (notice.eventKind === 'wakeup_skipped' && notice.sessionId) {
+      const recentCohortAt = recentCohortNoticeBySession.get(notice.sessionId);
+      if (recentCohortAt !== undefined && now - recentCohortAt < COHORT_FOLLOWUP_DEDUPE_MS) {
+        return;
+      }
+    }
     if (!prefs.desktopNotifications && !prefs.notificationSound) return;
     if (prefs.notifyOnlyWhenUnfocused && !isWindowBackground()) return;
-    if (!recordDelivered(notice.key)) return;
   }
 
   if (prefs.desktopNotifications || opts?.force) {

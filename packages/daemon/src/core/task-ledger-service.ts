@@ -1,9 +1,19 @@
-import { nonzeroExit, workspacePath as normalizeRelativePath } from './tool-outcome.js';
+import { workspacePath as normalizeRelativePath } from './tool-outcome.js';
+import {
+  computeCommandEvidenceFreshness,
+  evaluateShellToolCompletion,
+  formatCommandEvidenceSummary,
+  getCommandEvidenceCompleteDigests,
+  invalidateStaleVerifications,
+  normalizeStoredVerification,
+  sanitizeMarkdownVerificationText,
+} from './command-evidence.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
   CanonicalEvent,
+  PluginTurnVerification,
   Session,
   SessionTaskState,
   TaskFailedAttempt,
@@ -21,7 +31,7 @@ export interface TaskLedgerStorePort extends Pick<KernelKvStore, 'getPluginStora
 }
 
 const VERIFICATION_CMD_RE =
-  /\b(vitest|jest|pytest|mocha|phpunit|rspec|tsc|eslint|biome|gradle|gradlew)\b|\b(cargo\s+(?:test|check|build|clippy)|go\s+(?:test|vet|build))\b|\b((?:pnpm|npm|yarn|bun)\s+(?:-\S+(?:\s+(?:"[^"]*"|'[^']*'|[^-\s]\S*))?\s+|run\s+)*(?:\S*:)?(?:test|build|typecheck|lint|check)|npm\s+t)\b|\b(make|cmake|ninja|msbuild|dotnet)\s+(?:test|build|check)\b/i;
+  /\b(vitest|jest|pytest|mocha|phpunit|rspec|tsc|eslint|biome|gradle|gradlew)\b|\bnode(?:\.exe)?["']?\s+(?:-\S+(?:\s+(?:"[^"]*"|'[^']*'|[^-\s]\S*))?\s+)*--test(?=\s|$)|\b(cargo\s+(?:test|check|build|clippy)|go\s+(?:test|vet|build))\b|\b((?:pnpm|npm|yarn|bun)\s+(?:-\S+(?:\s+(?:"[^"]*"|'[^']*'|[^-\s]\S*))?\s+|run\s+)*(?:\S*:)?(?:test|build|typecheck|lint|check)|npm\s+t)\b|\b(make|cmake|ninja|msbuild|dotnet)\s+(?:test|build|check)\b/i;
 
 const MAX_FAILED_ATTEMPTS = 12;
 const TRANSIENT_FAILURE_RE =
@@ -176,7 +186,9 @@ export class TaskLedgerService {
       touchedFiles:
         patch.touchedFiles !== undefined ? dedupeStrings(patch.touchedFiles) : current.touchedFiles,
       verifications:
-        patch.verifications !== undefined ? patch.verifications.slice(-20) : current.verifications,
+        patch.verifications !== undefined
+          ? patch.verifications.slice(-20).map((v) => normalizeStoredVerification(v))
+          : current.verifications,
       blockers: patch.blockers !== undefined ? dedupeStrings(patch.blockers) : current.blockers,
       pinnedFacts:
         patch.pinnedFacts !== undefined ? dedupeStrings(patch.pinnedFacts) : current.pinnedFacts,
@@ -280,8 +292,12 @@ export class TaskLedgerService {
     const steps = current.steps.filter(step=>!current.steps.some(other=>other!==step &&
       step.title.replace(/\s+_\(by [^)]+\)_$/i,'')===other.title && step.title!==other.title)).map(step=>({...step}));
     const decisions = [...current.decisions];
-    const touchedFiles = new Set(current.touchedFiles.map(file=>normalizeRelativePath(file,session.cwd)));
-    const verifications = current.verifications.map(v=>v.status==='pass'&&nonzeroExit(null,v.summary??'')?{...v,status:'fail' as const}:v);
+    const touchedFiles = new Set(
+      current.touchedFiles
+        .map((file) => normalizeRelativePath(file, session.cwd))
+        .filter((file) => isLikelyFilePath(file)),
+    );
+    const verifications = current.verifications.map((v) => normalizeStoredVerification(v));
     const blockers = [...current.blockers];
     const incomingFailedAttempts: TaskFailedAttempt[] = [];
     const turnTouchedFiles = new Set<string>();
@@ -297,7 +313,7 @@ export class TaskLedgerService {
 
       if (ev.type === 'message.user') {
         userText = String(p.text ?? '').trim();
-        if (!manualObjective && userText && !/^(?:继续|好的?|可以|是|确认|ok|yes|continue|go on|keep going)[.!。！\s]*$/i.test(userText)) {
+        if (!manualObjective && userText && !/^\[Orchestrator (?:Cohort|Aggregated) Wakeup/.test(userText) && !/^(?:继续(?:任务|执行|吧)?|好的?|可以|是|确认|ok|yes|continue|go on|keep going)[.!。！\s]*$/i.test(userText)) {
           objective = userText.replace(/\s+/g, ' ').slice(0, 280);
         }
       } else if (ev.type === 'message.assistant.delta') {
@@ -329,28 +345,52 @@ export class TaskLedgerService {
         const matchingStart = turnEvents.find(
           (e) => e.type === 'tool.call.started' && e.payload.toolCallId === p.toolCallId,
         );
+        const toolKind = String(matchingStart?.payload.toolKind ?? '');
         const cmdCandidate =
           extractShellCommand(matchingStart?.payload.input, String(matchingStart?.payload.summary ?? '')) ||
           toolName;
 
-        const isShellTool = matchingStart?.payload.toolKind === 'shell';
-        if (isShellTool && nonzeroExit(p,output)) status='error';
+        const isShellTool = toolKind === 'shell';
+        const shellEval = isShellTool ? evaluateShellToolCompletion(p, output) : undefined;
+        if (shellEval) {
+          status = shellEval.executionStatus;
+        }
         const isReadOnly = isShellTool && isAllReadOnlyShellCommand(cmdCandidate);
 
-        if (isVerificationCommand(matchingStart, cmdCandidate)) {
+        if (shellEval?.commandEvidence) {
+          const observedDigests = getCommandEvidenceCompleteDigests(shellEval.commandEvidence);
+          if (observedDigests.length > 0) {
+            invalidateStaleVerifications(verifications, { kind: 'snapshot', digests: observedDigests });
+          }
+        }
+        const isFileEdit =
+          !isShellTool &&
+          (toolKind === 'file_edit' ||
+            /write|edit|patch|create|modify/i.test(toolName) ||
+            diffFiles.length > 0);
+        if ((isFileEdit || (isShellTool && diffFiles.length > 0)) && status === 'success') {
+          invalidateStaleVerifications(verifications, { kind: 'file_edit' });
+        }
+
+        if (isVerificationCommand(matchingStart, cmdCandidate) && shellEval) {
           const normalizedCmd = compactSingleLine(cmdCandidate, 160);
-          const isFailStatus = status === 'error' || status === 'failed';
+          const verificationStatus = shellEval.verificationStatus;
+          const verificationSummary = shellEval.hasEvidenceSignal
+            ? shellEval.structuredSummary!
+            : compactSingleLine(output, 180) || (verificationStatus === 'pass' ? 'Exit 0' : 'Failed');
           upsertVerification(verifications, {
             command: normalizedCmd,
-            status: status === 'success' ? 'pass' : isFailStatus ? 'fail' : 'unknown',
-            summary: compactSingleLine(output, 180) || (status === 'success' ? 'Exit 0' : 'Failed'),
+            status: verificationStatus,
+            summary: verificationSummary,
             harnessId: turnHarnessId,
             timestamp: ev.createdAt,
+            ...(shellEval.commandEvidence ? { commandEvidence: shellEval.commandEvidence } : {}),
+            ...(shellEval.freshness ? { freshness: shellEval.freshness } : {}),
           });
-          if (isFailStatus) {
-            const failLine = `验证失败 (${normalizedCmd.slice(0, 80)}): ${compactSingleLine(output, 140) || '命令报错'}`;
+          if (verificationStatus === 'fail') {
+            const failLine = `验证失败 (${normalizedCmd.slice(0, 80)}): ${compactSingleLine(verificationSummary, 140) || '命令报错'}`;
             if (!blockers.includes(failLine)) blockers.push(failLine);
-          } else if (status === 'success') {
+          } else if (verificationStatus === 'pass') {
             for (let i = blockers.length - 1; i >= 0; i--) {
               if (blockers[i]!.startsWith('验证失败 ('+normalizedCmd.slice(0,80)+'):')) {
                 blockers.splice(i, 1);
@@ -375,10 +415,14 @@ export class TaskLedgerService {
           const attemptSummary = isShellTool
             ? `Shell command \`${compactSingleLine(cmdCandidate, 180)}\` failed`
             : `Tool \`${toolName || 'tool'}\` (${compactSingleLine(String(matchingStart?.payload.summary ?? toolName), 160)}) failed`;
+          const failureReason =
+            shellEval?.hasEvidenceSignal && shellEval.structuredFailureReason
+              ? shellEval.structuredFailureReason
+              : compactSingleLine(output, 480) || 'Exited with error';
           const attempt = normalizeFailedAttempt(
             {
               summary: attemptSummary,
-              failureReason: compactSingleLine(output, 480) || 'Exited with error',
+              failureReason,
               relatedFiles,
               harnessInstanceId: turnHarnessId,
               recordedAt: ev.createdAt,
@@ -704,7 +748,9 @@ export function renderTaskLedgerMarkdown(
       const files = fa.relatedFiles?.length
         ? ` (files: ${fa.relatedFiles.slice(0, 5).map((f) => `\`${f}\``).join(', ')})`
         : '';
-      lines.push(`- [${fa.harnessInstanceId || 'unknown'}] ${fa.summary} — Reason: ${fa.failureReason}${files}`);
+      const safeSummary = sanitizeMarkdownVerificationText(fa.summary, 300, { stripDigests: true });
+      const safeReason = sanitizeMarkdownVerificationText(fa.failureReason, 480, { stripDigests: true });
+      lines.push(`- [${fa.harnessInstanceId || 'unknown'}] ${safeSummary} — Reason: ${safeReason}${files}`);
     }
     lines.push('');
   }
@@ -719,10 +765,32 @@ export function renderTaskLedgerMarkdown(
 
   if (state.verifications.length > 0) {
     lines.push('## Verification Results', '');
-    for (const v of state.verifications.slice(-8)) {
-      const icon = nonzeroExit(null,v.summary??'')?'FAIL':v.status === 'pass' ? 'PASS' : v.status === 'fail' ? 'FAIL' : 'INFO';
+    for (const raw of state.verifications.slice(-8)) {
+      const v = normalizeStoredVerification(raw);
+      const icon = v.status === 'pass' ? 'PASS' : v.status === 'fail' ? 'FAIL' : 'INFO';
       const by = v.harnessId ? ` [${v.harnessId}]` : '';
-      lines.push(`- **${icon}**${by} \`${v.command}\`${v.summary ? ` — ${v.summary}` : ''}`);
+      const freshnessTag =
+        v.freshness === 'changed'
+          ? ' [需重验]'
+          : v.freshness === 'unknown'
+            ? ' [快照不完整]'
+            : '';
+      const cmdText = sanitizeMarkdownVerificationText(v.command, 160);
+      const rawSummary = v.commandEvidence
+        ? formatCommandEvidenceSummary(
+            v.commandEvidence,
+            v.freshness ?? computeCommandEvidenceFreshness(v.commandEvidence),
+            {
+              invalidatedAfterRun:
+                v.freshness === 'changed' &&
+                computeCommandEvidenceFreshness(v.commandEvidence) !== 'changed',
+            },
+          )
+        : v.summary;
+      const summaryText = rawSummary
+        ? sanitizeMarkdownVerificationText(rawSummary, 180, { stripDigests: true })
+        : '';
+      lines.push(`- **${icon}**${by} \`${cmdText}\`${freshnessTag}${summaryText ? ` — ${summaryText}` : ''}`);
     }
     lines.push('');
   }
@@ -730,7 +798,7 @@ export function renderTaskLedgerMarkdown(
   if (state.blockers.length > 0) {
     lines.push('## Open Blockers / Errors', '');
     for (const b of state.blockers) {
-      lines.push(`- ${b}`);
+      lines.push(`- ${sanitizeMarkdownVerificationText(b, 260, { stripDigests: true })}`);
     }
     lines.push('');
   }
@@ -1092,10 +1160,13 @@ function mergeStringLists(baseList: string[], diskList: string[], incomingList: 
   return dedupeStrings([...kept, ...additions]);
 }
 
-export function readRecordedTurnEvidence(events: CanonicalEvent[], cwd: string) {
+export function readRecordedTurnEvidence(events: CanonicalEvent[], cwd: string): {
+  files: string[];
+  verifications: PluginTurnVerification[];
+} {
   const starts = new Map<string, CanonicalEvent>();
   const files = new Set<string>();
-  const verifications: Array<{ command: string; status: 'pass' | 'fail' | 'unknown' }> = [];
+  const verifications: PluginTurnVerification[] = [];
   for (const event of events) {
     const payload = event.payload;
     if (typeof payload.toolCallId !== 'string') continue;
@@ -1108,9 +1179,33 @@ export function readRecordedTurnEvidence(events: CanonicalEvent[], cwd: string) 
     if (event.type !== 'tool.call.completed') continue;
 
     const tool = start?.payload;
-    const status = tool?.toolKind==='shell' && nonzeroExit(payload,String(payload.output??''))?'error':payload.status;
+    const toolKind = String(tool?.toolKind ?? '');
+    const toolName = String(payload.toolName ?? tool?.toolName ?? '');
+    const isShellTool = toolKind === 'shell';
+    const output = String(payload.output ?? '');
+    const diff = typeof payload.diff === 'string' ? payload.diff : '';
+    const diffFiles = extractFilePathsFromDiff(diff);
+
+    const shellEval = isShellTool ? evaluateShellToolCompletion(payload, output) : undefined;
+    const status = shellEval ? shellEval.executionStatus : payload.status;
+
+    if (shellEval?.commandEvidence) {
+      const observedDigests = getCommandEvidenceCompleteDigests(shellEval.commandEvidence);
+      if (observedDigests.length > 0) {
+        invalidateStaleVerifications(verifications, { kind: 'snapshot', digests: observedDigests });
+      }
+    }
+    const isFileEdit =
+      !isShellTool &&
+      (toolKind === 'file_edit' ||
+        /write|edit|patch|create|modify/i.test(toolName) ||
+        diffFiles.length > 0);
+    if ((isFileEdit || (isShellTool && diffFiles.length > 0)) && status === 'success') {
+      invalidateStaleVerifications(verifications, { kind: 'file_edit' });
+    }
+
     const command = extractShellCommand(tool?.input, String(tool?.summary ?? ''));
-    if (isVerificationCommand(start, command)) {
+    if (isVerificationCommand(start, command) && shellEval) {
       const normalizedCmd = compactSingleLine(command, 160);
       const key = normalizedCmd.toLowerCase();
       for (let i = verifications.length - 1; i >= 0; i--) {
@@ -1121,17 +1216,14 @@ export function readRecordedTurnEvidence(events: CanonicalEvent[], cwd: string) 
       if (verifications.length < 12) {
         verifications.push({
           command: normalizedCmd,
-          status:
-            status === 'success'
-              ? 'pass'
-              : status === 'error' || status === 'failed'
-                ? 'fail'
-                : 'unknown',
+          status: shellEval.verificationStatus,
+          ...(shellEval.commandEvidence ? { commandEvidence: shellEval.commandEvidence } : {}),
+          ...(shellEval.freshness ? { freshness: shellEval.freshness } : {}),
         });
       }
     }
     if (files.size >= 24 || status !== 'success') continue;
-    const paths = extractFilePathsFromDiff(typeof payload.diff === 'string' ? payload.diff : '');
+    const paths = [...diffFiles];
     if (tool) paths.push(...extractFilePathsFromTool(String(tool.toolKind ?? ''), String(tool.toolName ?? ''),
       String(tool.summary ?? ''), tool.input, cwd));
     for (const candidate of paths) {
@@ -1156,7 +1248,124 @@ function extractShellCommand(input: unknown, summary: string): string {
   return summary.trim();
 }
 
-function extractFilePathsFromTool(
+const KNOWN_FILE_EXTENSIONS = new Set([
+  // JS/TS & web
+  'ts', 'tsx', 'mts', 'cts', 'js', 'jsx', 'mjs', 'cjs', 'json', 'jsonc', 'json5',
+  'html', 'htm', 'css', 'scss', 'sass', 'less', 'svg', 'vue', 'svelte', 'astro',
+  // Docs, data & config
+  'md', 'mdx', 'txt', 'yaml', 'yml', 'toml', 'ini', 'cfg', 'conf', 'xml', 'csv', 'tsv',
+  'env', 'lock', 'log', 'diff', 'patch', 'sql', 'prisma', 'graphql', 'gql', 'proto',
+  'rst', 'adoc', 'tex',
+  // Backend, systems & scripts
+  'py', 'pyi', 'rb', 'go', 'rs', 'java', 'kt', 'kts', 'scala', 'c', 'h', 'cc', 'cpp', 'cxx',
+  'hpp', 'hh', 'cs', 'fs', 'php', 'swift', 'm', 'mm', 'zig', 'lua', 'r', 'sh', 'bash', 'zsh',
+  'fish', 'ps1', 'psm1', 'psd1', 'bat', 'cmd', 'cmake', 'gradle', 'tf', 'tfvars', 'hcl', 'nix',
+  'dart', 'ex', 'exs', 'erl', 'clj', 'cljs', 'el', 'vim',
+  // Media, fonts, archives & build artifacts
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'bmp', 'avif', 'wav', 'mp3', 'ogg', 'flac', 'm4a',
+  'mp4', 'webm', 'mov', 'pdf', 'woff', 'woff2', 'ttf', 'otf', 'eot', 'wasm', 'zip', 'tar',
+  'gz', 'zst', 'tgz', 'map', 'sqlite', 'db', 'exe', 'dll', 'so', 'dylib', 'bin', 'plist',
+  'csproj', 'sln', 'vcxproj', 'xcodeproj', 'pbxproj', 'iml', 'pkg', 'deb', 'rpm', 'dmg', 'msi',
+]);
+
+const KNOWN_EXTENSIONLESS_FILES = new Set([
+  'makefile', 'dockerfile', 'jenkinsfile', 'vagrantfile', 'procfile', 'gemfile', 'rakefile',
+  'license', 'readme', 'changelog', 'notice', 'authors', 'codeowners',
+  '.gitignore', '.gitattributes', '.npmrc', '.nvmrc', '.editorconfig', '.prettierrc',
+  '.eslintrc', '.env', '.dockerignore',
+]);
+
+const UNIT_SUFFIX_RE =
+  /^\d+(?:\.\d+)?(?:hz|khz|mhz|ghz|thz|ms|ns|us|fps|db|kb|mb|gb|tb|kib|mib|gib|kbps|mbps|gbps|px|em|rem|vw|vh|pt|dpi|rpm|deg|rad|pct)$/i;
+const NUMERIC_OR_SEMVER_RE = /^v?\d+(?:\.\d+)+(?:-[a-z0-9.-]+)?$/i;
+
+/**
+ * Validates whether a candidate string looks like a real workspace/filesystem path rather than
+ * PowerShell property accesses (`_.ProcessN`, `hits.Count`), units (`44.1kHz`), semver strings
+ * (`0.177.1`), .NET namespaces (`System.Diagnostics.Stopwatc`), or shell variable expressions.
+ */
+export function isLikelyFilePath(raw: string, opts?: { fromSummary?: boolean }): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 260) return false;
+  if (/^[$@%]/.test(trimmed) || trimmed.includes('$') || trimmed.includes('::')) return false;
+  if (/[\r\n\t\0<>|*?(){}\[\]"'`]/.test(trimmed)) return false;
+  if (/^(?:https?|ftp|ws|wss|mailto|data|file):\/\//i.test(trimmed)) return false;
+
+  const normalized = trimmed.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!normalized || normalized.startsWith('.harnessmate/') || normalized === '.' || normalized === '..') {
+    return false;
+  }
+  // Reject PowerShell pipeline variable member accesses like `_.ProcessName` / `_.PSIsContainer`
+  if (/^_\./.test(normalized)) return false;
+  if (UNIT_SUFFIX_RE.test(normalized) || NUMERIC_OR_SEMVER_RE.test(normalized)) return false;
+
+  const hasDir = normalized.includes('/');
+  const segments = normalized.split('/').filter(Boolean);
+  const base = segments[segments.length - 1] ?? '';
+  if (!base || base === '.' || base === '..') return false;
+  if (UNIT_SUFFIX_RE.test(base) || NUMERIC_OR_SEMVER_RE.test(base)) return false;
+
+  const baseLower = base.toLowerCase();
+  if (KNOWN_EXTENSIONLESS_FILES.has(baseLower)) return true;
+
+  // Dotfiles without secondary extension (e.g. `.env`, `.gitignore`)
+  if (base.startsWith('.') && !base.slice(1).includes('.')) {
+    if (opts?.fromSummary) return false;
+    return /^\.[a-z][a-z0-9_-]{0,31}$/i.test(base);
+  }
+
+  const dotIdx = base.lastIndexOf('.');
+  if (dotIdx <= 0 || dotIdx === base.length - 1) {
+    // Allow extensionless paths only from structured inputs that include a directory segment
+    return !opts?.fromSummary && hasDir && /^[a-zA-Z0-9._-]+$/.test(base);
+  }
+
+  const stem = base.slice(0, dotIdx);
+  const ext = base.slice(dotIdx + 1);
+  const extLower = ext.toLowerCase();
+
+  if (!/^[a-z0-9]{1,10}$/i.test(ext)) return false;
+  // Reject purely numeric extensions (e.g. `0.177.1`, `v1.2`)
+  if (/^\d+$/.test(ext)) return false;
+  // Reject underscore-only stems (e.g. `_.ProcessN`, `__.foo`)
+  if (/^_+$/.test(stem)) return false;
+  // Reject mixed-case / PascalCase / camelCase extensions (`Count`, `ProcessN`, `PSIsCont`, `kHz`, `Stopwatc`)
+  if (ext !== extLower && ext !== ext.toUpperCase()) return false;
+
+  // Reject multi-dot .NET / Java / code member chains without directory separators
+  if (!hasDir && stem.includes('.')) {
+    const stemParts = stem.split('.');
+    const looksLikeNamespace = stemParts.every((part) => /^[A-Z][A-Za-z0-9]*$/.test(part));
+    if (looksLikeNamespace && !KNOWN_FILE_EXTENSIONS.has(extLower)) return false;
+  }
+
+  // Reject numeric stems with unknown extensions (e.g. `44.1khz`, `3.14rad`)
+  if (!hasDir && /^\d+(?:\.\d+)*$/.test(stem) && !KNOWN_FILE_EXTENSIONS.has(extLower)) {
+    return false;
+  }
+
+  if (opts?.fromSummary) {
+    if (!KNOWN_FILE_EXTENSIONS.has(extLower)) return false;
+    if (!hasDir) {
+      // Exclude common code member expressions whose property name collides with a file extension
+      if (
+        extLower === 'map' ||
+        (stem.toLowerCase() === 'console' && extLower === 'log') ||
+        (stem.toLowerCase() === 'process' && extLower === 'env')
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (!hasDir && !KNOWN_FILE_EXTENSIONS.has(extLower)) {
+    return false;
+  }
+  return true;
+}
+
+export function extractFilePathsFromTool(
   toolKind: string,
   toolName: string,
   summary: string,
@@ -1167,26 +1376,39 @@ function extractFilePathsFromTool(
     return [];
   }
   const found: string[] = [];
-  const tryAdd = (val: unknown) => {
+  const seen = new Set<string>();
+  const tryAdd = (val: unknown, fromSummary = false) => {
     if (typeof val !== 'string') return;
     const trimmed = val.trim();
     if (!trimmed || trimmed.length > 260) return;
+    if (!isLikelyFilePath(trimmed, { fromSummary })) return;
     const rel = normalizeRelativePath(trimmed, cwd);
-    if (rel && !rel.startsWith('.harnessmate/')) found.push(rel);
+    if (rel && !rel.startsWith('.harnessmate/') && isLikelyFilePath(rel, { fromSummary }) && !seen.has(rel)) {
+      seen.add(rel);
+      found.push(rel);
+    }
   };
 
   if (input && typeof input === 'object') {
     const obj = input as Record<string, unknown>;
     for (const key of ['path', 'file_path', 'filePath', 'Path', 'target_file', 'TargetFile', 'file']) {
-      tryAdd(obj[key]);
+      tryAdd(obj[key], false);
     }
     if (Array.isArray(obj.files)) {
-      for (const f of obj.files) tryAdd(f);
+      for (const f of obj.files) tryAdd(f, false);
     }
   }
-  if (found.length === 0 && summary) {
-    const match = summary.match(/([\w./\\-]+\.[a-zA-Z0-9]{1,8})/);
-    if (match?.[1]) tryAdd(match[1]);
+  if (found.length === 0 && summary && toolKind !== 'shell') {
+    // Split on whitespace/delimiters while preserving leading `$`/`@`/`%` so PowerShell/shell
+    // variables like `$_.ProcessName` or `$releaseDir/app.exe` are rejected whole instead of sliced.
+    const tokens = summary.split(/[\s"'`()[\]{}<>,;!?]+/);
+    for (const rawToken of tokens) {
+      const token = rawToken.replace(/[,.;:]+$/g, '');
+      if (!token) continue;
+      if (/^[$@%]/.test(token) || token.includes('$')) continue;
+      tryAdd(token, true);
+      if (found.length >= 4) break;
+    }
   }
   return found;
 }

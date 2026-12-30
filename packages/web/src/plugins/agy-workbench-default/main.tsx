@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './workbench.css';
 import { AgyArtifactReviewPanel, AgyEcosystemPanel } from '../../components/agy/AgyArtifactReviewPanel';
@@ -9,7 +9,13 @@ import { registerBoostStudioView } from '../../components/agy/native/boost/regis
 import { registerSubagentManagerView } from '../../components/agy/native/child/register';
 import { registerAgyNativeRuntimeView } from '../../components/agy/native/runtime';
 import { AgyWorkbenchShell, DEFAULT_WORKBENCH_ROUTE } from '../../components/agy/native/shared';
-import type { WorkbenchRouteState } from '../../components/agy/native/shared/workbench-registry';
+import {
+  AgyDiskContextProvider,
+  type AgyDiskSubagentDetail,
+  type AgyDiskSubagentSummary,
+  type AgyDiskSwarmSnapshot,
+} from '../../components/agy/native/shared/disk-context';
+import type { WorkbenchRouteState, WorkbenchSurfaceId } from '../../components/agy/native/shared/workbench-registry';
 import { registerSwarmStudioView } from '../../components/agy/native/swarm/register';
 import { registerNativeTasksView } from '../../components/agy/native/tasks/register';
 import { registerTeamworkStudioView } from '../../components/agy/native/teamwork/register';
@@ -25,6 +31,10 @@ function AgyWorkbenchPluginRoot() {
     props: workbenchBridge?.props ?? {},
   }));
   const [navigationError, setNavigationError] = useState('');
+  const [diskSubagents, setDiskSubagents] = useState<AgyDiskSubagentSummary[]>([]);
+  const [diskSwarm, setDiskSwarm] = useState<AgyDiskSwarmSnapshot | null>(null);
+  const [diskLoading, setDiskLoading] = useState(false);
+  const [diskTick, setDiskTick] = useState(0);
   const sessions = useAppStore((s) => s.sessions);
   const harnesses = useAppStore((s) => s.harnesses);
   const selectedSessionId = useAppStore((s) => s.selectedSessionId);
@@ -38,9 +48,22 @@ function AgyWorkbenchPluginRoot() {
   const loadNativeWorkflowResource = useAppStore((s) => s.loadNativeWorkflowResource);
 
   useEffect(() => {
-    if (!isEmbedded) return;
-    return workbenchBridge?.onContext((session, props) => setEmbeddedContext({ session, props }));
-  }, [isEmbedded]);
+    return workbenchBridge?.onContext((nextSession, props) => {
+      setEmbeddedContext({ session: nextSession, props });
+      const targetSurface = typeof props?.initialSurface === 'string'
+        ? (props.initialSurface as WorkbenchSurfaceId)
+        : typeof props?.surface === 'string'
+          ? (props.surface as WorkbenchSurfaceId)
+          : undefined;
+      const targetAgent = typeof props?.selectedAgentId === 'string' ? props.selectedAgentId : undefined;
+      if (nextSession?.id && (targetSurface || targetAgent)) {
+        setRoute(nextSession.id, {
+          ...(targetSurface ? { surface: targetSurface } : {}),
+          ...(targetAgent ? { selectedAgentId: targetAgent as never } : {}),
+        });
+      }
+    });
+  }, [setRoute]);
 
   useEffect(() => {
     const unregisterViews = [
@@ -60,8 +83,159 @@ function AgyWorkbenchPluginRoot() {
   }, []);
 
   const session = useMemo(
-    () => isEmbedded ? embeddedContext.session : sessions.find((item) => item.id === selectedSessionId) ?? workbenchBridge?.session ?? null,
+    () => isEmbedded ? embeddedContext.session : sessions.find((item) => item.id === selectedSessionId) ?? embeddedContext.session ?? workbenchBridge?.session ?? null,
     [isEmbedded, embeddedContext.session, sessions, selectedSessionId],
+  );
+
+  // Sync initialSurface / selectedAgentId from host slot props (e.g. V10 AGY mode strip)
+  useEffect(() => {
+    const props = embeddedContext.props;
+    if (!session?.id || !props) return;
+    const targetSurface = typeof props.initialSurface === 'string'
+      ? (props.initialSurface as WorkbenchSurfaceId)
+      : typeof props.surface === 'string'
+        ? (props.surface as WorkbenchSurfaceId)
+        : undefined;
+    const targetAgent = typeof props.selectedAgentId === 'string' ? props.selectedAgentId : undefined;
+    if (targetSurface || targetAgent) {
+      setRoute(session.id, {
+        ...(targetSurface ? { surface: targetSurface } : {}),
+        ...(targetAgent ? { selectedAgentId: targetAgent as never } : {}),
+      });
+    }
+  }, [session?.id, embeddedContext.props?.initialSurface, embeddedContext.props?.surface, embeddedContext.props?.selectedAgentId, setRoute]);
+
+  // Ensure native projection hydrates for active AGY sessions (and refreshes while running)
+  useEffect(() => {
+    if (!session?.id || session.harnessKind !== 'agy') return;
+    void hydrate(session.id);
+    if (session.status !== 'running') return;
+    const timer = window.setInterval(() => void hydrate(session.id), 5_000);
+    return () => window.clearInterval(timer);
+  }, [session?.id, session?.harnessKind, session?.status, hydrate]);
+
+  // Read real disk subagents & Swarm snapshot for AGY sessions via agy.runtime.v1 peer service
+  useEffect(() => {
+    const bridge = workbenchBridge;
+    if (!session?.id || session.harnessKind !== 'agy' || !bridge) {
+      setDiskSubagents([]);
+      setDiskSwarm(null);
+      return;
+    }
+    let cancelled = false;
+    const fetchDisk = async () => {
+      setDiskLoading(true);
+      try {
+        const envelope = (await bridge.services.call(
+          'agy.runtime.v1',
+          'listSubagents',
+          [{ sessionId: session.id }],
+          { sessionId: session.id },
+        )) as {
+          value?: {
+            ok?: boolean;
+            value?: {
+              subagents?: AgyDiskSubagentSummary[];
+              swarm?: AgyDiskSwarmSnapshot | null;
+            };
+          };
+        };
+        const data = envelope?.value?.ok ? envelope.value.value : undefined;
+        if (!cancelled && data) {
+          setDiskSubagents(Array.isArray(data.subagents) ? data.subagents : []);
+          setDiskSwarm(data.swarm ?? null);
+        }
+      } catch {
+        // Non-fatal when session has not started native CLI yet
+      } finally {
+        if (!cancelled) setDiskLoading(false);
+      }
+    };
+    void fetchDisk();
+    if (session.status !== 'running') {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timer = window.setInterval(() => void fetchDisk(), 5_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [session?.id, session?.harnessKind, session?.status, diskTick]);
+
+  const loadDiskSubagentDetail = useCallback(
+    async (subagentId: string): Promise<AgyDiskSubagentDetail | null> => {
+      if (!session?.id || !workbenchBridge) return null;
+      const envelope = (await workbenchBridge.services.call(
+        'agy.runtime.v1',
+        'readSubagentDetail',
+        [{ sessionId: session.id, subagentId }],
+        { sessionId: session.id },
+      )) as {
+        value?: {
+          ok?: boolean;
+          value?: { subagent?: AgyDiskSubagentDetail };
+        };
+      };
+      return envelope?.value?.ok ? (envelope.value.value?.subagent ?? null) : null;
+    },
+    [session?.id],
+  );
+
+  const launchModeCommand = useCallback(
+    async (command: string, prompt?: string): Promise<void> => {
+      if (!session?.id || !workbenchBridge) return;
+      const cleanCmd = command.startsWith('/') ? command : `/${command}`;
+      const hasPrompt = Boolean(prompt?.trim());
+      const text = hasPrompt ? `${cleanCmd} ${prompt!.trim()}` : `${cleanCmd} `;
+
+      // If caller provided a concrete task prompt, try direct session.runtime.v1 sendTurn first
+      if (hasPrompt) {
+        try {
+          const sent = (await workbenchBridge.services.call(
+            'session.runtime.v1',
+            'sendTurn',
+            [{ sessionId: session.id, text: text.trim(), cliCommand: cleanCmd, harnessId: session.harnessId }],
+            { sessionId: session.id, workspaceId: session.workspaceId },
+          )) as { value?: { ok?: boolean } };
+          if (sent?.value?.ok !== false) {
+            void workbenchBridge.call('ui.toast', {
+              kind: 'success',
+              title: `已派发 ${cleanCmd}`,
+              body: prompt!.trim().slice(0, 120),
+            }).catch(() => {});
+            setDiskTick((n) => n + 1);
+            void hydrate(session.id);
+            return;
+          }
+        } catch {
+          // Fall back to composer draft when sandboxed slot cannot invoke session.runtime.v1 directly
+        }
+      }
+
+      // Reliable cross-slot fallback: fill chat composer draft so user can review/send immediately
+      await workbenchBridge.call('composer.setDraft', { text });
+      void workbenchBridge.call('ui.toast', {
+        kind: 'info',
+        title: `已填入 ${cleanCmd} 到聊天输入框`,
+        body: hasPrompt ? '按回车即可立即启动 AGY 原生模式' : '补充任务描述后按回车即可启动',
+      }).catch(() => {});
+      setDiskTick((n) => n + 1);
+    },
+    [session?.id, session?.harnessId, session?.workspaceId, hydrate],
+  );
+
+  const diskContextValue = useMemo(
+    () => ({
+      subagents: diskSubagents,
+      swarm: diskSwarm,
+      loading: diskLoading,
+      refresh: () => setDiskTick((n) => n + 1),
+      loadSubagentDetail: loadDiskSubagentDetail,
+      launchModeCommand,
+    }),
+    [diskSubagents, diskSwarm, diskLoading, loadDiskSubagentDetail, launchModeCommand],
   );
 
   const slice = session ? nativeRuntimeBySession[session.id] : undefined;
@@ -244,33 +418,38 @@ function AgyWorkbenchPluginRoot() {
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
-      {navigationError && <p role="alert" className="px-4 py-2 text-sm text-[var(--accent-rose)]">{navigationError}</p>}
-      <AgyWorkbenchShell
-        session={session}
-        projection={slice?.projection ?? null}
-        syncState={slice?.syncState ?? null}
-        capabilities={slice?.capabilities ?? []}
-        pendingApprovals={sessionPending}
-        route={(isEmbedded ? embeddedContext.props.route as WorkbenchRouteState | undefined : slice?.route)
-          ?? { ...DEFAULT_WORKBENCH_ROUTE, surface: 'runtime' }}
-        isNarrowViewport={isEmbedded && embeddedContext.props.isNarrowViewport === true}
-        onNavigate={(patch) => navigateWorkbench(session.id, patch)}
-        onBackToChat={() => isWorkspacePage ? void navigateToSession(session.id, true) : navigateWorkbench(session.id, { surface: 'chat' })}
-        onRefresh={() => void hydrate(session.id)}
-        onResolveRequest={async () => { throw new Error('请在绑定的请求视图处理'); }}
-        onSubmitCommand={async (req) => {
-          await submitNativeCommand(session.id, req);
-        }}
-        onDispatchControl={async (req) => {
-          await dispatchNativeControl(session.id, req);
-        }}
-        loadTimeline={(scope, pageToken, signal) => loadNativeTimeline(session.id, scope, pageToken, signal)}
-        loadWorkflowResource={(workflowId, resource, pageToken, signal) =>
-          loadNativeWorkflowResource(session.id, workflowId, resource, pageToken, signal)
-        }
-      />
-    </div>
+    <AgyDiskContextProvider value={diskContextValue}>
+      <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
+        {navigationError && <p role="alert" className="px-4 py-2 text-sm text-[var(--accent-rose)]">{navigationError}</p>}
+        <AgyWorkbenchShell
+          session={session}
+          projection={slice?.projection ?? null}
+          syncState={slice?.syncState ?? null}
+          capabilities={slice?.capabilities ?? []}
+          pendingApprovals={sessionPending}
+          route={(isEmbedded ? embeddedContext.props.route as WorkbenchRouteState | undefined : slice?.route)
+            ?? { ...DEFAULT_WORKBENCH_ROUTE, surface: 'runtime' }}
+          isNarrowViewport={isEmbedded && embeddedContext.props.isNarrowViewport === true}
+          onNavigate={(patch) => navigateWorkbench(session.id, patch)}
+          onBackToChat={() => isWorkspacePage ? void navigateToSession(session.id, true) : navigateWorkbench(session.id, { surface: 'chat' })}
+          onRefresh={() => {
+            setDiskTick((n) => n + 1);
+            void hydrate(session.id);
+          }}
+          onResolveRequest={async () => { throw new Error('请在绑定的请求视图处理'); }}
+          onSubmitCommand={async (req) => {
+            await submitNativeCommand(session.id, req);
+          }}
+          onDispatchControl={async (req) => {
+            await dispatchNativeControl(session.id, req);
+          }}
+          loadTimeline={(scope, pageToken, signal) => loadNativeTimeline(session.id, scope, pageToken, signal)}
+          loadWorkflowResource={(workflowId, resource, pageToken, signal) =>
+            loadNativeWorkflowResource(session.id, workflowId, resource, pageToken, signal)
+          }
+        />
+      </div>
+    </AgyDiskContextProvider>
   );
 }
 

@@ -320,15 +320,27 @@ export class AgyReactiveRuntimeController
       };
     }
 
+    const otherInFlightForTurn = Array.from(gen.promptsByScope.values()).some(
+      (rec) => rec.ctx.turnId === ctx.turnId && !rec.settled,
+    );
+
+    // If a steering RPC fails immediately while the primary prompt for the same turn is still active
+    // (and did not time out), keep the turn alive instead of falsely terminating it.
+    if (!result.ok && ctx.isSteering && otherInFlightForTurn && !isTimeoutError(result.message, result.code)) {
+      this.recordDiagnostic(gen, {
+        code: 'hm_stale_rpc_pollution_blocked',
+        layer: 'runtime',
+        message: `Steering prompt failed for turn ${ctx.turnId} (${result.message.slice(0, 160)}) while primary prompt remains in-flight`,
+        turnId: ctx.turnId,
+        activityId: promptRec?.activityId ?? gen.activeForegroundActivityId ?? undefined,
+      });
+      return { kind: 'held', reasonIds: [`active_prompt:${ctx.turnId}`] };
+    }
+
     // If this was a steering RPC settling while the primary prompt RPC for the same turn is still in-flight,
     // keep the turn active without settling it early.
-    if (ctx.isSteering) {
-      const hasOtherInFlightPromptForTurn = Array.from(gen.promptsByScope.values()).some(
-        (rec) => rec.ctx.turnId === ctx.turnId && !rec.settled,
-      );
-      if (hasOtherInFlightPromptForTurn) {
-        return { kind: 'held', reasonIds: [`active_prompt:${ctx.turnId}`] };
-      }
+    if (ctx.isSteering && otherInFlightForTurn) {
+      return { kind: 'held', reasonIds: [`active_prompt:${ctx.turnId}`] };
     }
 
     const activityId = promptRec?.activityId ?? gen.activeForegroundActivityId;
@@ -396,6 +408,18 @@ export class AgyReactiveRuntimeController
 
     // ── Cancelled stopReason branch ──
     if (result.stopReason === 'cancelled') {
+      // Seamless mid-turn steering: AGY cancels the superseded initial prompt when a steered prompt
+      // takes over on the same turn. Keep the turn active unless the user explicitly requested cancel.
+      if (otherInFlightForTurn && gen.cancelState?.outcome !== 'requested') {
+        this.recordDiagnostic(gen, {
+          code: 'hm_stale_rpc_pollution_blocked',
+          layer: 'upstream',
+          message: `Superseded prompt for turn ${ctx.turnId} returned cancelled while steered prompt remains in-flight`,
+          turnId: ctx.turnId,
+          activityId: activityId ?? undefined,
+        });
+        return { kind: 'held', reasonIds: [`active_prompt:${ctx.turnId}`] };
+      }
       if (gen.activeForegroundTurnId === ctx.turnId) {
         gen.activeForegroundTurnId = null;
         gen.activeForegroundActivityId = null;
@@ -432,9 +456,6 @@ export class AgyReactiveRuntimeController
 
     // ── Normal/Early Prompt Response branch ──
     // Check if there are other still-in-flight prompts for this turn (e.g. steering RPC)
-    const otherInFlightForTurn = Array.from(gen.promptsByScope.values()).some(
-      (rec) => rec.ctx.turnId === ctx.turnId && !rec.settled,
-    );
     if (otherInFlightForTurn) {
       return { kind: 'held', reasonIds: [`active_prompt:${ctx.turnId}`] };
     }

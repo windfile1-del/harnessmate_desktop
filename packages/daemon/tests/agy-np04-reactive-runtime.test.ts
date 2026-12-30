@@ -903,6 +903,50 @@ describe('NP-04 Reactive Lifecycle Scenarios T02-T06, T08, T14 & AGY 1.5.14 Repl
     });
     expect(turn2Settle).toMatchObject({ kind: 'eligible', outcome: 'completed', stopReason: 'end_turn' });
 
+    // 1b. Superseded primary prompt returns cancelled while steered prompt is still in-flight (AGY seamless steering)
+    const ctxSteerBase = makePromptCtx(binding, 'turn_2b', { requestOrdinal: 4, rpcId: 104 });
+    ctrl.onPromptStarted(ctxSteerBase);
+    const ctxSteerNext = makePromptCtx(binding, 'turn_2b', {
+      requestOrdinal: 5,
+      rpcId: 105,
+      isSteering: true,
+    });
+    ctrl.onPromptStarted(ctxSteerNext);
+    const supersededCancel = ctrl.onPromptSettled(ctxSteerBase, {
+      ok: true,
+      stopReason: 'cancelled',
+      isCurrentTurn: true,
+    });
+    expect(supersededCancel.kind).toBe('held');
+    const steerFinal = ctrl.onPromptSettled(ctxSteerNext, {
+      ok: true,
+      stopReason: 'end_turn',
+      isCurrentTurn: true,
+    });
+    expect(steerFinal).toMatchObject({ kind: 'eligible', outcome: 'completed', stopReason: 'end_turn' });
+
+    // 1c. Steering RPC fails immediately while primary prompt is still in-flight -> keep primary alive
+    const ctxPrimaryAlive = makePromptCtx(binding, 'turn_2c', { requestOrdinal: 6, rpcId: 106 });
+    ctrl.onPromptStarted(ctxPrimaryAlive);
+    const ctxSteerFail = makePromptCtx(binding, 'turn_2c', {
+      requestOrdinal: 7,
+      rpcId: 107,
+      isSteering: true,
+    });
+    ctrl.onPromptStarted(ctxSteerFail);
+    const steerFailSettle = ctrl.onPromptSettled(ctxSteerFail, {
+      ok: false,
+      message: 'Concurrent prompt rejected',
+      isCurrentTurn: true,
+    });
+    expect(steerFailSettle.kind).toBe('held');
+    const primaryDone = ctrl.onPromptSettled(ctxPrimaryAlive, {
+      ok: true,
+      stopReason: 'end_turn',
+      isCurrentTurn: true,
+    });
+    expect(primaryDone).toMatchObject({ kind: 'eligible', outcome: 'completed', stopReason: 'end_turn' });
+
     // 2. Cancel grace EXPIRY without native confirmation -> work marked stale, activity unknown (never fake cancelled!)
     const bindingGrace = makeBinding('t08_grace');
     const sinkGrace = makeRecordingSink();

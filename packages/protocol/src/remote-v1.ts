@@ -69,6 +69,7 @@ export const SideChatRequestSchema = z.object({
   text: z.string().trim().min(1).max(16_000),
   harnessId: z.string().min(1).optional(),
   model: z.string().nullable().optional(),
+  reasoningEffort: ReasoningEffortSchema.nullable().optional(),
 });
 export type SideChatRequest = z.infer<typeof SideChatRequestSchema>;
 
@@ -579,6 +580,7 @@ export const AttentionItemSchema = z.object({
     'turn_completed',
     'turn_failed',
     'session_updated',
+    'cohort_finished',
     'harness_switched',
   ]),
   sessionId: z.string(),
@@ -679,6 +681,7 @@ export const DelegateSubagentRequestSchema = z.object({
   cohortId: z.string().trim().min(1).max(96).optional(),
   requestedApprovalPolicy: z.string().trim().min(1).max(32).optional(),
   model: z.string().nullable().optional(),
+  reasoningEffort: ReasoningEffortSchema.nullable().optional(),
   timeoutMs: z.number().int().min(200).max(3_600_000).optional(),
   failFast: z.boolean().optional(),
   baseBranch: z.string().trim().min(1).max(120).optional(),

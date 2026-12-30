@@ -415,7 +415,7 @@ export class IsolatedPluginRpcRouter {
     if (isHostPrivateService(contract) || isHostHarnessOperation(contract, method) || !isCallablePeerMethod(method)) {
       throw new PluginApiError('E_PERMISSION_DENIED', '该服务或方法不对插件开放');
     }
-    if (!requiresResourcePeerAuthorization(contract) || plugin.builtin) return target;
+    if (!requiresResourcePeerAuthorization(contract) || plugin.builtin || plugin.desktopPeer) return target;
     if (!isSessionDataPeer(contract)) {
       throw new PluginApiError('E_PERMISSION_DENIED', '资源服务必须通过带权限校验的 SDK 方法访问');
     }
@@ -770,7 +770,7 @@ export class IsolatedPluginRpcRouter {
       case 'services.unsubscribe': {
         const contract = typeof params.contract === 'string' ? params.contract.trim() : '';
         if (!contract) throw new PluginApiError('E_INVALID_INPUT', '缺少服务契约名');
-        if (isHostPrivateService(contract) || (requiresResourcePeerAuthorization(contract) && !isSessionDataPeer(contract) && !plugin.builtin)) {
+        if (isHostPrivateService(contract) || (requiresResourcePeerAuthorization(contract) && !isSessionDataPeer(contract) && !plugin.builtin && !plugin.desktopPeer)) {
           throw new PluginApiError('E_PERMISSION_DENIED', '该事件流不对通用插件 RPC 开放');
         }
         this.deps.onServiceChannelSubscriptionChange?.(

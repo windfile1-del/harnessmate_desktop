@@ -1,6 +1,10 @@
-import type { HarnessInfo, Session } from '@harnessmate/protocol';
+import type {
+  HarnessInfo,
+  OrchestratorBoardResponse,
+  Session,
+  SubagentRunRecord,
+} from '@harnessmate/protocol';
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { AtelierSelect } from './AtelierSelect';
 import { Icon } from './blue-ui';
 import { EngineLogo } from './brand-icons';
 import type { DeskApp } from './desk-types';
@@ -13,8 +17,8 @@ import {
 } from './engine-profiles';
 import { SailMark, sceneFor } from './WorkSignal';
 
-type TopologyMode = 'hub' | 'peer' | 'master';
-type NodeStatus = 'running' | 'approval' | 'ready' | 'offline';
+type ViewScope = 'live' | 'active' | 'collab';
+type NodeStatus = 'running' | 'approval' | 'ready' | 'error' | 'offline';
 type PanelKind = null | { kind: 'hub' } | { kind: 'engine'; id: string };
 
 interface Body {
@@ -65,17 +69,6 @@ interface Spark {
   rgb: string;
 }
 
-interface HandoffArc {
-  p0x: number;
-  p0y: number;
-  cpx: number;
-  cpy: number;
-  p1x: number;
-  p1y: number;
-  t: number;
-  rgb: string;
-}
-
 interface Ripple {
   x: number;
   y: number;
@@ -83,6 +76,20 @@ interface Ripple {
   maxR: number;
   a: number;
   rgb: string;
+}
+
+/** Real orchestration or cross-engine handoff edge derived strictly from live daemon data. */
+interface RealCollabLink {
+  key: string;
+  kind: 'subagent' | 'handoff';
+  fromEngineId: string;
+  toEngineId: string;
+  badge: string;
+  label: string;
+  statusText: string;
+  state: 'running' | 'approval' | 'completed' | 'failed' | 'idle';
+  direction: 1 | -1; // 1: from -> to (dispatch), -1: to -> from (completed return)
+  sessionId: string;
 }
 
 const TONE_COLOR: Readonly<Record<string, { hex: string; rgb: string }>> = {
@@ -101,15 +108,17 @@ const TONE_COLOR: Readonly<Record<string, { hex: string; rgb: string }>> = {
   kiro: { hex: '#7c3aed', rgb: '124,58,237' },
 };
 
-const PEER_TURNS = [
-  { from: 'a' as const, text: '同步上下文账本，请求交叉评审改动' },
-  { from: 'b' as const, text: '已核对边界与依赖，返回审查建议' },
-  { from: 'a' as const, text: '已合入补丁并复跑验证，状态一致 ✓' },
-  { from: 'b' as const, text: '确认通过，写入任务检查点归档' },
-] as const;
+const SUBAGENT_STATUS_ZH: Record<SubagentRunRecord['status'], string> = {
+  queued: '排队中',
+  running: '执行中',
+  awaiting_approval: '待审批',
+  completed: '已完成',
+  failed: '失败',
+  stopped: '已停止',
+};
 
-const SUB_ROLE_TAGS = ['实现', '审计', '验证', '文档'] as const;
-const SUB_TASKS = ['核心代码修改', '安全与 Diff 复核', '单测与回归检查', '变更说明汇总'] as const;
+const RECENT_SUBAGENT_WINDOW_MS = 10 * 60 * 1000;
+const SUBAGENT_POLL_MS = 4000;
 
 function colorForHarness(h: Pick<HarnessInfo, 'kind' | 'id'>): { hex: string; rgb: string } {
   const tone = getCliEngineVisual(h.kind, h.id).toneClass;
@@ -120,6 +129,27 @@ function defaultModelName(h: HarnessInfo): string {
   const matched = h.models.find((m) => m.id === h.defaultModelId || m.isDefault)?.displayName;
   if (matched) return matched;
   return h.defaultModelId ? formatCliModelFallbackLabel(h.defaultModelId) : '引擎默认';
+}
+
+function resolveHarnessIdForRef(refId: string | null | undefined, harnesses: readonly HarnessInfo[]): string | null {
+  if (!refId) return null;
+  const exact = harnesses.find((h) => h.id === refId || h.instanceId === refId);
+  if (exact) return exact.id;
+  const byProvider = harnesses.find((h) => h.providerInstanceId === refId);
+  return byProvider ? byProvider.id : null;
+}
+
+function resolveHarnessIdForSession(s: Session, harnesses: readonly HarnessInfo[]): string | null {
+  const exact = harnesses.find((h) => h.id === s.harnessId || h.instanceId === s.harnessId);
+  if (exact) return exact.id;
+  if (s.driverProviderInstanceId) {
+    const byProvider = harnesses.find(
+      (h) => h.providerInstanceId === s.driverProviderInstanceId && h.kind === s.harnessKind,
+    );
+    if (byProvider) return byProvider.id;
+  }
+  const byKind = harnesses.find((h) => h.kind === s.harnessKind);
+  return byKind ? byKind.id : null;
 }
 
 function cubicPt(c: Conduit, t: number): { x: number; y: number } {
@@ -166,7 +196,7 @@ function makeArcBetween(
     nx = -nx;
     ny = -ny;
   }
-  const sway = Math.sin(tSec * 0.85 + phase) * 8;
+  const sway = Math.sin(tSec * 0.8 + phase) * 6;
   const bow = Math.min(156, Math.max(48, dist * bowScale)) + sway;
   return {
     p0x: ax,
@@ -189,72 +219,255 @@ export function EngineConstellation({
   engines: readonly HarnessInfo[];
   allEngines: readonly HarnessInfo[];
 }) {
-  const readyList = useMemo(() => engines.filter(ready), [engines]);
-  const [mode, setMode] = useState<TopologyMode>(() => (readyList.length >= 2 ? 'peer' : 'hub'));
+  const [scope, setScope] = useState<ViewScope>('live');
   const [repulsion, setRepulsion] = useState(1.15);
   const [expanded, setExpanded] = useState(false);
   const [probing, setProbing] = useState(false);
   const [panel, setPanel] = useState<PanelKind>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
-  const [dockTargetId, setDockTargetId] = useState<string | null>(null);
-  const [peerTurn, setPeerTurn] = useState(0);
-  const [masterPhase, setMasterPhase] = useState<'dispatch' | 'return'>('dispatch');
+  const [boardsByParent, setBoardsByParent] = useState<Record<string, OrchestratorBoardResponse>>({});
 
-  // Auto-resolve default Peer pair (prefer Codex <-> AGY when present) and Master/Sub set
-  const defaultPeer = useMemo(() => {
-    const pool = readyList.length >= 2 ? readyList : engines;
-    const codex = pool.find((h) => h.kind === 'codex');
-    const agy = pool.find((h) => h.kind === 'agy');
-    if (codex && agy && codex.id !== agy.id) return [codex.id, agy.id] as const;
-    return [pool[0]?.id ?? '', pool[1]?.id ?? ''] as const;
-  }, [readyList, engines]);
+  const activeSessions = useMemo(
+    () => app.sessions.filter((s) => s.status !== 'archived'),
+    [app.sessions],
+  );
 
-  const [peerA, setPeerA] = useState<string>(defaultPeer[0]);
-  const [peerB, setPeerB] = useState<string>(defaultPeer[1]);
-
-  const defaultMaster = useMemo(() => {
-    const pool = readyList.length >= 2 ? readyList : engines;
-    const preferred = pool.find((h) => h.kind === 'agy') ?? pool.find((h) => h.kind === 'claude') ?? pool[0];
-    const mId = preferred?.id ?? '';
-    const subs = pool.filter((h) => h.id !== mId).slice(0, 3).map((h) => h.id);
-    return { mId, subs };
-  }, [readyList, engines]);
-
-  const [masterId, setMasterId] = useState<string>(defaultMaster.mId);
-  const [subIds, setSubIds] = useState<string[]>(defaultMaster.subs);
-
-  // Keep peer/master IDs valid when filter or harness list changes
-  const engineIds = useMemo(() => new Set(engines.map((h) => h.id)), [engines]);
-  const activePeerA = engineIds.has(peerA) ? peerA : defaultPeer[0];
-  const activePeerB = engineIds.has(peerB) && peerB !== activePeerA ? peerB : defaultPeer[1];
-  const activeMasterId = engineIds.has(masterId) ? masterId : defaultMaster.mId;
-  const activeSubIds = useMemo(() => {
-    const kept = subIds.filter((id) => id !== activeMasterId && engineIds.has(id));
-    if (kept.length > 0) return kept.slice(0, 4);
-    return defaultMaster.subs.filter((id) => id !== activeMasterId && engineIds.has(id)).slice(0, 4);
-  }, [subIds, activeMasterId, engineIds, defaultMaster.subs]);
-
-  // Real session stats per harness
+  // Accurate per-harness session mapping (supports id / instanceId / driverProviderInstanceId)
   const sessionsByHarness = useMemo(() => {
     const map = new Map<string, Session[]>();
-    for (const s of app.sessions) {
-      if (s.status === 'archived') continue;
-      const list = map.get(s.harnessId);
+    for (const s of activeSessions) {
+      const hid = resolveHarnessIdForSession(s, allEngines);
+      if (!hid) continue;
+      const list = map.get(hid);
       if (list) list.push(s);
-      else map.set(s.harnessId, [s]);
+      else map.set(hid, [s]);
     }
     return map;
-  }, [app.sessions]);
+  }, [activeSessions, allEngines]);
 
+  // Identify candidate parent sessions that may have real orchestrator subagent runs
+  const candidateParentIds = useMemo(() => {
+    const parentReferenced = new Set<string>();
+    for (const s of activeSessions) {
+      if (s.parentSessionId) parentReferenced.add(s.parentSessionId);
+    }
+    const candidates = activeSessions
+      .filter(
+        (s) =>
+          s.status === 'running' ||
+          s.status === 'awaiting_approval' ||
+          s.id === app.session?.id ||
+          parentReferenced.has(s.id),
+      )
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, 6)
+      .map((s) => s.id);
+    return candidates;
+  }, [activeSessions, app.session?.id]);
+
+  const candidateKey = candidateParentIds.join(',');
+
+  // Poll real subagent orchestrator boards for active/parent sessions (no mock data!)
+  useEffect(() => {
+    if (!app.connected || candidateParentIds.length === 0) {
+      setBoardsByParent({});
+      return;
+    }
+    let stopped = false;
+    const ctrl = new AbortController();
+
+    const fetchBoards = async () => {
+      const results = await Promise.allSettled(
+        candidateParentIds.map(async (sid) => {
+          const board = await app.api.get<OrchestratorBoardResponse>(
+            `/api/v1/sessions/${encodeURIComponent(sid)}/subagents`,
+            ctrl.signal,
+          );
+          return [sid, board] as const;
+        }),
+      );
+      if (stopped || ctrl.signal.aborted) return;
+      const next: Record<string, OrchestratorBoardResponse> = {};
+      for (const res of results) {
+        if (res.status === 'fulfilled' && res.value[1]?.enabled) {
+          next[res.value[0]] = res.value[1];
+        }
+      }
+      setBoardsByParent(next);
+    };
+
+    void fetchBoards();
+    const timer = window.setInterval(() => {
+      void fetchBoards();
+    }, SUBAGENT_POLL_MS);
+
+    return () => {
+      stopped = true;
+      ctrl.abort();
+      window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [app.connected, app.api, candidateKey]);
+
+  // Real subagent records mapped onto visible engines
+  const visibleIds = useMemo(() => new Set(engines.map((h) => h.id)), [engines]);
+
+  const { collabLinks, masterIds, subIds, peerIds, activeSubagentCount } = useMemo(() => {
+    const links: RealCollabLink[] = [];
+    const seenKeys = new Set<string>();
+    const masters = new Set<string>();
+    const subs = new Set<string>();
+    const peers = new Set<string>();
+    let liveSubs = 0;
+    const nowMs = Date.now();
+    const coveredChildSessionIds = new Set<string>();
+
+    // 1. Real orchestrator subagent records from /api/v1/sessions/:id/subagents
+    for (const board of Object.values(boardsByParent)) {
+      const parentSess = activeSessions.find((s) => s.id === board.parentSessionId);
+      const fromId = parentSess ? resolveHarnessIdForSession(parentSess, allEngines) : null;
+      if (!fromId || !visibleIds.has(fromId)) continue;
+
+      for (const sub of board.subagents) {
+        const isLive = sub.status === 'queued' || sub.status === 'running' || sub.status === 'awaiting_approval';
+        const isRecent = Boolean(sub.finishedAt && nowMs - sub.finishedAt <= RECENT_SUBAGENT_WINDOW_MS);
+        if (!isLive && !isRecent) continue;
+
+        const childSess = activeSessions.find((s) => s.id === sub.childSessionId);
+        const toId =
+          resolveHarnessIdForRef(sub.targetInstanceId, allEngines) ??
+          (childSess ? resolveHarnessIdForSession(childSess, allEngines) : null);
+
+        if (isLive) liveSubs += 1;
+        if (!toId || !visibleIds.has(toId) || toId === fromId) continue;
+
+        coveredChildSessionIds.add(sub.childSessionId);
+        const key = `sub:${sub.subagentId}`;
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+
+        masters.add(fromId);
+        subs.add(toId);
+        const state: RealCollabLink['state'] =
+          sub.status === 'awaiting_approval'
+            ? 'approval'
+            : sub.status === 'running' || sub.status === 'queued'
+              ? 'running'
+              : sub.status === 'completed'
+                ? 'completed'
+                : 'failed';
+        links.push({
+          key,
+          kind: 'subagent',
+          fromEngineId: fromId,
+          toEngineId: toId,
+          badge: sub.status === 'completed' ? '子代理回流' : '子代理',
+          label: sub.roleTitle || childSess?.title || '子任务',
+          statusText: SUBAGENT_STATUS_ZH[sub.status] ?? sub.status,
+          state,
+          direction: sub.status === 'completed' ? -1 : 1,
+          sessionId: sub.childSessionId,
+        });
+      }
+    }
+
+    // 2. Fallback: real parentSessionId relationships directly on active sessions
+    for (const child of activeSessions) {
+      if (!child.parentSessionId || coveredChildSessionIds.has(child.id)) continue;
+      const isLive = child.status === 'running' || child.status === 'awaiting_approval' || child.pendingApprovalCount > 0;
+      if (!isLive) continue;
+      const parent = activeSessions.find((s) => s.id === child.parentSessionId);
+      if (!parent) continue;
+      const fromId = resolveHarnessIdForSession(parent, allEngines);
+      const toId = resolveHarnessIdForSession(child, allEngines);
+      if (!fromId || !toId || fromId === toId || !visibleIds.has(fromId) || !visibleIds.has(toId)) continue;
+
+      const key = `child:${child.id}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      masters.add(fromId);
+      subs.add(toId);
+      liveSubs += 1;
+      const awaiting = child.status === 'awaiting_approval' || child.pendingApprovalCount > 0;
+      links.push({
+        key,
+        kind: 'subagent',
+        fromEngineId: fromId,
+        toEngineId: toId,
+        badge: '子会话',
+        label: child.title,
+        statusText: awaiting ? '待审批' : '执行中',
+        state: awaiting ? 'approval' : 'running',
+        direction: 1,
+        sessionId: child.id,
+      });
+    }
+
+    // 3. Real cross-engine handoff / collaboration sessions (participatingHarnesses.length >= 2)
+    for (const s of activeSessions) {
+      if (coveredChildSessionIds.has(s.id)) continue;
+      const participants = (s.participatingHarnesses ?? [])
+        .map((ref) => resolveHarnessIdForRef(ref, allEngines))
+        .filter((hid): hid is string => Boolean(hid && visibleIds.has(hid)));
+      const uniqueParticipants = [...new Set(participants)];
+      const currentHid = resolveHarnessIdForSession(s, allEngines);
+      if (!currentHid || !visibleIds.has(currentHid)) continue;
+      const otherHid = [...uniqueParticipants].reverse().find((hid) => hid !== currentHid);
+      if (!otherHid) continue;
+
+      const isLive = s.status === 'running' || s.status === 'awaiting_approval' || s.pendingApprovalCount > 0;
+      // Show active handoffs always; show idle cross-engine sessions in 'collab' scope
+      if (!isLive && scope !== 'collab') continue;
+
+      const pairKey = `hf:${[otherHid, currentHid].sort().join('<>')}:${s.id}`;
+      if (seenKeys.has(pairKey)) continue;
+      seenKeys.add(pairKey);
+      peers.add(otherHid);
+      peers.add(currentHid);
+
+      const awaiting = s.status === 'awaiting_approval' || s.pendingApprovalCount > 0;
+      links.push({
+        key: pairKey,
+        kind: 'handoff',
+        fromEngineId: otherHid,
+        toEngineId: currentHid,
+        badge: isLive ? '跨引擎协同' : '已接力',
+        label: s.title,
+        statusText: awaiting ? '待审批' : s.status === 'running' ? '运行中' : '空闲',
+        state: awaiting ? 'approval' : s.status === 'running' ? 'running' : 'idle',
+        direction: 1,
+        sessionId: s.id,
+      });
+    }
+
+    return {
+      collabLinks: links.slice(0, 6),
+      masterIds: masters,
+      subIds: subs,
+      peerIds: peers,
+      activeSubagentCount: liveSubs,
+    };
+  }, [boardsByParent, activeSessions, allEngines, visibleIds, scope]);
+
+  // Real runtime status per engine (combining harness health + real sessions + real subagents)
   const statusById = useMemo(() => {
     const map = new Map<string, NodeStatus>();
     for (const h of engines) {
       const list = sessionsByHarness.get(h.id) ?? [];
-      if (list.some((s) => s.status === 'awaiting_approval' || s.pendingApprovalCount > 0)) {
+      const subLinksForNode = collabLinks.filter((l) => l.toEngineId === h.id && l.kind === 'subagent');
+      if (
+        list.some((s) => s.status === 'awaiting_approval' || s.pendingApprovalCount > 0) ||
+        subLinksForNode.some((l) => l.state === 'approval')
+      ) {
         map.set(h.id, 'approval');
-      } else if (list.some((s) => s.status === 'running')) {
+      } else if (
+        list.some((s) => s.status === 'running') ||
+        subLinksForNode.some((l) => l.state === 'running')
+      ) {
         map.set(h.id, 'running');
+      } else if (h.health === 'degraded') {
+        map.set(h.id, 'error');
       } else if (ready(h)) {
         map.set(h.id, 'ready');
       } else {
@@ -262,31 +475,33 @@ export function EngineConstellation({
       }
     }
     return map;
-  }, [engines, sessionsByHarness]);
+  }, [engines, sessionsByHarness, collabLinks]);
 
   const scene = useMemo(() => sceneFor(app), [app]);
-  const runningCount = useMemo(
+  const runningEnginesCount = useMemo(
     () => [...statusById.values()].filter((st) => st === 'running').length,
     [statusById],
   );
-  const approvalCount = useMemo(
+  const approvalEnginesCount = useMemo(
     () => [...statusById.values()].filter((st) => st === 'approval').length,
     [statusById],
   );
+  const runningSessions = useMemo(
+    () => activeSessions.filter((s) => s.status === 'running' || s.status === 'awaiting_approval' || s.pendingApprovalCount > 0),
+    [activeSessions],
+  );
   const totalReady = useMemo(() => allEngines.filter(ready).length, [allEngines]);
 
-  // Refs for 60/120fps physics & canvas (zero React re-renders per frame!)
+  // Refs for 60/120fps physics & canvas
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const nodeRefs = useRef<Map<string, HTMLDivElement>>(new Map());
-  const peerPillRef = useRef<HTMLButtonElement>(null);
-  const subPillRefs = useRef<(HTMLButtonElement | null)[]>([null, null, null, null]);
+  const linkPillRefs = useRef<(HTMLButtonElement | null)[]>([null, null, null, null, null, null]);
 
   const bodiesRef = useRef<Map<string, Body>>(new Map());
   const conduitsRef = useRef<Map<string, Conduit>>(new Map());
   const particlesRef = useRef<StreamParticle[]>([]);
   const sparksRef = useRef<Spark[]>([]);
-  const handoffsRef = useRef<HandoffArc[]>([]);
   const ripplesRef = useRef<Ripple[]>([]);
   const spriteCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const stageRectRef = useRef({ left: 0, top: 0, width: 920, height: 540 });
@@ -305,58 +520,52 @@ export function EngineConstellation({
     prevT: 0,
   });
 
-  // Live snapshot ref so rAF loop reads latest props/state without restarting
   const liveRef = useRef({
     engines,
     statusById,
-    mode,
+    collabLinks,
+    masterIds,
+    subIds,
+    peerIds,
+    scope,
     repulsion,
     tone: app.tone,
     reducedMotion: app.reducedMotion,
     hoveredId,
     draggingId,
-    dockTargetId,
     selectedId: panel?.kind === 'engine' ? panel.id : null,
     probing,
-    peerA: activePeerA,
-    peerB: activePeerB,
-    peerTurn,
-    masterId: activeMasterId,
-    subIds: activeSubIds,
-    masterPhase,
   });
   liveRef.current = {
     engines,
     statusById,
-    mode,
+    collabLinks,
+    masterIds,
+    subIds,
+    peerIds,
+    scope,
     repulsion,
     tone: app.tone,
     reducedMotion: app.reducedMotion,
     hoveredId,
     draggingId,
-    dockTargetId,
     selectedId: panel?.kind === 'engine' ? panel.id : null,
     probing,
-    peerA: activePeerA,
-    peerB: activePeerB,
-    peerTurn,
-    masterId: activeMasterId,
-    subIds: activeSubIds,
-    masterPhase,
   };
 
-  // Ring assignment: up to 6 ready (or first 6) on inner ring; remainder on outer ring
+  // Ring layout: up to 6 ready (or first 6) on inner ring; rest on outer ring
+  const readyCountInView = useMemo(() => engines.filter(ready).length, [engines]);
   const ringById = useMemo(() => {
     const map = new Map<string, 'inner' | 'outer'>();
     const useTwo = engines.length > 7;
     if (!useTwo) {
       engines.forEach((h) => map.set(h.id, 'inner'));
     } else {
-      const innerMax = Math.min(6, Math.max(4, readyList.length));
+      const innerMax = Math.min(6, Math.max(4, readyCountInView));
       engines.forEach((h, i) => map.set(h.id, i < innerMax ? 'inner' : 'outer'));
     }
     return map;
-  }, [engines, readyList.length]);
+  }, [engines, readyCountInView]);
 
   const computeHomes = (snap: boolean) => {
     const { width, height } = stageRectRef.current;
@@ -378,8 +587,9 @@ export function EngineConstellation({
 
     orbRef.current = { innerRx, innerRy, outerRx, outerRy, hubRx: 142, hubRy: 98, twoRings };
 
-    const innerItems = list.filter((h, i) => !twoRings || i < Math.min(6, Math.max(4, list.filter(ready).length)));
-    const outerItems = twoRings ? list.filter((h) => !innerItems.includes(h)) : [];
+    const innerMax = Math.min(6, Math.max(4, list.filter(ready).length));
+    const innerItems = twoRings ? list.slice(0, innerMax) : list;
+    const outerItems = twoRings ? list.slice(innerMax) : [];
 
     const place = (h: HarnessInfo, angle: number, ring: 'inner' | 'outer', idx: number) => {
       const rx = ring === 'outer' ? outerRx : innerRx;
@@ -421,62 +631,6 @@ export function EngineConstellation({
     );
   };
 
-  const burstConduit = (cid: string, count: number, dir: 1 | -1, rgb: string) => {
-    if (liveRef.current.reducedMotion) return;
-    const list = particlesRef.current;
-    for (let i = 0; i < count; i++) {
-      if (list.length >= 220) break;
-      const offset = i * 0.03 + Math.random() * 0.018;
-      list.push({
-        cid,
-        u: dir > 0 ? Math.min(0.26, offset) : Math.max(0.74, 1 - offset),
-        dir,
-        speed: 0.42 + Math.random() * 0.22,
-        size: 1.9 + Math.random() * 1.6,
-        spread: 5 + Math.random() * 11,
-        phase: Math.random() * Math.PI * 2,
-        rgb,
-        alpha: 0.9,
-        isBurst: true,
-      });
-    }
-  };
-
-  // Auto-advance peer dialogue / master phase smoothly
-  useEffect(() => {
-    if (app.reducedMotion) return;
-    const timer = window.setInterval(() => {
-      const s = liveRef.current;
-      if (s.mode === 'peer' && s.peerA && s.peerB) {
-        setPeerTurn((prev) => {
-          const next = (prev + 1) % PEER_TURNS.length;
-          const turn = PEER_TURNS[next]!;
-          const ea = s.engines.find((h) => h.id === s.peerA);
-          const eb = s.engines.find((h) => h.id === s.peerB);
-          if (ea && eb) {
-            const rgb = turn.from === 'a' ? colorForHarness(ea).rgb : colorForHarness(eb).rgb;
-            burstConduit('peer', 12, turn.from === 'a' ? 1 : -1, rgb);
-          }
-          return next;
-        });
-      } else if (s.mode === 'master' && s.masterId && s.subIds.length > 0) {
-        setMasterPhase((prev) => {
-          const next = prev === 'dispatch' ? 'return' : 'dispatch';
-          const em = s.engines.find((h) => h.id === s.masterId);
-          if (em) {
-            s.subIds.forEach((sid) => {
-              const es = s.engines.find((h) => h.id === sid);
-              if (es) burstConduit(`sub:${sid}`, 7, next === 'return' ? -1 : 1, next === 'return' ? '18,116,86' : colorForHarness(em).rgb);
-            });
-          }
-          return next;
-        });
-      }
-    }, 3800);
-    return () => window.clearInterval(timer);
-  }, [app.reducedMotion]);
-
-  // Recompute home positions when engine list, panel, or expanded state changes
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage) return;
@@ -505,7 +659,7 @@ export function EngineConstellation({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engines.length, panel !== null, expanded]);
 
-  // Main 60/120fps Physics + Optical Fiber + Particle Flow Loop (browser-only via useEffect)
+  // Main 60/120fps Physics + Real-State Optical Fiber + Particle Flow Loop
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -575,12 +729,12 @@ export function EngineConstellation({
         cid,
         u: opts?.u ?? (dir > 0 ? 0.01 : 0.99),
         dir,
-        speed: opts?.speed ?? 0.26 + Math.random() * 0.24,
-        size: opts?.size ?? 1.55 + Math.random() * 1.65,
+        speed: opts?.speed ?? 0.28 + Math.random() * 0.24,
+        size: opts?.size ?? 1.6 + Math.random() * 1.65,
         spread: opts?.spread ?? 4 + Math.random() * 10,
         phase: Math.random() * Math.PI * 2,
         rgb,
-        alpha: opts?.alpha ?? 0.65 + Math.random() * 0.35,
+        alpha: opts?.alpha ?? 0.72 + Math.random() * 0.28,
         isBurst: Boolean(opts?.isBurst),
       });
     };
@@ -788,30 +942,7 @@ export function EngineConstellation({
         }
       }
 
-      // 3. Magnetic dock target detection right outside non-overlap boundary
-      let nextDock: string | null = null;
-      if (dragRef.current.active && dragRef.current.id) {
-        const dragH = vis.find((h) => h.id === dragRef.current.id);
-        const db = dragH ? bodiesRef.current.get(dragH.id) : undefined;
-        if (dragH && ready(dragH) && db) {
-          let bestGap = 24;
-          for (let i = 0; i < n; i++) {
-            const other = vis[i]!;
-            if (other.id === dragH.id || !ready(other)) continue;
-            const ob = visBodies[i]!;
-            const gap = Math.hypot(db.x - ob.x, db.y - ob.y) - (db.r + ob.r + 10);
-            if (gap < bestGap) {
-              bestGap = gap;
-              nextDock = other.id;
-            }
-          }
-        }
-      }
-      if (nextDock !== s.dockTargetId) {
-        setDockTargetId(nextDock);
-      }
-
-      // 4. Write GPU transforms directly to engine node elements
+      // 3. Commit node transforms
       for (let i = 0; i < n; i++) {
         const h = vis[i]!;
         const b = visBodies[i]!;
@@ -821,7 +952,7 @@ export function EngineConstellation({
         }
       }
 
-      // 5. Render Optical Fibers, Light Waves, Repulsion CAD Ticks & Particle Streams
+      // 4. Render Real-State Optical Conduits, Active-Only Light Waves & Particles
       const dark = s.tone === 'dark';
       const ink = dark ? '220,238,232' : '22,48,44';
       const t = now * 0.001;
@@ -852,14 +983,10 @@ export function EngineConstellation({
         const ea = vis[i]!;
         for (let j = i + 1; j < n; j++) {
           const b = visBodies[j]!;
-          const eb = vis[j]!;
           const d = Math.hypot(a.x - b.x, a.y - b.y);
           const thresh = a.r + b.r + 74;
           if (d >= thresh) continue;
           const cl = Math.max(0, Math.min(1, 1 - (d - (a.r + b.r + 10)) / 64));
-          const isDock =
-            (s.dockTargetId === ea.id && s.draggingId === eb.id) ||
-            (s.dockTargetId === eb.id && s.draggingId === ea.id);
           const ux = (b.x - a.x) / (d || 1);
           const uy = (b.y - a.y) / (d || 1);
           const x1 = a.x + ux * 34;
@@ -872,28 +999,24 @@ export function EngineConstellation({
           ctx.beginPath();
           ctx.moveTo(x1, y1);
           ctx.lineTo(x2, y2);
-          if (isDock) {
-            ctx.strokeStyle = dark ? 'rgba(136,217,186,0.92)' : 'rgba(18,116,86,0.88)';
-            ctx.lineWidth = 2.2;
-            ctx.stroke();
-          } else {
-            ctx.setLineDash([2.5, 4]);
-            ctx.strokeStyle = `rgba(${ink}, ${(0.07 + cl * 0.22).toFixed(3)})`;
-            ctx.lineWidth = 1;
-            ctx.stroke();
-            ctx.setLineDash([]);
-            const tick = 4 + cl * 6.5;
-            ctx.beginPath();
-            ctx.moveTo(mx - uy * tick, my + ux * tick);
-            ctx.lineTo(mx + uy * tick, my - ux * tick);
-            ctx.strokeStyle = `rgba(${colorForHarness(ea).rgb}, ${(0.22 + cl * 0.48).toFixed(3)})`;
-            ctx.lineWidth = 1.4;
-            ctx.stroke();
-          }
+          ctx.setLineDash([2.5, 4]);
+          ctx.strokeStyle = `rgba(${ink}, ${(0.07 + cl * 0.22).toFixed(3)})`;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          const tick = 4 + cl * 6.5;
+          ctx.beginPath();
+          ctx.moveTo(mx - uy * tick, my + ux * tick);
+          ctx.lineTo(mx + uy * tick, my - ux * tick);
+          ctx.strokeStyle = `rgba(${colorForHarness(ea).rgb}, ${(0.22 + cl * 0.48).toFixed(3)})`;
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
         }
       }
 
-      // Organic Curved Conduits: HarnessMate Control Core -> Every CLI Engine
+      // Organic Curved Conduits: HarnessMate Control Core -> Each CLI Engine
+      // STRICT TRUTH: Only engines actually running / awaiting_approval / probing emit light waves & particles!
       for (let i = 0; i < n; i++) {
         const h = vis[i]!;
         const b = visBodies[i]!;
@@ -905,7 +1028,8 @@ export function EngineConstellation({
         const nx = -dy / dist;
         const ny = dx / dist;
 
-        const sway = s.reducedMotion ? 0 : Math.sin(t * 0.7 + b.phase) * 12;
+        const isLiveActive = st === 'running' || st === 'approval';
+        const sway = s.reducedMotion ? 0 : Math.sin(t * 0.65 + b.phase) * (isLiveActive ? 12 : 6);
         const bend1 = b.bend * 1.1 + sway;
         const bend2 = -b.bend * 0.5 + sway * 0.45;
         const velX = Math.max(-28, Math.min(28, -b.vx * 0.036));
@@ -926,18 +1050,21 @@ export function EngineConstellation({
 
         const isFocus = focusId === h.id;
         const isOff = st === 'offline';
-        const isMasterTrunk = s.mode === 'master' && h.id === s.masterId;
-        const isPeerNode = s.mode === 'peer' && (h.id === s.peerA || h.id === s.peerB);
-        const isSubdued = (s.mode === 'peer' && !isPeerNode) || (s.mode === 'master' && !isMasterTrunk);
-        const breath = 0.78 + 0.22 * Math.sin(t * 1.8 + b.phase);
+        const isMaster = s.masterIds.has(h.id);
+        const isInCollab = isMaster || s.subIds.has(h.id) || s.peerIds.has(h.id);
+        const isDimmedByScope =
+          (s.scope === 'active' && !isLiveActive) ||
+          (s.scope === 'collab' && !isInCollab);
 
-        if (!isOff && (isMasterTrunk || isFocus || s.probing || (s.mode === 'hub' && st !== 'ready'))) {
+        // Soft optical sheath ONLY for genuinely live / probing / focused engines
+        if (!isOff && (isLiveActive || s.probing || isFocus)) {
+          const sheathRgb = st === 'approval' ? '217,119,6' : isMaster ? '16,108,89' : col.rgb;
+          const breath = 0.78 + 0.22 * Math.sin(t * 2 + b.phase);
           ctx.beginPath();
           ctx.moveTo(c.p0x, c.p0y);
           ctx.bezierCurveTo(c.c1x, c.c1y, c.c2x, c.c2y, c.p3x, c.p3y);
-          const sheathRgb = isMasterTrunk ? '16,108,89' : st === 'approval' ? '217,119,6' : col.rgb;
-          ctx.strokeStyle = `rgba(${sheathRgb}, ${(breath * (dark ? 0.18 : 0.1)).toFixed(3)})`;
-          ctx.lineWidth = isMasterTrunk ? 7 : 5;
+          ctx.strokeStyle = `rgba(${sheathRgb}, ${(breath * (dark ? 0.19 : 0.11)).toFixed(3)})`;
+          ctx.lineWidth = isLiveActive ? 6.5 : 4.5;
           ctx.stroke();
         }
 
@@ -950,187 +1077,141 @@ export function EngineConstellation({
           ctx.lineWidth = 1.6;
           ctx.setLineDash([5, 5]);
           ctx.lineDashOffset = -t * 46;
-        } else if (isMasterTrunk) {
+        } else if (isLiveActive) {
+          const liveRgb = st === 'approval' ? '217,119,6' : col.rgb;
           const g = ctx.createLinearGradient(cx, cy, b.x, b.y);
-          g.addColorStop(0, dark ? 'rgba(136,217,186,0.88)' : 'rgba(16,108,89,0.82)');
-          g.addColorStop(1, `rgba(${col.rgb}, 0.9)`);
+          g.addColorStop(0, dark ? 'rgba(136,217,186,0.72)' : 'rgba(16,108,89,0.62)');
+          g.addColorStop(1, `rgba(${liveRgb}, 0.9)`);
           ctx.strokeStyle = g;
-          ctx.lineWidth = 2.2;
+          ctx.lineWidth = 2;
         } else if (isFocus) {
           const g = ctx.createLinearGradient(cx, cy, b.x, b.y);
-          g.addColorStop(0, `rgba(${col.rgb}, 0.25)`);
-          g.addColorStop(1, `rgba(${col.rgb}, ${dark ? 0.88 : 0.72})`);
+          g.addColorStop(0, `rgba(${col.rgb}, 0.22)`);
+          g.addColorStop(1, `rgba(${col.rgb}, ${dark ? 0.8 : 0.65})`);
           ctx.strokeStyle = g;
-          ctx.lineWidth = 1.8;
-        } else if (s.hoveredId && !dragRef.current.active) {
-          ctx.strokeStyle = `rgba(${ink}, ${dark ? 0.04 : 0.035})`;
+          ctx.lineWidth = 1.6;
+        } else if (isDimmedByScope || (s.hoveredId && !dragRef.current.active)) {
+          ctx.strokeStyle = `rgba(${ink}, ${dark ? 0.04 : 0.032})`;
           ctx.lineWidth = 1;
         } else if (isOff) {
-          ctx.strokeStyle = `rgba(${ink}, ${dark ? 0.06 : 0.05})`;
+          ctx.strokeStyle = `rgba(${ink}, ${dark ? 0.055 : 0.05})`;
           ctx.lineWidth = 1;
           ctx.setLineDash([2.5, 5.5]);
-        } else if (isSubdued) {
-          ctx.strokeStyle = `rgba(${ink}, ${dark ? 0.08 : 0.06})`;
-          ctx.lineWidth = 1;
+        } else if (st === 'error') {
+          ctx.strokeStyle = dark ? 'rgba(255,192,202,0.45)' : 'rgba(162,57,76,0.38)';
+          ctx.lineWidth = 1.25;
+          ctx.setLineDash([4, 4]);
         } else {
+          // Idle ready engine: crisp calm static line (NO fake running light waves!)
           const g = ctx.createLinearGradient(cx, cy, b.x, b.y);
-          g.addColorStop(0, `rgba(${ink}, ${dark ? 0.1 : 0.075})`);
-          g.addColorStop(1, `rgba(${col.rgb}, ${dark ? 0.36 : 0.25})`);
+          g.addColorStop(0, `rgba(${ink}, ${dark ? 0.09 : 0.07})`);
+          g.addColorStop(1, `rgba(${col.rgb}, ${dark ? 0.28 : 0.2})`);
           ctx.strokeStyle = g;
-          ctx.lineWidth = 1.2;
+          ctx.lineWidth = 1.15;
         }
         ctx.stroke();
         ctx.setLineDash([]);
 
-        if (!isOff && !s.reducedMotion) {
-          const waveRgb = isMasterTrunk ? '16,108,89' : st === 'approval' ? '217,119,6' : col.rgb;
-          if (isMasterTrunk) {
-            drawLightWave(c, ((t * 0.56) % 1.3) - 0.15, 0.17, waveRgb, 0.92, 2.1, dark);
-            if (Math.random() < dt * 10) spawnParticle(cid, 1, waveRgb, { speed: 0.4 + Math.random() * 0.2, spread: 7 });
-          } else if (isFocus) {
-            drawLightWave(c, ((t * 0.62 + i * 0.2) % 1.3) - 0.15, 0.16, col.rgb, 0.82, 1.7, dark);
-            if (Math.random() < dt * 8.5) spawnParticle(cid, st === 'running' ? -1 : 1, col.rgb, { speed: 0.36 + Math.random() * 0.18, spread: 8 });
-          } else if (st === 'running' || st === 'approval') {
-            const raw = ((t * (st === 'approval' ? 0.44 : 0.36) + i * 0.31) % 1.35) - 0.15;
-            drawLightWave(c, st === 'running' ? 1 - raw : raw, 0.15, waveRgb, s.mode === 'hub' ? 0.86 : 0.48, 1.5, dark);
-            if (Math.random() < dt * (s.mode === 'hub' ? 6.5 : 2.6)) {
-              spawnParticle(cid, st === 'running' ? -1 : 1, waveRgb, { speed: 0.26 + Math.random() * 0.18, spread: 7 });
+        // Emit traveling light wave + particle flow ONLY when genuinely active (running / awaiting_approval / probing)
+        if (!s.reducedMotion) {
+          if (st === 'running') {
+            const raw = ((t * 0.44 + i * 0.29) % 1.3) - 0.15;
+            drawLightWave(c, 1 - raw, 0.16, col.rgb, 0.92, 1.9, dark);
+            if (Math.random() < dt * 11) {
+              spawnParticle(cid, -1, col.rgb, { speed: 0.34 + Math.random() * 0.22, spread: 7 });
             }
-          } else if (!isSubdued) {
-            const raw = ((t * 0.22 + i * 0.47) % 1.8) - 0.2;
-            if (raw > -0.15 && raw < 1.15) drawLightWave(c, raw, 0.12, col.rgb, dark ? 0.42 : 0.3, 1.15, dark);
-            if (Math.random() < dt * 1.2) spawnParticle(cid, 1, col.rgb, { speed: 0.2 + Math.random() * 0.12, size: 1.35, spread: 5, alpha: 0.46 });
+          } else if (st === 'approval') {
+            const raw = ((t * 0.52 + i * 0.23) % 1.3) - 0.15;
+            drawLightWave(c, raw, 0.16, '217,119,6', 0.92, 1.9, dark);
+            if (Math.random() < dt * 9) {
+              spawnParticle(cid, 1, '217,119,6', { speed: 0.34 + Math.random() * 0.18, spread: 6 });
+            }
+          } else if (s.probing) {
+            const raw = ((t * 0.72 + i * 0.17) % 1.25) - 0.12;
+            drawLightWave(c, raw, 0.14, '16,108,89', 0.75, 1.5, dark);
           }
         }
       }
 
-      // Mode: Peer-to-Peer Optical Bridge
-      let showPeer = false;
-      const peerPill = peerPillRef.current;
-      if (s.mode === 'peer' && s.peerA && s.peerB && s.peerA !== s.peerB) {
-        const ea = vis.find((h) => h.id === s.peerA);
-        const eb = vis.find((h) => h.id === s.peerB);
-        const ba = bodiesRef.current.get(s.peerA);
-        const bb = bodiesRef.current.get(s.peerB);
-        if (ea && eb && ba && bb) {
-          const c = makeArcBetween(ba.x, ba.y, bb.x, bb.y, cx, cy, 0.36, s.reducedMotion ? 0 : t, 0.4);
-          conduitsRef.current.set('peer', c);
-          const colA = colorForHarness(ea);
-          const colB = colorForHarness(eb);
-          const turn = PEER_TURNS[s.peerTurn % PEER_TURNS.length]!;
-          const forward = turn.from === 'a';
-          const activeRgb = forward ? colA.rgb : colB.rgb;
-          const pulseA = 0.72 + 0.28 * Math.sin(t * 2.4);
+      // 5. Real Multi-Agent Collaboration / Subagent Orchestration Arcs (ONLY when real links exist!)
+      const activeLinks = s.collabLinks;
+      activeLinks.forEach((link, idx) => {
+        const ef = vis.find((h) => h.id === link.fromEngineId);
+        const et = vis.find((h) => h.id === link.toEngineId);
+        const bf = bodiesRef.current.get(link.fromEngineId);
+        const bt = bodiesRef.current.get(link.toEngineId);
+        const pill = linkPillRefs.current[idx];
+        if (!ef || !et || !bf || !bt) {
+          if (pill) pill.style.display = 'none';
+          return;
+        }
 
-          const grad = ctx.createLinearGradient(ba.x, ba.y, bb.x, bb.y);
-          grad.addColorStop(0, `rgba(${colA.rgb}, 0.9)`);
-          grad.addColorStop(0.5, dark ? 'rgba(136,217,186,0.92)' : 'rgba(16,108,89,0.85)');
-          grad.addColorStop(1, `rgba(${colB.rgb}, 0.9)`);
+        const c = makeArcBetween(bf.x, bf.y, bt.x, bt.y, cx, cy, 0.32 + (idx % 3) * 0.05, s.reducedMotion ? 0 : t, idx * 1.3);
+        const cid = `collab:${link.key}`;
+        conduitsRef.current.set(cid, c);
 
+        const colF = colorForHarness(ef);
+        const colT = colorForHarness(et);
+        const isLiveLink = link.state === 'running' || link.state === 'approval';
+        const flowRgb =
+          link.state === 'approval'
+            ? '217,119,6'
+            : link.state === 'completed'
+              ? '18,116,86'
+              : link.state === 'failed'
+                ? '162,57,76'
+                : colF.rgb;
+
+        if (isLiveLink) {
+          const pulse = 0.74 + 0.26 * Math.sin(t * 2.3 + idx);
           ctx.beginPath();
           ctx.moveTo(c.p0x, c.p0y);
           ctx.bezierCurveTo(c.c1x, c.c1y, c.c2x, c.c2y, c.p3x, c.p3y);
-          ctx.strokeStyle = `rgba(${activeRgb}, ${(pulseA * (dark ? 0.22 : 0.14)).toFixed(3)})`;
-          ctx.lineWidth = 9;
+          ctx.strokeStyle = `rgba(${flowRgb}, ${(pulse * (dark ? 0.22 : 0.13)).toFixed(3)})`;
+          ctx.lineWidth = 8.5;
           ctx.stroke();
+        }
 
-          ctx.beginPath();
-          ctx.moveTo(c.p0x, c.p0y);
-          ctx.bezierCurveTo(c.c1x, c.c1y, c.c2x, c.c2y, c.p3x, c.p3y);
-          ctx.strokeStyle = grad;
-          ctx.lineWidth = 2.1;
-          ctx.stroke();
+        const grad = ctx.createLinearGradient(bf.x, bf.y, bt.x, bt.y);
+        grad.addColorStop(0, `rgba(${colF.rgb}, ${isLiveLink ? 0.9 : 0.45})`);
+        grad.addColorStop(1, `rgba(${colT.rgb}, ${isLiveLink ? 0.9 : 0.45})`);
 
-          if (!s.reducedMotion) {
-            for (let k = 0; k < 2; k++) {
-              const raw = ((t * 0.52 + k * 0.5) % 1.24) - 0.12;
-              drawLightWave(c, forward ? raw : 1 - raw, 0.16, activeRgb, 0.95, 2.2, dark);
-            }
-            if (Math.random() < dt * 17) {
-              spawnParticle('peer', forward ? 1 : -1, activeRgb, { speed: 0.34 + Math.random() * 0.24, size: 1.7 + Math.random() * 1.8, spread: 6 + Math.random() * 9, alpha: 0.88 });
-            }
-            if (Math.random() < dt * 3) {
-              spawnParticle('peer', forward ? -1 : 1, forward ? colB.rgb : colA.rgb, { speed: 0.24 + Math.random() * 0.14, size: 1.3 + Math.random() * 0.8, spread: 10, alpha: 0.55 });
-            }
-          }
+        ctx.beginPath();
+        ctx.moveTo(c.p0x, c.p0y);
+        ctx.bezierCurveTo(c.c1x, c.c1y, c.c2x, c.c2y, c.p3x, c.p3y);
+        ctx.strokeStyle = grad;
+        ctx.lineWidth = isLiveLink ? 2.1 : 1.3;
+        if (!isLiveLink) ctx.setLineDash([4, 5]);
+        ctx.stroke();
+        ctx.setLineDash([]);
 
-          if (peerPill) {
-            const mid = cubicPt(c, 0.5);
-            const px = Math.max(126, Math.min(width - 126, mid.x));
-            const py = Math.max(60, Math.min(height - 62, mid.y));
-            peerPill.style.display = 'inline-flex';
-            peerPill.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0) translate(-50%, -50%)`;
-            showPeer = true;
+        if (!s.reducedMotion && isLiveLink) {
+          const raw = ((t * 0.52 + idx * 0.31) % 1.26) - 0.13;
+          drawLightWave(c, link.direction > 0 ? raw : 1 - raw, 0.16, flowRgb, 0.95, 2.1, dark);
+          if (Math.random() < dt * 14) {
+            spawnParticle(cid, link.direction, flowRgb, {
+              speed: 0.36 + Math.random() * 0.24,
+              size: 1.7 + Math.random() * 1.6,
+              spread: 6 + Math.random() * 9,
+              alpha: 0.9,
+            });
           }
         }
-      }
-      if (!showPeer && peerPill) peerPill.style.display = 'none';
 
-      // Mode: Master -> Multiple Sub-Agents Fan-Out
-      const activeSubs =
-        s.mode === 'master' && vis.some((h) => h.id === s.masterId)
-          ? s.subIds.filter((sid) => sid !== s.masterId && vis.some((h) => h.id === sid)).slice(0, 4)
-          : [];
-
-      if (activeSubs.length > 0) {
-        const em = vis.find((h) => h.id === s.masterId);
-        const bm = bodiesRef.current.get(s.masterId);
-        const returning = s.masterPhase === 'return';
-        if (em && bm) {
-          const colM = colorForHarness(em);
-          activeSubs.forEach((sid, idx) => {
-            const es = vis.find((h) => h.id === sid);
-            const bs = bodiesRef.current.get(sid);
-            if (!es || !bs) return;
-            const colS = colorForHarness(es);
-            const c = makeArcBetween(bm.x, bm.y, bs.x, bs.y, cx, cy, 0.3 + idx * 0.04, s.reducedMotion ? 0 : t, idx * 1.4);
-            const cid = `sub:${sid}`;
-            conduitsRef.current.set(cid, c);
-
-            const flowRgb = returning ? '18,116,86' : colM.rgb;
-            const pulseB = 0.72 + 0.28 * Math.sin(t * 2.2 + idx * 0.9);
-            const grad = ctx.createLinearGradient(bm.x, bm.y, bs.x, bs.y);
-            grad.addColorStop(0, `rgba(${colM.rgb}, 0.88)`);
-            grad.addColorStop(1, `rgba(${colS.rgb}, 0.88)`);
-
-            ctx.beginPath();
-            ctx.moveTo(c.p0x, c.p0y);
-            ctx.bezierCurveTo(c.c1x, c.c1y, c.c2x, c.c2y, c.p3x, c.p3y);
-            ctx.strokeStyle = `rgba(${flowRgb}, ${(pulseB * (dark ? 0.18 : 0.11)).toFixed(3)})`;
-            ctx.lineWidth = 7.5;
-            ctx.stroke();
-
-            ctx.beginPath();
-            ctx.moveTo(c.p0x, c.p0y);
-            ctx.bezierCurveTo(c.c1x, c.c1y, c.c2x, c.c2y, c.p3x, c.p3y);
-            ctx.strokeStyle = grad;
-            ctx.lineWidth = 1.9;
-            ctx.stroke();
-
-            if (!s.reducedMotion) {
-              const raw = ((t * 0.5 + idx * 0.28) % 1.28) - 0.14;
-              drawLightWave(c, returning ? 1 - raw : raw, 0.16, flowRgb, 0.92, 2, dark);
-              if (Math.random() < dt * 10.5) {
-                spawnParticle(cid, returning ? -1 : 1, returning ? '18,116,86' : colS.rgb, { speed: 0.34 + Math.random() * 0.22, size: 1.6 + Math.random() * 1.5, spread: 6 + Math.random() * 8, alpha: 0.85 });
-              }
-            }
-
-            const pill = subPillRefs.current[idx];
-            if (pill) {
-              const mid = cubicPt(c, 0.52);
-              const px = Math.max(110, Math.min(width - 110, mid.x));
-              const py = Math.max(60, Math.min(height - 62, mid.y));
-              pill.style.display = 'inline-flex';
-              pill.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0) translate(-50%, -50%)`;
-            }
-          });
+        if (pill) {
+          const mid = cubicPt(c, 0.5);
+          const px = Math.max(120, Math.min(width - 120, mid.x));
+          const py = Math.max(60, Math.min(height - 62, mid.y));
+          pill.style.display = 'inline-flex';
+          pill.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0) translate(-50%, -50%)`;
         }
-      }
-      subPillRefs.current.forEach((pill, idx) => {
-        if (pill && idx >= activeSubs.length) pill.style.display = 'none';
       });
 
-      // Render Micro-Particle Streams & Arrival Sparks
+      linkPillRefs.current.forEach((pill, idx) => {
+        if (pill && idx >= activeLinks.length) pill.style.display = 'none';
+      });
+
+      // 6. Render Active Particle Streams & Arrival Sparks
       ctx.save();
       if (dark) ctx.globalCompositeOperation = 'lighter';
 
@@ -1144,7 +1225,7 @@ export function EngineConstellation({
         }
         p.u += p.dir * p.speed * dt;
         if (p.u >= 1 || p.u <= 0) {
-          if (p.isBurst || p.size > 2.6) {
+          if (p.isBurst || p.size > 2.5) {
             spawnSparks(p.dir > 0 ? c.p3x : c.p0x, p.dir > 0 ? c.p3y : c.p0y, p.rgb, p.isBurst ? 3 : 2);
           }
           plist.splice(i, 1);
@@ -1202,30 +1283,7 @@ export function EngineConstellation({
       }
       ctx.restore();
 
-      // Handoff arcs
-      const hlist = handoffsRef.current;
-      for (let i = hlist.length - 1; i >= 0; i--) {
-        const hk = hlist[i]!;
-        hk.t += 0.025;
-        const u = Math.min(1, hk.t);
-        const e = 1 - (1 - u) ** 3;
-        const it = 1 - e;
-        const px = it * it * hk.p0x + 2 * it * e * hk.cpx + e * e * hk.p1x;
-        const py = it * it * hk.p0y + 2 * it * e * hk.cpy + e * e * hk.p1y;
-
-        ctx.beginPath();
-        ctx.moveTo(hk.p0x, hk.p0y);
-        ctx.quadraticCurveTo(hk.cpx, hk.cpy, hk.p1x, hk.p1y);
-        ctx.strokeStyle = `rgba(${hk.rgb}, ${((1 - u * 0.7) * 0.78).toFixed(3)})`;
-        ctx.lineWidth = 2.4;
-        ctx.stroke();
-
-        const spr = getSprite(hk.rgb, dark);
-        ctx.drawImage(spr, px - 14, py - 14, 28, 28);
-        if (hk.t >= 1.15) hlist.splice(i, 1);
-      }
-
-      // Ripples
+      // 7. Ripples
       const rlist = ripplesRef.current;
       for (let i = rlist.length - 1; i >= 0; i--) {
         const rp = rlist[i]!;
@@ -1245,25 +1303,6 @@ export function EngineConstellation({
     rafId = window.requestAnimationFrame(frame);
     return () => window.cancelAnimationFrame(rafId);
   }, []);
-
-  const switchMode = (next: TopologyMode) => {
-    setMode(next);
-    const { width, height } = stageRectRef.current;
-    ripplesRef.current.push({ x: width / 2, y: height / 2, r: 72, maxR: 260, a: 0.25, rgb: '16,108,89' });
-    if (next === 'peer') {
-      const ea = engines.find((h) => h.id === activePeerA);
-      if (ea) burstConduit('peer', 12, 1, colorForHarness(ea).rgb);
-    } else if (next === 'master') {
-      const em = engines.find((h) => h.id === activeMasterId);
-      if (em) {
-        burstConduit(`hub:${em.id}`, 8, 1, '16,108,89');
-        activeSubIds.forEach((sid) => {
-          const es = engines.find((h) => h.id === sid);
-          if (es) burstConduit(`sub:${sid}`, 8, masterPhase === 'return' ? -1 : 1, colorForHarness(es).rgb);
-        });
-      }
-    }
-  };
 
   const resetLayout = () => {
     computeHomes(false);
@@ -1292,44 +1331,17 @@ export function EngineConstellation({
     }
   };
 
-  const triggerDockHandoff = (srcId: string, dstId: string) => {
-    const src = engines.find((h) => h.id === srcId);
-    const dst = engines.find((h) => h.id === dstId);
-    const b1 = bodiesRef.current.get(srcId);
-    const b2 = bodiesRef.current.get(dstId);
-    if (!src || !dst || !b1 || !b2) return;
-    const { width, height } = stageRectRef.current;
-    handoffsRef.current.push({
-      p0x: b1.x,
-      p0y: b1.y,
-      cpx: width / 2,
-      cpy: height / 2,
-      p1x: b2.x,
-      p1y: b2.y,
-      t: 0,
-      rgb: colorForHarness(src).rgb,
-    });
-    ripplesRef.current.push({ x: b2.x, y: b2.y, r: 28, maxR: 108, a: 0.58, rgb: colorForHarness(dst).rgb });
-    setPeerA(src.id);
-    setPeerB(dst.id);
-    setMode('peer');
-    app.notify(`已连接双机协作通道：${src.displayName} ↔ ${dst.displayName}`, 'ok');
-  };
-
-  const peerAEngine = engines.find((h) => h.id === activePeerA);
-  const peerBEngine = engines.find((h) => h.id === activePeerB);
-  const masterEngine = engines.find((h) => h.id === activeMasterId);
-  const currentTurn = PEER_TURNS[peerTurn % PEER_TURNS.length]!;
-  const peerDirLabel = peerAEngine && peerBEngine
-    ? (currentTurn.from === 'a' ? `${peerAEngine.displayName} → ${peerBEngine.displayName}` : `${peerBEngine.displayName} → ${peerAEngine.displayName}`)
-    : '';
-
-  const hubSubtitle =
-    mode === 'peer' && peerAEngine && peerBEngine
-      ? `${peerAEngine.displayName} ↔ ${peerBEngine.displayName}`
-      : mode === 'master' && masterEngine
-        ? `${masterEngine.displayName} → ${activeSubIds.length} 子 Agent`
-        : '多引擎统一调度与状态监控';
+  const hubSubtitle = !app.connected
+    ? '本地守护服务未连接'
+    : activeSubagentCount > 0
+      ? `${activeSubagentCount} 路子代理正在编排运行`
+      : approvalEnginesCount > 0
+        ? `${approvalEnginesCount} 个引擎等待审批确认`
+        : runningEnginesCount > 0
+          ? `${runningEnginesCount} 个引擎正在执行任务`
+          : scope === 'collab' && collabLinks.length === 0
+            ? '当前无运行中的跨引擎编排'
+            : `${totalReady}/${allEngines.length} 就绪 · 当前全部空闲`;
 
   const selectedEngine = panel?.kind === 'engine' ? engines.find((h) => h.id === panel.id) : undefined;
   const selectedSessions = selectedEngine ? (sessionsByHarness.get(selectedEngine.id) ?? []) : [];
@@ -1337,7 +1349,7 @@ export function EngineConstellation({
   return (
     <section
       className={`hm-constellation${panel ? ' has-panel' : ''}${expanded ? ' is-expanded' : ''}`}
-      aria-label="HarnessMate CLI 引擎拓扑中控"
+      aria-label="HarnessMate CLI 引擎实时拓扑中控"
     >
       <div
         ref={stageRef}
@@ -1353,7 +1365,7 @@ export function EngineConstellation({
           <div className="hmc-pill">
             <button type="button" className="hmc-chip-btn is-on" onClick={() => setPanel({ kind: 'hub' })}>
               <Icon name="nodes" size={12} />
-              中控拓扑 · {engines.length} 引擎
+              实时拓扑 · {engines.length} 引擎
             </button>
           </div>
           <div className="hmc-pill">
@@ -1390,19 +1402,19 @@ export function EngineConstellation({
             <span className="hmc-hub-sub" title={hubSubtitle}>{hubSubtitle}</span>
           </button>
 
-          <div className="hmc-modes" role="tablist" aria-label="多引擎协同模式">
+          <div className="hmc-modes" role="tablist" aria-label="拓扑过滤视图">
             {([
-              ['hub', '统一纳管'],
-              ['peer', '双机对话'],
-              ['master', '主从编排'],
+              ['live', '实时全部'],
+              ['active', `运行 ${runningEnginesCount + approvalEnginesCount}`],
+              ['collab', `协同 ${collabLinks.length}`],
             ] as const).map(([key, label]) => (
               <button
                 key={key}
                 type="button"
                 role="tab"
-                aria-selected={mode === key}
-                className={`hmc-mode-btn${mode === key ? ' is-on' : ''}`}
-                onClick={() => switchMode(key)}
+                aria-selected={scope === key}
+                className={`hmc-mode-btn${scope === key ? ' is-on' : ''}`}
+                onClick={() => setScope(key)}
               >
                 {label}
               </button>
@@ -1410,103 +1422,97 @@ export function EngineConstellation({
           </div>
 
           <div className="hmc-hub-foot">
-            <button type="button" onClick={() => app.go('parallel')} title="前往并行工作台">
-              <span className="hmc-dot" style={{ background: runningCount > 0 ? '#0284c7' : 'var(--good)' }} />
-              {runningCount > 0 ? `${runningCount} 运行` : `${totalReady}/${allEngines.length} 就绪`}
+            <button type="button" onClick={() => (runningEnginesCount > 0 ? setPanel({ kind: 'hub' }) : app.go('parallel'))}>
+              <span className="hmc-dot" style={{ background: runningEnginesCount > 0 ? '#0284c7' : app.connected ? 'var(--good)' : 'var(--bad)' }} />
+              {runningEnginesCount > 0 ? `${runningEnginesCount} 运行` : `${totalReady}/${allEngines.length} 就绪`}
             </button>
-            <button type="button" onClick={() => (approvalCount > 0 ? app.go('approval') : setPanel({ kind: 'hub' }))}>
-              <span className="hmc-dot" style={{ background: approvalCount > 0 ? 'var(--warning)' : 'var(--accent)' }} />
-              {approvalCount > 0 ? `${approvalCount} 待审` : '编排配置 ▸'}
+            <button type="button" onClick={() => (approvalEnginesCount > 0 ? app.go('approval') : setPanel({ kind: 'hub' }))}>
+              <span className="hmc-dot" style={{ background: approvalEnginesCount > 0 ? 'var(--warning)' : 'var(--accent)' }} />
+              {approvalEnginesCount > 0 ? `${approvalEnginesCount} 待审` : '运行总览 ▸'}
             </button>
           </div>
         </div>
 
-        {/* Pooled On-Line Floating Pills */}
+        {/* Real On-Line Collaboration / Subagent Status Pills (rendered ONLY when real links exist) */}
         <div className="hmc-line-pills">
-          <button
-            ref={peerPillRef}
-            type="button"
-            className="hmc-line-pill is-peer"
-            title="点击推进下一轮双机交流"
-            onClick={(e) => {
-              e.stopPropagation();
-              setPeerTurn((n) => (n + 1) % PEER_TURNS.length);
-              if (peerAEngine && peerBEngine) {
-                const next = PEER_TURNS[(peerTurn + 1) % PEER_TURNS.length]!;
-                burstConduit('peer', 14, next.from === 'a' ? 1 : -1, colorForHarness(next.from === 'a' ? peerAEngine : peerBEngine).rgb);
-              }
-            }}
-          >
-            <span className="hmc-lp-dir">{peerDirLabel}</span>
-            <span className="hmc-lp-msg">{currentTurn.text}</span>
-          </button>
-
-          {[0, 1, 2, 3].map((idx) => {
-            const sid = activeSubIds[idx];
-            const se = sid ? engines.find((h) => h.id === sid) : undefined;
-            const returning = masterPhase === 'return';
-            const st = sid ? statusById.get(sid) : undefined;
+          {[0, 1, 2, 3, 4, 5].map((idx) => {
+            const link = collabLinks[idx];
             return (
               <button
                 key={idx}
-                ref={(el) => { subPillRefs.current[idx] = el; }}
+                ref={(el) => { linkPillRefs.current[idx] = el; }}
                 type="button"
-                className="hmc-line-pill"
+                className={`hmc-line-pill${link?.kind === 'handoff' ? ' is-peer' : ''}`}
+                title={link ? `点击打开会话：${link.label}` : undefined}
                 onClick={(e) => {
                   e.stopPropagation();
-                  if (sid) setPanel({ kind: 'engine', id: sid });
+                  if (link) app.openSession(link.sessionId);
                 }}
               >
-                <span className="hmc-lp-dir">{returning ? '回流汇总' : `${'①②③④'[idx]} ${SUB_ROLE_TAGS[idx]}`}</span>
-                <span className="hmc-lp-msg">{se ? SUB_TASKS[idx] : ''}</span>
-                <span className={`hmc-lp-prog${returning ? ' is-done' : st === 'approval' ? ' is-wait' : ''}`}>
-                  {returning ? '已回传 ✓' : st === 'approval' ? '待审' : `${72 + idx * 8}%`}
-                </span>
+                {link && (
+                  <>
+                    <span className="hmc-lp-dir">{link.badge}</span>
+                    <span className="hmc-lp-msg">{link.label}</span>
+                    <span
+                      className={`hmc-lp-prog${
+                        link.state === 'completed' ? ' is-done' : link.state === 'approval' ? ' is-wait' : ''
+                      }`}
+                    >
+                      {link.statusText}
+                    </span>
+                  </>
+                )}
               </button>
             );
           })}
         </div>
 
-        {/* Draggable Engine Nodes */}
+        {/* Draggable Real Engine Nodes */}
         <div className="hmc-nodes">
           {engines.map((h) => {
             const st = statusById.get(h.id) ?? 'offline';
             const col = colorForHarness(h);
             const ring = ringById.get(h.id) ?? 'inner';
-            const isMaster = mode === 'master' && h.id === activeMasterId;
-            const isSub = mode === 'master' && activeSubIds.includes(h.id);
-            const isPeer = mode === 'peer' && (h.id === activePeerA || h.id === activePeerB);
-            const isDock = dockTargetId === h.id;
+            const list = sessionsByHarness.get(h.id) ?? [];
+            const runningOnNode = list.filter((s) => s.status === 'running').length;
+            const approvalOnNode = list.filter((s) => s.status === 'awaiting_approval' || s.pendingApprovalCount > 0).length;
+
+            const isMaster = masterIds.has(h.id);
+            const isSub = subIds.has(h.id);
+            const isPeer = peerIds.has(h.id);
             const isSelected = panel?.kind === 'engine' && panel.id === h.id;
             const isDragging = draggingId === h.id;
+            const isLiveNode = st === 'running' || st === 'approval';
             const dimByHover = Boolean(hoveredId && hoveredId !== h.id && !draggingId);
-            const dimByMode = !hoveredId && !draggingId && ((mode === 'peer' && !isPeer) || (mode === 'master' && !isMaster && !isSub));
-            const subIdx = activeSubIds.indexOf(h.id);
+            const dimByScope =
+              !hoveredId &&
+              !draggingId &&
+              ((scope === 'active' && !isLiveNode) ||
+                (scope === 'collab' && !isMaster && !isSub && !isPeer));
 
             let roleCls = 'hmc-role';
             let roleText = '';
-            if (isDock) {
-              roleCls += ' is-dock';
-              roleText = '松手建立协作';
-            } else if (isMaster) {
+            if (isMaster) {
               roleCls += ' is-master';
-              roleText = '★ 主 Agent';
+              roleText = '★ 主控会话';
             } else if (isSub) {
               roleCls += ' is-sub';
-              roleText = `子 Agent · ${SUB_ROLE_TAGS[subIdx] ?? '任务'}`;
+              roleText = '子代理';
             } else if (isPeer) {
               roleCls += ' is-peer';
-              roleText = h.id === activePeerA ? '协作 · A' : '协作 · B';
+              roleText = '跨引擎协同';
             }
 
             const subLine =
               st === 'approval'
-                ? '待审批'
+                ? `${approvalOnNode || 1} 待审批`
                 : st === 'running'
-                  ? '运行中'
-                  : ready(h)
-                    ? (h.version ? `v${h.version}` : '就绪')
-                    : engineStatus(h);
+                  ? `${runningOnNode || 1} 运行中`
+                  : st === 'error'
+                    ? engineStatus(h)
+                    : ready(h)
+                      ? (list.length > 0 ? `空闲 · ${list.length} 会话` : h.version ? `v${h.version}` : '就绪')
+                      : engineStatus(h);
 
             return (
               <div
@@ -1519,7 +1525,7 @@ export function EngineConstellation({
                   `hmc-node${ring === 'outer' ? ' is-outer' : ''}${st === 'offline' ? ' is-offline' : ''}` +
                   `${isSelected ? ' is-selected' : ''}${isDragging ? ' is-dragging' : ''}` +
                   `${isMaster ? ' is-master' : ''}${isPeer ? ' is-peer' : ''}` +
-                  `${isDock ? ' is-dock' : ''}${dimByHover || dimByMode ? ' is-dim' : ''}`
+                  `${dimByHover || dimByScope ? ' is-dim' : ''}`
                 }
                 style={{ '--hmc-color': col.hex } as CSSProperties}
               >
@@ -1527,7 +1533,7 @@ export function EngineConstellation({
                   className="hmc-hit"
                   role="button"
                   tabIndex={0}
-                  aria-label={`${h.displayName}（${engineStatus(h)}），可拖拽或点击查看`}
+                  aria-label={`${h.displayName}（${subLine}），可拖拽或点击查看`}
                   onPointerEnter={() => { if (!dragRef.current.active) setHoveredId(h.id); }}
                   onPointerLeave={() => { if (!dragRef.current.active) setHoveredId(null); }}
                   onDoubleClick={(e) => {
@@ -1593,34 +1599,15 @@ export function EngineConstellation({
                     if (!d.active || d.id !== h.id) return;
                     try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
                     const wasClick = !d.moved;
-                    const dockId = liveRef.current.dockTargetId;
                     d.active = false;
                     d.id = null;
                     setDraggingId(null);
-                    setDockTargetId(null);
-
-                    if (wasClick) {
-                      setPanel({ kind: 'engine', id: h.id });
-                    } else if (dockId && ready(h)) {
-                      triggerDockHandoff(h.id, dockId);
-                      const b1 = bodiesRef.current.get(h.id);
-                      const b2 = bodiesRef.current.get(dockId);
-                      if (b1 && b2) {
-                        const dx = b1.x - b2.x || 1;
-                        const dy = b1.y - b2.y || 0;
-                        const dist = Math.hypot(dx, dy) || 1;
-                        b1.vx = (dx / dist) * 440;
-                        b1.vy = (dy / dist) * 440;
-                        b2.vx = -(dx / dist) * 300;
-                        b2.vy = -(dy / dist) * 300;
-                      }
-                    }
+                    if (wasClick) setPanel({ kind: 'engine', id: h.id });
                   }}
                   onPointerCancel={() => {
                     dragRef.current.active = false;
                     dragRef.current.id = null;
                     setDraggingId(null);
-                    setDockTargetId(null);
                   }}
                 >
                   <div className="hmc-puck">
@@ -1642,7 +1629,7 @@ export function EngineConstellation({
 
         {/* Bottom Minimal Bar */}
         <div className="hmc-bottom">
-          <span className="hmc-hint">拖拽引擎体验实时互斥 · 贴近两个就绪引擎可建立协作 · 双击进引擎设置</span>
+          <span className="hmc-hint">仅展示真实 CLI 运行态 · 拖拽节点体验物理互斥 · 双击进入引擎设置</span>
           <div className="hmc-rep-group" role="group" aria-label="互斥力档位">
             {([
               [0.55, '柔和'],
@@ -1662,9 +1649,9 @@ export function EngineConstellation({
         </div>
       </div>
 
-      {/* Right Inline Inspector Panel (Control Core OR Selected Engine) */}
+      {/* Right Inline Inspector Panel (Real Runtime Overview OR Selected Engine) */}
       {panel && (
-        <aside className="hmc-panel" aria-label={panel.kind === 'hub' ? '中控编排配置' : '引擎快捷详情'}>
+        <aside className="hmc-panel" aria-label={panel.kind === 'hub' ? '中控运行总览' : '引擎实时详情'}>
           {panel.kind === 'hub' ? (
             <>
               <div className="hmc-panel-head">
@@ -1672,108 +1659,67 @@ export function EngineConstellation({
                   <SailMark state={scene.state} />
                 </span>
                 <div className="fit">
-                  <h3>HarnessMate 中控台</h3>
-                  <div className="hmc-panel-sub">实时拓扑与多智能体编排预览</div>
+                  <h3>HarnessMate 中控总览</h3>
+                  <div className="hmc-panel-sub">{hubSubtitle}</div>
                 </div>
                 <button type="button" className="iconbtn" aria-label="关闭面板" onClick={() => setPanel(null)}>
                   <Icon name="close" size={14} />
                 </button>
               </div>
               <div className="hmc-panel-body">
-                {mode === 'peer' && (
-                  <div className="hmc-card">
-                    <div className="hmc-card-t">
-                      <span>双机协作通道</span>
-                      <button
-                        type="button"
-                        className="text-btn"
-                        onClick={() => {
-                          setPeerTurn((n) => (n + 1) % PEER_TURNS.length);
-                          if (peerAEngine) burstConduit('peer', 14, 1, colorForHarness(peerAEngine).rgb);
-                        }}
-                      >
-                        下一轮 ▸
-                      </button>
-                    </div>
-                    <label className="field">
-                      协作引擎 A
-                      <AtelierSelect value={activePeerA} onChange={(e) => setPeerA(e.target.value)}>
-                        {engines.map((h) => (
-                          <option key={h.id} value={h.id}>{h.displayName}（{engineStatus(h)}）</option>
-                        ))}
-                      </AtelierSelect>
-                    </label>
-                    <label className="field">
-                      协作引擎 B
-                      <AtelierSelect value={activePeerB} onChange={(e) => setPeerB(e.target.value)}>
-                        {engines.filter((h) => h.id !== activePeerA).map((h) => (
-                          <option key={h.id} value={h.id}>{h.displayName}（{engineStatus(h)}）</option>
-                        ))}
-                      </AtelierSelect>
-                    </label>
-                  </div>
-                )}
-
-                {mode === 'master' && (
-                  <div className="hmc-card">
-                    <div className="hmc-card-t">
-                      <span>主从编排拓扑</span>
-                      <button
-                        type="button"
-                        className="text-btn"
-                        onClick={() => setMasterPhase((p) => (p === 'dispatch' ? 'return' : 'dispatch'))}
-                      >
-                        {masterPhase === 'dispatch' ? '切回流汇总' : '切下发任务'}
-                      </button>
-                    </div>
-                    <label className="field">
-                      主 Agent
-                      <AtelierSelect
-                        value={activeMasterId}
-                        onChange={(e) => {
-                          const nextM = e.target.value;
-                          setMasterId(nextM);
-                          setSubIds((prev) => prev.filter((id) => id !== nextM));
-                        }}
-                      >
-                        {engines.map((h) => (
-                          <option key={h.id} value={h.id}>{h.displayName}（{engineStatus(h)}）</option>
-                        ))}
-                      </AtelierSelect>
-                    </label>
-                    <div className="field">
-                      <span>并发子 Agent（最多 4 个）</span>
-                      <div className="hmc-sub-grid">
-                        {engines.filter((h) => h.id !== activeMasterId).map((h) => {
-                          const on = activeSubIds.includes(h.id);
-                          return (
-                            <button
-                              key={h.id}
-                              type="button"
-                              className={`hmc-sub-pill${on ? ' is-on' : ''}`}
-                              onClick={() => {
-                                setSubIds((prev) => {
-                                  const base = prev.length ? prev : activeSubIds;
-                                  if (base.includes(h.id)) return base.length > 1 ? base.filter((x) => x !== h.id) : base;
-                                  return [...base.slice(0, 3), h.id];
-                                });
-                              }}
-                            >
-                              {h.displayName}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  </div>
-                )}
-
                 <div className="hmc-card">
-                  <div className="hmc-card-t"><span>全局状态</span></div>
+                  <div className="hmc-card-t"><span>实时汇总</span></div>
                   <div className="hmc-kv">
                     <div><span>已就绪引擎</span><strong>{totalReady} / {allEngines.length}</strong></div>
-                    <div><span>活跃运行中</span><strong>{runningCount}</strong></div>
+                    <div><span>执行中引擎</span><strong>{runningEnginesCount}</strong></div>
+                    <div><span>待审批引擎</span><strong>{approvalEnginesCount}</strong></div>
+                    <div><span>多引擎连线</span><strong>{collabLinks.length}</strong></div>
                   </div>
+                </div>
+
+                <div className="hmc-card">
+                  <div className="hmc-card-t"><span>活跃会话 ({runningSessions.length})</span></div>
+                  {runningSessions.length > 0 ? (
+                    runningSessions.slice(0, 6).map((sess) => {
+                      const awaiting = sess.status === 'awaiting_approval' || sess.pendingApprovalCount > 0;
+                      return (
+                        <button key={sess.id} type="button" className="hmc-sess-btn" onClick={() => app.openSession(sess.id)}>
+                          <span className="fit" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {sess.title}
+                          </span>
+                          <span className={`badge ${awaiting ? 'warn' : 'good'}`}>
+                            {awaiting ? '待审批' : '运行中'}
+                          </span>
+                        </button>
+                      );
+                    })
+                  ) : (
+                    <p style={{ fontSize: 11.5, color: 'var(--muted)' }}>当前没有运行中或待审批的 CLI 会话。</p>
+                  )}
+                </div>
+
+                <div className="hmc-card">
+                  <div className="hmc-card-t"><span>真实多引擎协同 ({collabLinks.length})</span></div>
+                  {collabLinks.length > 0 ? (
+                    collabLinks.map((link) => {
+                      const fromName = allEngines.find((h) => h.id === link.fromEngineId)?.displayName ?? link.fromEngineId;
+                      const toName = allEngines.find((h) => h.id === link.toEngineId)?.displayName ?? link.toEngineId;
+                      return (
+                        <button key={link.key} type="button" className="hmc-sess-btn" onClick={() => app.openSession(link.sessionId)}>
+                          <span className="fit" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {fromName} → {toName} · {link.label}
+                          </span>
+                          <span className={`badge ${link.state === 'approval' ? 'warn' : link.state === 'failed' ? 'bad' : 'good'}`}>
+                            {link.statusText}
+                          </span>
+                        </button>
+                      );
+                    })
+                  ) : (
+                    <p style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                      当前没有活跃的子代理派发或跨引擎接力会话；发起并行任务或跨引擎接力后，对应连线和粒子流会自动出现。
+                    </p>
+                  )}
                 </div>
               </div>
               <div className="hmc-panel-foot">
@@ -1798,49 +1744,50 @@ export function EngineConstellation({
               <div className="hmc-panel-body">
                 <div className="hmc-card">
                   <div className="hmc-card-t">
-                    <span>探测摘要</span>
+                    <span>实时状态</span>
                     <span className={`badge ${ready(selectedEngine) ? 'good' : 'warn'}`}>{engineStatus(selectedEngine)}</span>
                   </div>
                   <div className="hmc-kv">
                     <div><span>CLI 版本</span><strong>{selectedEngine.version ? `v${selectedEngine.version}` : '未提供'}</strong></div>
-                    <div><span>模型数</span><strong>{selectedEngine.models.length}</strong></div>
+                    <div><span>可用模型</span><strong>{selectedEngine.models.length}</strong></div>
                     <div><span>默认模型</span><strong title={defaultModelName(selectedEngine)}>{defaultModelName(selectedEngine)}</strong></div>
-                    <div><span>活跃会话</span><strong>{selectedSessions.length}</strong></div>
+                    <div><span>未归档会话</span><strong>{selectedSessions.length}</strong></div>
                   </div>
                 </div>
 
-                {selectedSessions.length > 0 && (
-                  <div className="hmc-card">
-                    <div className="hmc-card-t"><span>关联会话</span></div>
-                    {selectedSessions.slice(0, 4).map((sess) => (
-                      <button key={sess.id} type="button" className="hmc-sess-btn" onClick={() => app.openSession(sess.id)}>
-                        <span className="fit" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sess.title}</span>
-                        <Icon name="chevron" size={12} />
-                      </button>
-                    ))}
-                  </div>
-                )}
+                <div className="hmc-card">
+                  <div className="hmc-card-t"><span>关联会话 ({selectedSessions.length})</span></div>
+                  {selectedSessions.length > 0 ? (
+                    selectedSessions.slice(0, 6).map((sess) => {
+                      const awaiting = sess.status === 'awaiting_approval' || sess.pendingApprovalCount > 0;
+                      const isRun = sess.status === 'running';
+                      return (
+                        <button key={sess.id} type="button" className="hmc-sess-btn" onClick={() => app.openSession(sess.id)}>
+                          <span className="fit" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sess.title}</span>
+                          {awaiting ? (
+                            <span className="badge warn">待审批</span>
+                          ) : isRun ? (
+                            <span className="badge good">运行中</span>
+                          ) : (
+                            <Icon name="chevron" size={12} />
+                          )}
+                        </button>
+                      );
+                    })
+                  ) : (
+                    <p style={{ fontSize: 11.5, color: 'var(--muted)' }}>当前引擎暂无未归档会话。</p>
+                  )}
+                </div>
 
                 {selectedEngine.healthMessage && (
                   <div className="hmc-card">
-                    <div className="hmc-card-t"><span>状态说明</span></div>
+                    <div className="hmc-card-t"><span>探测说明</span></div>
                     <p style={{ fontSize: 11.5, color: 'var(--muted)', lineHeight: 1.5 }}>{selectedEngine.healthMessage}</p>
                   </div>
                 )}
               </div>
               <div className="hmc-panel-foot">
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => {
-                    setMasterId(selectedEngine.id);
-                    setSubIds((prev) => prev.filter((id) => id !== selectedEngine.id));
-                    switchMode('master');
-                    setPanel({ kind: 'hub' });
-                  }}
-                >
-                  设为主 Agent
-                </button>
+                <button type="button" className="btn" onClick={() => setPanel(null)}>关闭</button>
                 <button type="button" className="btn primary" onClick={() => app.go('engine-detail', selectedEngine.id)}>
                   引擎设置
                 </button>

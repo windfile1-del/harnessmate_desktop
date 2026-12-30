@@ -23,6 +23,7 @@ import {
 } from '@harnessmate/protocol';
 import { runPluginProgram } from '../plugin-program.js';
 import { PluginAuthoring } from './plugin-authoring.js';
+import { sessionPluginProject } from './session-project.js';
 import { PluginBuilderV2 } from './plugin-builder-v2.js';
 import { buildScaffoldFiles, writeScaffoldToDirectory } from './plugin-scaffold.js';
 import { PLUGIN_FORGE_SKILLS, pluginDevelopmentBrief } from './plugin-development-prompt.js';
@@ -80,6 +81,7 @@ export async function apply(ctx: Context) {
     method = body === undefined ? 'GET' : 'POST',
   ) => ctx.runtime.requestHost!<T>({ path: url, method, body });
   const listPlugins = () => request<{ plugins: InstalledPluginInfo[] }>('/api/v1/plugins');
+  ctx.tools.register(sessionPluginProject(request));
   const kernel: DeveloperKernelPort = {
     async getAuthoringBase(id, digest) {
       const current = (await listPlugins()).plugins.find((p) => p.id === id);

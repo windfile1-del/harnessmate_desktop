@@ -49,7 +49,7 @@ const directServices:Readonly<Record<string,readonly string[]>> = {
   'browser.v1':['getInfo','getState','open'],
   'interaction.web.v1':['pendingLaunch'],
   'session.inbox.v1':['list','update','markViewed'],
-  'session.ledger.v1':['get','update'],
+  'session.ledger.v1':['get','update','compareInputs'],
   'harness.usage.v1':['listAccounts'],
   'session.failover.v1':['getPolicy'],
 };
@@ -90,6 +90,9 @@ export function createDeskApi(bridge?:PublicTransportBridge):DeskApi {
     scope.signal?.throwIfAborted();
     if(contract==='chat.view.v1' && (method!=='readViewState'||!scope.sessionId||!scope.workspaceId||scope.instanceId||args.length!==1||object(args[0]).sessionId!==scope.sessionId)){
       throw new DeskHttpError('Unsupported chat draft read scope',403,'E_PERMISSION_DENIED');
+    }
+    if(contract==='session.ledger.v1' && method==='compareInputs' && (!scope.sessionId||args.length!==1||typeof args[0]!=='string'||args[0]!==scope.sessionId)){
+      throw new DeskHttpError('比对当前工作区只能作用于当前会话',403,'E_PERMISSION_DENIED');
     }
     if (contract==='session.search.v1'&&method==='query') {
       const input=object(args[0]); const query=new URLSearchParams();

@@ -7,6 +7,9 @@ export interface DevPluginLink {
   dirPath: string;
   linkedAt: number;
   trustedLocal?: boolean;
+  desktopPeer?: boolean;
+  baseDigest?: string;
+  releaseVersion?: string;
   current?: DevPluginRevision;
   previous?: DevPluginRevision;
 }
@@ -57,6 +60,9 @@ export class PluginDevWatcher {
             dirPath: entry.dirPath,
             linkedAt: typeof entry.linkedAt === 'number' ? entry.linkedAt : Date.now(),
             trustedLocal: entry.trustedLocal === true,
+            desktopPeer: entry.trustedLocal === true && entry.desktopPeer === true,
+            ...(typeof entry.baseDigest === 'string' ? { baseDigest: entry.baseDigest } : {}),
+            ...(typeof entry.releaseVersion === 'string' ? { releaseVersion: entry.releaseVersion } : {}),
             current: parseRevision(entry.current),
             previous: parseRevision(entry.previous),
           });
@@ -94,7 +100,32 @@ export class PluginDevWatcher {
   set(entry: DevPluginLink): void {
     const old = this.links.get(entry.id);
     this.save(new Map(this.links).set(entry.id, entry));
-    if (old?.dirPath !== entry.dirPath) this.startWatching(entry);
+    if (old?.dirPath !== entry.dirPath || !this.isWatching(entry.id)) this.startWatching(entry);
+  }
+
+  commitSnapshots(entries: DevPluginLink[]): void {
+    const next = new Map(this.links);
+    for (const entry of entries) {
+      if (entry.dirPath) throw new Error('批量版本不能包含监听目录');
+      next.set(entry.id, entry);
+    }
+    this.save(next);
+    for (const entry of entries) this.stopWatching(entry.id);
+  }
+
+  commitBatch(updates: readonly DevPluginLink[], removeIds: readonly string[]): void {
+    const next = new Map(this.links);
+    for (const id of removeIds) {
+      next.delete(id);
+    }
+    for (const entry of updates) {
+      next.set(entry.id, entry);
+    }
+    this.save(next);
+    for (const id of removeIds) this.stopWatching(id);
+    for (const entry of updates) {
+      if (!entry.dirPath) this.stopWatching(entry.id);
+    }
   }
 
   unlink(pluginId: string): boolean {
@@ -105,15 +136,29 @@ export class PluginDevWatcher {
     return existed;
   }
 
-  startAllWatchers(): void {
+  startAllWatchers(enabled: (link: DevPluginLink) => boolean = () => true): void {
     for (const entry of this.links.values()) {
-      this.startWatching(entry);
+      if (enabled(entry)) this.startWatching(entry);
+      else this.stopWatching(entry.id);
     }
+  }
+
+  isWatching(id: string): boolean { return this.watchers.has(id); }
+
+  defer(id:string) {
+    if (!this.links.has(id)) return;
+    clearTimeout(this.timers.get(id));
+    const timer=setTimeout(()=>{
+      this.timers.delete(id);
+      if (this.links.has(id)) this.onPluginChanged(id);
+    },1000);
+    timer.unref();
+    this.timers.set(id,timer);
   }
 
   private startWatching(entry: DevPluginLink): void {
     this.stopWatching(entry.id);
-    if (!fs.existsSync(entry.dirPath)) return;
+    if (!entry.dirPath || !fs.existsSync(entry.dirPath)) return;
     try {
       const watcher = fs.watch(entry.dirPath, { recursive: true }, (_eventType, filename) => {
         const name = typeof filename === 'string' ? filename.replace(/\\/g, '/') : '';
@@ -130,6 +175,7 @@ export class PluginDevWatcher {
       });
       watcher.on('error', () => {
         // Directory may have been removed; keep host stable
+        if (this.watchers.get(entry.id) === watcher) this.stopWatching(entry.id);
       });
       this.watchers.set(entry.id, watcher);
     } catch {

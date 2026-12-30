@@ -10,10 +10,14 @@ const { build } = require('esbuild');
 
 // Mirror the release output layout in a private directory for fresh packaging tests.
 const args = process.argv.slice(2);
-if (args.length && (args.length !== 2 || args[0] !== '--output-root' || !args[1])) {
-  throw new Error('Usage: node build-bundled-plugins.mjs [--output-root <directory>]');
+if (args.length && (![2,4].includes(args.length) || args[0] !== '--output-root' || !args[1]
+    || (args.length === 4 && (args[2] !== '--only' || !args[3])))) {
+  throw new Error('Usage: node build-bundled-plugins.mjs [--output-root <directory> [--only id,id]]');
 }
 const outputRoot = args.length ? path.resolve(args[1]) : root;
+const selected = args[3] ? new Set(args[3].split(',')) : null;
+if (selected && outputRoot === root) throw new Error('Partial builds require a private output directory');
+const includes = id => !selected || selected.has(id);
 const bundledOutDir = path.join(outputRoot, 'plugins/bundled');
 // A verification build must use current workspace contracts without overwriting production dist.
 const stagedAliases = outputRoot === root ? undefined : {
@@ -40,40 +44,45 @@ const FORBIDDEN_PLUGIN_CONTENT_PATTERNS = [
 ];
 
 // 1. Build developer-tools (isolated bundled plugin) + testing helper + UI copies
-const devToolsOut = path.join(bundledOutDir, 'hm.plugin.developer-tools/runtime');
-fs.mkdirSync(devToolsOut, { recursive: true });
-const devToolsBuild = await build({
-  absWorkingDir: root,
-  entryPoints: [path.join(root, 'packages/daemon/src/plugins/developer-tools/index.ts')],
-  outfile: path.join(devToolsOut, 'index.mjs'),
-  platform: 'node',
-  target: 'node22',
-  format: 'esm',
-  banner,
-  bundle: true,
-  alias: stagedAliases,
-  metafile: true,
-  external: ['node:*'],
-  logLevel: 'warning',
-});
-await build({
-  absWorkingDir: root,
-  entryPoints: [path.join(root, 'packages/plugin-sdk/src/testing.ts')],
-  outfile: path.join(devToolsOut, 'plugin-sdk-testing.mjs'),
-  platform: 'node',
-  target: 'node22',
-  format: 'esm',
-  banner,
-  bundle: true,
-  alias: stagedAliases,
-  external: ['node:*'],
-  logLevel: 'warning',
-});
-fs.copyFileSync(
-  path.join(root, 'docs/plugin-api/ai-builder-context.md'),
-  path.join(devToolsOut, 'ai-builder-context.md'),
-);
+async function buildDevTools() {
+  const devToolsOut = path.join(bundledOutDir, 'hm.plugin.developer-tools/runtime');
+  fs.mkdirSync(devToolsOut, { recursive: true });
+  const devToolsBuild = await build({
+    absWorkingDir: root,
+    entryPoints: [path.join(root, 'packages/daemon/src/plugins/developer-tools/index.ts')],
+    outfile: path.join(devToolsOut, 'index.mjs'),
+    platform: 'node',
+    target: 'node22',
+    format: 'esm',
+    banner,
+    bundle: true,
+    alias: stagedAliases,
+    metafile: true,
+    external: ['node:*'],
+    logLevel: 'warning',
+  });
+  await build({
+    absWorkingDir: root,
+    entryPoints: [path.join(root, 'packages/plugin-sdk/src/testing.ts')],
+    outfile: path.join(devToolsOut, 'plugin-sdk-testing.mjs'),
+    platform: 'node',
+    target: 'node22',
+    format: 'esm',
+    banner,
+    bundle: true,
+    alias: stagedAliases,
+    external: ['node:*'],
+    logLevel: 'warning',
+  });
+  fs.copyFileSync(
+    path.join(root, 'docs/plugin-api/ai-builder-context.md'),
+    path.join(devToolsOut, 'ai-builder-context.md'),
+  );
+  return devToolsBuild;
+}
+const devToolsBuild = includes('hm.plugin.developer-tools') ? await buildDevTools() : null;
 for (const id of ['management-default', 'developer-tools']) {
+  if (!includes('hm.plugin.' + id)) continue;
   const source = path.join(root, 'plugins/bundled/hm.plugin.' + id, 'view.html');
   const output = path.join(bundledOutDir, 'hm.plugin.' + id, 'ui');
   fs.mkdirSync(output, { recursive: true });
@@ -84,10 +93,12 @@ for (const id of ['management-default', 'developer-tools']) {
 const entriesDir = path.join(root, 'packages/daemon/src/plugins/bundled-entries');
 const entryFiles = fs
   .readdirSync(entriesDir)
-  .filter((name) => name.endsWith('.ts') && !name.startsWith('_'))
+  .filter((name) => name.endsWith('.ts') && !name.startsWith('_') && includes(name.slice(0, -3)))
   .sort();
 
-const entryPoints = {};
+const entryPoints = includes('core.harness.hm') ? {
+  [path.join('core.harness.hm', 'runtime', 'hm-worker')]: path.join(root, 'packages/hm-cli/src/cli.mjs'),
+} : {};
 for (const file of entryFiles) {
   const pluginId = file.replace(/\.ts$/, '');
   const outDir = path.join(bundledOutDir, pluginId, 'runtime');
@@ -95,7 +106,7 @@ for (const file of entryFiles) {
   entryPoints[path.join(pluginId, 'runtime', 'index')] = path.join(entriesDir, file);
 }
 
-if (process.platform === 'win32') {
+if (process.platform === 'win32' && includes('hm.plugin.computer-use')) {
   const framework = path.join(process.env.SystemRoot, 'Microsoft.NET', 'Framework64', 'v4.0.30319');
   const out = path.join(bundledOutDir, 'hm.plugin.computer-use/runtime/WindowAgent.exe');
   execFileSync(path.join(framework, 'csc.exe'), [
@@ -106,7 +117,7 @@ if (process.platform === 'win32') {
   ], { stdio: 'inherit', windowsHide: true });
 }
 
-const bundledBuild = await build({
+const bundledBuild = Object.keys(entryPoints).length ? await build({
   absWorkingDir: root,
   entryPoints,
   outdir: bundledOutDir,
@@ -120,7 +131,7 @@ const bundledBuild = await build({
   metafile: true,
   external: ['node:*', 'node-pty'],
   logLevel: 'warning',
-});
+}) : null;
 
 // Audit all emitted production plugin bundles: zero test-support or monolithic store/view reachability
 const pluginAuditViolations = [];
@@ -160,8 +171,8 @@ function auditBuildOutputs(metafile) {
   }
 }
 
-auditBuildOutputs(devToolsBuild.metafile);
-auditBuildOutputs(bundledBuild.metafile);
+if (devToolsBuild) auditBuildOutputs(devToolsBuild.metafile);
+if (bundledBuild) auditBuildOutputs(bundledBuild.metafile);
 
 if (pluginAuditViolations.length > 0) {
   throw new Error(
@@ -199,4 +210,4 @@ fs.writeFileSync(
   ),
 );
 
-console.log(`Built & audited ${entryFiles.length} bundled plugin runtime entries + developer-tools.`);
+console.log(`Built & audited ${Object.keys(pluginBundleReports).length} plugin outputs.`);

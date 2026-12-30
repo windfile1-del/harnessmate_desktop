@@ -1,3 +1,4 @@
+import { readContinuityRange } from '../../core/continuity-range.js';
 import type { CanonicalEvent, Session, Workspace } from '@harnessmate/protocol';
 import type { ContextCompressionStorePort } from '../../core/context-compression-service.js';
 import { SessionDataClient } from '../../core/session-data-client.js';
@@ -92,27 +93,7 @@ export function apply(ctx: HostPluginContext, config: Readonly<Record<string, un
     },
     iterateEvents: (): Iterable<CanonicalEvent> => [],
     listEventsAsync: async (sessionId, afterSeq = 0, throughSeq?: number): Promise<CanonicalEvent[]> => {
-      const out: CanonicalEvent[] = [];
-      let cursor = afterSeq;
-      for (let i = 0; i < 40; i++) {
-        const page = await dataClient.listEvents({ sessionId, afterSeq: cursor, limit: 1000 }).catch(() => null);
-        if (!page || page.events.length === 0) break;
-        for (const ev of page.events) {
-          if (throughSeq !== undefined && ev.seq > throughSeq) return out;
-          out.push({
-            sessionId: ev.sessionId,
-            seq: ev.seq,
-            turnId: ev.turnId,
-            type: ev.type as CanonicalEvent['type'],
-            payload: ev.payload,
-            createdAt: ev.createdAt,
-          });
-        }
-        const last = page.events[page.events.length - 1]!.seq;
-        if (!page.hasMore || last <= cursor) break;
-        cursor = last;
-      }
-      return out;
+      return readContinuityRange(dataClient, sessionId, afterSeq, throughSeq);
     },
   };
 

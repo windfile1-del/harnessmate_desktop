@@ -121,10 +121,11 @@ const ALLOWED_CONSUMER_CHANNELS = new Set<AgyDispatchChannel>([
  * Central consumer provenance guard (Risk R-07, Decision D07):
  * - Non-AGY targets and non-consumer AGY targets (e.g. gemini-api-key, agent-platform, oauth-business)
  *   are not blocked by the consumer OAuth policy.
- * - Consumer OAuth AGY targets ONLY allow verified `human_direct`, `manual_user_switch`, or
- *   `agy_native_internal` provenance.
- * - Any forged/unsealed provenance object, HM orchestrator auto-delegation, auto-failover,
- *   or automated plugin dispatch is strictly denied.
+ * - Consumer OAuth AGY targets allow verified `human_direct`, `manual_user_switch`,
+ *   `agy_native_internal`, target-bound `hm_official_acp_worker` (system), and target-bound
+ *   `hm_orchestrator_wakeup` (system, opt-out via `HM_ENABLE_AGY_COHORT_WAKEUP=0`).
+ * - Any forged/unsealed provenance object, HM orchestrator auto-delegation outside the verified
+ *   official ACP worker route, auto-failover, or automated plugin dispatch is strictly denied.
  */
 export function evaluateAgyConsumerProvenance(
   target: AgyTargetDescriptor,
@@ -149,6 +150,14 @@ export function evaluateAgyConsumerProvenance(
 
   if (provenance.channel === 'hm_official_acp_worker' &&
       provenance.actor === 'system' && provenance.targetInstanceId === target.instanceId) {
+    return { allowed: true, channel: provenance.channel };
+  }
+  if (
+    provenance.channel === 'hm_orchestrator_wakeup' &&
+    provenance.actor === 'system' &&
+    provenance.targetInstanceId === target.instanceId &&
+    process.env.HM_ENABLE_AGY_COHORT_WAKEUP !== '0'
+  ) {
     return { allowed: true, channel: provenance.channel };
   }
   if (ALLOWED_CONSUMER_CHANNELS.has(provenance.channel)) {

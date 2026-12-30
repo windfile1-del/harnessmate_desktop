@@ -42,20 +42,21 @@ export class AttachmentService {
     const id = `att_${crypto.randomBytes(5).toString('hex')}`;
     const safeName = sanitizeFilename(req.name);
 
-    // Reference an existing workspace file directly without copying
+    // Reference an existing local file or directory directly without copying bytes
     if (req.kind === 'file_ref' && req.sourcePath && !req.dataBase64) {
       const resolved = path.resolve(req.sourcePath);
       if (!fs.existsSync(resolved)) {
         throw new Error(`File not found: ${resolved}`);
       }
       const stat = fs.statSync(resolved);
+      const isDir = stat.isDirectory();
       return {
         id,
         kind: 'file_ref',
-        name: path.basename(resolved),
+        name: path.basename(resolved) || resolved,
         path: resolved,
-        mimeType: req.mimeType,
-        sizeBytes: stat.size,
+        mimeType: isDir ? 'inode/directory' : req.mimeType ?? inferMimeType(resolved),
+        sizeBytes: isDir ? 0 : stat.size,
       };
     }
 

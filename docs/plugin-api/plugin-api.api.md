@@ -3675,6 +3675,15 @@ export interface SessionCompressionServiceV1 {
         maxChars: number;
     }): Promise<ServiceMethodResult<Record<string, unknown>>>;
 }
+export interface SideChatContextMetaDto {
+    totalTurns: number;
+    injectedRecentStart?: number | null;
+    injectedRecentEnd?: number | null;
+    includedEarlySummary?: boolean;
+    sourceLastSeq?: number;
+    approximate?: boolean;
+    summaryLabel?: string;
+}
 export interface SideChatMessageDto {
     id: string;
     sessionId: string;
@@ -3682,6 +3691,9 @@ export interface SideChatMessageDto {
     text: string;
     harnessId: string;
     model?: string | null;
+    reasoningEffort?: string | null;
+    mode?: 'native' | 'context_injection';
+    contextMeta?: SideChatContextMetaDto;
     createdAt: number;
 }
 export interface SessionCollaborationServiceV1 {
@@ -3720,6 +3732,7 @@ export interface SessionCollaborationServiceV1 {
         text: string;
         harnessId?: string;
         model?: string | null;
+        reasoningEffort?: string | null;
     }): Promise<ServiceMethodResult<{
         messages: SideChatMessageDto[];
         reply: SideChatMessageDto;
@@ -3781,6 +3794,7 @@ export interface SessionOrchestrationServiceV1 {
         cohortId?: string;
         requestedApprovalPolicy?: string;
         model?: string | null;
+        reasoningEffort?: string | null;
         timeoutMs?: number;
         failFast?: boolean;
         baseBranch?: string;

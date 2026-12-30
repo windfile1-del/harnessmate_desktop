@@ -288,6 +288,11 @@ const hmDelegateTaskDescriptor = {
       cohortId: { type: 'string', minLength: 1, maxLength: 96 },
       requestedApprovalPolicy: { type: 'string', minLength: 1, maxLength: 32 },
       model: { type: ['string', 'null'] },
+      reasoningEffort: {
+        type: ['string', 'null'],
+        enum: ['none', 'disabled', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', null],
+        description: 'Optional explicit reasoning effort for the child session (null uses target default; omitted inherits only within the same harness family).',
+      },
       timeoutMs: { type: 'integer', minimum: 200, maximum: 3600000 },
       failFast: { type: 'boolean', default: false },
       baseBranch: { type: 'string', minLength: 1, maxLength: 120 },
@@ -533,8 +538,18 @@ export function registerPluginMcp(
     switch (method) {
       case 'initialize': {
         const requested = params?.protocolVersion;
-        return respond({ protocolVersion: typeof requested === 'string' && versions.includes(requested) ? requested : versions[0],
-          serverInfo: { name: 'harnessmate_session_tools', version: '1.0.0' }, capabilities: { tools: {} } });
+        const orchestratorEnabled = shouldExposeOrchestratorTools(capabilities, opts.isOrchestratorEnabled);
+        return respond({
+          protocolVersion: typeof requested === 'string' && versions.includes(requested) ? requested : versions[0],
+          serverInfo: { name: 'harnessmate_session_tools', version: '1.0.0' },
+          capabilities: { tools: {} },
+          ...(orchestratorEnabled
+            ? {
+                instructions:
+                  'HarnessMate session tools are available on this MCP server. To inspect available HarnessMate engines or delegate parallel/subagent tasks (e.g. to AGY, Claude, Codex, HM, or other harnesses), prefer calling hm_list_harnesses, hm_delegate_task, hm_list_subagents, hm_get_subagent_result, hm_send_to_subagent, and hm_stop_subagent instead of invoking external agent CLIs via shell commands.',
+              }
+            : {}),
+        });
       }
       case 'ping': return respond({});
       case 'tools/list': {
@@ -926,15 +941,18 @@ async function handleSessionRead(
     if (item.blockType === 'reasoning') {
       throw new Error('Reasoning items are non-portable and excluded from hm_session_read');
     }
-    const totalChars = item.textBody.length;
+    // Paginate the redacted representation. Slicing raw text can split a
+    // credential across pages and defeat pattern-based redaction.
+    const redactedBody = await redactString(item.textBody);
+    const totalChars = redactedBody.length;
     const start = Math.min(args.textOffset, totalChars);
     const end = Math.min(start + args.maxChars, totalChars);
-    const slice = item.textBody.slice(start, end);
+    const slice = redactedBody.slice(start, end);
     const hasMore = end < totalChars;
     const nextTextOffset = hasMore ? end : null;
 
     const safeTitle = await redactString(item.title);
-    const safeBody = await redactString(slice);
+    const safeBody = slice;
     const safePayloadRes = await redactPayloadValue(item.payload, redactor, leaseSessionId, redactedCategories);
     redactedCount += safePayloadRes.count;
 
@@ -985,11 +1003,14 @@ async function handleSessionRead(
       stoppedForMaxChars = true;
       break;
     }
-    const totalChars = item.textBody.length;
+    // Paginate the redacted representation. Slicing raw text can split a
+    // credential across pages and defeat pattern-based redaction.
+    const redactedBody = await redactString(item.textBody);
+    const totalChars = redactedBody.length;
     const start = Math.min(args.textOffset, totalChars);
     const sliceLen = Math.max(0, Math.min(remainingChars, totalChars - start));
     const end = start + sliceLen;
-    const slice = item.textBody.slice(start, end);
+    const slice = redactedBody.slice(start, end);
     remainingChars = Math.max(0, remainingChars - slice.length);
     const itemHasMore = end < totalChars;
     if (itemHasMore) {
@@ -999,7 +1020,7 @@ async function handleSessionRead(
     }
 
     const safeTitle = await redactString(item.title);
-    const safeBody = await redactString(slice);
+    const safeBody = slice;
     const safePayloadRes = await redactPayloadValue(item.payload, redactor, leaseSessionId, redactedCategories);
     redactedCount += safePayloadRes.count;
 
@@ -1062,7 +1083,17 @@ async function handleListHarnessesTool(
       driverId,
       profile: adapter instanceof AgyAdapter ? adapter.getProfile() : null,
     });
-    const officialAcpWorker = isConsumerAgy && adapter instanceof AgyAdapter && await adapter.canUseOfficialAcpWorker();
+    const workerStatus = isConsumerAgy && adapter instanceof AgyAdapter
+      ? await adapter.getOfficialAcpWorkerStatus()
+      : null;
+    const officialAcpWorker = Boolean(workerStatus?.allowed);
+    const delegationNote = isConsumerAgy && !officialAcpWorker
+      ? workerStatus && !workerStatus.allowed && workerStatus.reason === 'verification_timeout'
+        ? `Official AGY signature verification timed out (${workerStatus.detail ?? 'retry shortly'})`
+        : workerStatus && !workerStatus.allowed && workerStatus.reason === 'verification_error'
+          ? `Official AGY signature verification failed (${workerStatus.detail ?? 'system error'})`
+          : 'Official signed Antigravity ACP worker is disabled or failed Google signature verification'
+      : undefined;
     const models = info.models ?? [];
     return {
       targetInstanceId: info.id,
@@ -1072,7 +1103,7 @@ async function handleListHarnessesTool(
       health: info.health,
       supportsStrictReadOnly: adapter?.supportsStrictReadOnly === true,
       delegatable: !isConsumerAgy || officialAcpWorker,
-      ...(isConsumerAgy && !officialAcpWorker ? { delegationNote: 'Official signed Antigravity ACP worker is disabled or failed Google signature verification' } : {}),
+      ...(delegationNote ? { delegationNote } : {}),
       defaultModelId: info.defaultModelId ?? null,
       reasoningEfforts: info.capabilities?.reasoningEfforts ?? [],
       modelCount: models.length,
@@ -1127,7 +1158,8 @@ async function handleOrchestratorToolCall(
         cohorts: board.cohorts.map(({ subagents: members, ...cohort }) => ({
           ...cohort,
           subagentIds: members.map((member) => member.subagentId),
-          continuation: members.some((member) => member.parentContinuation === 'manual') ? 'manual'
+          continuation: members.some((member) => member.parentContinuation === 'manual') || cohort.wakeupSkippedReason
+            ? 'manual'
             : cohort.wakeupDelivered ? 'acknowledged' : cohort.wakeupQueued ? 'queued_or_sending'
             : cohort.status === 'running' ? 'waiting_for_workers' : 'not_confirmed',
         })),

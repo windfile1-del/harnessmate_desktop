@@ -14,7 +14,19 @@ async function lookupOptionalGitStatusFromCtx(
     if (peer && typeof peer.getStatus === 'function') {
       const res = await peer.getStatus({ workspaceId: '', cwd });
       if (res && typeof res === 'object' && 'ok' in res && res.ok && res.value.available && res.value.status) {
-        return res.value.status as unknown as GitStatusSummary;
+        const git = res.value.status;
+        const codes: Record<string, GitStatusSummary['changes'][number]['status']> = {
+          '?': 'untracked', A: 'added', D: 'deleted', R: 'renamed', C: 'conflicted', U: 'conflicted',
+        };
+        return {
+          ...git,
+          diff: '', // The public status contract omits raw diffs.
+          changes: git.changes.map(change => ({
+            path: change.path,
+            staged: Boolean(change.indexStatus.trim()) && !change.untracked,
+            status: change.untracked ? 'untracked' : codes[change.indexStatus.trim() || change.worktreeStatus.trim()] ?? 'modified',
+          })),
+        };
       }
       return undefined;
     }

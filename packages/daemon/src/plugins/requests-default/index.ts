@@ -109,6 +109,7 @@ export class RequestBroker {
   private readonly syncSessionData?: RequestSyncSessionDataPort;
   private readonly sessionSyncQueues = new Map<string, Promise<void>>();
   private readonly sessionCache = new Map<string, Session>();
+  private readonly notifiedApprovals = new Set<string>();
   private startupReconciled = false;
 
   constructor(
@@ -280,11 +281,13 @@ export class RequestBroker {
     if (session) this.sessionCache.set(session.id, session);
     const initialRisk = approval.riskLevel;
     if (session && approval.kind !== 'secret_request') {
+      const additionalTrustedDirs = this.rules.editGrants.verifiedDirectories(session.id);
       const notes = this.rules.evaluateLocalRules({
         approvalId: approval.id,
         sessionId: session.id,
         workspaceId: session.workspaceId,
         cwd: session.cwd,
+        additionalTrustedDirs,
         kind: approval.kind ?? 'command_approval',
         toolName: approval.toolName,
         toolKind: approval.toolKind,
@@ -336,17 +339,6 @@ export class RequestBroker {
     timer.unref();
     this.timers.set(approval.id, timer);
     this.changed(approval.id);
-    if (session) {
-      this.deps.eventBus.publishAttention({
-        kind: 'approval_needed',
-        sessionId: session.id,
-        sessionTitle: session.title,
-        harnessId: session.harnessId,
-        approvalId: approval.id,
-        summary: approval.summary,
-        timestamp: Date.now(),
-      });
-    }
     if (input.deadlineAtMs <= Date.now()) {
       this.terminate(approval.id, 'expired', 'deadline_expired');
     } else {
@@ -357,6 +349,7 @@ export class RequestBroker {
             `[requests-default] 审批策略评估失败 (${approval.id}):`,
             err instanceof Error ? err.message : String(err),
           );
+          void this.notifyApprovalNeeded(approval.id);
         });
       });
     }
@@ -692,6 +685,29 @@ export class RequestBroker {
     return undefined;
   }
 
+  private async notifyApprovalNeeded(id: string) {
+    if (this.notifiedApprovals.has(id)) return;
+    const fact = this.get(id);
+    if (!fact || fact.status !== 'pending' || fact.deadlineAtMs <= Date.now()) return;
+    const session = await this.readSession(fact.sessionId);
+    if (!session) return;
+    this.notifiedApprovals.add(id);
+    while (this.notifiedApprovals.size > 512) {
+      const oldest = this.notifiedApprovals.values().next().value;
+      if (oldest === undefined) break;
+      this.notifiedApprovals.delete(oldest);
+    }
+    this.deps.eventBus.publishAttention({
+      kind: 'approval_needed',
+      sessionId: session.id,
+      sessionTitle: session.title,
+      harnessId: session.harnessId,
+      approvalId: id,
+      summary: String(fact.approval.summary ?? ''),
+      timestamp: Date.now(),
+    });
+  }
+
   private async applyPolicy(id: string, initialRisk: ApprovalRequest['riskLevel']) {
     let fact = this.get(id);
     if (!fact || fact.status !== 'pending') return;
@@ -734,15 +750,25 @@ export class RequestBroker {
     } as import('@harnessmate/plugin-api').RequestPolicyInputDto;
     const result = await this.evaluate(policyInput, fact.policyInstanceId);
     const current = this.get(id);
-    if (!current || current.status !== 'pending' || current.version !== fact.version) return;
+    if (!current || current.status !== 'pending') return;
+    if (current.version !== fact.version) {
+      await this.notifyApprovalNeeded(id);
+      return;
+    }
     this.transaction(() => {
       this.repo.updateFactPolicy(id, this.instanceId, result.policyInstanceId, result.policyRevision);
       this.commit(id);
     });
     this.changed(id);
-    if (result.decision === 'ask' || (scopedEdit && result.decision==='allow' && !this.rules.editGrants.covers(a))) return;
+    if (result.decision === 'ask' || (scopedEdit && result.decision==='allow' && !this.rules.editGrants.covers(a))) {
+      await this.notifyApprovalNeeded(id);
+      return;
+    }
     const decision = result.decision === 'deny' ? 'deny' : result.scope === 'session' ? 'allow_session' : 'allow_once';
-    if (!(a.supportedDecisions ?? ['allow_once', 'deny']).includes(decision)) return;
+    if (!(a.supportedDecisions ?? ['allow_once', 'deny']).includes(decision)) {
+      await this.notifyApprovalNeeded(id);
+      return;
+    }
     await this.resolve({
       requestId: id,
       expectedVersion: this.get(id)!.version,

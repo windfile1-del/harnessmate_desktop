@@ -45,6 +45,7 @@ import {
   type NativeWorkbenchViewProps,
   type WorkbenchSurfaceId,
 } from './workbench-registry';
+import { useAgyDiskContext } from './disk-context';
 
 // ── Built-in Default Views (Order 900; overridden by NP-04..NP-12 Studios) ──
 
@@ -1044,6 +1045,9 @@ export function AgyWorkbenchShell({
 }: AgyWorkbenchShellProps) {
   ensureDefaultWorkbenchViewsRegistered();
   const views = useSyncExternalStore(registry.subscribe, registry.getSnapshot, registry.getSnapshot);
+  const disk = useAgyDiskContext();
+  const [launchingMode, setLaunchingMode] = useState<string | null>(null);
+  const [modePromptDraft, setModePromptDraft] = useState('');
   const shellRef = useRef<HTMLElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const tabRefs = useRef<Partial<Record<WorkbenchSurfaceId, HTMLButtonElement | null>>>({});
@@ -1140,9 +1144,9 @@ export function AgyWorkbenchShell({
         borderLeft: viewProps.isNarrowViewport ? 'none' : '1px solid var(--border-hairline)',
       }}
     >
-      {/* Top Workbench Header */}
+      {/* Top Workbench Header — Antigravity Desktop Style */}
       <header
-        className="flex flex-wrap items-center justify-between gap-2 px-4 py-3.5"
+        className="agy-desktop-topbar flex flex-wrap items-center justify-between gap-2 px-4 py-3"
         style={{ borderBottom: '1px solid var(--border-hairline)' }}
       >
         <div className="flex min-w-0 items-center gap-2">
@@ -1154,11 +1158,19 @@ export function AgyWorkbenchShell({
             <ArrowLeft size={12} aria-hidden="true" />
             <span>返回聊天</span>
           </button>
+          <span className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-indigo-soft)] px-1.5 py-0.5 font-mono-code text-[10px] font-semibold text-[var(--accent-indigo)]">
+            AGY
+          </span>
           <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
             {activeView?.title ?? 'AGY 工作台'}
           </span>
           {viewProps.projection && (
             <EntityStatusBadge kind="runtime" status={viewProps.projection.status} compact />
+          )}
+          {disk?.swarm && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-indigo-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent-indigo)]">
+              Swarm · {Math.max(0, disk.swarm.members.length - 1)} 成员
+            </span>
           )}
           {viewProps.pendingApprovals.length > 0 && (
             <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-star-soft)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--accent-star)]">
@@ -1169,10 +1181,43 @@ export function AgyWorkbenchShell({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          {disk?.launchModeCommand && (
+            <div className="hidden items-center gap-1 md:flex" role="group" aria-label="AGY 原生模式快捷入口">
+              {(
+                [
+                  ['/swarm', '蜂群', 'swarm'],
+                  ['/teamwork', '协作', 'teamwork'],
+                  ['/boost', 'Boost', 'boost'],
+                  ['/plan', '规划', 'runtime'],
+                  ['/goal', '目标', 'tasks'],
+                ] as const
+              ).map(([cmd, label, targetSurface]) => (
+                <button
+                  key={cmd}
+                  type="button"
+                  disabled={launchingMode !== null}
+                  title={`发送 ${cmd} 并切换到对应视图`}
+                  onClick={() => {
+                    viewProps.onNavigate({ surface: targetSurface });
+                    setLaunchingMode(cmd);
+                    void disk
+                      .launchModeCommand!(cmd)
+                      .finally(() => setLaunchingMode(null));
+                  }}
+                  className="agy-mode-pill cursor-pointer rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono-code text-[10px] text-[var(--text-secondary)] hover:border-[var(--border-focus)] hover:text-[var(--accent-indigo)] disabled:opacity-50"
+                >
+                  {launchingMode === cmd ? '…' : label}
+                </button>
+              ))}
+            </div>
+          )}
           <button
             type="button"
             aria-label="刷新原生工作台快照"
-            onClick={viewProps.onRefresh}
+            onClick={() => {
+              disk?.refresh();
+              viewProps.onRefresh();
+            }}
             className="cursor-pointer rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--border-focus)]"
           >
             <RefreshCw size={13} aria-hidden="true" />
@@ -1218,7 +1263,14 @@ export function AgyWorkbenchShell({
       >
         {views.map((view) => {
           const selected = view.id === activeSurface;
-          const badge = view.badgeCount?.(viewProps.projection, viewProps.pendingApprovals) ?? 0;
+          const projBadge = view.badgeCount?.(viewProps.projection, viewProps.pendingApprovals) ?? 0;
+          const diskBadge =
+            view.id === 'subagents'
+              ? (disk?.subagents.length ?? 0)
+              : view.id === 'swarm' && disk?.swarm
+                ? Math.max(1, disk.swarm.members.filter((m) => m.role !== 'coordinator').length)
+                : 0;
+          const badge = Math.max(projBadge, diskBadge);
           return (
             <button
               key={view.id}
@@ -1258,6 +1310,105 @@ export function AgyWorkbenchShell({
         aria-labelledby={`agy-wb-tab-${activeSurface}`}
         className="min-h-0 flex-1 overflow-y-auto p-3.5"
       >
+        {disk?.launchModeCommand &&
+          (activeSurface === 'boost' ||
+            activeSurface === 'teamwork' ||
+            activeSurface === 'dynamic' ||
+            activeSurface === 'tasks') && (
+            <div
+              className="mb-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3"
+              data-testid={`agy-quick-launch-${activeSurface}`}
+            >
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[12px] font-semibold text-[var(--text-primary)]">
+                  {activeSurface === 'boost'
+                    ? '启动 AGY Boost 深度实现与校验'
+                    : activeSurface === 'teamwork'
+                      ? '启动 AGY Teamwork 多阶段协作'
+                      : activeSurface === 'dynamic'
+                        ? '运行 AGY Dynamic Workflow 脚本'
+                        : '创建 AGY Goal 目标或 Schedule 定时任务'}
+                </div>
+                <span className="font-mono-code text-[10.5px] text-[var(--accent-indigo)]">
+                  {activeSurface === 'boost'
+                    ? '/boost'
+                    : activeSurface === 'teamwork'
+                      ? '/teamwork'
+                      : activeSurface === 'dynamic'
+                        ? '/run-workflow'
+                        : '/goal · /schedule'}
+                </span>
+              </div>
+              <form
+                className="flex flex-wrap items-center gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const cmd =
+                    activeSurface === 'boost'
+                      ? '/boost'
+                      : activeSurface === 'teamwork'
+                        ? '/teamwork'
+                        : activeSurface === 'dynamic'
+                          ? '/run-workflow'
+                          : '/goal';
+                  const prompt = modePromptDraft.trim();
+                  setLaunchingMode(cmd);
+                  void disk
+                    .launchModeCommand!(cmd, prompt || undefined)
+                    .then(() => {
+                      if (prompt) setModePromptDraft('');
+                    })
+                    .finally(() => setLaunchingMode(null));
+                }}
+              >
+                <input
+                  type="text"
+                  value={modePromptDraft}
+                  onChange={(e) => setModePromptDraft(e.target.value)}
+                  placeholder={
+                    activeSurface === 'boost'
+                      ? '输入需要 Boost 深入实现并自我挑战验证的任务…'
+                      : activeSurface === 'teamwork'
+                        ? '输入 Teamwork 协作项目目标，启动访谈与规划…'
+                        : activeSurface === 'dynamic'
+                          ? '输入需要并行编排的工作流任务…'
+                          : '输入目标描述（点击右侧按钮分别发起 /goal 或 /schedule）…'
+                  }
+                  className="min-w-[200px] flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--border-focus)] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={launchingMode !== null}
+                  className="cursor-pointer rounded-lg bg-[var(--accent-indigo)] px-3 py-1.5 text-[11.5px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+                >
+                  {launchingMode
+                    ? '启动中…'
+                    : activeSurface === 'tasks'
+                      ? '启动 /goal'
+                      : '立即启动'}
+                </button>
+                {activeSurface === 'tasks' && (
+                  <button
+                    type="button"
+                    disabled={launchingMode !== null}
+                    onClick={() => {
+                      const prompt = modePromptDraft.trim();
+                      setLaunchingMode('/schedule');
+                      void disk
+                        .launchModeCommand!('/schedule', prompt || undefined)
+                        .then(() => {
+                          if (prompt) setModePromptDraft('');
+                        })
+                        .finally(() => setLaunchingMode(null));
+                    }}
+                    className="cursor-pointer rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--border-focus)] disabled:opacity-50"
+                  >
+                    发起 /schedule
+                  </button>
+                )}
+              </form>
+            </div>
+          )}
         {activeView ? (
           activeView.render(viewProps)
         ) : (

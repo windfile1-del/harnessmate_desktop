@@ -8,6 +8,7 @@ export async function dispatchTurn(
   turn: TurnInput,
   context: CompiledContextPacket | null,
   record: (type: CanonicalEventType, payload: Record<string, unknown>) => void,
+  bindingPrepared = false,
 ): Promise<ContextInjectionDriver> {
   if (!context?.syncNeeded || turn.cliCommand) {
     await handle.sendTurn(turn);
@@ -25,7 +26,8 @@ export async function dispatchTurn(
       record('handoff.snapshot', {
         ...attribution, coveredUpToSeq: context.coveredUpToSeq, previousSnapshotId: snapshot.previousSnapshotId,
         sourceHarnesses: [...new Set(preview.deltaTurnSummary.map(({ harnessId }) => harnessId))],
-        sections: snapshot.sections, driver, content,
+        sections: snapshot.sections, driver, content, coverage: preview.coverage,
+        syncedUpToSeq: preview.syncedUpToSeq, estimatedTokens: preview.estimatedTokens,
       });
       recordedDriver = driver;
     },
@@ -34,7 +36,8 @@ export async function dispatchTurn(
     handle.injectContext && payload.portableItems.length > 0
       ? 'codex_inject_items'
       : preview.driverPlanned;
-  const handoffId = context.deliveryLifecycle?.stagePending({
+  const handoffId = await context.deliveryLifecycle?.stagePending({
+    bindingPrepared,
     turnId: turn.turnId,
     driver: plannedChannelDriver,
   });
@@ -48,7 +51,7 @@ export async function dispatchTurn(
     const result = await handle.sendTurn({ ...turn, contextSync: injected ? null : payload });
     const finalDriver = injected ? injectedDriver! : (result?.driverUsed ?? 'prompt_envelope');
     if (handoffId) {
-      context.deliveryLifecycle?.confirmDelivery(handoffId);
+      await context.deliveryLifecycle?.confirmDelivery(handoffId);
     }
     if (recordedDriver === finalDriver) {
       record('handoff.snapshot_delivered', { ...attribution, driver: finalDriver, sectionHashes: snapshot.sectionHashes });
@@ -56,7 +59,7 @@ export async function dispatchTurn(
     return finalDriver;
   } catch (error) {
     if (handoffId) {
-      context.deliveryLifecycle?.failDelivery(handoffId, injected);
+      await context.deliveryLifecycle?.failDelivery(handoffId, injected);
     }
     throw error;
   }

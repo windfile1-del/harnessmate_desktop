@@ -1,4 +1,5 @@
-import { mkdirSync } from 'node:fs';
+import { lstatSync, mkdirSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
@@ -14,7 +15,15 @@ import { CodexAppServerAdapter, type CodexModelGroupRule } from '../../harnesses
 import { sanitizeInstanceEnv, type HarnessRegistry } from '../../harnesses/registry.js';
 import type { AdapterSessionHandle, HarnessAdapter } from '../../harnesses/types.js';
 import type { HostPlugin } from '../../plugin-host/runtime/lifecycle.js';
-import { createCodexAccountRoute, type CodexAccountAdapter } from './account-routes.js';
+import { createCodexAccountRoute, MANAGED_CODEX_INSTANCE_RE, type CodexAccountAdapter } from './account-routes.js';
+
+function isSymlinkPath(targetPath: string): boolean {
+  try {
+    return lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
 
 export const HARNESS_CODEX_PLUGIN_ID = 'core.harness.codex';
 export const HARNESS_CODEX_DEFAULT_INSTANCE_ID = 'harness-codex';
@@ -117,7 +126,7 @@ export function createCodexDriverPlugin(params: {
         modelGroupRules?: CodexModelGroupRule[];
       };
 
-      const registeredEntries: Array<{ harnessId: string; driverId: string; adapter: HarnessAdapter }> = [];
+      const registeredEntries: Array<{ harnessId: string; driverId: string; adapter: HarnessAdapter; homeDir?: string }> = [];
       const accountAdapters = new Map<string, CodexAccountAdapter>();
 
       const defaultHarnessId = cfg.harnessId?.trim() || (isPrimaryInstance ? 'codex' : providerInstanceId);
@@ -177,23 +186,34 @@ export function createCodexDriverPlugin(params: {
           enabled: true,
         },
       });
-      registeredEntries.push({ harnessId: primaryWrapped.id, driverId: 'codex', adapter: primaryWrapped });
+      registeredEntries.push({ harnessId: primaryWrapped.id, driverId: 'codex', adapter: primaryWrapped, homeDir: primaryCodexHome });
 
-      // Legacy configured multi-instance Codex entries from config.harnessInstances
+      // Configured multi-instance Codex entries (managed isolated homes or linked external CODEX_HOME)
+      const configuredInstances = cfg.instances ?? params.config.harnessInstances ?? [];
       if (isPrimaryInstance) {
-        for (const inst of cfg.instances ?? params.config.harnessInstances ?? []) {
+        const seenHarnessIds = new Set<string>([primaryWrapped.id]);
+        const profilesRoot = path.resolve(params.dataDir, 'codex-profiles');
+        for (const inst of configuredInstances) {
           if (inst.driverId !== 'codex' || !inst.enabled) continue;
-          if (inst.instanceId === primaryWrapped.id) continue;
-          let homeDir = inst.homeDir;
+          if (typeof inst.instanceId !== 'string' || !inst.instanceId.trim()) continue;
+          if (seenHarnessIds.has(inst.instanceId)) continue;
+          let homeDir: string | undefined;
           const managed = 'managedHome' in inst && inst.managedHome === true;
           if (managed) {
-            if (!/^codex-[a-f0-9-]{36}$/.test(inst.instanceId)) continue;
-            homeDir = path.join(params.dataDir, 'codex-profiles', inst.instanceId);
+            if (!MANAGED_CODEX_INSTANCE_RE.test(inst.instanceId)) continue;
+            if (isSymlinkPath(profilesRoot)) continue;
+            homeDir = path.resolve(profilesRoot, inst.instanceId);
+            if (path.dirname(homeDir) !== profilesRoot || isSymlinkPath(homeDir)) continue;
             mkdirSync(homeDir, { recursive: true, mode: 0o700 });
+          } else if (typeof inst.homeDir === 'string' && inst.homeDir.trim()) {
+            const trimmed = inst.homeDir.trim();
+            if (trimmed.includes('\0') || !path.isAbsolute(trimmed)) continue;
+            homeDir = path.resolve(trimmed);
           }
+          seenHarnessIds.add(inst.instanceId);
           const base = new CodexAppServerAdapter(
-            inst.binaryPath ?? (managed ? cfg.binaryPath : undefined) ?? params.config.binaryOverrides.codex,
-            inst.extraArgs ?? ['app-server', '--stdio'],
+            inst.binaryPath ?? cfg.binaryPath ?? params.config.binaryOverrides.codex,
+            inst.extraArgs ?? cfg.extraArgs ?? ['app-server', '--stdio'],
             {
               instanceId: inst.instanceId,
               displayName: inst.displayName,
@@ -201,7 +221,8 @@ export function createCodexDriverPlugin(params: {
               codexHome: homeDir,
               continuationKey: inst.continuationKey,
               envWhitelist: inst.envWhitelist,
-              defaultServiceTier: inst.defaultServiceTier,
+              defaultServiceTier: inst.defaultServiceTier ?? cfg.defaultServiceTier,
+              ...(cfg.modelGroupRules ? { modelGroupRules: cfg.modelGroupRules } : {}),
             },
           );
           const adapter = wrapAdapterLifecycle(
@@ -230,7 +251,7 @@ export function createCodexDriverPlugin(params: {
               sanitizedEnv: sanitizeInstanceEnv(inst.envWhitelist),
             },
           });
-          registeredEntries.push({ harnessId: adapter.id, driverId: 'codex', adapter });
+          registeredEntries.push({ harnessId: adapter.id, driverId: 'codex', adapter, homeDir });
           accountAdapters.set(adapter.id, base);
         }
       }
@@ -312,6 +333,19 @@ export function createCodexDriverPlugin(params: {
               billingTier: usage.billingTier,
               gatewayUrl: usage.gatewayUrl,
               rateLimits: usage.rateLimits,
+              ...(usage.workspaceName !== undefined ? { workspaceName: usage.workspaceName } : {}),
+              ...(usage.accountId !== undefined ? { accountId: usage.accountId } : {}),
+              ...(usage.ordinaryUsageAllowed !== undefined ? { ordinaryUsageAllowed: usage.ordinaryUsageAllowed } : {}),
+              ...(usage.spendControlReached !== undefined ? { spendControlReached: usage.spendControlReached } : {}),
+              ...(usage.rateLimitReachedType !== undefined ? { rateLimitReachedType: usage.rateLimitReachedType } : {}),
+              ...(usage.credits !== undefined ? { credits: usage.credits } : {}),
+              ...(usage.resetCreditsAvailable !== undefined ? { resetCreditsAvailable: usage.resetCreditsAvailable } : {}),
+              ...(usage.lifetimeTokens !== undefined ? { lifetimeTokens: usage.lifetimeTokens } : {}),
+              ...(usage.peakDailyTokens !== undefined ? { peakDailyTokens: usage.peakDailyTokens } : {}),
+              ...(usage.currentStreakDays !== undefined ? { currentStreakDays: usage.currentStreakDays } : {}),
+              ...(usage.longestStreakDays !== undefined ? { longestStreakDays: usage.longestStreakDays } : {}),
+              ...(usage.longestRunningTurnSec !== undefined ? { longestRunningTurnSec: usage.longestRunningTurnSec } : {}),
+              ...(usage.dailyBuckets !== undefined ? { dailyBuckets: usage.dailyBuckets } : {}),
               error: usage.error,
             },
           };
@@ -332,7 +366,22 @@ export function createCodexDriverPlugin(params: {
         runId,
       });
       ctx.provide('harness.codex', primaryWrapped);
-      ctx.routes?.register('/account', createCodexAccountRoute(accountAdapters, params.dataDir, runId, lifetime.signal), { auth: 'local' });
+      ctx.routes?.register(
+        '/account',
+        createCodexAccountRoute(accountAdapters, params.dataDir, runId, lifetime.signal, {
+          allowManagedHomeDeletion: isPrimaryInstance,
+          displayNames: new Map(registeredEntries.map((item) => [item.harnessId, item.adapter.displayName])),
+          resolveSourceHome: (harnessId) => {
+            const matched = registeredEntries.find((item) => item.harnessId === harnessId);
+            return matched?.homeDir || primaryCodexHome || process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex');
+          },
+          binaryOverride: cfg.binaryPath ?? params.config.binaryOverrides.codex,
+          extraArgs: cfg.extraArgs ?? ['app-server', '--stdio'],
+          isConfiguredInstance: (instanceId) =>
+            configuredInstances.some((inst) => inst.driverId === 'codex' && inst.instanceId === instanceId),
+        }),
+        { auth: 'local' },
+      );
 
       ctx.effect(() => () => {
         lifetime.abort(new Error('Codex driver is disabled'));

@@ -16,6 +16,7 @@ import { TaskLedgerService, type TaskLedgerStorePort } from '../../core/task-led
 import { lookupOptionalGitStatus } from '../../core/w1-service-helpers.js';
 import { LEDGER, SUMMARY } from '../../plugin-host/builtin/session-assistance.js';
 import type { HostPluginContext } from '../../plugin-host/runtime/lifecycle.js';
+import { createTaskLedgerInputComparer } from '../task-ledger/compare-inputs.js';
 import { TaskLedgerRepository } from '../task-ledger/persistence.js';
 import { requireKernelRuntime } from './_kernel-runtime.js';
 
@@ -137,6 +138,20 @@ export function apply(ctx: HostPluginContext): void {
     return session;
   };
 
+  const readExistingLedger = (sessionId: string): SessionTaskState | null => {
+    if (!storePort.isOpen()) return null;
+    if (dataId === 'core.task-ledger') {
+      return storePort.getTaskState(sessionId);
+    }
+    const stored = storePort.getPluginStorageValue(sessionId, dataId, 'task-state');
+    return stored && typeof stored === 'object' ? (stored as SessionTaskState) : null;
+  };
+
+  const inputComparer = createTaskLedgerInputComparer({
+    requireSession,
+    readExistingLedger,
+  });
+
   ctx.provide(LEDGER, {
     get: async (id: string) => ledger.getOrCreate(await requireSession(id)),
     update: async (id: string, patch: UpdateTaskStateRequest) => {
@@ -144,6 +159,7 @@ export function apply(ctx: HostPluginContext): void {
       ledgerUpdated(state);
       return state;
     },
+    compareInputs: async (id: string) => inputComparer.compareInputs(id),
     summarize: async (id: string) => {
       const session = await requireSession(id);
       if (selected(SUMMARY, session).status !== 'ready') throw new Error('会话任务摘要已停用');

@@ -7,11 +7,17 @@ export function migrateLegacyPluginConfig(config: DaemonPersistedConfig): void {
     const target = owned['harness-' + id] ??= {};
     if (target.binaryPath === undefined) target.binaryPath = binaryPath;
   }
-  for (const instance of legacy.instances) {
-    const owner = 'harness-' + instance.driverId;
+  const legacyDrivers = new Set(legacy.instances.map(i => i.driverId));
+  for (const driverId of legacyDrivers) {
+    const owner = 'harness-' + driverId;
     const target = owned[owner] ??= {};
     const instances = target.instances as typeof legacy.instances | undefined;
-    if (!instances) target.instances = legacy.instances.filter(i => i.driverId === instance.driverId);
+    if (
+      instances === undefined ||
+      (Array.isArray(instances) && instances.length === 0)
+    ) {
+      target.instances = legacy.instances.filter(i => i.driverId === driverId);
+    }
   }
   const acp = owned['harness-acp'] ??= {};
   const agy = owned['harness-agy'] ??= {};

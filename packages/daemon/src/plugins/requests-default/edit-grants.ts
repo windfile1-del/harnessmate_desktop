@@ -21,6 +21,17 @@ export class EditGrants {
     const value=this.store.getPluginStorageValue(sessionId,this.owner,'external-edit-directories');
     return Array.isArray(value)?value.filter(v=>typeof v?.directory==='string'&&typeof v.identity==='string'):[];
   }
+  verifiedDirectories(sessionId:string):string[] {
+    const verified:string[]=[];
+    for(const g of this.list(sessionId)){
+      try {
+        if(directoryIdentity(g.directory)===g.identity) verified.push(path.resolve(g.directory));
+      } catch {
+        // Skip deleted, inaccessible, or symlink-swapped directories (fail closed).
+      }
+    }
+    return verified;
+  }
   change(sessionId:string,cwd:string,raw:string,revoke:boolean) {
     if (!raw.trim() || !path.isAbsolute(raw) || raw.length>2048) throw Error('请输入完整的目录路径');
     const directory=path.resolve(raw);

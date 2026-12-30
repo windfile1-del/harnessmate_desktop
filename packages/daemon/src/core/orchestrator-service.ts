@@ -9,6 +9,7 @@ import type {
   MergeSubagentRequest,
   OrchestratorBoardResponse,
   PermissionMode,
+  ReasoningEffort,
   Session,
   SubagentCohortSummary,
   SubagentDiffStat,
@@ -150,6 +151,7 @@ export interface OrchestratorHooks {
     strictReadOnly?: boolean;
     driverProviderInstanceId?: string;
     model?: string | null;
+    reasoningEffort?: ReasoningEffort | null;
   }): Promise<Session>;
   sendTurn(
     sessionId: string,
@@ -164,6 +166,7 @@ export interface OrchestratorHooks {
     payload: Record<string, unknown>,
     turnId?: string | null,
   ): CanonicalEvent;
+  commitCohort?(sessionId: string, payload: Record<string, unknown>): Promise<void>;
   publishAttention(item: AttentionItem): void;
   getGitService(): GitService | undefined;
   getTaskLedger(): TaskLedgerService | undefined;
@@ -175,6 +178,7 @@ export interface OrchestratorHooks {
     sessionId: string,
     opts?: { blockTypes?: string[]; limit?: number },
   ): Promise<Array<{ textBody: string }>>;
+  getLatestChildReply?(sessionId: string): Promise<string | null>;
   getEventsAfter?(sessionId: string, afterSeq: number, limit?: number): Promise<CanonicalEvent[]>;
   listPendingApprovals?(sessionId: string): ApprovalRequest[];
 }
@@ -205,6 +209,8 @@ export class OrchestratorService {
   private readonly drainingParents = new Set<string>();
   private readonly inFlightWakeups = new Map<string, PendingWakeupEntry[]>();
   private readonly acknowledgedWakeups = new Set<string>();
+  private readonly wakeupSkippedReasons = new Map<string, string>();
+  private readonly wakeupSkippedAtMap = new Map<string, number>();
   private readonly settlingChildren = new Set<string>();
   private readonly wakeupDeliveriesByParent = new Map<string, number>();
 
@@ -333,7 +339,8 @@ export class OrchestratorService {
     }
 
     // Validate target harness instance (prefer scoped driver lookup when provided)
-    const adapter = hooks.resolveTargetAdapter?.(req.targetInstanceId, parent) ?? this.registry.get(req.targetInstanceId);
+    const adapter: import('../harnesses/types.js').HarnessAdapter | undefined =
+      hooks.resolveTargetAdapter?.(req.targetInstanceId, parent) ?? this.registry.get(req.targetInstanceId);
     if (!adapter) {
       throw new OrchestratorError(
         'E_TARGET_INSTANCE_NOT_FOUND',
@@ -343,14 +350,30 @@ export class OrchestratorService {
 
     // Only the opt-in, signed official ACP adapter gets a distinct worker origin.
     const targetDriverId = adapter.driverId ?? adapter.kind;
-    const dispatchProvenance = adapter instanceof AgyAdapter && await adapter.canUseOfficialAcpWorker()
-      ? mintAgyDispatchProvenance('hm_official_acp_worker', 'system', 'orchestrator.delegate', adapter.id)
-      : mintAgyDispatchProvenance('hm_orchestrator_delegation', 'system', 'orchestrator.delegate');
+    let dispatchProvenance: AgyDispatchProvenance;
+    const agyAdapter = adapter instanceof AgyAdapter ? adapter : null;
+    const agyProfile = agyAdapter ? agyAdapter.getProfile() : null;
+    if (agyAdapter) {
+      const workerStatus = await agyAdapter.getOfficialAcpWorkerStatus();
+      if (!workerStatus.allowed && (workerStatus.reason === 'verification_timeout' || workerStatus.reason === 'verification_error')) {
+        throw new OrchestratorError(
+          'E_OFFICIAL_ACP_UNVERIFIED',
+          workerStatus.reason === 'verification_timeout'
+            ? `官方 AGY 可执行文件签名校验超时，暂未启动子任务；请稍后重试。${workerStatus.detail ? ` (${workerStatus.detail})` : ''}`
+            : `官方 AGY 可执行文件签名校验失败，暂未启动子任务；请稍后重试。${workerStatus.detail ? ` (${workerStatus.detail})` : ''}`,
+        );
+      }
+      dispatchProvenance = workerStatus.allowed
+        ? mintAgyDispatchProvenance('hm_official_acp_worker', 'system', 'orchestrator.delegate', adapter.id)
+        : mintAgyDispatchProvenance('hm_orchestrator_delegation', 'system', 'orchestrator.delegate');
+    } else {
+      dispatchProvenance = mintAgyDispatchProvenance('hm_orchestrator_delegation', 'system', 'orchestrator.delegate');
+    }
     const provenanceDecision = evaluateAgyConsumerProvenance(
       {
         instanceId: adapter.id,
         driverId: targetDriverId,
-        profile: adapter instanceof AgyAdapter ? adapter.getProfile() : null,
+        profile: agyProfile,
       },
       dispatchProvenance,
     );
@@ -442,6 +465,7 @@ export class OrchestratorService {
         strictReadOnly,
         driverProviderInstanceId: adapter.providerInstanceId,
         model: req.model ?? null,
+        reasoningEffort: req.reasoningEffort,
       });
       now = Date.now();
       record = this.store.createSubagentRun({
@@ -612,6 +636,18 @@ export class OrchestratorService {
               : 'completed';
       const createdAt = Math.min(...items.map((i) => i.createdAt));
       const finishedTimes = items.map((i) => i.finishedAt).filter((t): t is number => typeof t === 'number');
+      const key = this.cohortKey(parentSessionId, cohortId);
+      let wakeupSkippedReason = this.wakeupSkippedReasons.get(key) ?? null;
+      if (!wakeupSkippedReason && runningCount === 0) {
+        const blockItemId = items.some((r) => r.parentContinuation === 'manual')
+          ? `orchestrator:cohort:${parentSessionId}:${cohortId}`
+          : `orchestrator:cohort:${cohortId}`;
+        const persisted = this.store.getTurnItem(blockItemId);
+        const persistedReason = persisted?.payload?.wakeupSkippedReason;
+        if (typeof persistedReason === 'string' && persistedReason) {
+          wakeupSkippedReason = persistedReason;
+        }
+      }
       cohorts.push({
         cohortId,
         parentSessionId,
@@ -621,8 +657,9 @@ export class OrchestratorService {
         failedCount,
         stoppedCount,
         runningCount,
-        wakeupDelivered: this.acknowledgedWakeups.has(this.cohortKey(parentSessionId, cohortId)) && !queuedCohortIds.has(cohortId),
+        wakeupDelivered: this.acknowledgedWakeups.has(key) && !queuedCohortIds.has(cohortId),
         wakeupQueued: queuedCohortIds.has(cohortId),
+        ...(wakeupSkippedReason ? { wakeupSkippedReason } : {}),
         subagents: items,
         createdAt,
         completedAt: runningCount === 0 && finishedTimes.length > 0 ? Math.max(...finishedTimes) : null,
@@ -747,8 +784,11 @@ export class OrchestratorService {
     } finally {
       releaseStart();
     }
-    this.deliveredCohorts.delete(this.cohortKey(run.parentSessionId, run.cohortId));
-    this.acknowledgedWakeups.delete(this.cohortKey(run.parentSessionId, run.cohortId));
+    const cohortKey = this.cohortKey(run.parentSessionId, run.cohortId);
+    this.deliveredCohorts.delete(cohortKey);
+    this.acknowledgedWakeups.delete(cohortKey);
+    this.wakeupSkippedReasons.delete(cohortKey);
+    this.wakeupSkippedAtMap.delete(cohortKey);
     this.armSubagentTimer(subagentId, run.timeoutMs);
     hooks.emitCanonical(run.parentSessionId, 'subagent.updated', { subagent: updatedRunning });
 
@@ -758,9 +798,21 @@ export class OrchestratorService {
       const adapter = child && parent
         ? hooks.resolveTargetAdapter?.(child.harnessId, parent) ?? this.registry.get(child.harnessId)
         : null;
-      const dispatchProvenance = adapter instanceof AgyAdapter && await adapter.canUseOfficialAcpWorker()
-        ? mintAgyDispatchProvenance('hm_official_acp_worker', 'system', 'orchestrator.followup', adapter.id)
-        : undefined;
+      let dispatchProvenance: AgyDispatchProvenance | undefined;
+      if (adapter instanceof AgyAdapter) {
+        const workerStatus = await adapter.getOfficialAcpWorkerStatus();
+        if (!workerStatus.allowed && (workerStatus.reason === 'verification_timeout' || workerStatus.reason === 'verification_error')) {
+          throw new OrchestratorError(
+            'E_OFFICIAL_ACP_UNVERIFIED',
+            workerStatus.reason === 'verification_timeout'
+              ? `官方 AGY 可执行文件签名校验超时，暂未发送追问；请稍后重试。${workerStatus.detail ? ` (${workerStatus.detail})` : ''}`
+              : `官方 AGY 可执行文件签名校验失败，暂未发送追问；请稍后重试。${workerStatus.detail ? ` (${workerStatus.detail})` : ''}`,
+          );
+        }
+        dispatchProvenance = workerStatus.allowed
+          ? mintAgyDispatchProvenance('hm_official_acp_worker', 'system', 'orchestrator.followup', adapter.id)
+          : undefined;
+      }
       const { turnId } = await hooks.sendTurn(run.childSessionId, text, {
         dispatchProvenance,
         omitHandoff: true,
@@ -1295,7 +1347,7 @@ export class OrchestratorService {
 
     // 1. Write structured `ext:orchestrator.cohort` block & emit `subagent.cohort_completed`
     this.upsertCohortBlock(parentSessionId, cohortId, summaryMarkdown, parent);
-    this.hooks?.emitCanonical(parentSessionId, 'subagent.cohort_completed', {
+    const cohortEvent = {
       cohortId,
       parentSessionId,
       total: runs.length,
@@ -1304,10 +1356,23 @@ export class OrchestratorService {
       stoppedCount,
       subagents: runs,
       summaryMarkdown,
-    });
+    };
+    if (this.hooks?.commitCohort) {
+      try {
+        await this.hooks.commitCohort(parentSessionId, cohortEvent);
+      } catch {
+        this.deliveredCohorts.delete(key);
+        this.hooks.publishAttention({ kind: 'cohort_finished', sessionId: parentSessionId,
+          sessionTitle: parent.title, harnessId: parent.harnessId, timestamp: Date.now(),
+          summary: '子任务结果未能写入会话，请在并行工作台核对批次 ' + cohortId });
+        return;
+      }
+    } else {
+      this.hooks?.emitCanonical(parentSessionId, 'subagent.cohort_completed', cohortEvent);
+    }
 
     this.hooks?.publishAttention({
-      kind: 'session_updated',
+      kind: 'cohort_finished',
       sessionId: parentSessionId,
       sessionTitle: parent.title,
       harnessId: parent.harnessId,
@@ -1364,19 +1429,45 @@ export class OrchestratorService {
         return;
       }
 
-      // Consumer AGY provenance guard: do not auto-inject orchestrator wakeup turns into consumer OAuth AGY sessions
+      // Consumer AGY provenance guard: bind sealed system wakeup proof to the exact parent AGY instance
       const parentAdapter = this.registry.get(parent.harnessId);
       const parentDriverId = parentAdapter?.driverId ?? parentAdapter?.kind ?? parent.harnessKind;
+      const wakeupProvenanceProof = mintAgyDispatchProvenance(
+        'hm_orchestrator_wakeup',
+        'system',
+        'orchestrator.drainPendingWakeups',
+        parent.harnessId,
+      );
       const wakeupProvenance = evaluateAgyConsumerProvenance(
         {
           instanceId: parent.harnessId,
           driverId: parentDriverId,
           profile: parentAdapter instanceof AgyAdapter ? parentAdapter.getProfile() : null,
         },
-        mintAgyDispatchProvenance('hm_orchestrator_wakeup', 'system', 'orchestrator.drainPendingWakeups'),
+        wakeupProvenanceProof,
       );
       if (!wakeupProvenance.allowed) {
+        const skipped = queue.splice(0, queue.length);
         this.pendingWakeupsByParent.delete(parentSessionId);
+        const skippedAt = Date.now();
+        for (const entry of skipped) {
+          const key = this.cohortKey(parentSessionId, entry.cohortId);
+          this.wakeupSkippedReasons.set(key, 'consumer_agy_policy');
+          this.wakeupSkippedAtMap.set(key, skippedAt);
+          this.upsertCohortBlock(parentSessionId, entry.cohortId, entry.summaryMarkdown, parent, {
+            wakeupSkippedReason: 'consumer_agy_policy',
+            wakeupSkippedAt: skippedAt,
+          });
+        }
+        const cohortIds = skipped.map((entry) => entry.cohortId).join(', ');
+        this.hooks.publishAttention({
+          kind: 'session_updated',
+          sessionId: parentSessionId,
+          sessionTitle: parent.title,
+          harnessId: parent.harnessId,
+          timestamp: skippedAt,
+          summary: `子任务批次（${cohortIds}）已结束；因主会话为个人 OAuth AGY，已按合规护栏跳过自动唤醒，请在主会话手动查看结果。`,
+        });
         return;
       }
 
@@ -1394,14 +1485,25 @@ export class OrchestratorService {
         await this.hooks.sendTurn(parentSessionId, aggregatedPrompt, {
           omitHandoff: true,
           literalText: true,
+          ...(parentDriverId === 'agy' ? { dispatchProvenance: wakeupProvenanceProof } : {}),
         });
         if (this.inFlightWakeups.get(parentSessionId) !== batch) return;
         for (const entry of batch) this.acknowledgedWakeups.add(this.cohortKey(parentSessionId, entry.cohortId));
         this.wakeupDeliveriesByParent.set(parentSessionId, (this.wakeupDeliveriesByParent.get(parentSessionId) ?? 0) + 1);
       } catch {
         if (this.inFlightWakeups.get(parentSessionId) !== batch) return;
+        const skippedAt = Date.now();
+        for (const entry of batch) {
+          const key = this.cohortKey(parentSessionId, entry.cohortId);
+          this.wakeupSkippedReasons.set(key, 'dispatch_failed');
+          this.wakeupSkippedAtMap.set(key, skippedAt);
+          this.upsertCohortBlock(parentSessionId, entry.cohortId, entry.summaryMarkdown, parent, {
+            wakeupSkippedReason: 'dispatch_failed',
+            wakeupSkippedAt: skippedAt,
+          });
+        }
         this.hooks.publishAttention({ kind: 'session_updated', sessionId: parentSessionId,
-          sessionTitle: parent.title, harnessId: parent.harnessId, timestamp: Date.now(),
+          sessionTitle: parent.title, harnessId: parent.harnessId, timestamp: skippedAt,
           summary: 'Worker results are available, but automatic follow-up was not confirmed. Open the cohort results to continue.' });
       }
     } finally {
@@ -1418,6 +1520,7 @@ export class OrchestratorService {
     cohortId: string,
     summaryMarkdown?: string,
     resolvedParent?: Session | null,
+    wakeupMeta?: { wakeupSkippedReason?: string | null; wakeupSkippedAt?: number | null },
   ): void {
     const parent = resolvedParent ?? this.store.getSession(parentSessionId);
     if (!parent) return;
@@ -1434,6 +1537,19 @@ export class OrchestratorService {
       : `orchestrator:cohort:${cohortId}`;
     const existing = this.store.getTurnItem(itemId);
     const md = summaryMarkdown ?? this.buildCohortSummaryMarkdown(cohortId, runs);
+    const cohortKey = this.cohortKey(parentSessionId, cohortId);
+    const existingSkippedReason =
+      runningCount === 0 && typeof existing?.payload?.wakeupSkippedReason === 'string'
+        ? existing.payload.wakeupSkippedReason
+        : null;
+    const existingSkippedAt =
+      runningCount === 0 && typeof existing?.payload?.wakeupSkippedAt === 'number'
+        ? existing.payload.wakeupSkippedAt
+        : null;
+    const effectiveWakeupSkippedReason =
+      wakeupMeta?.wakeupSkippedReason ?? this.wakeupSkippedReasons.get(cohortKey) ?? existingSkippedReason;
+    const effectiveWakeupSkippedAt =
+      wakeupMeta?.wakeupSkippedAt ?? this.wakeupSkippedAtMap.get(cohortKey) ?? existingSkippedAt;
 
     this.store.upsertTurnItem({
       itemId,
@@ -1455,6 +1571,8 @@ export class OrchestratorService {
         failedCount,
         stoppedCount,
         runningCount,
+        ...(effectiveWakeupSkippedReason ? { wakeupSkippedReason: effectiveWakeupSkippedReason } : {}),
+        ...(effectiveWakeupSkippedAt ? { wakeupSkippedAt: effectiveWakeupSkippedAt } : {}),
         subagents: runs.map((r) => ({
           subagentId: r.subagentId,
           childSessionId: r.childSessionId,
@@ -1493,9 +1611,9 @@ export class OrchestratorService {
       const diffText = r.diffStat
         ? `${r.branchName ?? '-'} (+${r.diffStat.insertions} -${r.diffStat.deletions}, ${r.diffStat.filesChanged} files)`
         : r.branchName ?? (r.isolation === 'shared_write' ? 'shared workspace (no merge)' : r.isolation);
-      const summaryCell = (r.summary || r.error || '-').replace(/\r?\n/g, ' ').replace(/\|/g, '\\|').slice(0, 140);
+      const summaryCell = [r.error, r.summary].filter(Boolean).join(' · ').replace(/\r?\n/g, ' ').replace(/\|/g, '\\|').slice(0, 500) || '-';
       lines.push(
-        `| ${r.roleTitle.replace(/\|/g, '\\|')} | ${r.targetInstanceId} | ${r.isolation} | ${r.status} | ${diffText} | ${summaryCell} |`,
+        `| ${r.subagentId} · ${r.roleTitle.replace(/\|/g, '\\|')} | ${r.targetInstanceId} | ${r.isolation} | ${r.status} | ${diffText} | ${summaryCell} |`,
       );
     }
     return lines.join('\n');
@@ -1543,6 +1661,11 @@ export class OrchestratorService {
   }
 
   private async extractLatestAssistantSummary(childSessionId: string): Promise<string | null> {
+    if (this.hooks?.getLatestChildReply) {
+      const reply = await this.hooks.getLatestChildReply(childSessionId).catch(() => null);
+      if (!reply) return null;
+      return reply.length > 1500 ? reply.slice(0, 600) + '\n[…]\n' + reply.slice(-890) : reply;
+    }
     const items = this.hooks?.listTurnItems
       ? await this.hooks.listTurnItems(childSessionId, { blockTypes: ['assistant_text'], limit: 50 }).catch(() => [])
       : this.store.listTurnItems(childSessionId, {

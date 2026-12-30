@@ -4,56 +4,214 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Codex 工作台</title>
 <style>
-  :root { color-scheme: light dark; font: 14px/1.55 system-ui, sans-serif; }
+  :root {
+    color-scheme: light dark;
+    font: 13.5px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    --cx-accent: #10a37f;
+    --cx-accent-soft: color-mix(in srgb, #10a37f 14%, transparent);
+    --cx-border: var(--border-hairline, color-mix(in srgb, currentColor 16%, transparent));
+    --cx-surface: var(--bg-surface-solid, var(--bg-surface, Canvas));
+    --cx-elevated: var(--bg-elevated, color-mix(in srgb, Canvas 92%, currentColor 8%));
+    --cx-muted: var(--text-secondary, color-mix(in srgb, currentColor 62%, transparent));
+  }
   * { box-sizing: border-box; }
-  body { margin: 0; color: var(--text-primary, CanvasText); }
-  main { max-inline-size: 70rem; margin: 0 auto; padding: clamp(12px, 3vw, 24px); display: grid; gap: 12px; }
+  body { margin: 0; color: var(--text-primary, CanvasText); background: transparent; }
+  main { max-inline-size: 74rem; margin: 0 auto; padding: clamp(10px, 2.2vw, 18px); display: grid; gap: 12px; }
   html[data-compact] { overflow-x: hidden; }
   html[data-compact]:not([data-expanded]) { overflow: hidden; }
   main.compact { padding: 0; gap: 6px; }
-  .compact #shortcuts-trigger { inline-size: 100%; min-height: 28px; height: 28px; padding: 0 5px; font-size: 11px; line-height: 26px; }
+  .compact #shortcuts-trigger { inline-size: 100%; min-height: 28px; height: 28px; padding: 0 6px; font-size: 11px; line-height: 26px; }
   .compact #shortcuts { display: grid; gap: 4px; }
-  .compact #shortcuts button { width: 100%; padding: 5px 8px; text-align: start; background: var(--bg-elevated, ButtonFace); }
-  .compact #shortcuts button small { display: block; font-size: 11px; color: var(--text-secondary, CanvasText); white-space: normal; }
+  .compact #shortcuts button { width: 100%; padding: 6px 8px; text-align: start; background: var(--cx-elevated); }
+  .compact #shortcuts button small { display: block; font-size: 11px; color: var(--cx-muted); white-space: normal; }
   .compact #status { font-size: 11px; padding: 0 5px; }
-  h1, h2, p { margin: 0; }
-  h1 { padding: .65em .75em; font-size: clamp(1.25rem, 4vw, 2rem); line-height: 1.2; letter-spacing: -.035em; border: 1px solid var(--border-hairline); border-radius: 14px; background: radial-gradient(ellipse at 100% 0%, var(--accent-indigo-soft), transparent 68%), var(--bg-surface); }
-  .compact h1 { padding: .25em .4em; font-size: 1rem; }
-  h2 { font-size: .96rem; }
+
+  h1, h2, h3, p { margin: 0; }
   [hidden] { display: none !important; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-  .panel { padding: clamp(12px, 2vw, 17px); border: 1px solid var(--border-hairline, color-mix(in srgb, currentColor 20%, transparent)); border-radius: 13px; background: var(--bg-surface-solid, Canvas); }
-  .compact .panel { padding: 8px; }
+  .between { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
   .stack { display: grid; gap: 8px; }
-  label { display: grid; gap: 4px; flex: 1 1 140px; }
-  input, select, button { min-height: 33px; color: inherit; font: inherit; padding: 5px 9px; border: 1px solid var(--border-hairline, color-mix(in srgb, currentColor 30%, transparent)); border-radius: 8px; background: var(--bg-elevated, Canvas); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+  /* Codex Desktop Hero Header */
+  .cx-hero {
+    padding: 13px 15px;
+    border: 1px solid var(--cx-border);
+    border-radius: 16px;
+    background:
+      radial-gradient(ellipse at 100% 0%, var(--cx-accent-soft), transparent 62%),
+      var(--cx-surface);
+    display: grid;
+    gap: 10px;
+  }
+  .cx-brand { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .cx-logo {
+    width: 28px; height: 28px; border-radius: 9px; flex-shrink: 0;
+    display: grid; place-items: center;
+    background: var(--cx-accent-soft); color: var(--cx-accent);
+    border: 1px solid color-mix(in srgb, var(--cx-accent) 36%, transparent);
+    font-weight: 700; font-size: 13px;
+  }
+  .cx-hero h1 { font-size: 15px; font-weight: 680; letter-spacing: -0.02em; }
+  .cx-sub { font-size: 11.5px; color: var(--cx-muted); }
+
+  .cx-badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 560;
+    border: 1px solid var(--cx-border); background: var(--cx-elevated);
+  }
+  .cx-badge.is-green {
+    border-color: color-mix(in srgb, var(--cx-accent) 42%, transparent);
+    background: var(--cx-accent-soft); color: var(--cx-accent);
+  }
+  .cx-badge.is-warn {
+    border-color: rgba(245, 158, 11, 0.42);
+    background: rgba(245, 158, 11, 0.14); color: #f59e0b;
+  }
+  .cx-badge.is-err {
+    border-color: rgba(244, 63, 94, 0.42);
+    background: rgba(244, 63, 94, 0.14); color: #f43f5e;
+  }
+
+  /* Telemetry bar */
+  .cx-telemetry {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+    padding: 8px 11px; border-radius: 11px;
+    border: 1px solid var(--cx-border); background: var(--cx-elevated);
+    font-size: 11.5px;
+  }
+  .cx-meter { flex: 1 1 110px; height: 6px; border-radius: 999px; background: color-mix(in srgb, currentColor 12%, transparent); overflow: hidden; }
+  .cx-meter > i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #10a37f, #38bdf8); transition: width 0.25s ease; }
+
+  /* Quick slash bar */
+  .cx-quickbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .cx-chip {
+    min-height: 27px; padding: 3px 9px; border-radius: 8px;
+    border: 1px solid var(--cx-border); background: var(--cx-elevated);
+    font-size: 11.5px; color: inherit; cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease;
+  }
+  .cx-chip:hover:not(:disabled) { border-color: var(--cx-accent); color: var(--cx-accent); transform: translateY(-1px); }
+
+  /* Segmented Desktop Tabs */
+  .cx-tabs {
+    display: flex; flex-wrap: wrap; gap: 4px;
+    padding: 4px; border-radius: 12px;
+    border: 1px solid var(--cx-border); background: var(--cx-elevated);
+  }
+  .cx-tab {
+    flex: 1 1 auto; min-height: 30px; padding: 4px 10px; border: 1px solid transparent;
+    border-radius: 9px; background: transparent; color: var(--cx-muted);
+    font-size: 12px; font-weight: 560; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  }
+  .cx-tab:hover { color: inherit; }
+  .cx-tab[aria-selected="true"] {
+    background: var(--cx-surface); color: var(--text-primary, CanvasText);
+    border-color: var(--cx-border);
+    box-shadow: 0 1px 2px rgba(0,0,0,0.08);
+  }
+  .cx-tab-count {
+    padding: 0 6px; border-radius: 999px; font-size: 10.5px;
+    background: var(--cx-accent-soft); color: var(--cx-accent);
+  }
+
+  .panel {
+    padding: clamp(12px, 2vw, 16px);
+    border: 1px solid var(--cx-border);
+    border-radius: 14px;
+    background: var(--cx-surface);
+  }
+  .compact .panel { padding: 8px; }
+  h2 { font-size: 13px; font-weight: 650; }
+  label { display: grid; gap: 4px; flex: 1 1 140px; font-size: 12px; color: var(--cx-muted); }
+  input, select, button {
+    min-height: 32px; color: inherit; font: inherit; padding: 5px 9px;
+    border: 1px solid var(--cx-border); border-radius: 9px; background: var(--cx-elevated);
+  }
   .compact button { min-height: 26px; }
-  button:hover:not(:disabled) { border-color: var(--accent-indigo); }
+  button:hover:not(:disabled) { border-color: var(--cx-accent); }
   button, summary { cursor: pointer; }
-  button:disabled { cursor: default; opacity: .55; }
-  button[data-primary] { font-weight: 650; background: var(--accent-indigo-soft, ButtonFace); color: var(--accent-indigo, ButtonText); }
-  dialog { max-width: min(28rem, calc(100% - 24px)); border: 1px solid var(--border-hairline, GrayText); border-radius: 9px; padding: 16px; background: var(--bg-surface-solid, Canvas); color: inherit; }
-  dialog::backdrop { background: rgb(6 10 22 / .6); }
-  details[open] summary { margin-bottom: 8px; }
+  button:disabled { cursor: default; opacity: 0.5; }
+  button[data-primary] {
+    font-weight: 620; background: var(--cx-accent); color: #ffffff;
+    border-color: var(--cx-accent);
+  }
+  button[data-primary]:hover:not(:disabled) { filter: brightness(1.06); }
+
+  dialog {
+    max-width: min(28rem, calc(100% - 24px));
+    border: 1px solid var(--cx-border); border-radius: 14px; padding: 16px;
+    background: var(--cx-surface); color: inherit;
+  }
+  dialog::backdrop { background: rgb(6 10 22 / .62); }
   #status:empty, #activity:empty, #mcp-status:empty, #history-status:empty { display: none; }
-  button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--cx-accent); outline-offset: 2px; }
   pre { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
-  small, #status { overflow-wrap: anywhere; }
-  .panel ol { margin: 4px 0; padding-inline-start: 22px; }
-  .panel li[data-status="completed"] { opacity: .72; }
+  small, #status { overflow-wrap: anywhere; color: var(--cx-muted); }
+
+  /* Plan Checklist */
+  .cx-plan-list { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 6px; }
+  .cx-plan-step {
+    display: flex; align-items: flex-start; gap: 8px; padding: 7px 10px;
+    border-radius: 10px; border: 1px solid var(--cx-border); background: var(--cx-elevated);
+    font-size: 12.5px;
+  }
+  .cx-plan-step[data-status="completed"] { opacity: 0.72; }
+  .cx-plan-dot {
+    width: 16px; height: 16px; border-radius: 999px; flex-shrink: 0; margin-top: 2px;
+    display: grid; place-items: center; font-size: 10px; font-weight: 700;
+    border: 1.5px solid var(--cx-border);
+  }
+  .cx-plan-step[data-status="completed"] .cx-plan-dot { background: var(--cx-accent); border-color: var(--cx-accent); color: #fff; }
+  .cx-plan-step[data-status="inProgress"] .cx-plan-dot { border-color: #38bdf8; color: #38bdf8; }
+
+  /* Subagent Cards & Conversation */
+  .cx-agent-card {
+    padding: 10px 12px; border-radius: 12px; border: 1px solid var(--cx-border);
+    background: var(--cx-elevated); display: grid; gap: 6px; text-align: left; width: 100%;
+  }
+  .cx-agent-card.is-selected { border-color: var(--cx-accent); background: var(--cx-accent-soft); }
+  .cx-chat-list { display: grid; gap: 8px; max-height: 360px; overflow-y: auto; padding-right: 2px; }
+  .cx-chat-msg {
+    padding: 8px 10px; border-radius: 10px; border: 1px solid var(--cx-border);
+    background: var(--cx-elevated); font-size: 12px; display: grid; gap: 4px;
+  }
+  .cx-chat-msg.is-assistant { background: color-mix(in srgb, var(--cx-accent) 7%, var(--cx-surface)); }
+  .cx-chat-msg.is-user { background: color-mix(in srgb, #38bdf8 8%, var(--cx-surface)); }
+  .cx-chat-tools { display: flex; flex-wrap: wrap; gap: 4px; }
+  .cx-chat-tools code {
+    font-size: 10.5px; padding: 1px 6px; border-radius: 6px;
+    background: var(--cx-accent-soft); color: var(--cx-accent);
+  }
+
+  /* Skills & MCP grid */
+  .cx-grid { display: grid; gap: 8px; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
+  .cx-skill-card {
+    padding: 10px 11px; border-radius: 11px; border: 1px solid var(--cx-border);
+    background: var(--cx-elevated); display: grid; gap: 5px;
+  }
+  .cx-mcp-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 11px; border-radius: 10px; border: 1px solid var(--cx-border);
+    background: var(--cx-elevated); list-style: none;
+  }
 </style>
 <main>
-  <h1 id="heading">Codex 工作台</h1>
-  <label id="session-picker" hidden>会话<select id="sessions"></select></label>
+  <!-- Compact Composer Actions Slot -->
+  <h1 id="heading" hidden>Codex 工作台</h1>
   <button id="shortcuts-trigger" type="button" aria-expanded="false" aria-controls="shortcuts" hidden>Codex 操作</button>
   <section id="shortcuts" aria-label="Codex 会话快捷操作" hidden>
     <p id="shortcut-mode" aria-live="polite"></p>
+    <button type="button" data-command="/plan ">计划模式<small>切换 Codex 计划模式并规划执行步骤</small></button>
     <button type="button" data-command="/goal status">目标状态<small>查看已设置目标的进度</small></button>
     <button type="button" data-command="/goal ">设置目标<small>在输入区补充目标，再发送</small></button>
     <button type="button" data-command="/skills">可用技能<small>查看此工作区的原生技能</small></button>
     <button type="button" data-command="/compact">压缩上下文<small>让 Codex 整理已有的会话上下文</small></button>
-    <button type="button" id="open-workbench">打开 Codex 工作台<small>代码审阅、计划进度、目标、历史和 MCP</small></button>
+    <button type="button" id="open-workbench">打开 Codex 工作台<small>代码审阅、计划、子代理、线程与 MCP</small></button>
   </section>
+
+  <!-- Settings Slot (Diagnostics & Account) -->
   <section id="diagnostics" class="panel stack" hidden>
     <h2>Codex CLI 诊断</h2>
     <pre id="diagnostic-result"></pre>
@@ -85,30 +243,154 @@
       </div>
     </dialog>
   </section>
-  <section id="review" class="panel stack" hidden>
-    <h2>原生代码审阅</h2>
-    <div class="stack">
-      <div class="row">
-        <label>审阅范围<select id="target">
-          <option value="uncommittedChanges">未提交的改动</option>
-          <option value="baseBranch">对比分支</option>
-          <option value="commit">指定提交</option>
-        </select></label>
-        <label id="reference-label" hidden><span id="reference-name"></span><input id="reference" autocomplete="off"></label>
+
+  <!-- Codex Desktop Workbench Cockpit (Inspector & Workspace Page) -->
+  <section id="desktop-shell" class="stack" hidden>
+    <header class="cx-hero">
+      <div class="between">
+        <div class="cx-brand">
+          <span class="cx-logo mono" aria-hidden="true">Cx</span>
+          <div style="min-width:0">
+            <h1 id="desktop-title">Codex 工作台</h1>
+            <p id="desktop-sub" class="cx-sub">OpenAI Codex App Server 原生桌面工作台</p>
+          </div>
+        </div>
+        <div class="row">
+          <span id="mode-pill" class="cx-badge is-green">就绪</span>
+          <span id="model-pill" class="cx-badge mono" hidden></span>
+          <button id="refresh" type="button">刷新</button>
+        </div>
       </div>
-      <div class="row"><button id="start-review" type="button" data-primary>启动审阅</button><button id="refresh" type="button">刷新</button></div>
-    </div>
+
+      <label id="session-picker" hidden>切换 Codex 会话<select id="sessions"></select></label>
+
+      <div id="telemetry-bar" class="cx-telemetry" hidden>
+        <span class="mono" id="telemetry-tokens">上下文 0</span>
+        <div class="cx-meter"><i id="telemetry-fill" style="width:0%"></i></div>
+        <span class="mono" id="telemetry-detail"></span>
+      </div>
+
+      <div class="cx-quickbar" role="group" aria-label="Codex 快捷指令">
+        <button type="button" class="cx-chip mono" data-quick="/plan ">/plan 计划</button>
+        <button type="button" class="cx-chip mono" data-quick="/goal ">/goal 目标</button>
+        <button type="button" class="cx-chip mono" data-quick="/skills">/skills 技能</button>
+        <button type="button" class="cx-chip mono" data-quick="/compact">/compact 压缩</button>
+        <button type="button" class="cx-chip" id="quick-review-btn">代码审阅 →</button>
+      </div>
+    </header>
+
+    <nav class="cx-tabs" role="tablist" aria-label="Codex 工作台分区">
+      <button type="button" class="cx-tab" role="tab" data-tab="overview" aria-selected="true">计划与目标</button>
+      <button type="button" class="cx-tab" role="tab" data-tab="review" aria-selected="false">代码审阅</button>
+      <button type="button" class="cx-tab" role="tab" data-tab="agents" aria-selected="false">子代理 <span id="tab-agents-count" class="cx-tab-count" hidden>0</span></button>
+      <button type="button" class="cx-tab" role="tab" data-tab="threads" aria-selected="false">线程与工作树</button>
+      <button type="button" class="cx-tab" role="tab" data-tab="ecosystem" aria-selected="false">技能与 MCP</button>
+    </nav>
+
+    <p id="status" role="status"></p>
+
+    <!-- Tab 1: Overview (Plan & Goal) -->
+    <section id="pane-overview" class="stack">
+      <section id="activity" class="stack" aria-label="Codex 会话活动"></section>
+      <div id="overview-empty" class="panel stack" hidden>
+        <h2>当前会话尚未生成原生 Plan 或 Goal</h2>
+        <p class="cx-sub">可在上方快捷栏发送 <code>/plan</code> 开启规划模式，或发送 <code>/goal &lt;目标&gt;</code> 启动长程目标推进；所有步骤进度与 Token 预算会实时同步在此。</p>
+      </div>
+    </section>
+
+    <!-- Tab 2: Code Review -->
+    <section id="pane-review" class="stack" hidden>
+      <section id="review" class="panel stack">
+        <div class="between">
+          <h2>原生代码审阅（Codex Review）</h2>
+          <span class="cx-badge">独立审查轮次</span>
+        </div>
+        <div class="stack">
+          <div class="row">
+            <label>审阅范围<select id="target">
+              <option value="uncommittedChanges">未提交的改动</option>
+              <option value="baseBranch">对比分支</option>
+              <option value="commit">指定提交</option>
+            </select></label>
+            <label id="reference-label" hidden><span id="reference-name"></span><input id="reference" autocomplete="off"></label>
+          </div>
+          <div class="row">
+            <button id="start-review" type="button" data-primary>启动原生代码审阅</button>
+          </div>
+        </div>
+      </section>
+      <section id="review-results" class="stack" aria-label="Codex 审阅结果"></section>
+    </section>
+
+    <!-- Tab 3: Native Subagents Collaboration -->
+    <section id="pane-agents" class="stack" hidden>
+      <section class="panel stack">
+        <div class="between">
+          <h2>Codex 原生子代理协作（Collab Agents）</h2>
+          <span id="agents-summary-badge" class="cx-badge">0 个成员</span>
+        </div>
+        <p class="cx-sub">展示 Codex 通过 <code>spawn_agent</code> / <code>collabAgentToolCall</code> 启动的原生子代理，点击任意成员可查看独立 Rollout 对话轨迹。</p>
+        <div id="agents-list" class="stack"></div>
+      </section>
+      <section id="agent-transcript-panel" class="panel stack" hidden>
+        <div class="between">
+          <h2 id="agent-transcript-title">子代理对话轨迹</h2>
+          <button type="button" id="agent-transcript-close">关闭</button>
+        </div>
+        <p id="agent-transcript-status" class="cx-sub"></p>
+        <div id="agent-transcript-list" class="cx-chat-list"></div>
+      </section>
+    </section>
+
+    <!-- Tab 4: Native Threads & Worktrees -->
+    <section id="pane-threads" class="stack" hidden>
+      <section id="history" class="panel stack">
+        <div class="between">
+          <h2>此目录的 Codex 原生线程</h2>
+          <div class="row">
+            <select id="history-filter" aria-label="历史范围">
+              <option value="active">活动线程</option>
+              <option value="archived">已归档线程</option>
+            </select>
+            <button id="history-load" type="button" data-primary>读取线程</button>
+            <button id="history-more" type="button" hidden>下一页</button>
+          </div>
+        </div>
+        <p id="history-status" role="status"></p>
+        <div id="history-list" class="stack"></div>
+      </section>
+      <section id="worktrees-panel" class="panel stack">
+        <div class="between">
+          <h2>本地 Codex Worktrees</h2>
+          <span id="worktrees-count" class="cx-badge">0</span>
+        </div>
+        <div id="worktrees-list" class="stack"></div>
+      </section>
+    </section>
+
+    <!-- Tab 5: Skills & MCP -->
+    <section id="pane-ecosystem" class="stack" hidden>
+      <section class="panel stack">
+        <div class="between">
+          <h2>原生技能目录（Skills）</h2>
+          <input id="skills-search" type="search" placeholder="筛选技能名称或描述…" style="max-width:220px">
+        </div>
+        <div id="skills-grid" class="cx-grid"></div>
+      </section>
+      <section id="mcp" class="panel stack">
+        <div class="between">
+          <h2>Codex MCP 服务器状态</h2>
+          <div class="row">
+            <button id="mcp-load" type="button" data-primary>检查 MCP</button>
+            <button id="mcp-more" type="button" hidden>下一页</button>
+          </div>
+        </div>
+        <p id="mcp-status" role="status"></p>
+        <ul id="mcp-list" class="stack" style="padding:0;margin:0"></ul>
+      </section>
+    </section>
   </section>
-  <p id="status" role="status"></p>
-  <section id="activity" class="stack" aria-label="Codex 会话活动"></section>
-  <details id="history" class="panel stack" hidden>
-    <summary>此目录的 Codex 原生历史</summary>
-    <div class="row"><label><span>历史范围</span><select id="history-filter">
-      <option value="active">活动线程</option><option value="archived">已归档线程</option>
-    </select></label><button id="history-load">读取历史</button><button id="history-more" hidden>下一页</button></div>
-    <p id="history-status" role="status"></p>
-    <div id="history-list" class="stack"></div>
-  </details>
+
   <dialog id="thread-edit">
     <div class="stack">
       <h2 id="thread-edit-title"></h2>
@@ -116,19 +398,12 @@
       <div class="row"><button id="cancel-thread-edit" type="button">取消</button><button id="confirm-thread-edit" type="button" data-primary>确认</button></div>
     </div>
   </dialog>
-  <details id="mcp" class="panel stack" hidden>
-    <summary>Codex MCP 状态</summary>
-    <div class="row"><button id="mcp-load">检查 MCP</button><button id="mcp-more" hidden>下一页</button></div>
-    <p id="mcp-status" role="status"></p>
-    <ul id="mcp-list"></ul>
-  </details>
 </main>
 <script type="module">
   const bridge = window.harnessMate;
   const byId = id => document.getElementById(id);
   const main = document.querySelector('main');
   const status = byId('status');
-  const review = byId('review');
   const submit = byId('start-review');
   const target = byId('target');
   const reference = byId('reference');
@@ -136,24 +411,52 @@
   const compact = bridge.slot === 'composer.actions';
   const standalone = bridge.slot === 'workspace.pages';
   const sessionPicker = byId('sessions');
-  const stepLabels = { pending: '待办', inProgress: '进行中', completed: '完成' };
+  const stepLabels = { pending: '待办', inProgress: '进行中', completed: '已完成' };
   const goalLabels = { active: '进行中', paused: '已暂停', complete: '已完成', blocked: '受阻', budgetLimited: '达到预算' };
+  const permLabels = { plan: 'Plan · 只读规划', manual: 'Manual · 手动审批', accept_edits: 'Accept Edits · 自动写文件', auto: 'Auto · 全自动' };
+
+  let currentTab = 'overview';
   let busy = false;
   let canReview = false;
   let refreshing = false;
   let retry;
   let reviewReceipt;
-  let rendered;
   let historyCursor;
   let historyGeneration = 0;
   let mcpCursor;
   let mcpGeneration = 0;
+  let desktopCache = null;
+  let selectedAgentThreadId = null;
   const threadEdit = byId('thread-edit');
   let threadChange;
 
   function activeSession() {
     if (!standalone) return bridge.session;
-    return bridge.props?.sessions?.find(session => session.id === sessionPicker.value) ?? null;
+    return bridge.props?.sessions?.find(session => session.id === sessionPicker.value) ?? bridge.session ?? null;
+  }
+
+  function resolveCodexHarness(session) {
+    return bridge.props?.harnesses?.find(item => item.id === session?.harnessId)
+      ?? bridge.props?.harnesses?.find(item => item.kind === 'codex')
+      ?? bridge.props?.harness
+      ?? null;
+  }
+
+  function setTab(tab) {
+    const valid = ['overview', 'review', 'agents', 'threads', 'ecosystem'];
+    currentTab = valid.includes(tab) ? tab : 'overview';
+    for (const btn of document.querySelectorAll('.cx-tab')) {
+      btn.setAttribute('aria-selected', String(btn.dataset.tab === currentTab));
+    }
+    for (const id of valid) {
+      byId('pane-' + id).hidden = id !== currentTab;
+    }
+    if (currentTab === 'threads' && !byId('history-list').childElementCount && activeSession()?.harnessKind === 'codex') {
+      void loadHistory(false);
+    }
+    if (currentTab === 'ecosystem' && !byId('mcp-list').childElementCount && activeSession()?.harnessKind === 'codex') {
+      void loadMcp(false);
+    }
   }
 
   function updateSessionPicker() {
@@ -168,18 +471,45 @@
       return option;
     }));
     if (list.some(session => session.id === selected)) sessionPicker.value = selected;
-    byId('session-picker').hidden = !list.length;
+    byId('session-picker').hidden = list.length <= 1;
   }
 
   async function call(contract, method, input, scope) {
     if (contract === 'codex.runtime.v1') {
       const session = activeSession();
-      const harness = bridge.props?.harnesses?.find(item => item.id === session?.harnessId) ?? bridge.props?.harness;
+      const harness = resolveCodexHarness(session);
       if (harness?.providerInstanceId && harness.id === session?.harnessId) scope = { ...scope, instanceId: harness.providerInstanceId };
     }
     const response = await bridge.services.call(contract, method, [input], scope);
     if (!response.value?.ok) throw new Error(response.value?.error?.message ?? 'Codex 服务暂不可用');
     return response.value.value;
+  }
+
+  async function callDesktopRoute(body) {
+    const session = activeSession();
+    const harness = resolveCodexHarness(session);
+    const instanceId = harness?.providerInstanceId || 'harness-codex';
+    const response = await bridge.call('plugin.route', {
+      instanceId,
+      path: '/desktop',
+      method: 'POST',
+      body: { sessionId: session?.id, ...body },
+    });
+    if (!response?.ok) throw new Error(response?.error?.message ?? 'Codex 桌面数据暂不可用');
+    return response.value;
+  }
+
+  async function fillComposer(text) {
+    const session = activeSession();
+    if (!session) return;
+    const scope = { sessionId: session.id, workspaceId: session.workspaceId };
+    try {
+      await call('chat.view.v1', 'editViewState', { sessionId: session.id, operation: { type: 'setText', text } }, scope);
+      status.dataset.kind = 'action';
+      status.textContent = `已填入「${text.trim()}」到聊天输入框，直接发送即可执行。`;
+    } catch (error) {
+      status.textContent = error.message;
+    }
   }
 
   function updateSubmit() { submit.disabled = busy || !canReview; }
@@ -246,13 +576,13 @@
       if (!disposed && flow) timer = setTimeout(poll, ms);
     }
 
-    async function settle(status) {
+    async function settle(st) {
       flow = undefined;
       account = undefined;
       render();
-      accountStatus.textContent = outcome[status] ?? outcome.unknown;
+      accountStatus.textContent = outcome[st] ?? outcome.unknown;
       account = await request('read');
-      if (status === 'unknown') accountStatus.textContent = '已重新检查当前账号。';
+      if (st === 'unknown') accountStatus.textContent = '已重新检查当前账号。';
     }
 
     async function poll() {
@@ -336,87 +666,381 @@
     }, { once: true });
   }
 
+  function renderTelemetry(telemetry) {
+    const bar = byId('telemetry-bar');
+    if (!telemetry || (!telemetry.totalTokens && !telemetry.inputTokens)) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    const used = telemetry.totalTokens || (telemetry.inputTokens + telemetry.outputTokens);
+    const win = telemetry.modelContextWindow || 0;
+    const pct = win > 0 ? Math.min(100, Math.round((used / win) * 100)) : 0;
+    byId('telemetry-tokens').textContent = win > 0
+      ? `上下文 ${used.toLocaleString()} / ${win.toLocaleString()} (${pct}%)`
+      : `最近回合 ${used.toLocaleString()} tokens`;
+    byId('telemetry-fill').style.width = `${win > 0 ? pct : 35}%`;
+    const parts = [];
+    if (telemetry.cachedInputTokens) parts.push(`缓存 ${telemetry.cachedInputTokens.toLocaleString()}`);
+    if (telemetry.reasoningOutputTokens) parts.push(`推理 ${telemetry.reasoningOutputTokens.toLocaleString()}`);
+    byId('telemetry-detail').textContent = parts.join(' · ');
+  }
+
   function renderActivity(items) {
-    const fingerprint = items.map(item => `${item.itemId}:${item.updatedAt}:${item.status}`).join('|');
-    if (fingerprint === rendered) return;
-    rendered = fingerprint;
-    const rows = [];
     const goal = items.find(item => item.kind === 'goal');
     const plan = items.find(item => item.kind === 'plan');
-    const reviews = items.filter(item => item.kind === 'review').slice(0, 5);
-    for (const item of [goal, plan, ...reviews].filter(Boolean)) {
-      const section = document.createElement('section');
-      section.className = 'panel stack';
-      const title = document.createElement('h2');
-      title.textContent = item.title;
+    const reviews = items.filter(item => item.kind === 'review').slice(0, 8);
+
+    const overviewRows = [];
+    if (goal) {
+      const sec = document.createElement('section');
+      sec.className = 'panel stack';
+      const head = document.createElement('div');
+      head.className = 'between';
+      const h2 = document.createElement('h2');
+      h2.textContent = goal.title || 'Codex 目标';
+      const data = goal.details?.goal;
+      const badge = document.createElement('span');
+      badge.className = 'cx-badge ' + (data?.status === 'complete' ? 'is-green' : data?.status === 'blocked' ? 'is-err' : 'is-warn');
+      badge.textContent = goalLabels[data?.status] ?? data?.status ?? '活跃';
+      head.append(h2, badge);
+      const text = document.createElement('pre');
+      text.textContent = goal.text;
+      sec.append(head, text);
+      if (data && Number.isFinite(data.tokensUsed)) {
+        const meta = document.createElement('small');
+        meta.className = 'mono';
+        meta.textContent = `Token 消耗：${data.tokensUsed.toLocaleString()}${data.tokenBudget ? ' / ' + data.tokenBudget.toLocaleString() : ''}`;
+        sec.append(meta);
+      }
+      overviewRows.push(sec);
+    }
+
+    if (plan) {
+      const sec = document.createElement('section');
+      sec.className = 'panel stack';
+      const steps = Array.isArray(plan.details?.steps) ? plan.details.steps : [];
+      const done = steps.filter(s => s.status === 'completed').length;
+      const head = document.createElement('div');
+      head.className = 'between';
+      const h2 = document.createElement('h2');
+      h2.textContent = plan.title || 'Codex 执行计划';
+      const badge = document.createElement('span');
+      badge.className = 'cx-badge is-green mono';
+      badge.textContent = steps.length ? `${done} / ${steps.length}` : '计划中';
+      head.append(h2, badge);
+      sec.append(head);
+      if (steps.length) {
+        const meter = document.createElement('div');
+        meter.className = 'cx-meter';
+        const fill = document.createElement('i');
+        fill.style.width = `${Math.round((done / steps.length) * 100)}%`;
+        meter.append(fill);
+        sec.append(meter);
+      }
+      if (plan.text) {
+        const text = document.createElement('pre');
+        text.textContent = plan.text;
+        sec.append(text);
+      }
+      if (steps.length) {
+        const list = document.createElement('ol');
+        list.className = 'cx-plan-list';
+        for (const step of steps) {
+          const li = document.createElement('li');
+          li.className = 'cx-plan-step';
+          li.dataset.status = step.status;
+          const dot = document.createElement('span');
+          dot.className = 'cx-plan-dot';
+          dot.textContent = step.status === 'completed' ? '✓' : step.status === 'inProgress' ? '•' : '';
+          const body = document.createElement('div');
+          body.style.flex = '1';
+          const label = document.createElement('div');
+          label.textContent = step.step;
+          const sub = document.createElement('small');
+          sub.textContent = stepLabels[step.status] ?? step.status;
+          body.append(label, sub);
+          li.append(dot, body);
+          list.append(li);
+        }
+        sec.append(list);
+      }
+      overviewRows.push(sec);
+    }
+
+    byId('activity').replaceChildren(...overviewRows);
+    byId('overview-empty').hidden = overviewRows.length > 0;
+
+    // Render Code Review results in Review pane
+    const reviewCards = reviews.map(item => {
+      const sec = document.createElement('section');
+      sec.className = 'panel stack';
+      const head = document.createElement('div');
+      head.className = 'between';
+      const h2 = document.createElement('h2');
+      h2.textContent = item.title || 'Codex 代码审阅';
+      const badge = document.createElement('span');
+      badge.className = 'cx-badge ' + (item.status === 'completed' ? 'is-green' : 'is-warn');
+      badge.textContent = item.status === 'completed' ? '已完成' : '审阅中';
+      head.append(h2, badge);
       const text = document.createElement('pre');
       text.textContent = item.text;
-      section.append(title, text);
-      if (item.kind === 'goal' && item.details.goal) {
-        const data = item.details.goal;
-        const meta = document.createElement('small');
-        const usage = Number.isFinite(data.tokensUsed)
-          ? `${data.tokensUsed.toLocaleString()}${data.tokenBudget ? ' / ' + data.tokenBudget.toLocaleString() : ''} tokens`
-          : '';
-        meta.textContent = [goalLabels[data.status] ?? data.status, usage].filter(Boolean).join(' · ');
-        section.append(meta);
-      }
-      if (Array.isArray(item.details.steps) && item.details.steps.length) {
-        const list = document.createElement('ol');
-        for (const step of item.details.steps) {
-          const row = document.createElement('li');
-          row.dataset.status = step.status;
-          row.textContent = `${stepLabels[step.status] ?? step.status} · ${step.step}`;
-          list.append(row);
-        }
-        section.append(list);
-      }
-      rows.push(section);
+      sec.append(head, text);
+      return sec;
+    });
+    if (!reviewCards.length) {
+      const empty = document.createElement('p');
+      empty.className = 'cx-sub';
+      empty.textContent = '暂无代码审阅报告。选择上方审阅范围点击「启动原生代码审阅」即可运行。';
+      reviewCards.push(empty);
     }
-    byId('activity').replaceChildren(...rows);
+    byId('review-results').replaceChildren(...reviewCards);
+  }
+
+  async function openAgentTranscript(agent) {
+    selectedAgentThreadId = agent.threadId || agent.id;
+    renderAgents(desktopCache?.subagents ?? []);
+    const panel = byId('agent-transcript-panel');
+    panel.hidden = false;
+    byId('agent-transcript-title').textContent = `子代理对话 · ${agent.role}`;
+    byId('agent-transcript-list').replaceChildren();
+    if (!agent.threadId) {
+      byId('agent-transcript-status').textContent = agent.prompt ? `派发任务：${agent.prompt}` : '该协作调用未返回独立子线程 ID。';
+      return;
+    }
+    byId('agent-transcript-status').textContent = '正在读取子代理 Rollout 对话轨迹…';
+    try {
+      const data = await callDesktopRoute({ action: 'subagent-transcript', threadId: agent.threadId });
+      const msgs = Array.isArray(data?.messages) ? data.messages : [];
+      if (!msgs.length) {
+        byId('agent-transcript-status').textContent = agent.summary || '尚未在本地会话目录找到该子代理的对话记录。';
+        return;
+      }
+      byId('agent-transcript-status').textContent = `共 ${msgs.length} 条记录${data.truncated ? '（已截断较早内容）' : ''}`;
+      const nodes = msgs.map(m => {
+        const art = document.createElement('article');
+        art.className = `cx-chat-msg is-${m.role}`;
+        const h = document.createElement('div');
+        h.className = 'between';
+        const strong = document.createElement('strong');
+        strong.textContent = m.role === 'assistant' ? agent.role : m.role === 'user' ? '任务输入' : m.role === 'tool' ? '工具输出' : '系统';
+        const time = document.createElement('small');
+        time.textContent = m.createdAt ? new Date(m.createdAt).toLocaleTimeString('zh-CN') : '';
+        h.append(strong, time);
+        art.append(h);
+        if (m.thinking) {
+          const det = document.createElement('details');
+          const sum = document.createElement('summary');
+          sum.textContent = '推理摘要';
+          const pre = document.createElement('pre');
+          pre.textContent = m.thinking;
+          det.append(sum, pre);
+          art.append(det);
+        }
+        if (m.text) {
+          const pre = document.createElement('pre');
+          pre.textContent = m.text;
+          art.append(pre);
+        }
+        if (Array.isArray(m.toolCalls) && m.toolCalls.length) {
+          const wrap = document.createElement('div');
+          wrap.className = 'cx-chat-tools';
+          for (const tc of m.toolCalls) {
+            const code = document.createElement('code');
+            code.textContent = tc.summary ? `${tc.name}(${tc.summary.slice(0, 44)})` : tc.name;
+            wrap.append(code);
+          }
+          art.append(wrap);
+        }
+        return art;
+      });
+      byId('agent-transcript-list').replaceChildren(...nodes);
+    } catch (error) {
+      byId('agent-transcript-status').textContent = '读取失败：' + error.message;
+    }
+  }
+
+  function renderAgents(subagents) {
+    const count = subagents.length;
+    const tabBadge = byId('tab-agents-count');
+    tabBadge.textContent = String(count);
+    tabBadge.hidden = count === 0;
+    byId('agents-summary-badge').textContent = `${count} 个成员`;
+    if (!count) {
+      const p = document.createElement('p');
+      p.className = 'cx-sub';
+      p.textContent = '当前 Codex 会话尚未启动原生子代理。当 Codex 调用 spawn_agent / collab 工具时，子代理卡片会自动出现在这里。';
+      byId('agents-list').replaceChildren(p);
+      return;
+    }
+    const cards = subagents.map(agent => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      const key = agent.threadId || agent.id;
+      btn.className = 'cx-agent-card' + (selectedAgentThreadId === key ? ' is-selected' : '');
+      const top = document.createElement('div');
+      top.className = 'between';
+      const title = document.createElement('strong');
+      title.textContent = agent.role;
+      const badge = document.createElement('span');
+      badge.className = 'cx-badge ' + (agent.status === 'running' ? 'is-warn' : agent.status === 'failed' ? 'is-err' : 'is-green');
+      badge.textContent = agent.status === 'running' ? '运行中' : agent.status === 'failed' ? '失败' : '已完成';
+      top.append(title, badge);
+      btn.append(top);
+      const meta = document.createElement('small');
+      meta.className = 'mono';
+      meta.textContent = [agent.actionLabel, agent.model, agent.reasoningEffort, agent.threadId?.slice(0, 12)].filter(Boolean).join(' · ');
+      btn.append(meta);
+      if (agent.prompt || agent.summary) {
+        const desc = document.createElement('p');
+        desc.className = 'cx-sub';
+        desc.textContent = (agent.prompt || agent.summary).slice(0, 180);
+        btn.append(desc);
+      }
+      btn.addEventListener('click', () => void openAgentTranscript(agent));
+      return btn;
+    });
+    byId('agents-list').replaceChildren(...cards);
+  }
+
+  function renderSkills(skills) {
+    const q = (byId('skills-search').value || '').trim().toLowerCase();
+    const filtered = q
+      ? skills.filter(s => s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q))
+      : skills;
+    if (!filtered.length) {
+      const p = document.createElement('p');
+      p.className = 'cx-sub';
+      p.textContent = q ? '没有匹配的技能。' : '未扫描到本地 Codex 技能（可放置于 ~/.codex/skills 或工作区 .codex/skills）。';
+      byId('skills-grid').replaceChildren(p);
+      return;
+    }
+    const cards = filtered.map(skill => {
+      const card = document.createElement('article');
+      card.className = 'cx-skill-card';
+      const top = document.createElement('div');
+      top.className = 'between';
+      const name = document.createElement('strong');
+      name.className = 'mono';
+      name.textContent = skill.name;
+      const scope = document.createElement('span');
+      scope.className = 'cx-badge';
+      scope.textContent = skill.scope === 'workspace' ? '工作区' : '用户';
+      top.append(name, scope);
+      const desc = document.createElement('p');
+      desc.className = 'cx-sub';
+      desc.textContent = skill.description || '无描述';
+      const act = document.createElement('button');
+      act.type = 'button';
+      act.className = 'cx-chip mono';
+      act.textContent = `填入 /skill ${skill.name}`;
+      act.addEventListener('click', () => void fillComposer(`/skill ${skill.name} `));
+      card.append(top, desc, act);
+      return card;
+    });
+    byId('skills-grid').replaceChildren(...cards);
+  }
+
+  function renderWorktrees(worktrees) {
+    byId('worktrees-count').textContent = String(worktrees.length);
+    if (!worktrees.length) {
+      const p = document.createElement('p');
+      p.className = 'cx-sub';
+      p.textContent = '当前未检测到本地 Codex Worktree。';
+      byId('worktrees-list').replaceChildren(p);
+      return;
+    }
+    const nodes = worktrees.map(wt => {
+      const div = document.createElement('div');
+      div.className = 'cx-mcp-item';
+      const left = document.createElement('div');
+      const strong = document.createElement('strong');
+      strong.className = 'mono';
+      strong.textContent = wt.id;
+      const sub = document.createElement('small');
+      sub.style.display = 'block';
+      sub.textContent = wt.entries.join(', ') || '空目录';
+      left.append(strong, sub);
+      const time = document.createElement('small');
+      time.textContent = wt.updatedAt ? new Date(wt.updatedAt).toLocaleString('zh-CN') : '';
+      div.append(left, time);
+      return div;
+    });
+    byId('worktrees-list').replaceChildren(...nodes);
   }
 
   async function refresh() {
     if (compact || settings || refreshing) return;
     const session = activeSession();
     if (session?.harnessKind !== 'codex') {
-      review.hidden = true;
-      byId('history').hidden = true;
-      byId('mcp').hidden = true;
-      renderActivity([]);
-      status.textContent = '打开一个 Codex 会话后，这里会显示计划、目标与审阅记录。';
+      byId('desktop-shell').hidden = true;
+      byId('heading').hidden = false;
+      status.textContent = '打开一个 Codex 会话后，这里会显示 Codex 原生桌面工作台（计划、目标、审阅、子代理、线程与 MCP）。';
       return;
     }
+    byId('heading').hidden = true;
+    byId('desktop-shell').hidden = false;
+    byId('desktop-title').textContent = session.title || 'Codex 工作台';
+    byId('mode-pill').textContent = permLabels[session.permissionMode] ?? session.permissionMode ?? '就绪';
+    const modelLabel = [session.actualModel || session.model, session.reasoningEffort].filter(Boolean).join(' · ');
+    const modelPill = byId('model-pill');
+    modelPill.textContent = modelLabel;
+    modelPill.hidden = !modelLabel;
+
     refreshing = true;
     try {
       const scope = { sessionId: session.id, workspaceId: session.workspaceId };
-      const state = await call('codex.runtime.v1', 'getSessionState', { sessionId: session.id }, scope);
+      let state;
+      try {
+        state = await callDesktopRoute({ action: 'snapshot' });
+        desktopCache = state;
+      } catch {
+        // Fallback to standard codex.runtime.v1 if /desktop route is not yet mounted
+        state = await call('codex.runtime.v1', 'getSessionState', { sessionId: session.id }, scope);
+        desktopCache = null;
+      }
       if (activeSession()?.id !== session.id) return;
-      review.hidden = false;
-      byId('history').hidden = false;
-      byId('mcp').hidden = false;
       canReview = !['running', 'awaiting_approval', 'archived'].includes(state.status);
       updateSubmit();
       if (!busy && reviewReceipt?.sessionId === session.id && canReview) {
-        const completed = state.activity.some(item => item.kind === 'review' && item.turnId === reviewReceipt.turnId && item.status === 'completed');
+        const completed = (state.activity ?? []).some(item => item.kind === 'review' && item.turnId === reviewReceipt.turnId && item.status === 'completed');
         status.textContent = completed ? 'Codex 已完成审阅。' : '审阅轮次已结束。';
         reviewReceipt = undefined;
       } else if (!busy && status.dataset.kind !== 'action') {
-        status.textContent = canReview ? '' : '当前会话暂时无法启动审阅。';
+        status.textContent = canReview ? '' : '当前 Codex 会话正在执行中，部分操作暂缓。';
       }
-      renderActivity(state.activity);
+      renderTelemetry(state.telemetry);
+      renderActivity(state.activity ?? []);
+      renderAgents(state.subagents ?? []);
+      renderSkills(state.skills ?? []);
+      renderWorktrees(state.worktrees ?? []);
+
+      if (bridge.props?.selectedThreadId && !selectedAgentThreadId && Array.isArray(state.subagents)) {
+        const match = state.subagents.find(a => a.threadId === bridge.props.selectedThreadId || a.id === bridge.props.selectedThreadId);
+        if (match) void openAgentTranscript(match);
+      }
     } catch (error) {
       if (activeSession()?.id !== session.id) return;
-      review.hidden = true;
-      byId('history').hidden = true;
-      byId('mcp').hidden = true;
-      renderActivity([]);
       status.textContent = error.message;
     } finally {
       refreshing = false;
       if (activeSession()?.id !== session.id) void refresh();
     }
   }
+
+  for (const btn of document.querySelectorAll('.cx-tab')) {
+    btn.addEventListener('click', () => setTab(btn.dataset.tab));
+  }
+  for (const btn of document.querySelectorAll('[data-quick]')) {
+    btn.addEventListener('click', () => void fillComposer(btn.dataset.quick));
+  }
+  byId('quick-review-btn').addEventListener('click', () => setTab('review'));
+  byId('agent-transcript-close').addEventListener('click', () => {
+    byId('agent-transcript-panel').hidden = true;
+    selectedAgentThreadId = null;
+    renderAgents(desktopCache?.subagents ?? []);
+  });
+  byId('skills-search').addEventListener('input', () => renderSkills(desktopCache?.skills ?? []));
 
   target.addEventListener('change', () => {
     byId('reference-label').hidden = target.value === 'uncommittedChanges';
@@ -444,7 +1068,7 @@
       retry = undefined;
       if (activeSession()?.id === session.id) {
         reviewReceipt = receipt;
-        status.textContent = receipt.status === 'running' ? 'Codex 正在审阅。' : `审阅轮次状态 ${receipt.status}`;
+        status.textContent = receipt.status === 'running' ? 'Codex 正在审阅代码…' : `审阅轮次状态 ${receipt.status}`;
       }
     } catch (error) {
       if (activeSession()?.id === session.id) status.textContent = error.message;
@@ -504,7 +1128,7 @@
     if (!session) return;
     if (!more) resetHistory();
     const generation = ++historyGeneration;
-    byId('history-status').textContent = '正在读取…';
+    byId('history-status').textContent = '正在读取原生线程…';
     try {
       const archive = byId('history-filter').value === 'archived';
       const page = await call('codex.runtime.v1', 'listThreads', { sessionId: session.id,
@@ -513,21 +1137,26 @@
       for (const thread of page.threads) {
         const row = document.createElement('section');
         row.className = 'panel stack';
+        const top = document.createElement('div');
+        top.className = 'between';
         const title = document.createElement('h2');
         title.textContent = thread.name || '未命名线程';
-        const preview = document.createElement('p');
-        preview.textContent = thread.preview;
         const time = document.createElement('small');
-        time.textContent = thread.updatedAt > 0 ? new Date(thread.updatedAt).toLocaleString() : '';
+        time.textContent = thread.updatedAt > 0 ? new Date(thread.updatedAt).toLocaleString('zh-CN') : '';
+        top.append(title, time);
+        const preview = document.createElement('p');
+        preview.className = 'cx-sub';
+        preview.textContent = thread.preview || '无摘要';
         const actions = document.createElement('div');
         actions.className = 'row';
         for (const [type, label] of [['rename', '重命名'], archive ? ['unarchive', '恢复'] : ['archive', '归档']]) {
           const button = document.createElement('button');
+          button.type = 'button';
           button.textContent = label;
           button.addEventListener('click', () => openThreadEdit(thread, type, label));
           actions.append(button);
         }
-        row.append(title, preview, time, actions);
+        row.append(top, preview, actions);
         byId('history-list').append(row);
       }
       historyCursor = page.nextCursor;
@@ -555,14 +1184,27 @@
     if (!session) return;
     if (!more) resetMcp();
     const generation = ++mcpGeneration;
-    byId('mcp-status').textContent = '正在检查 MCP…';
+    byId('mcp-status').textContent = '正在检查 Codex MCP…';
     try {
       const page = await call('codex.runtime.v1', 'listMcpStatus', { sessionId: session.id, cursor: mcpCursor },
         { sessionId: session.id, workspaceId: session.workspaceId });
       if (generation !== mcpGeneration || activeSession()?.id !== session.id) return;
       for (const server of page.servers) {
         const row = document.createElement('li');
-        row.textContent = `${server.name} · ${server.authStatus} · ${server.toolCount} 个工具`;
+        row.className = 'cx-mcp-item';
+        const left = document.createElement('strong');
+        left.className = 'mono';
+        left.textContent = server.name;
+        const right = document.createElement('div');
+        right.className = 'row';
+        const auth = document.createElement('span');
+        auth.className = 'cx-badge ' + (server.authStatus === 'loggedIn' || server.authStatus === 'notRequired' ? 'is-green' : 'is-warn');
+        auth.textContent = server.authStatus;
+        const tools = document.createElement('span');
+        tools.className = 'cx-badge mono';
+        tools.textContent = `${server.toolCount} 工具`;
+        right.append(auth, tools);
+        row.append(left, right);
         byId('mcp-list').append(row);
       }
       mcpCursor = page.nextCursor;
@@ -579,7 +1221,6 @@
   if (compact) {
     main.classList.add('compact');
     document.documentElement.dataset.compact = '';
-    byId('heading').hidden = true;
     const launcher = byId('shortcuts-trigger');
     const shortcuts = byId('shortcuts');
     launcher.hidden = false;
@@ -608,8 +1249,8 @@
     let loadingDraft = false;
     function updateShortcuts() {
       const session = activeSession();
-      const mode = { plan: '计划 · 只读', manual: '执行 · 手动确认', accept_edits: '执行 · 按需审批', auto: '执行 · 自动' }[session?.permissionMode];
-      byId('shortcut-mode').textContent = mode ? `当前设置 · ${mode}` : '当前模式未确认';
+      const mode = permLabels[session?.permissionMode];
+      byId('shortcut-mode').textContent = mode ? `当前模式 · ${mode}` : '当前模式未确认';
       for (const button of shortcuts.querySelectorAll('[data-command]')) {
         const needsNativeContext = button.dataset.command === '/compact';
         const reason = bridge.props?.nativeCommandsEnabled === false ? '当前会话尚未启用原生命令'
@@ -645,7 +1286,6 @@
       });
     }
   } else if (settings) {
-    byId('heading').hidden = true;
     byId('diagnostics').hidden = false;
     mountAccountSettings();
     byId('probe').addEventListener('click', async () => {
@@ -663,7 +1303,7 @@
       finally { button.disabled = false; }
     });
   } else {
-    if (standalone) byId('heading').hidden = true;
+    if (bridge.props?.initialTab) setTab(bridge.props.initialTab);
     const timer = setInterval(() => { if (!document.hidden) void refresh(); }, 5000);
     window.addEventListener('pagehide', () => clearInterval(timer), { once: true });
     let previousSessionId;
@@ -671,11 +1311,14 @@
       const currentSessionId = activeSession()?.id;
       if (currentSessionId !== previousSessionId) {
         previousSessionId = currentSessionId;
+        selectedAgentThreadId = null;
+        byId('agent-transcript-panel').hidden = true;
         resetHistory();
         resetMcp();
         reviewReceipt = undefined;
         delete status.dataset.kind;
       }
+      if (bridge.props?.initialTab) setTab(bridge.props.initialTab);
       void refresh();
     }
     sessionPicker.addEventListener('change', refreshContext);

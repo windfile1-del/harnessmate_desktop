@@ -41,6 +41,7 @@
 - `harness.driver.deepseekharness.v1`
 - `harness.driver.gemini.v1`
 - `harness.driver.goose.v1`
+- `harness.driver.hm.v1`
 - `harness.driver.kimicode.v1`
 - `harness.driver.kiro.v1`
 - `harness.driver.opencode.v1`
@@ -49,6 +50,7 @@
 - `harness.driver.zcode.v1`
 - `harness.gemini`
 - `harness.goose`
+- `harness.hm`
 - `harness.kimicode`
 - `harness.kiro`
 - `harness.mcp-config.v1`

@@ -1,3 +1,5 @@
+import { getActualEfforts } from './Controls';
+import type { ReasoningEffort } from '@harnessmate/protocol';
 import { AtelierSelect } from './AtelierSelect';
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import type { ForkSessionResult, GitDryRunMergeResult, GitFileDiffResult, HarnessInfo, OrchestratorBoardResponse, PortableSessionBundleV2, Session, SubagentIsolation, SubagentMergeBackResult, SubagentRunRecord } from '@harnessmate/protocol';
@@ -21,10 +23,32 @@ const isActiveStatus = (s?: SubagentRunRecord['status']) => s === 'queued' || s 
 const label = (h: HarnessInfo | undefined) => h?.displayName ?? '引擎未提供';
 const ready = (h: HarnessInfo) => h.health==='ready';
 const idOf = (h: HarnessInfo) => h.instanceId ?? h.id;
-type LocalBatch = {id:string;parent:string;title:string;lanes:{engine:string;model?:string;prompt:string}[]};
+type LocalBatch = {id:string;parent:string;title:string;lanes:{engine:string;model?:string;reasoningEffort?:ReasoningEffort|null;prompt:string}[]};
 type DryRun = {dryRun:GitDryRunMergeResult};
 type DiffLine = {n:string;text:string;kind?:string};
 const CUSTOM_MODEL_VALUE = '__custom__';
+
+type EffortChoice = ReasoningEffort | '' | 'default';
+function effortPayload(h: HarnessInfo | undefined, model: string, value: EffortChoice) {
+  if (!value) return {};
+  if (value === 'default') return { reasoningEffort: null };
+  if (!getActualEfforts(h, model || null).includes(value)) throw new Error('思考强度已变更，请重新选择。');
+  return { reasoningEffort: value };
+}
+
+function EffortPicker({h,model,value,change,label}: {
+  h?: HarnessInfo; model:string; value:EffortChoice; change:(value:EffortChoice)=>void; label:string;
+}) {
+  const options = getActualEfforts(h, model || null);
+  return <label className="field">{label}
+    <AtelierSelect aria-label={label} value={value} onChange={e=>change(e.target.value as EffortChoice)}>
+      <option value="">自动（同引擎兼容时继承）</option>
+      <option value="default">引擎默认</option>
+      {options.map(option=><option key={option} value={option}>{option}</option>)}
+    </AtelierSelect>
+    {!options.length && <small>目标引擎未报告可选强度</small>}
+  </label>;
+}
 
 function ModelPickerField({
   label: fieldLabel,
@@ -168,6 +192,9 @@ function ParallelWorkspace({app}:{app:DeskApp}) {
   const [titles,setTitles]=useState({title:'',taskA:'',taskB:''});
   const [pickA,setPickA]=useState('');
   const [pickB,setPickB]=useState('');
+  const [effortA,setEffortA]=useState<EffortChoice>('');
+  const [effortB,setEffortB]=useState<EffortChoice>('');
+  const [singleEffort,setSingleEffort]=useState<EffortChoice>('');
   const [modelA,setModelA]=useState('');
   const [modelB,setModelB]=useState('');
   const [showSingleForm,setShowSingleForm]=useState(false);
@@ -222,8 +249,9 @@ function ParallelWorkspace({app}:{app:DeskApp}) {
     if(quotaReached||depthReached)return;
     const modeDesc=singleIsolation==='read_only'
       ?'将在只读隔离模式下运行（不创建独立工作树，不可写入文件）。'
+      :singleIsolation==='shared_write'?'将直接修改主工作区，没有隔离分支。'
       :'将在独立 Git 工作树中运行，改动需经审查后才能合回。';
-    if(!await app.confirm('派发单路子任务？',`目标实例：${singleEngine}。${modeDesc}将启动真实引擎并消耗额度。`))return;
+    if(!await app.confirm('派发单路子任务？',`目标实例：${singleEngine}，模型 ${singleModel||"默认"}，思考强度 ${singleEffort||"自动"}。${modeDesc}将启动真实引擎并消耗额度。`))return;
     await handle(async()=>{
       const {subagent}=await api.request<{subagent:SubagentRunRecord}>(endpoint(parentId)+'/subagents',{
         method:'POST',
@@ -232,11 +260,12 @@ function ParallelWorkspace({app}:{app:DeskApp}) {
           roleTitle:singleRole.trim(),
           prompt:singlePrompt.trim(),
           isolation:singleIsolation,
+          ...effortPayload(singleHarness,singleModel,singleEffort),
           ...(singleModel.trim()?{model:singleModel.trim()}:{}),
         },
       });
       setSingleRole('');
-      setSingleModel('');
+      setSingleModel('');setSingleEffort('');
       setSinglePrompt('');
       setShowSingleForm(false);
       app.notify(`子任务已派发（${subagent.targetInstanceId}）`,'ok');
@@ -269,11 +298,12 @@ function ParallelWorkspace({app}:{app:DeskApp}) {
     const launch=planned.lanes.filter((_lane,index)=>!selected?.subagents.some(child=>child.roleTitle===laneTitle(planned,index)));
     if(!launch.length)return;
     if(parentBoard.maxConcurrent-parentBoard.activeCount<launch.length)throw Error('当前并发档位不足。请等待运行中的分支结束。');
-    if(!await app.confirm('启动真实并行任务？','将启动真实引擎、消耗额度，并在独立工作树中运行。不同分支分别派发；若有一支失败，已经派发的分支不会回滚。分支结束后只记录结果，不会自动启动主会话。审查后可手动继续。'))return;
+    const targets=launch.map(l=>[l.engine,l.model||'默认模型',l.reasoningEffort===null?'默认强度':l.reasoningEffort||'自动强度'].join(' / ')).join('、');
+    if(!await app.confirm('启动真实并行任务？',targets+'。各分支在独立工作树中运行并消耗额度。派发失败时保留已启动的分支。结果需手动审查，不自动启动主会话。'))return;
     try{
       for(const [i,lane] of planned.lanes.entries()){
         if(!launch.includes(lane))continue;
-        const {subagent}=await api.request<{subagent:SubagentRunRecord}>(endpoint(parentId)+'/subagents/manual-review',{method:'POST',body:{targetInstanceId:lane.engine,roleTitle:laneTitle(planned,i),prompt:lane.prompt,isolation:'worktree_write',cohortId:planned.id,requestedApprovalPolicy:'manual',...(lane.model?.trim()?{model:lane.model.trim()}:{})}});
+        const {subagent}=await api.request<{subagent:SubagentRunRecord}>(endpoint(parentId)+'/subagents/manual-review',{method:'POST',body:{targetInstanceId:lane.engine,roleTitle:laneTitle(planned,i),prompt:lane.prompt,isolation:'worktree_write',cohortId:planned.id,requestedApprovalPolicy:'manual',...(lane.reasoningEffort!==undefined?{reasoningEffort:lane.reasoningEffort}:{}),...(lane.model?.trim()?{model:lane.model.trim()}:{})}});
         if(subagent?.parentContinuation!=='manual')throw Error('后端没有确认手动继续模式，已停止派发。请检查已创建分支。');
       }
       app.notify('并行分支已派发','ok');
@@ -283,8 +313,13 @@ function ParallelWorkspace({app}:{app:DeskApp}) {
     e.preventDefault();
     if(!parentId||!parentBoard?.enabled||!a||!b||!titles.title.trim()||!titles.taskA.trim()||!titles.taskB.trim())return;
     if(!app.harnesses.some(h=>ready(h)&&idOf(h)===a)||!app.harnesses.some(h=>ready(h)&&idOf(h)===b))return;
-    const draft={id:crypto.randomUUID(),parent:parentId,title:titles.title.trim(),lanes:[{engine:a,...(modelA.trim()?{model:modelA.trim()}:{}),prompt:titles.taskA.trim()},{engine:b,...(modelB.trim()?{model:modelB.trim()}:{}),prompt:titles.taskB.trim()}]};
-    setBatch(draft);setError('');opens('batch-view',draft.id);
+    try {
+      const draft={id:crypto.randomUUID(),parent:parentId,title:titles.title.trim(),lanes:[
+        {engine:a,...effortPayload(harnessA,modelA,effortA),...(modelA.trim()?{model:modelA.trim()}:{}),prompt:titles.taskA.trim()},
+        {engine:b,...effortPayload(harnessB,modelB,effortB),...(modelB.trim()?{model:modelB.trim()}:{}),prompt:titles.taskB.trim()},
+      ]};
+      setBatch(draft);setError('');opens('batch-view',draft.id);
+    } catch (err) { setError(problem(err)); }
   }
   if(route.page==='work-fork'||route.page==='work-export'){
     const session=app.sessions.find(s=>s.id===route.id)??(!route.id?app.session:null);
@@ -303,7 +338,7 @@ function ParallelWorkspace({app}:{app:DeskApp}) {
       <form className="detail-form" data-form="single-delegate" onSubmit={e=>void runSingle(e)}>
         <div className="detail-cols">
           <label className="field">目标引擎实例（含实例 ID）
-            <AtelierSelect aria-label="目标引擎实例" value={singleEngine} onChange={e=>{setSingleTarget(e.target.value);setSingleModel('');}}>
+            <AtelierSelect aria-label="目标引擎实例" value={singleEngine} onChange={e=>{setSingleTarget(e.target.value);setSingleModel('');setSingleEffort('');}}>
               {app.harnesses.map(h=><option key={h.id} value={idOf(h)} disabled={!ready(h)}>{label(h)} ({idOf(h)}){ready(h)?'':' · 不可用'}</option>)}
             </AtelierSelect>
           </label>
@@ -317,7 +352,8 @@ function ParallelWorkspace({app}:{app:DeskApp}) {
         </div>
         <div className="detail-cols">
           <label className="field">子任务角色标题<input name="roleTitle" required maxLength={160} placeholder="例如：代码安全审查 / 后端 API 实现" value={singleRole} onChange={e=>setSingleRole(e.target.value)}/></label>
-          <ModelPickerField name="model" label="指定模型（可选）" harness={singleHarness} value={singleModel} onChange={setSingleModel} disabled={busy}/>
+          <ModelPickerField name="model" label="指定模型（可选）" harness={singleHarness} value={singleModel} onChange={m=>{setSingleModel(m);setSingleEffort('');}} disabled={busy}/>
+          <EffortPicker h={singleHarness} model={singleModel} value={singleEffort} change={setSingleEffort} label="思考强度"/>
         </div>
         <label className="field">任务说明<textarea name="prompt" rows={3} required maxLength={40000} placeholder="描述要委派给该子代理的具体目标与输出要求…" value={singlePrompt} onChange={e=>setSinglePrompt(e.target.value)}/></label>
         {error&&<p role="alert">{error}</p>}
@@ -341,8 +377,11 @@ function ParallelWorkspace({app}:{app:DeskApp}) {
         const hasWait=c.subagents.some(s=>s.status==='awaiting_approval');
         const allReadOnly=c.subagents.length>0&&c.subagents.every(s=>s.isolation==='read_only');
         const containsWorktree=c.subagents.some(s=>s.isolation==='worktree_write');
-        const stateText=hasWait?'等待审批':c.runningCount?`执行中 (${c.runningCount})`:allReadOnly?'只读已完成':!containsWorktree?(c.status==='completed'?'共享写入已完成':'查看状态'):c.subagents.filter(s=>s.isolation==='worktree_write').every(s=>s.mergedAt)?'已合回':c.status==='completed'?'等待审查':'查看状态';
-        return <Row key={c.cohortId} title={summaryTitle} detail={`${stateText} · ${c.subagents.length} 路 · 实例 ${targets}`} action={<Button onClick={()=>opens('batch-view',c.cohortId)}>打开批次</Button>}/>;
+        const delivery=c.runningCount?'':c.wakeupDelivered?' · 主会话已发起续接':c.wakeupQueued?' · 等待主会话空闲':
+          c.wakeupSkippedReason==='consumer_agy_policy'?' · AGY 需手动继续':c.wakeupSkippedReason==='dispatch_failed'?' · 唤醒失败，需手动继续':
+          c.subagents.some(s=>s.parentContinuation==='manual')?' · 手动审查':' · 主会话续接未确认';
+        const stateText=hasWait?'等待审批':c.runningCount?`执行中 (${c.runningCount})`:c.failedCount||c.stoppedCount?`失败 ${c.failedCount} · 停止 ${c.stoppedCount}`:allReadOnly?'只读已完成':!containsWorktree?(c.status==='completed'?'共享写入已完成':'查看状态'):c.subagents.filter(s=>s.isolation==='worktree_write').every(s=>s.mergedAt)?'已合回':c.status==='completed'?'等待审查':'查看状态';
+        return <Row key={c.cohortId} title={summaryTitle} detail={`${stateText} · ${c.subagents.length} 路 · 实例 ${targets}${delivery}`} action={<Button onClick={()=>opens('batch-view',c.cohortId)}>打开批次</Button>}/>;
       })}
     </Surface>
   </Page>;
@@ -350,12 +389,13 @@ function ParallelWorkspace({app}:{app:DeskApp}) {
     <div className="detail-cols"><Surface title="任务分工"><form className="detail-form" data-form="batch-new" onSubmit={plan}>
       <label className="field">批次名称<input name="title" placeholder="例如：重连修复与验证" required maxLength={150} value={titles.title} onChange={e=>setTitles({...titles,title:e.target.value})}/></label>
       <div className="p7-batch-inputs"><section><label className="field">任务 A<input name="taskA" placeholder="描述分支 A 的实现或排查目标…" required maxLength={4000} value={titles.taskA} onChange={e=>setTitles({...titles,taskA:e.target.value})}/></label>
-        <EngineRows caption="引擎 A" engines={app.harnesses} value={a} onChange={next=>{setPickA(next);setModelA('');}}/>
-        <ModelPickerField name="modelA" label="模型 A（可选）" harness={harnessA} value={modelA} onChange={setModelA} disabled={busy}/></section>
+        <EngineRows caption="引擎 A" engines={app.harnesses} value={a} onChange={next=>{setPickA(next);setModelA('');setEffortA('');}}/>
+        <ModelPickerField name="modelA" label="模型 A（可选）" harness={harnessA} value={modelA} onChange={m=>{setModelA(m);setEffortA('');}} disabled={busy}/><EffortPicker h={harnessA} model={modelA} value={effortA} change={setEffortA} label="思考强度 A"/></section>
         <section><label className="field">任务 B<input name="taskB" placeholder="描述分支 B 的实现或验证目标…" required maxLength={4000} value={titles.taskB} onChange={e=>setTitles({...titles,taskB:e.target.value})}/></label>
-        <EngineRows caption="引擎 B" engines={app.harnesses} value={b} onChange={next=>{setPickB(next);setModelB('');}}/>
-        <ModelPickerField name="modelB" label="模型 B（可选）" harness={harnessB} value={modelB} onChange={setModelB} disabled={busy}/></section></div>
+        <EngineRows caption="引擎 B" engines={app.harnesses} value={b} onChange={next=>{setPickB(next);setModelB('');setEffortB('');}}/>
+        <ModelPickerField name="modelB" label="模型 B（可选）" harness={harnessB} value={modelB} onChange={m=>{setModelB(m);setEffortB('');}} disabled={busy}/><EffortPicker h={harnessB} model={modelB} value={effortB} change={setEffortB} label="思考强度 B"/></section></div>
       <div className="form-foot"><button type="submit" className="btn primary" disabled={!parentBoard?.enabled||!a||!b}>准备两条工作树</button></div>
+      {error&&<p role="alert">{error}</p>}
       {!parentBoard?.enabled&&<p role="status">{boardError||(!parent?'请先打开主会话。':'并行编排尚未就绪。')}</p>}
     </form></Surface><Surface title="合回目标"><Row title="主会话" detail={parent?.title??app.workspace?.name??'未选择'}/><Row title="隔离方式" detail="分别使用真实独立工作树，未审查不得合回"/><Row title="操作边界" detail="确认启动后才创建工作树并运行引擎"/></Surface></div>
   </Page>;

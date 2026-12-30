@@ -136,6 +136,9 @@ function wrapDriverAdapterLifecycle(
     presentation: base.presentation,
     supportedCommands: base.supportedCommands ?? identity.supportedCommands,
     isCustom: base.isCustom,
+    ...(typeof base.supportsStrictReadOnly === 'boolean'
+      ? { supportsStrictReadOnly: base.supportsStrictReadOnly }
+      : {}),
     pluginMcpTransport: base.pluginMcpTransport,
     ...(base.probePassive ? { probePassive: () => base.probePassive!() } : {}),
     probe: () => base.probe(),

@@ -49,6 +49,10 @@ pnpm build
 
 ### 方式一：带构建指纹校验的一键源码启动（Windows 推荐）
 
+开发插件时，双击 `Start-HarnessMate-Dev.cmd` 或运行 `pnpm dev:plugins`。
+启动器会检查源码和已有产物，必要时先做一次源码构建。随后保存插件源码即可增量构建并热重载，无需生成 EXE。
+普通桌面和便携版可直接[创建插件、关联目录或修改内置功能](docs/plugin-api/desktop-plugin-customization.md)。仓库源码的自动编译见[插件开发与热重载](docs/plugin-api/plugin-development-watch.md)。
+
 双击根目录 `Start-HarnessMate.cmd`，或运行：
 
 ```bash

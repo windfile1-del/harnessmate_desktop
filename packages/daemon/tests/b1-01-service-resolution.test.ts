@@ -521,6 +521,7 @@ it('loads distribution defaults from harnessmate-core data, preserves legacy pro
     'harness.driver.goose.v1': 'harness-goose',
     'harness.driver.kimicode.v1': 'harness-kimicode',
     'harness.driver.kiro.v1': 'harness-kiro',
+    'harness.driver.hm.v1': 'harness-hm',
     'harness.driver.opencode.v1': 'harness-opencode',
     'harness.driver.qwen.v1': 'harness-qwen',
     'harness.driver.zcode.v1': 'harness-zcode',

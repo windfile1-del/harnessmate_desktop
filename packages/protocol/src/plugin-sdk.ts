@@ -7,6 +7,7 @@ import {
   type PluginProjection,
   type PluginTurnEvent,
 } from '@harnessmate/plugin-api';
+import type { CommandEvidenceFreshness, CommandEvidenceV1 } from './canonical.js';
 
 const id = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,39}$/);
 
@@ -57,6 +58,13 @@ export const PluginPanelQuerySchema = z.object({
 }).strict();
 export type PluginPanelQuery = z.infer<typeof PluginPanelQuerySchema>;
 
+export interface PluginTurnVerification {
+  command: string;
+  status: 'pass' | 'fail' | 'unknown';
+  commandEvidence?: CommandEvidenceV1;
+  freshness?: CommandEvidenceFreshness;
+}
+
 export interface PluginTurnRow {
   seq: number;
   sessionId: string;
@@ -67,7 +75,7 @@ export interface PluginTurnRow {
   timestamp: number;
   imported: boolean;
   files?: string[];
-  verifications?: Array<{ command: string; status: 'pass' | 'fail' | 'unknown' }>;
+  verifications?: PluginTurnVerification[];
 }
 
 export interface PluginPanelSnapshot {

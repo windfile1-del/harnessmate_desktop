@@ -315,6 +315,7 @@ export interface AcpFlavorPolicy {
     advertisedChoices: readonly FlattenedAcpConfigChoice[],
   ): string | undefined;
   shouldEmitAvailableCommandsAsBlock?(): boolean;
+  formatTurnError?(err: unknown): { message: string; authRequired?: boolean } | null;
   extractPermissionSecurityWarning?(options: AcpPermissionOption[]): string | undefined;
   resolveModeWithEnforcement?(
     requested: string,
@@ -1170,11 +1171,16 @@ export class AcpSessionHandle implements AdapterSessionHandle {
             this.assistantAccum = '';
             this.emit({ type: 'message.assistant.completed', turnId, text });
           }
+          const exitRawMsg = `ACP server exited unexpectedly (code=${code}, signal=${signal})${stderrHint ?? ''}`;
+          const formattedExit = this.runtimeOpts.flavorPolicy.formatTurnError?.(exitRawMsg) ?? null;
+          if (formattedExit?.authRequired) {
+            this.runtimeOpts.onAuthRequired?.();
+          }
           this.emit({
             type: 'turn.failed',
             turnId,
-            code: 'process_exit',
-            message: `ACP server exited unexpectedly (code=${code}, signal=${signal})${stderrHint ?? ''}`,
+            code: formattedExit?.authRequired ? 'unauthenticated' : 'process_exit',
+            message: formattedExit?.message || exitRawMsg,
           });
         }
       },
@@ -1302,11 +1308,16 @@ export class AcpSessionHandle implements AdapterSessionHandle {
     }
 
     const mcp = this.config.pluginMcp;
-    const server = mcp && (initRes?.agentCapabilities?.mcpCapabilities?.http ? {
+    const httpMcpServer = mcp && initRes?.agentCapabilities?.mcpCapabilities?.http ? {
       type: 'http', name: pluginMcpServerName, url: mcp.url,
       headers: [{ name: 'Authorization', value: `Bearer ${mcp.token}` }],
-    } : pluginMcpStdioConfig(mcp));
-    this.pluginMcpAvailable = Boolean(server);
+    } : null;
+    const stdioMcpServer = mcp ? pluginMcpStdioConfig(mcp) : null;
+    const mcpCandidates = [
+      ...(httpMcpServer ? [{ label: 'http', config: httpMcpServer }] : []),
+      ...(stdioMcpServer ? [{ label: 'stdio', config: stdioMcpServer }] : []),
+    ];
+    this.pluginMcpAvailable = mcpCandidates.length > 0;
     const requestSession = async (method: string, params: Record<string, unknown>) => {
       const callMethod = async (callParams: Record<string, unknown>) => {
         if (method === 'session/load') {
@@ -1332,26 +1343,50 @@ export class AcpSessionHandle implements AdapterSessionHandle {
             this.isHistoryReplayActive = false;
           }
         }
-        return this.rpc.request<AcpSessionNewResult>(method, callParams, 25_000);
+        return this.rpc.request<AcpSessionNewResult>(method, callParams, 60_000);
       };
 
-      if (server && this.pluginMcpAvailable) {
-        try {
-          return await callMethod({ ...params, mcpServers: [server] });
-        } catch (err) {
-          if (isAcpAuthRequiredError(err)) {
-            this.runtimeOpts.onAuthRequired?.();
-            throw err;
+      if (mcpCandidates.length > 0 && this.pluginMcpAvailable) {
+        let lastErr: unknown;
+        for (let i = 0; i < mcpCandidates.length; i += 1) {
+          const candidate = mcpCandidates[i]!;
+          try {
+            return await callMethod({ ...params, mcpServers: [candidate.config] });
+          } catch (err) {
+            if (isAcpAuthRequiredError(err)) {
+              this.runtimeOpts.onAuthRequired?.();
+              throw err;
+            }
+            lastErr = err;
+            const errMsg = err instanceof Error ? err.message : String(err);
+            const next = mcpCandidates[i + 1];
+            if (next) {
+              this.emit({
+                type: 'diagnostic.log',
+                level: 'warn',
+                stream: 'protocol',
+                message: `ACP ${method} 挂载 ${candidate.label} 会话插件工具失败 (${errMsg})，自动回退到 ${next.label} 通道重试`,
+              });
+            }
           }
-          this.pluginMcpAvailable = false;
-          this.emit({ type: 'diagnostic.log', level: 'warn', stream: 'protocol', message: 'ACP 无法挂载会话插件工具，使用原会话能力重试' });
         }
+        this.pluginMcpAvailable = false;
+        const lastMsg = lastErr instanceof Error ? lastErr.message : String(lastErr ?? 'unknown');
+        this.emit({
+          type: 'diagnostic.log',
+          level: 'warn',
+          stream: 'protocol',
+          message: `ACP 无法挂载会话插件工具 (${lastMsg})，使用原会话能力重试`,
+        });
       }
       return callMethod(params);
     };
 
-    const createFreshAcpSession = () =>
-      requestSession('session/new', { cwd: this.config.cwd, mcpServers: [] });
+    const createFreshAcpSession = () => {
+      // A resume/load failure must never poison MCP attachment for a brand-new session.
+      this.pluginMcpAvailable = mcpCandidates.length > 0;
+      return requestSession('session/new', { cwd: this.config.cwd, mcpServers: [] });
+    };
 
     let sessRes: AcpSessionNewResult | undefined;
     try {
@@ -1840,12 +1875,13 @@ export class AcpSessionHandle implements AdapterSessionHandle {
           this.currentTurnId = null;
           if (abort.signal.aborted) this.emit({ type: 'turn.cancelled', turnId: input.turnId });
           else {
-            const authErr = isAcpAuthRequiredError(err);
+            const formattedErr = this.runtimeOpts.flavorPolicy.formatTurnError?.(err) ?? null;
+            const authErr = Boolean(formattedErr?.authRequired) || isAcpAuthRequiredError(err);
             if (authErr) this.runtimeOpts.onAuthRequired?.();
             this.emit({
               type: 'turn.failed',
               turnId: input.turnId,
-              message: err.message,
+              message: formattedErr?.message || err.message,
               ...(authErr ? { code: 'unauthenticated' } : {}),
             });
           }
@@ -2070,13 +2106,15 @@ export class AcpSessionHandle implements AdapterSessionHandle {
         clearTimeout(this.unacknowledgedCancelTimer);
         this.unacknowledgedCancelTimer = null;
       }
-      const authErr = isAcpAuthRequiredError(err);
+      const formattedErr = this.runtimeOpts.flavorPolicy.formatTurnError?.(err) ?? null;
+      const authErr = Boolean(formattedErr?.authRequired) || isAcpAuthRequiredError(err);
+      const errorMessage = formattedErr?.message || err.message;
       const isCurrentTurn = this.currentTurnId === capturedTurnId;
       if (ctx && this.nativeHooks?.onPromptSettled) {
         try {
           this.nativeHooks.onPromptSettled(ctx, {
             ok: false,
-            message: err.message,
+            message: errorMessage,
             ...(authErr ? { code: 'unauthenticated' } : {}),
             isCurrentTurn,
           });
@@ -2098,7 +2136,7 @@ export class AcpSessionHandle implements AdapterSessionHandle {
       this.emit({
         type: 'turn.failed',
         turnId: capturedTurnId,
-        message: err.message,
+        message: errorMessage,
         ...(authErr ? { code: 'unauthenticated' } : {}),
       });
     };
@@ -2253,12 +2291,16 @@ export class AcpSessionHandle implements AdapterSessionHandle {
           clearTimeout(this.unacknowledgedCancelTimer);
           this.unacknowledgedCancelTimer = null;
         }
+        const formattedErr = this.runtimeOpts.flavorPolicy.formatTurnError?.(err) ?? null;
+        const authErr = Boolean(formattedErr?.authRequired) || isAcpAuthRequiredError(err);
+        const errorMessage = formattedErr?.message || (err instanceof Error ? err.message : String(err));
         const isCurrentTurn = this.currentTurnId === capturedTurnId;
         if (steerCtx && this.nativeHooks?.onPromptSettled) {
           try {
             this.nativeHooks.onPromptSettled(steerCtx, {
               ok: false,
-              message: err instanceof Error ? err.message : String(err),
+              message: errorMessage,
+              ...(authErr ? { code: 'unauthenticated' } : {}),
               isCurrentTurn,
             });
           } catch {
@@ -2267,10 +2309,12 @@ export class AcpSessionHandle implements AdapterSessionHandle {
         }
         if (isCurrentTurn && this.inFlightPromptIds.size === 0) {
           this.currentTurnId = null;
+          if (authErr) this.runtimeOpts.onAuthRequired?.();
           this.emit({
             type: 'turn.failed',
             turnId: capturedTurnId,
-            message: err instanceof Error ? err.message : String(err),
+            message: errorMessage,
+            ...(authErr ? { code: 'unauthenticated' } : {}),
           });
         }
         throw err;

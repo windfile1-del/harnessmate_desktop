@@ -66,6 +66,32 @@ export function classifyDeepSeekHarnessModelGroup(modelId: string): string {
   return 'DeepSeek Harness';
 }
 
+export function formatDeepSeekHarnessError(
+  err: unknown,
+): { message: string; authRequired?: boolean } | null {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : String(err ?? '');
+  if (!raw.trim()) return null;
+  if (/ACCOUNT_SIGN_IN_REQUIRED/i.test(raw)) {
+    return {
+      authRequired: true,
+      message:
+        'DeepSeek 账号未登录（ACCOUNT_SIGN_IN_REQUIRED）：上游 dsh --profile acp 不提供浏览器登录入口，请运行 dsh web（Settings → Account）或在 DSH Desktop 中登录同一 DSH_HOME 目录（注意 DSH_HOME 环境变量会覆盖 ~/.dsh），或在引擎设置中配置有效的 DEEPSEEK_API_KEY。',
+    };
+  }
+  if (
+    /401\s*AUTH/i.test(raw) ||
+    /\b401\b.*(?:auth|unauthorized|invalid.*key|api[_ -]?key)/i.test(raw) ||
+    /(?:invalid|incorrect|expired).*(?:api[_ -]?key|deepseek_api_key)/i.test(raw)
+  ) {
+    return {
+      authRequired: true,
+      message:
+        'DeepSeek 认证失败（401 AUTH）：请检查并替换引擎设置或环境变量中的无效 DEEPSEEK_API_KEY，或通过 dsh web（Settings → Account）重新登录 DeepSeek 账号。',
+    };
+  }
+  return null;
+}
+
 export class DeepSeekHarnessAcpFlavorPolicy implements AcpFlavorPolicy {
   readonly flavor = 'deepseekharness' as const;
   readonly defaultDriverId = 'deepseekharness' as const;
@@ -142,6 +168,10 @@ export class DeepSeekHarnessAcpFlavorPolicy implements AcpFlavorPolicy {
     _command: string,
   ): Promise<{ conversation_id?: string; response?: string }> {
     throw new Error('DeepSeek Harness ACP profile does not expose vendor CLI slash subcommands');
+  }
+
+  formatTurnError(err: unknown): { message: string; authRequired?: boolean } | null {
+    return formatDeepSeekHarnessError(err);
   }
 
   evaluatePermissionPolicy(

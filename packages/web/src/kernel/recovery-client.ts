@@ -40,9 +40,23 @@ export interface KernelRestartResult {
   reason?: string;
 }
 
+export interface CustomizedBundledPluginStatus {
+  id: string;
+  customized: boolean;
+  active: boolean;
+  digest?: string;
+  release?: string;
+  canRollback: boolean;
+  hasPreviousRevision?: boolean;
+  directory?: string;
+  watching?: boolean;
+  error?: string;
+}
+
 interface MinimalElectronBridge {
   daemonUrl?: string;
   restartApp?: (options?: { safeMode?: boolean }) => Promise<{ ok?: boolean; reason?: string } | void>;
+  customizePlugin?: (action: string, id?: string) => Promise<unknown>;
 }
 
 function getKernelBaseUrl(): string {
@@ -148,6 +162,41 @@ export const kernelRecoveryClient = {
       body: JSON.stringify({}),
       signal,
     });
+  },
+
+  canCustomizeBundledPlugin(): boolean {
+    if (typeof window === 'undefined') return false;
+    const bridge = (window as unknown as { harnessMateBridge?: MinimalElectronBridge }).harnessMateBridge;
+    return typeof bridge?.customizePlugin === 'function';
+  },
+
+  async listCustomizedBundledPlugins(): Promise<{ safeMode: boolean; items: CustomizedBundledPluginStatus[] }> {
+    if (typeof window === 'undefined') return { safeMode: false, items: [] };
+    const bridge = (window as unknown as { harnessMateBridge?: MinimalElectronBridge }).harnessMateBridge;
+    if (typeof bridge?.customizePlugin !== 'function') return { safeMode: false, items: [] };
+    const res = (await bridge.customizePlugin('list-customized', '')) as {
+      safeMode?: boolean;
+      items?: CustomizedBundledPluginStatus[];
+    } | null;
+    return {
+      safeMode: Boolean(res?.safeMode),
+      items: Array.isArray(res?.items) ? res.items : [],
+    };
+  },
+
+  async customizeBundledPlugin(
+    action: 'rollback' | 'reset' | 'install-local' | 'rollback-all' | 'reset-all',
+    id = '',
+  ): Promise<boolean> {
+    if (typeof window === 'undefined') {
+      throw new Error('当前环境不支持桌面端内置插件恢复操作');
+    }
+    const bridge = (window as unknown as { harnessMateBridge?: MinimalElectronBridge }).harnessMateBridge;
+    if (typeof bridge?.customizePlugin !== 'function') {
+      throw new Error('当前环境不支持桌面端内置插件恢复操作');
+    }
+    const result = await bridge.customizePlugin(action, id);
+    return result !== null && result !== undefined;
   },
 
   async requestRestart(options?: { safeMode?: boolean }): Promise<KernelRestartResult> {

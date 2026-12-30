@@ -239,6 +239,7 @@ export const HarnessCapabilitiesV2Schema = HarnessCapabilitiesSchema.extend({
   historyInjectionMode: HarnessHistoryInjectionModeSchema.default('inline'),
   supportsNativeRollback: z.boolean().default(false),
   supportsNativeFork: z.boolean().optional(),
+  supportsNativeSideChat: z.boolean().optional(),
   supportsActiveSteering: z.boolean().default(false),
   supportsUsageLimits: z.boolean().default(false),
   supportsDynamicOptions: z.boolean().default(false),
@@ -439,14 +440,136 @@ export const TaskStepSchema = z.object({
 });
 export type TaskStep = z.infer<typeof TaskStepSchema>;
 
+export const CommandSnapshotStatusSchema = z.enum(['complete', 'partial', 'unavailable']);
+export type CommandSnapshotStatus = z.infer<typeof CommandSnapshotStatusSchema>;
+
+const CommandSnapshotDigestSchema = z.string().regex(/^[0-9a-f]{64}$/);
+const CommandSnapshotReasonSchema = z.string().regex(/^[a-z][a-z0-9_]{0,63}$/);
+const CommandSnapshotFileCountSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+
+export const CommandWorkspaceSnapshotSchema = z.discriminatedUnion('status', [
+  z.object({
+    status: z.literal('complete'),
+    digest: CommandSnapshotDigestSchema,
+    fileCount: CommandSnapshotFileCountSchema,
+  }).strict(),
+  z.object({
+    status: z.literal('partial'),
+    fileCount: CommandSnapshotFileCountSchema,
+    reason: CommandSnapshotReasonSchema.optional(),
+  }).strict(),
+  z.object({
+    status: z.literal('unavailable'),
+    fileCount: CommandSnapshotFileCountSchema,
+    reason: CommandSnapshotReasonSchema.optional(),
+  }).strict(),
+]);
+export type CommandWorkspaceSnapshot = z.infer<typeof CommandWorkspaceSnapshotSchema>;
+
+export const CommandEvidenceOutcomeSchema = z.enum([
+  'exited',
+  'timeout',
+  'cancelled',
+  'output_limit',
+  'spawn_error',
+  'unknown',
+]);
+export type CommandEvidenceOutcome = z.infer<typeof CommandEvidenceOutcomeSchema>;
+
+export const CommandEvidenceFreshnessSchema = z.enum(['unchanged', 'changed', 'unknown']);
+export type CommandEvidenceFreshness = z.infer<typeof CommandEvidenceFreshnessSchema>;
+
+const CommandEvidenceExitCodeSchema = z.number().int().min(-2_147_483_648).max(4_294_967_295);
+
+const CommandEvidenceBaseFields = {
+  version: z.literal(1),
+  before: CommandWorkspaceSnapshotSchema,
+  after: CommandWorkspaceSnapshotSchema,
+};
+
+export const CommandEvidenceV1Schema = z.discriminatedUnion('outcome', [
+  z.object({
+    ...CommandEvidenceBaseFields,
+    outcome: z.literal('exited'),
+    exitCode: CommandEvidenceExitCodeSchema,
+  }).strict(),
+  z.object({
+    ...CommandEvidenceBaseFields,
+    outcome: z.literal('timeout'),
+    exitCode: z.null(),
+  }).strict(),
+  z.object({
+    ...CommandEvidenceBaseFields,
+    outcome: z.literal('cancelled'),
+    exitCode: z.null(),
+  }).strict(),
+  z.object({
+    ...CommandEvidenceBaseFields,
+    outcome: z.literal('output_limit'),
+    exitCode: z.null(),
+  }).strict(),
+  z.object({
+    ...CommandEvidenceBaseFields,
+    outcome: z.literal('spawn_error'),
+    exitCode: z.null(),
+  }).strict(),
+  z.object({
+    ...CommandEvidenceBaseFields,
+    outcome: z.literal('unknown'),
+    exitCode: z.null(),
+  }).strict(),
+]);
+export type CommandEvidenceV1 = z.infer<typeof CommandEvidenceV1Schema>;
+export const CommandEvidenceSchema = CommandEvidenceV1Schema;
+export type CommandEvidence = CommandEvidenceV1;
+
 export const TaskVerificationSchema = z.object({
   command: z.string(),
   status: z.enum(['pass', 'fail', 'unknown']),
   summary: z.string().optional(),
   harnessId: z.string().nullable().optional(),
   timestamp: z.number(),
+  commandEvidence: CommandEvidenceV1Schema.optional(),
+  freshness: CommandEvidenceFreshnessSchema.optional(),
 });
 export type TaskVerification = z.infer<typeof TaskVerificationSchema>;
+
+export const VerificationInputCompareStatusSchema = z.enum(['match', 'changed', 'unknown']);
+export type VerificationInputCompareStatus = z.infer<typeof VerificationInputCompareStatusSchema>;
+
+export const VerificationInputCompareReasonSchema = z.enum([
+  'changed_during_run',
+  'already_marked_changed',
+  'workspace_changed',
+  'no_evidence',
+  'invalid_evidence',
+  'incomplete_evidence_snapshot',
+  'workspace_partial',
+  'workspace_unavailable',
+  'time_budget_exceeded',
+  'snapshot_limit_exceeded',
+  'symlink_skipped',
+  'concurrent_modification',
+  'read_error',
+]);
+export type VerificationInputCompareReason = z.infer<typeof VerificationInputCompareReasonSchema>;
+
+export const VerificationInputCompareItemSchema = z.object({
+  index: z.number().int().nonnegative(),
+  status: VerificationInputCompareStatusSchema,
+  reason: VerificationInputCompareReasonSchema.optional(),
+}).strict();
+export type VerificationInputCompareItem = z.infer<typeof VerificationInputCompareItemSchema>;
+
+export const TaskLedgerCompareInputsResultSchema = z.object({
+  sessionId: z.string(),
+  ledgerVersion: z.number().int().positive().nullable(),
+  checkedAt: z.number().int().nonnegative(),
+  stale: z.boolean().optional(),
+  workspaceStatus: CommandSnapshotStatusSchema.optional(),
+  results: z.array(VerificationInputCompareItemSchema),
+}).strict();
+export type TaskLedgerCompareInputsResult = z.infer<typeof TaskLedgerCompareInputsResultSchema>;
 
 export const TaskFailedAttemptSchema = z.object({
   id: z.string(),
@@ -488,6 +611,16 @@ export const ContextPreviewSchema = z.object({
   driverPlanned: ContextInjectionDriverSchema,
   isWarmBinding: z.boolean(),
   syncNeeded: z.boolean(),
+  coverage: z.object({
+    retainedTurns: z.number().int().nonnegative(),
+    shortenedTurns: z.number().int().nonnegative(),
+    earlierTurns: z.number().int().nonnegative(),
+    omittedItems: z.number().int().nonnegative(),
+    interruptedTurns: z.number().int().nonnegative(),
+    cohortResults: z.number().int().nonnegative(),
+    native: z.enum(['resume', 'new', 'reset']),
+    reason: z.string().nullable(),
+  }).optional(),
   compiledMarkdown: z.string(),
   ledgerMarkdown: z.string(),
   deltaTurnSummary: z.array(
@@ -760,6 +893,7 @@ export const InstalledPluginInfoSchema = PluginManifestSchema.extend({
   devMode: z.boolean().optional(),
   devSourceDir: z.string().nullable().optional(),
   devTrustedLocal: z.boolean().optional(),
+  desktopPeer: z.boolean().optional(),
 });
 export type InstalledPluginInfo = z.infer<typeof InstalledPluginInfoSchema>;
 
@@ -1149,12 +1283,29 @@ export const MergeBackResultSchema = z.object({
 });
 export type MergeBackResult = z.infer<typeof MergeBackResultSchema>;
 
+export const SideChatModeSchema = z.enum(['native', 'context_injection']);
+export type SideChatMode = z.infer<typeof SideChatModeSchema>;
+
+export const SideChatContextMetaSchema = z.object({
+  totalTurns: z.number().int().nonnegative(),
+  injectedRecentStart: z.number().int().nonnegative().nullable().optional(),
+  injectedRecentEnd: z.number().int().nonnegative().nullable().optional(),
+  includedEarlySummary: z.boolean().optional(),
+  sourceLastSeq: z.number().int().nonnegative().optional(),
+  approximate: z.boolean().optional(),
+  summaryLabel: z.string().optional(),
+});
+export type SideChatContextMeta = z.infer<typeof SideChatContextMetaSchema>;
+
 export const SideChatMessageSchema = z.object({
   id: z.string(),
   role: z.enum(['user', 'assistant']),
   text: z.string(),
   harnessId: z.string().optional(),
   model: z.string().nullable().optional(),
+  reasoningEffort: ReasoningEffortSchema.nullable().optional(),
+  mode: SideChatModeSchema.optional(),
+  contextMeta: SideChatContextMetaSchema.optional(),
   createdAt: z.number(),
 });
 export type SideChatMessage = z.infer<typeof SideChatMessageSchema>;
@@ -1261,6 +1412,7 @@ export const SubagentCohortSummarySchema = z.object({
   runningCount: z.number().int().nonnegative(),
   wakeupDelivered: z.boolean(),
   wakeupQueued: z.boolean(),
+  wakeupSkippedReason: z.string().nullable().optional(),
   subagents: z.array(SubagentRunRecordSchema),
   createdAt: z.number(),
   completedAt: z.number().nullable().optional(),

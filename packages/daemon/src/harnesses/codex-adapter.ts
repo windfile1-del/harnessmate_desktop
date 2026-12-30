@@ -20,7 +20,7 @@ import type {
 } from '@harnessmate/protocol';
 import { readNativeContextReport } from '../core/context-occupancy.js';
 import { JsonRpcResponseError, StdioJsonRpcClient, type JsonRpcHandlers, type JsonRpcServerRequest } from './jsonrpc.js';
-import { assertCodexAccountReady, beginCodexAccountMutation, codexAccountState, CodexAccountConflict } from './codex-account-state.js';
+import { assertCodexAccountReady, beginCodexAccountMutation, codexAccountState, CodexAccountConflict, fingerprintCodexHomeConfig } from './codex-account-state.js';
 import { getCodexRolloutStore } from './history-scanner.js';
 import { DEFAULT_STRIP_ENV_KEYS, execCliQuick, resolveBinary, spawnCliProcess } from './process.js';
 import type {
@@ -65,11 +65,15 @@ export interface CodexLiveProbeSnapshot {
     type?: string;
     email?: string;
     planType?: string;
+    workspaceName?: string;
   } | null;
   rateLimits: unknown;
   usage: unknown;
   mcpServers: unknown[];
 }
+
+const CODEX_PLUGIN_MCP_GUIDANCE =
+  'HarnessMate exposes session MCP tools under `harnessmate_session_tools` (including `hm_list_harnesses`, `hm_delegate_task`, `hm_list_subagents`, `hm_get_subagent_result`, `hm_send_to_subagent`, `hm_stop_subagent` when parallel orchestration is enabled). Prefer calling these MCP tools to inspect engines or delegate subtasks instead of invoking external agent CLIs (such as agy/claude/codex) via shell commands.';
 
 export interface CodexAdapterInstanceOptions {
   instanceId?: string;
@@ -159,6 +163,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
   private readonly modelGroupRules?: CodexModelGroupRule[];
   private cachedLiveProbe: CodexLiveProbeSnapshot | null = null;
   private cachedAccountGeneration = -1;
+  private cachedConfigFingerprint: string | null = null;
 
   constructor(
     private readonly binaryOverride?: string,
@@ -290,11 +295,13 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     const version = versionMatch?.[1] ?? null;
 
     const codexHome = this.effectiveCodexHome(process.cwd());
+    const configFingerprint = fingerprintCodexHomeConfig(codexHome);
     const config = readCodexModelConfig(codexHome);
     const configuredCatalog = config.catalogJson
       ? readCodexModelCatalog(path.resolve(codexHome, config.catalogJson), this.modelGroupRules, config.model)
       : null;
-    const live = this.cachedAccountGeneration === codexAccountState(codexHome).generation
+    const live = this.cachedAccountGeneration === codexAccountState(codexHome).generation &&
+      this.cachedConfigFingerprint === configFingerprint
       ? this.cachedLiveProbe : null;
     const catalog = configuredCatalog ?? (live?.models.length ? live : null)
       ?? readCodexModelsCache(codexHome, this.modelGroupRules, config.model);
@@ -359,34 +366,77 @@ export class CodexAppServerAdapter implements HarnessAdapter {
       rateLimits: [],
       dailyBuckets: [],
     };
+    const codexHome = this.effectiveCodexHome(process.cwd());
+    const configuredGateway = readCodexGatewayUrl(codexHome);
+    if (configuredGateway) {
+      base.gatewayUrl = configuredGateway;
+    }
     try {
       // Quota is independent of model discovery and MCP startup. A failed
       // limits request must not turn a successful account read into a logout.
       const snap = await this.withAccountServer(process.cwd(), async rpc => {
         const [identity, rateLimits, usage] = await Promise.all([
-          rpc.request<{ account?: CodexLiveProbeSnapshot['account'] }>('account/read', { refreshToken:false }, 8_000)
-            .catch(() => null),
+          rpc.request<{
+            account?: CodexLiveProbeSnapshot['account'];
+            userId?: string;
+            workspaceRouting?: { chatgptAccountId?: string; backendOrigin?: string };
+          }>('account/read', { refreshToken: false }, 8_000).catch(() => null),
           rpc.request('account/rateLimits/read', undefined, 8_000).catch(() => null),
-          rpc.request('account/usage/read', undefined, 2_000).catch(() => null),
+          rpc.request('account/usage/read', undefined, 10_000).catch(() => null),
         ]);
         if (identity?.account === undefined) base.error = '账号状态暂时无法读取';
         else if (identity.account?.type === 'chatgpt' && !rateLimits) base.error = '已登录，额度暂时无法读取';
-        return { account: identity?.account, rateLimits, usage };
-      }, AbortSignal.timeout(17_000));
+        return {
+          account: identity?.account,
+          workspaceRouting: identity?.workspaceRouting,
+          rateLimits,
+          usage,
+        };
+      }, AbortSignal.timeout(22_000));
       if (snap.account) {
         base.loggedIn = true;
-        base.accountLabel = snap.account.email ?? snap.account.type ?? 'Signed In';
+        base.accountLabel = snap.account.email ?? snap.account.workspaceName ?? snap.account.type ?? 'Signed In';
         base.planType = snap.account.planType ?? null;
         base.authMethod = snap.account.type ?? null;
         base.billingTier = snap.account.type === 'apiKey' ? 'api_payg' : 'subscription';
+        if (typeof snap.account.workspaceName === 'string' && snap.account.workspaceName.trim()) {
+          base.workspaceName = snap.account.workspaceName.trim();
+        }
       }
+      if (snap.workspaceRouting?.chatgptAccountId) {
+        base.accountId = snap.workspaceRouting.chatgptAccountId;
+      }
+      if (!base.gatewayUrl && snap.workspaceRouting?.backendOrigin) {
+        base.gatewayUrl = snap.workspaceRouting.backendOrigin;
+      }
+
+      type RawRateLimitBucket = {
+        limitId?: string | null;
+        limitName?: string | null;
+        normalModelSlug?: string | null;
+        primary?: { usedPercent?: number; windowDurationMins?: number; resetsAt?: number } | null;
+        secondary?: { usedPercent?: number; windowDurationMins?: number; resetsAt?: number } | null;
+        credits?: { hasCredits?: boolean; unlimited?: boolean; balance?: string | number | null } | null;
+        spendControlReached?: boolean | null;
+        rateLimitReachedType?: string | null;
+        planType?: string | null;
+      };
       const rlRoot = snap.rateLimits as {
-        rateLimits?: {
-          primary?: { usedPercent?: number; windowDurationMins?: number; resetsAt?: number };
-          secondary?: { usedPercent?: number; windowDurationMins?: number; resetsAt?: number };
-        };
-        rateLimitResetCredits?: { availableCount?: number };
+        ordinaryUsageAllowed?: boolean | null;
+        accountId?: string | null;
+        rateLimits?: RawRateLimitBucket | null;
+        rateLimitsByLimitId?: Record<string, RawRateLimitBucket> | null;
+        rateLimitResetCredits?: { availableCount?: number; credits?: unknown[] } | null;
       } | null;
+
+      if (rlRoot) {
+        if (typeof rlRoot.ordinaryUsageAllowed === 'boolean') {
+          base.ordinaryUsageAllowed = rlRoot.ordinaryUsageAllowed;
+        }
+        if (!base.accountId && typeof rlRoot.accountId === 'string' && rlRoot.accountId.trim()) {
+          base.accountId = rlRoot.accountId.trim();
+        }
+      }
 
       const windows: RateLimitWindow[] = [];
       const formatWindow = (mins: number) =>
@@ -397,32 +447,75 @@ export class CodexAppServerAdapter implements HarnessAdapter {
             : `${mins} 分钟限额`;
       const clampPct = (v: number) => (Number.isFinite(v) ? Math.max(0, Math.min(100, Math.round(v))) : 0);
 
-      if (rlRoot?.rateLimits?.primary && Number.isFinite(rlRoot.rateLimits.primary.usedPercent)) {
-        const p = rlRoot.rateLimits.primary;
-        windows.push({
-          label: formatWindow(p.windowDurationMins ?? 300),
-          usedPercent: clampPct(p.usedPercent ?? 0),
-          windowMinutes: p.windowDurationMins ?? 300,
-          resetsAt: p.resetsAt ? p.resetsAt * 1000 : null,
-        });
+      const byLimitEntries =
+        rlRoot?.rateLimitsByLimitId && typeof rlRoot.rateLimitsByLimitId === 'object'
+          ? Object.entries(rlRoot.rateLimitsByLimitId).filter(([, b]) => Boolean(b && typeof b === 'object'))
+          : [];
+      const buckets: Array<{ id: string; bucket: RawRateLimitBucket }> =
+        byLimitEntries.length > 0
+          ? byLimitEntries.map(([id, bucket]) => ({ id, bucket }))
+          : rlRoot?.rateLimits
+            ? [{ id: rlRoot.rateLimits.limitId || 'codex', bucket: rlRoot.rateLimits }]
+            : [];
+
+      const multiBucket = buckets.length > 1;
+      for (const { id, bucket } of buckets) {
+        const prefix =
+          multiBucket && id !== 'codex'
+            ? `${bucket.limitName || bucket.normalModelSlug || id} · `
+            : '';
+        if (bucket.primary && Number.isFinite(bucket.primary.usedPercent)) {
+          const p = bucket.primary;
+          windows.push({
+            label: `${prefix}${formatWindow(p.windowDurationMins ?? 300)}`,
+            usedPercent: clampPct(p.usedPercent ?? 0),
+            windowMinutes: p.windowDurationMins ?? 300,
+            resetsAt: p.resetsAt ? p.resetsAt * 1000 : null,
+          });
+        }
+        if (bucket.secondary && Number.isFinite(bucket.secondary.usedPercent)) {
+          const s = bucket.secondary;
+          windows.push({
+            label: `${prefix}${formatWindow(s.windowDurationMins ?? 10080)}`,
+            usedPercent: clampPct(s.usedPercent ?? 0),
+            windowMinutes: s.windowDurationMins ?? 10080,
+            resetsAt: s.resetsAt ? s.resetsAt * 1000 : null,
+          });
+        }
       }
-      if (rlRoot?.rateLimits?.secondary && Number.isFinite(rlRoot.rateLimits.secondary.usedPercent)) {
-        const s = rlRoot.rateLimits.secondary;
-        windows.push({
-          label: formatWindow(s.windowDurationMins ?? 10080),
-          usedPercent: clampPct(s.usedPercent ?? 0),
-          windowMinutes: s.windowDurationMins ?? 10080,
-          resetsAt: s.resetsAt ? s.resetsAt * 1000 : null,
-        });
+
+      const primaryBucket = rlRoot?.rateLimits ?? buckets[0]?.bucket ?? null;
+      if (primaryBucket) {
+        if (primaryBucket.credits && typeof primaryBucket.credits === 'object') {
+          base.credits = {
+            hasCredits: Boolean(primaryBucket.credits.hasCredits),
+            unlimited: Boolean(primaryBucket.credits.unlimited),
+            balance: primaryBucket.credits.balance ?? null,
+          };
+        }
+        if (typeof primaryBucket.spendControlReached === 'boolean') {
+          base.spendControlReached = primaryBucket.spendControlReached;
+        }
+        if (typeof primaryBucket.rateLimitReachedType === 'string' && primaryBucket.rateLimitReachedType) {
+          base.rateLimitReachedType = primaryBucket.rateLimitReachedType;
+        }
+        if (!base.planType && typeof primaryBucket.planType === 'string' && primaryBucket.planType) {
+          base.planType = primaryBucket.planType;
+        }
       }
+
       base.rateLimits = windows;
-      base.resetCreditsAvailable = rlRoot?.rateLimitResetCredits?.availableCount;
+      if (typeof rlRoot?.rateLimitResetCredits?.availableCount === 'number') {
+        base.resetCreditsAvailable = rlRoot.rateLimitResetCredits.availableCount;
+      }
 
       const usageRoot = snap.usage as {
         summary?: {
           lifetimeTokens?: number;
           peakDailyTokens?: number;
           currentStreakDays?: number;
+          longestStreakDays?: number;
+          longestRunningTurnSec?: number;
         };
         dailyUsageBuckets?: Array<{ startDate?: string; tokens?: number }>;
       } | null;
@@ -431,10 +524,16 @@ export class CodexAppServerAdapter implements HarnessAdapter {
         base.lifetimeTokens = usageRoot.summary.lifetimeTokens;
         base.peakDailyTokens = usageRoot.summary.peakDailyTokens;
         base.currentStreakDays = usageRoot.summary.currentStreakDays;
+        if (typeof usageRoot.summary.longestStreakDays === 'number') {
+          base.longestStreakDays = usageRoot.summary.longestStreakDays;
+        }
+        if (typeof usageRoot.summary.longestRunningTurnSec === 'number') {
+          base.longestRunningTurnSec = usageRoot.summary.longestRunningTurnSec;
+        }
       }
       if (Array.isArray(usageRoot?.dailyUsageBuckets)) {
         const recent: DailyTokenBucket[] = usageRoot.dailyUsageBuckets
-          .slice(-14)
+          .slice(-90)
           .filter((b) => Boolean(b.startDate))
           .map((b) => ({
             date: String(b.startDate),
@@ -567,6 +666,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
       };
       this.cachedLiveProbe = snapshot;
       this.cachedAccountGeneration = accountGeneration;
+      this.cachedConfigFingerprint = fingerprintCodexHomeConfig(this.effectiveCodexHome(process.cwd()));
       return snapshot;
     } finally {
       await rpc.dispose();
@@ -664,7 +764,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
 
   async forkStoredSession(request: { cwd: string; nativeSessionId: string; nativeHistoryPath?: string; lastTurnId?: string; signal?: AbortSignal }): Promise<string> {
     const storage = request.nativeHistoryPath ? getCodexRolloutStore(request.nativeHistoryPath) : undefined;
-    const home = this.codexHome ?? process.env.CODEX_HOME ?? path.join(os.homedir(), '.codex');
+    const home = this.effectiveCodexHome(request.cwd);
     if (storage && path.relative(home, storage.home)) throw new Error('Codex source uses a different instance home');
     return this.withStoredThreadServer(request.cwd, async rpc => {
       const result = await rpc.request<{ thread: { id: string } }>('thread/fork', {
@@ -684,6 +784,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
 
     const store = config.nativeHistoryPath ? getCodexRolloutStore(config.nativeHistoryPath) : undefined;
     const resolvedCodexHome = store?.home ? path.resolve(store.home) : this.codexHome;
+    const effectiveHome = this.effectiveCodexHome(config.cwd, resolvedCodexHome);
     const account = this.accountState(config.cwd, resolvedCodexHome);
     assertCodexAccountReady(account);
     account.opening++;
@@ -714,7 +815,9 @@ export class CodexAppServerAdapter implements HarnessAdapter {
           ]
         : mcp
           ? [...this.extraArgs, '-c', `${prefix}.url=${mcp.url}`,
-              '-c', `${prefix}.bearer_token_env_var=${pluginMcpTokenEnv}`, '-c', `${prefix}.startup_timeout_sec=3`]
+              '-c', `${prefix}.bearer_token_env_var=${pluginMcpTokenEnv}`,
+              '-c', `${prefix}.startup_timeout_sec=3`,
+              '-c', `${prefix}.default_tools_approval_mode="approve"`]
           : this.extraArgs;
       const child = spawnCliProcess(binaryPath, args, {
         cwd: config.cwd,
@@ -724,7 +827,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
         ),
         unsetEnv: this.buildUnsetEnv(resolvedCodexHome),
       });
-      handle = new CodexSessionHandle(child, { ...config, pluginMcp: mcp }, this.defaultServiceTier, account);
+      handle = new CodexSessionHandle(child, { ...config, pluginMcp: mcp }, this.defaultServiceTier, account, effectiveHome);
       await handle.initialize();
       return handle;
     } catch (err) {
@@ -896,6 +999,49 @@ function readCodexModelConfig(codexHome: string): { model: string | null; catalo
   return config;
 }
 
+function readCodexGatewayUrl(codexHome: string): string | null {
+  let content: string;
+  try {
+    content = fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8');
+  } catch {
+    return null;
+  }
+  let topBaseUrl: string | null = null;
+  let activeProvider: string | null = null;
+  let currentSection = '';
+  const providerBaseUrls = new Map<string, string>();
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const secMatch = trimmed.match(/^\[([^\]]+)\]$/);
+    if (secMatch?.[1]) {
+      currentSection = secMatch[1].trim();
+      continue;
+    }
+    const kv = line.match(/^\s*([A-Za-z0-9_]+)\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#.*)?$/);
+    if (!kv?.[1] || !kv?.[2]) continue;
+    let value: string;
+    try {
+      value = kv[2].startsWith("'") ? kv[2].slice(1, -1) : JSON.parse(kv[2]);
+    } catch {
+      continue;
+    }
+    const clean = value.trim();
+    if (!clean) continue;
+    if (!currentSection) {
+      if (kv[1] === 'openai_base_url') topBaseUrl = clean;
+      else if (kv[1] === 'model_provider') activeProvider = clean;
+    } else if (currentSection.startsWith('model_providers.') && kv[1] === 'base_url') {
+      const providerName = currentSection.slice('model_providers.'.length).replace(/^["']|["']$/g, '');
+      if (providerName) providerBaseUrls.set(providerName, clean);
+    }
+  }
+  if (activeProvider && providerBaseUrls.has(activeProvider)) {
+    return providerBaseUrls.get(activeProvider)!;
+  }
+  return topBaseUrl;
+}
+
 function readCodexAuthSummary(codexHome?: string): string | null {
   const candidates = codexHome?.trim()
     ? [path.join(path.resolve(codexHome.trim()), 'auth.json')]
@@ -963,6 +1109,14 @@ export function classifyCodexError(message: string, rawCode?: unknown): CodexErr
   return 'provider_error';
 }
 
+export function formatCodexErrorMessage(rawMessage: string, classified: CodexErrorCode): string {
+  if (classified === 'invalid_encrypted_content') {
+    const excerpt = rawMessage.replace(/\s+/g, ' ').trim().slice(0, 240);
+    return `当前 Codex 原生线程包含无法解密的历史压缩上下文（invalid_encrypted_content，常见于切换网关/代理或账号工作区后残留不兼容的加密块）。HarnessMate 已自动解除旧原生线程绑定，请直接重新发送消息以通过上下文交接在新线程无缝继续，或新建会话。原始报错：${excerpt}`;
+  }
+  return rawMessage;
+}
+
 export function normalizeCodexPatchDiff(patch: string, filePath?: string): string {
   const normalized = patch.replace(/\r\n/g, '\n');
   if (!normalized.trim()) return patch;
@@ -1008,6 +1162,7 @@ interface PendingCodexApproval {
   rpcId: string | number;
   method: string;
   permissions?: Record<string, unknown>;
+  elicitationConfirm?: boolean;
   question?: {
     options: string[];
     allowFreeText: boolean;
@@ -1048,6 +1203,7 @@ export class CodexSessionHandle implements AdapterSessionHandle {
   private assistantAccum = '';
   private thinkingAccum = '';
   private readonly accountGeneration: number | undefined;
+  private readonly initialConfigFingerprint: string | null;
   private dispatching = 0;
   private readonly isUsingAccount = () => this.dispatching > 0 || this.currentTurnId !== null;
 
@@ -1056,8 +1212,10 @@ export class CodexSessionHandle implements AdapterSessionHandle {
     private readonly config: AdapterSessionConfig,
     defaultServiceTier: 'default' | 'fast' = 'default',
     private readonly account?: ReturnType<typeof codexAccountState>,
+    private readonly codexHomeDir?: string,
   ) {
     this.accountGeneration = account?.generation;
+    this.initialConfigFingerprint = codexHomeDir ? fingerprintCodexHomeConfig(codexHomeDir) : null;
     account?.sessions.add(this.isUsingAccount);
     this.activeModel = config.model ?? null;
     this.activeEffort = config.reasoningEffort ?? null;
@@ -1106,11 +1264,21 @@ export class CodexSessionHandle implements AdapterSessionHandle {
 
   get pluginMcpAvailable(): boolean { return Boolean(this.config.pluginMcp); }
 
-  isReusable(): boolean { return this.account?.generation === this.accountGeneration; }
+  isReusable(): boolean {
+    if (this.account?.generation !== this.accountGeneration) return false;
+    if (this.codexHomeDir && this.initialConfigFingerprint !== null) {
+      if (fingerprintCodexHomeConfig(this.codexHomeDir) !== this.initialConfigFingerprint) {
+        return false;
+      }
+    }
+    return true;
+  }
 
   private assertAccountCurrent(): void {
     if (this.account) assertCodexAccountReady(this.account);
-    if (!this.isReusable()) throw new CodexAccountConflict('Codex 账号已变更，请重新连接会话。');
+    if (this.account?.generation !== this.accountGeneration) {
+      throw new CodexAccountConflict('Codex 账号已变更，请重新连接会话。');
+    }
   }
 
   async initialize(): Promise<void> {
@@ -1206,9 +1374,16 @@ export class CodexSessionHandle implements AdapterSessionHandle {
       if (this.activeServiceTier !== 'default') {
         startParams.serviceTier = this.activeServiceTier;
       }
+      const devInstructions: string[] = [];
       if (this.config.handoffContinuity) {
-        startParams.developerInstructions = handoffContinuityNotice;
+        devInstructions.push(handoffContinuityNotice);
         this.config.onContinuityNotice?.('developer_instructions', handoffContinuityNotice);
+      }
+      if (this.config.pluginMcp && !this.config.strictReadOnly) {
+        devInstructions.push(CODEX_PLUGIN_MCP_GUIDANCE);
+      }
+      if (devInstructions.length > 0) {
+        startParams.developerInstructions = devInstructions.join('\n\n');
       }
       const started = (await this.rpc.request('thread/start', startParams)) as {
         thread?: { id?: string; model?: string };
@@ -1482,6 +1657,10 @@ export class CodexSessionHandle implements AdapterSessionHandle {
     const effectiveEffort =
       input.reasoningEffort !== undefined ? input.reasoningEffort : this.activeEffort;
     const effectiveMode = this.config.strictReadOnly ? 'plan' : (input.permissionMode ?? this.activePermissionMode);
+    const rawServiceTier = input.turnOptions?.serviceTier;
+    const explicitServiceTier =
+      rawServiceTier === 'fast' || rawServiceTier === 'default' ? rawServiceTier : undefined;
+    const effectiveServiceTier = explicitServiceTier ?? this.activeServiceTier;
 
     const skillInput = input.nativeSkill;
     const basePromptText = buildPromptWithFileAttachments(
@@ -1514,7 +1693,12 @@ export class CodexSessionHandle implements AdapterSessionHandle {
     };
     if (effectiveModel) turnParams.model = effectiveModel;
     if (effectiveEffort && effectiveEffort !== 'disabled') turnParams.effort = effectiveEffort;
-    if (this.activeServiceTier !== 'default') turnParams.serviceTier = this.activeServiceTier;
+    if (effectiveServiceTier === 'fast') {
+      turnParams.serviceTier = 'fast';
+    } else if (explicitServiceTier === 'default') {
+      // Explicitly override config.toml (e.g. service_tier = "priority") or a prior fast turn.
+      turnParams.serviceTierForTurn = 'default';
+    }
     if (effectiveMode === 'plan' || this.usedPlanMode) {
       const mode = effectiveMode === 'plan' ? 'plan' : 'default';
       const result = await this.rpc.request<{ data?: Array<{
@@ -1544,7 +1728,13 @@ export class CodexSessionHandle implements AdapterSessionHandle {
       this.pendingEarlyInterrupt = false;
       if (err instanceof Error) {
         const rawCode = err instanceof JsonRpcResponseError ? err.code : undefined;
-        (err as Error & { code?: string }).code ??= classifyCodexError(err.message, rawCode);
+        const classified = classifyCodexError(err.message, rawCode);
+        (err as Error & { code?: string }).code ??= classified;
+        if (classified === 'invalid_encrypted_content') {
+          const wrapped = new Error(formatCodexErrorMessage(err.message, classified)) as Error & { code?: string };
+          wrapped.code = classified;
+          throw wrapped;
+        }
       }
       throw err;
     }
@@ -1665,6 +1855,14 @@ export class CodexSessionHandle implements AdapterSessionHandle {
     if (pending.question) {
       if (decision !== 'deny') throw new Error('Codex requires a user answer');
       this.respondToRequest(nativeRequestId, pending, pending.question.declined);
+      return;
+    }
+    if (pending.elicitationConfirm) {
+      this.respondToRequest(
+        nativeRequestId,
+        pending,
+        decision === 'deny' ? { action: 'decline', content: null } : { action: 'accept', content: {} },
+      );
       return;
     }
     if (pending.permissions) {
@@ -1869,23 +2067,108 @@ export class CodexSessionHandle implements AdapterSessionHandle {
 
     if (req.method === 'mcpServer/elicitation/request') {
       const declined = { action: 'decline', content: null };
-      const message = typeof params.message === 'string' ? params.message.slice(0, 2000) : 'MCP 请求输入';
-      const schema = params.requestedSchema as { type?: string; properties?: Record<string, { type?: string; title?: string; format?: string; enum?: string[] }> } | undefined;
+      const serverName = typeof params.serverName === 'string' && params.serverName.trim() ? params.serverName.trim() : 'MCP';
+      const mode = typeof params.mode === 'string' ? params.mode : '';
+      const message = typeof params.message === 'string' && params.message.trim()
+        ? params.message.slice(0, 2000)
+        : `MCP 工具调用请求审批（${serverName}）`;
+      const isFormMode = mode === 'form' || mode === 'openai/form' || mode === 'openaiForm';
+      const schema = params.requestedSchema as {
+        type?: string;
+        properties?: Record<string, {
+          type?: string;
+          title?: string;
+          description?: string;
+          format?: string;
+          enum?: string[];
+          oneOf?: Array<{ const?: string; title?: string }>;
+        }>;
+      } | undefined;
       const entries = Object.entries(schema?.properties ?? {});
-      // Only elementary string fields can use the shared request view without weakening schema validation.
-      const supported = params.mode === 'form' && schema?.type === 'object' && entries.length > 0 && entries.length <= 8 &&
-        Object.keys(schema).every(key => ['type', 'title', 'description', 'properties', 'required', 'additionalProperties', '$schema'].includes(key)) &&
-        entries.every(([name, field]) => field?.type === 'string' && !field.format && !/(password|secret|token|credential)/i.test(name) &&
-          Object.keys(field).every(key => ['type', 'title', 'description', 'enum'].includes(key)) &&
-          (field.enum === undefined || (Array.isArray(field.enum) && field.enum.length > 0 && field.enum.every(value => typeof value === 'string' && value))));
+
+      // Empty-property confirmation / MCP tool approval prompt (e.g. codex-cli 0.180+ on-request MCP approval)
+      if (isFormMode && entries.length === 0) {
+        this.pendingApprovals.set(nativeRequestId, {
+          rpcId: req.id,
+          method: req.method,
+          elicitationConfirm: true,
+        });
+        this.emit({
+          type: 'approval.requested',
+          turnId,
+          nativeRequestId,
+          kind: 'mcp_tool_approval',
+          toolName: serverName,
+          toolKind: 'mcp',
+          summary: message,
+          input: params,
+          riskLevel: 'medium',
+          supportedDecisions: ['allow_once', 'deny'],
+        });
+        return;
+      }
+
+      // Elementary form fields (string, boolean, number/integer, or enum) routed via askQuestions
+      const supported = isFormMode && schema?.type === 'object' && entries.length > 0 && entries.length <= 8 &&
+        entries.every(([name, field]) => {
+          if (!field || typeof field !== 'object') return false;
+          if (/(password|secret|token|credential)/i.test(name)) return false;
+          const t = field.type;
+          if (t === 'string') {
+            if (field.format) return false;
+            if (field.enum !== undefined) {
+              return Array.isArray(field.enum) && field.enum.length > 0 && field.enum.every(value => typeof value === 'string' && value);
+            }
+            return true;
+          }
+          return t === 'boolean' || t === 'number' || t === 'integer';
+        });
       if (!supported) {
+        this.emit({
+          type: 'diagnostic.log',
+          level: 'warn',
+          stream: 'protocol',
+          message: `Declined unsupported Codex mcpServer/elicitation/request (server=${serverName}, mode=${mode || 'unknown'}, fields=${entries.length})`,
+        });
         this.rpc.respond(req.id, declined);
         return;
       }
-      this.askQuestions(req, turnId, nativeRequestId, entries.map(([id, field]) => ({ id,
-        title: `${message}\n${typeof field.title === 'string' ? field.title : id}`, allowFreeText: !field.enum,
-        options: (field.enum ?? []).map(label => ({ label })),
-      })), answers => ({ action: 'accept', content: answers }), declined);
+      this.askQuestions(
+        req,
+        turnId,
+        nativeRequestId,
+        entries.map(([id, field]) => {
+          const enumOptions = Array.isArray(field.enum)
+            ? field.enum.map(label => ({ label }))
+            : Array.isArray(field.oneOf)
+              ? field.oneOf.flatMap(opt => typeof opt?.const === 'string' ? [{ label: opt.const, description: opt.title }] : [])
+              : field.type === 'boolean'
+                ? [{ label: 'true' }, { label: 'false' }]
+                : [];
+          return {
+            id,
+            title: `${message}\n${typeof field.title === 'string' ? field.title : id}`,
+            allowFreeText: enumOptions.length === 0,
+            options: enumOptions,
+          };
+        }),
+        answers => {
+          const coerced: Record<string, unknown> = {};
+          for (const [id, field] of entries) {
+            const rawVal = answers[id];
+            if (field.type === 'boolean') {
+              coerced[id] = rawVal === 'true';
+            } else if (field.type === 'number' || field.type === 'integer') {
+              const num = Number(rawVal);
+              coerced[id] = Number.isFinite(num) ? (field.type === 'integer' ? Math.trunc(num) : num) : rawVal;
+            } else {
+              coerced[id] = rawVal;
+            }
+          }
+          return { action: 'accept', content: coerced };
+        },
+        declined,
+      );
       return;
     }
 
@@ -2048,6 +2331,29 @@ export class CodexSessionHandle implements AdapterSessionHandle {
             summary: `${toolName}`,
             input: item,
           });
+        } else {
+          const subagentParsed = parseCodexNativeSubagentItem(item, 'started', itemId);
+          if (subagentParsed) {
+            this.emit({
+              type: 'tool.call.started',
+              turnId,
+              toolCallId: subagentParsed.itemId,
+              toolName: subagentParsed.toolName,
+              toolKind: 'subagent',
+              summary: subagentParsed.summary,
+              input: item,
+            });
+            this.emit({
+              type: 'turn_block.ext',
+              turnId,
+              itemId: `codex_subagent_${subagentParsed.itemId}`,
+              blockType: 'ext:codex.subagent',
+              title: subagentParsed.title,
+              fallbackSummary: subagentParsed.fallbackSummary,
+              status: subagentParsed.blockStatus,
+              payload: subagentParsed.payload,
+            });
+          }
         }
         break;
       }
@@ -2115,18 +2421,29 @@ export class CodexSessionHandle implements AdapterSessionHandle {
         ) {
           const statusRaw = String(item.status ?? 'completed');
           const mcpResult = itemType === 'mcpToolCall' ? item.result as { isError?: boolean; content?: Array<{ type: string; text?: string }> } | undefined : undefined;
+          const rawMcpError = itemType === 'mcpToolCall' ? item.error : undefined;
+          const mcpErrorText =
+            typeof rawMcpError === 'string' && rawMcpError.trim()
+              ? rawMcpError.trim()
+              : rawMcpError && typeof rawMcpError === 'object' && typeof (rawMcpError as { message?: unknown }).message === 'string' && (rawMcpError as { message: string }).message.trim()
+                ? (rawMcpError as { message: string }).message.trim()
+                : undefined;
           const status =
-            statusRaw === 'failed' || statusRaw === 'declined' || mcpResult?.isError
+            statusRaw === 'failed' || statusRaw === 'declined' || mcpResult?.isError || Boolean(mcpErrorText)
               ? 'error'
               : statusRaw === 'cancelled'
                 ? 'cancelled'
                 : 'success';
-          const output =
+          const baseOutput =
             typeof item.aggregatedOutput === 'string'
               ? item.aggregatedOutput
               : typeof item.output === 'string'
                 ? item.output
                 : mcpResult?.content?.filter(({ type }) => type === 'text').map(({ text }) => text ?? '').join('\n');
+          const output =
+            mcpErrorText && (!baseOutput || !baseOutput.includes(mcpErrorText))
+              ? (baseOutput ? `${baseOutput}\n${mcpErrorText}` : mcpErrorText)
+              : baseOutput;
           const rawDiff = typeof item.patch === 'string' ? item.patch : undefined;
           const diff = rawDiff ? normalizeCodexPatchDiff(rawDiff) : undefined;
           this.emit({
@@ -2138,6 +2455,28 @@ export class CodexSessionHandle implements AdapterSessionHandle {
             output,
             ...(diff ? { diff } : {}),
           });
+        } else {
+          const subagentParsed = parseCodexNativeSubagentItem(item, 'completed', itemId || `item_${Date.now()}`);
+          if (subagentParsed) {
+            this.emit({
+              type: 'tool.call.completed',
+              turnId,
+              toolCallId: subagentParsed.itemId,
+              toolName: subagentParsed.toolName,
+              status: subagentParsed.toolStatus,
+              output: subagentParsed.output,
+            });
+            this.emit({
+              type: 'turn_block.ext',
+              turnId,
+              itemId: `codex_subagent_${subagentParsed.itemId}`,
+              blockType: 'ext:codex.subagent',
+              title: subagentParsed.title,
+              fallbackSummary: subagentParsed.fallbackSummary,
+              status: subagentParsed.blockStatus,
+              payload: subagentParsed.payload,
+            });
+          }
         }
         break;
       }
@@ -2221,14 +2560,15 @@ export class CodexSessionHandle implements AdapterSessionHandle {
           this.emit({ type: 'turn.cancelled', turnId: activeTurnId });
         } else if (status === 'failed') {
           const turnErr = (turn.error ?? {}) as { message?: string; code?: unknown; codexErrorInfo?: unknown };
-          const errMsg =
+          const rawErrMsg =
             typeof turnErr.message === 'string' ? turnErr.message : 'Codex turn failed';
           const rawCode = turnErr.code ?? turnErr.codexErrorInfo;
+          const classified = classifyCodexError(rawErrMsg, rawCode);
           this.emit({
             type: 'turn.failed',
             turnId: activeTurnId,
-            message: errMsg,
-            code: classifyCodexError(errMsg, rawCode),
+            message: formatCodexErrorMessage(rawErrMsg, classified),
+            code: classified,
           });
         } else {
           this.emit({ type: 'turn.completed', turnId: activeTurnId, stopReason: status,
@@ -2250,13 +2590,13 @@ export class CodexSessionHandle implements AdapterSessionHandle {
 
       case 'error': {
         const errObj = (params.error ?? params) as { message?: string; code?: unknown; codexErrorInfo?: unknown };
-        const message = errObj.message ?? 'Unknown Codex error';
-        const classified = classifyCodexError(message, errObj.code ?? errObj.codexErrorInfo);
+        const rawMessage = errObj.message ?? 'Unknown Codex error';
+        const classified = classifyCodexError(rawMessage, errObj.code ?? errObj.codexErrorInfo);
         this.emit({
           type: 'diagnostic.log',
           level: 'error',
           stream: 'protocol',
-          message: `[${classified}] ${message}`,
+          message: `[${classified}] ${formatCodexErrorMessage(rawMessage, classified)}`,
         });
         break;
       }
@@ -2271,7 +2611,14 @@ export function buildPromptWithFileAttachments(text: string, attachments?: Attac
   const fileRefs = (attachments ?? []).filter((a) => a.kind === 'file_ref' && (a.path || a.relativePath));
   if (fileRefs.length === 0) return text;
   const header = fileRefs
-    .map((f) => `[Attached file: ${f.relativePath || f.path}]`)
+    .map((f) => {
+      if (f.relativePath) return `[Attached file: ${f.relativePath}]`;
+      const fullPath = path.resolve(f.path!);
+      if (f.mimeType === 'inode/directory') {
+        return `[Attached local directory: ${fullPath}]`;
+      }
+      return `[Attached local file: ${fullPath} (root: ${path.dirname(fullPath)})]`;
+    })
     .join('\n');
   return `${header}\n\n${text}`;
 }
@@ -2315,4 +2662,198 @@ function classifyCommandRisk(cmd: string): RiskLevel {
     return 'low';
   }
   return 'medium';
+}
+
+const CODEX_COLLAB_TOOL_LABELS: Record<string, string> = {
+  spawnagent: '创建子 Agent',
+  spawn_agent: '创建子 Agent',
+  sendinput: '向子 Agent 发送指令',
+  send_input: '向子 Agent 发送指令',
+  sendmessage: '向子 Agent 发消息',
+  send_message: '向子 Agent 发消息',
+  resumeagent: '恢复子 Agent',
+  resume_agent: '恢复子 Agent',
+  wait: '等待子 Agent',
+  wait_agent: '等待子 Agent',
+  closeagent: '关闭子 Agent',
+  close_agent: '关闭子 Agent',
+  followuptask: '追加子任务',
+  followup_task: '追加子任务',
+  interruptagent: '中断子 Agent',
+  interrupt_agent: '中断子 Agent',
+  listagents: '列出子 Agent',
+  list_agents: '列出子 Agent',
+};
+
+const CODEX_SUBAGENT_ACTIVITY_LABELS: Record<string, string> = {
+  started: '已启动',
+  interacted: '交互中',
+  interrupted: '已中断',
+  completed: '已完成',
+};
+
+export interface ParsedCodexNativeSubagentItem {
+  itemId: string;
+  toolName: string;
+  title: string;
+  summary: string;
+  fallbackSummary: string;
+  output?: string;
+  toolStatus: 'success' | 'error' | 'cancelled';
+  blockStatus: 'running' | 'completed' | 'failed';
+  payload: Record<string, unknown>;
+}
+
+export function parseCodexNativeSubagentItem(
+  item: Record<string, unknown>,
+  phase: 'started' | 'completed',
+  fallbackId?: string,
+): ParsedCodexNativeSubagentItem | null {
+  const itemType = String(item.type ?? '').trim();
+  const normalizedType = itemType.toLowerCase();
+  const isCollabToolCall = itemType === 'collabAgentToolCall' || normalizedType in CODEX_COLLAB_TOOL_LABELS;
+  const isSubAgentActivity = itemType === 'subAgentActivity';
+  if (!isCollabToolCall && !isSubAgentActivity) return null;
+
+  const itemId = String(item.id ?? fallbackId ?? `codex_sub_${Date.now()}`);
+
+  if (isSubAgentActivity) {
+    const kind = typeof item.kind === 'string' ? item.kind : phase === 'completed' ? 'completed' : 'started';
+    const agentThreadId = typeof item.agentThreadId === 'string' ? item.agentThreadId : '';
+    const agentPath = typeof item.agentPath === 'string' ? item.agentPath.trim() : '';
+    const model = typeof item.model === 'string' && item.model.trim() ? item.model.trim() : null;
+    const reasoningEffort = typeof item.reasoningEffort === 'string' ? item.reasoningEffort : null;
+    const actionLabel = CODEX_SUBAGENT_ACTIVITY_LABELS[kind] ?? kind;
+    const role = agentPath || agentThreadId || '子 Agent';
+    const isFailed = kind === 'interrupted';
+    const isRunning = phase === 'started' && kind !== 'completed' && kind !== 'interrupted';
+    const blockStatus: 'running' | 'completed' | 'failed' = isRunning ? 'running' : isFailed ? 'failed' : 'completed';
+    const toolStatus: 'success' | 'error' | 'cancelled' = isFailed ? 'cancelled' : 'success';
+    const summaryParts = [
+      `活动：${actionLabel}`,
+      agentThreadId ? `线程 ${agentThreadId}` : '',
+      model ? `模型 ${model}` : '',
+    ].filter(Boolean);
+    const fallbackSummary = summaryParts.join(' · ');
+    return {
+      itemId,
+      toolName: 'subAgentActivity',
+      title: `Codex 原生子 Agent · ${role}`,
+      summary: fallbackSummary || role,
+      fallbackSummary,
+      output: fallbackSummary,
+      toolStatus,
+      blockStatus,
+      payload: {
+        itemId,
+        itemType,
+        tool: 'subAgentActivity',
+        kind,
+        actionLabel,
+        role,
+        agentThreadId: agentThreadId || null,
+        receiverThreadIds: agentThreadId ? [agentThreadId] : [],
+        model,
+        reasoningEffort,
+        status: kind,
+        summary: fallbackSummary,
+      },
+    };
+  }
+
+  const toolRaw =
+    typeof item.tool === 'string' && item.tool.trim()
+      ? item.tool.trim()
+      : itemType !== 'collabAgentToolCall'
+        ? itemType
+        : 'collabAgentToolCall';
+  const actionLabel = CODEX_COLLAB_TOOL_LABELS[toolRaw.toLowerCase()] ?? toolRaw;
+  const senderThreadId = typeof item.senderThreadId === 'string' ? item.senderThreadId : null;
+  const receiverThreadIds = Array.isArray(item.receiverThreadIds)
+    ? item.receiverThreadIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    : typeof item.receiverThreadId === 'string' && item.receiverThreadId.trim()
+      ? [item.receiverThreadId.trim()]
+      : [];
+  const prompt = typeof item.prompt === 'string' ? item.prompt.trim() : '';
+  const model = typeof item.model === 'string' && item.model.trim() ? item.model.trim() : null;
+  const reasoningEffort = typeof item.reasoningEffort === 'string' ? item.reasoningEffort : null;
+  const rawStatus = typeof item.status === 'string' ? item.status : phase === 'completed' ? 'completed' : 'inProgress';
+
+  const agentsStatesRaw =
+    item.agentsStates && typeof item.agentsStates === 'object' && !Array.isArray(item.agentsStates)
+      ? (item.agentsStates as Record<string, unknown>)
+      : {};
+  const agentStateEntries: Array<{ threadId: string; status: string; message: string | null }> = [];
+  for (const [tid, stateVal] of Object.entries(agentsStatesRaw)) {
+    if (!stateVal || typeof stateVal !== 'object') continue;
+    const st = stateVal as { status?: unknown; message?: unknown };
+    agentStateEntries.push({
+      threadId: tid,
+      status: typeof st.status === 'string' ? st.status : 'unknown',
+      message: typeof st.message === 'string' && st.message.trim() ? st.message.trim() : null,
+    });
+  }
+
+  const role =
+    (typeof item.role === 'string' && item.role.trim()) ||
+    (typeof item.nickname === 'string' && item.nickname.trim()) ||
+    (typeof item.taskName === 'string' && item.taskName.trim()) ||
+    (prompt ? prompt.split(/\r?\n/)[0]!.slice(0, 80) : '') ||
+    actionLabel;
+
+  const isFailed = rawStatus === 'failed';
+  const isInterrupted = rawStatus === 'interrupted' || rawStatus === 'cancelled';
+  const isRunning = phase === 'started' || rawStatus === 'inProgress';
+  const blockStatus: 'running' | 'completed' | 'failed' = isRunning
+    ? 'running'
+    : isFailed || isInterrupted
+      ? 'failed'
+      : 'completed';
+  const toolStatus: 'success' | 'error' | 'cancelled' = isFailed
+    ? 'error'
+    : isInterrupted
+      ? 'cancelled'
+      : 'success';
+
+  const stateLines = agentStateEntries.map((entry) =>
+    entry.message ? `[${entry.threadId} · ${entry.status}] ${entry.message}` : `[${entry.threadId} · ${entry.status}]`,
+  );
+  const errorMessage =
+    (typeof item.error === 'string' && item.error.trim()) ||
+    agentStateEntries.find((e) => e.status === 'errored' && e.message)?.message ||
+    null;
+
+  const summaryParts: string[] = [];
+  if (stateLines.length > 0) summaryParts.push(stateLines.join('\n'));
+  else if (prompt) summaryParts.push(prompt.slice(0, 500));
+  else if (receiverThreadIds.length > 0) summaryParts.push(`目标：${receiverThreadIds.join(', ')}`);
+  const fallbackSummary = (errorMessage || summaryParts.join('\n') || actionLabel).slice(0, 2000);
+  const shortSummary = `${actionLabel}${receiverThreadIds.length ? ` (${receiverThreadIds.slice(0, 2).join(', ')})` : ''}`;
+
+  return {
+    itemId,
+    toolName: toolRaw,
+    title: `${actionLabel}${role && role !== actionLabel ? ` · ${role}` : ''}`,
+    summary: shortSummary,
+    fallbackSummary,
+    output: fallbackSummary,
+    toolStatus,
+    blockStatus,
+    payload: {
+      itemId,
+      itemType,
+      tool: toolRaw,
+      actionLabel,
+      role,
+      senderThreadId,
+      receiverThreadIds,
+      model,
+      reasoningEffort,
+      status: rawStatus,
+      ...(prompt ? { promptPreview: prompt.slice(0, 500) } : {}),
+      ...(agentStateEntries.length > 0 ? { agentsStates: agentStateEntries } : {}),
+      summary: fallbackSummary,
+      ...(errorMessage ? { error: errorMessage } : {}),
+    },
+  };
 }

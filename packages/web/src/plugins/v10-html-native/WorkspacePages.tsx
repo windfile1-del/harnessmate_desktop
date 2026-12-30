@@ -9,6 +9,7 @@ import { listDataPanels } from './data-panels';
 import { DataPanel } from './DataPanel';
 
 const slot='workspace.pages';
+const composerSlots=['composer.actions','composer.traits'] as const;
 const PANEL_TAB_ALIASES: Readonly<Record<string, InspectTab>> = {
   git: 'git',
   diff: 'git',
@@ -36,9 +37,11 @@ export function useWorkspacePages(
   const [context,setContext]=useState<Record<string,unknown>>({});
   const hasSession=!!app.session;
   const harnessKind=app.session?.harnessKind;
-  const pages=useMemo(()=>bridge?.surfaces?.listSlots(slot,{hasSession})??[],[bridge,hasSession,revision]);
-  const actions=useMemo(()=>bridge?.surfaces?.listSlots('composer.actions',{hasSession,harnessKind})??[],[bridge,hasSession,harnessKind,revision]);
-  const tools=useMemo(()=>bridge?.surfaces?.listSlots('sidebar.tools',{hasSession})??[],[bridge,hasSession,revision]);
+  const pages=useMemo(()=>bridge?.surfaces?.listSlots(slot,{hasSession,harnessKind})??[],[bridge,hasSession,harnessKind,revision]);
+  const actions=useMemo(()=>composerSlots.flatMap(key=>bridge?.surfaces?.listSlots(key,{hasSession,harnessKind})??[])
+    .sort((a,b)=>(a.order??500)-(b.order??500)),[bridge,hasSession,harnessKind,revision]);
+  const tools=useMemo(()=>bridge?.surfaces?.listSlots('sidebar.tools',{hasSession,harnessKind})??[],[bridge,hasSession,harnessKind,revision]);
+  const status=useMemo(()=>bridge?.surfaces?.listSlots('statusbar.items',{hasSession,harnessKind})??[],[bridge,hasSession,harnessKind,revision]);
   const inspectorTabs=useMemo(()=>bridge?.surfaces?.listSlots('inspector.tabs',{hasSession,harnessKind})??[],[bridge,hasSession,harnessKind,revision]);
   const chatBlocks=useMemo(()=>bridge?.surfaces?.listSlots('chat.block',{hasSession,harnessKind})??[],[bridge,hasSession,harnessKind,revision]);
   const current=useRef(app);current.current=app;
@@ -76,7 +79,7 @@ export function useWorkspacePages(
             (wid&&k.workspaceBindingsByWorkspace[wid]?.[contract])||k.compositionBindings[contract];
           if(!instance)return {requestId,status:'unavailable',code:'E_SERVICE_UNAVAILABLE'};
         }
-        const choices=bridge.surfaces.listSlots(slot,{hasSession:!!desk.session})
+        const choices=bridge.surfaces.listSlots(slot,{hasSession:!!desk.session,harnessKind:desk.session?.harnessKind})
           .filter(p=>(!instance||p.instanceId===instance)&&(!pageId||p.id===pageId));
         const page=choices[0];
         if(!page||(!instance&&choices.length!==1))return {requestId,status:'unavailable',code:'E_NOT_FOUND'};
@@ -121,7 +124,26 @@ export function useWorkspacePages(
       return {requestId,status:'accepted',placement:'primary'};
     });
   },[bridge]);
-  return {context,pages,actions,tools,inspectorTabs,chatBlocks};
+  return {context,pages,actions,tools,status,inspectorTabs,chatBlocks};
+}
+
+export function PageShortcuts({pages,bridge,app,placement}:{
+  pages:Page[];bridge:Bridge;app:DeskApp;placement:'sidebar'|'appbar'|'composer';
+}){
+  const links=pages.filter(page=>page.key===placement);
+  if(!links.length)return null;
+  return <div className="plugin-direct-links" data-placement={placement}>
+    {links.map(page=><button type="button" key={page.registrationKey} className={placement==='sidebar'?'navitem':'btn subtle'}
+      title={page.pluginName+' · '+page.title} aria-label={page.title}
+      aria-current={app.route.page==='plugin-pages'&&app.route.id===page.instanceId&&app.route.tab===page.id?'page':undefined}
+      onClick={async()=>{
+        try{
+          const result=await bridge.navigation.navigate({target:{kind:'page',instanceId:page.instanceId,pageId:page.id},
+            placement:'primary',context:{sessionId:app.session?.id,workspaceId:app.workspace?.id}});
+          if(result.status!=='accepted')throw Error(result.message||'页面不可用');
+        }catch(error){app.notify(String(error),'error');}
+      }}><Icon name="plugin" size={14}/><span>{page.title}</span></button>)}
+  </div>;
 }
 
 export function MountedPage({bridge,page,app,context,minHeight}:{
@@ -172,15 +194,32 @@ export function MountedPage({bridge,page,app,context,minHeight}:{
     fail('');
     // Project the child through a native slot so its own document styles remain available.
     const root=node.getRootNode();
+    const fillFrame=page.slot==='inspector.tabs'||page.slot==='workspace.pages';
     const container=document.createElement('div');
-    container.style.cssText='display:flex;flex-direction:column;width:100%;flex:1 1 0%;min-height:0;max-height:100%;overflow:hidden';
+    container.style.cssText='display:flex;flex-direction:column;width:100%;height:100%;flex:1 1 0%;min-height:0;max-height:100%;overflow:hidden';
     container.slot=projection;
     (root instanceof ShadowRoot?root.host:node).append(container);
+    let observer:MutationObserver|null=null;
+    if(fillFrame&&typeof MutationObserver!=='undefined'){
+      const stretch=()=>{
+        for(const frame of container.querySelectorAll<HTMLIFrameElement>('iframe')){
+          if(frame.style.height!=='100%')frame.style.height='100%';
+          if(frame.style.minHeight!=='100%')frame.style.minHeight='100%';
+          if(frame.style.width!=='100%')frame.style.width='100%';
+          if(frame.style.flex!=='1 1 0%')frame.style.flex='1 1 0%';
+          if(frame.style.border!=='0px')frame.style.border='0';
+          if(frame.style.borderRadius!=='0px')frame.style.borderRadius='0';
+        }
+      };
+      observer=new MutationObserver(stretch);
+      observer.observe(container,{childList:true,subtree:true,attributes:true,attributeFilter:['style']});
+      queueMicrotask(stretch);
+    }
     try{
       handle.current=bridge.surfaces.mountSlotItem(container,{slot:page.slot,instanceId:page.instanceId,slotId:page.id,session:app.session,props});
     }catch(e){fail(String(e));}
     const mounted=handle.current;
-    return ()=>{handle.current=null;container.remove();queueMicrotask(()=>mounted?.dispose());};
+    return ()=>{observer?.disconnect();handle.current=null;container.remove();queueMicrotask(()=>mounted?.dispose());};
   },[bridge,page.registrationKey,inbox?.loading,inbox?.error]);
   useEffect(()=>{handle.current?.update({session:app.session,props});},[app.session,props]);
   return <div ref={ref} className="workpage" style={minHeight?{minHeight:minHeight+'px'}:undefined}>{inbox?.loading?<p role="status">正在读取会话待办…</p>:

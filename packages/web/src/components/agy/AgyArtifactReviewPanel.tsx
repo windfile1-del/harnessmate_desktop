@@ -10,6 +10,37 @@ import {
 import { useAppStore } from '../../stores/app-store';
 import { AgyArtifactReviewWorkspace, type AgyArtifactReviewWorkspaceProps } from './native/review';
 
+async function callAgyRuntimeOrDaemon<T>(
+  method: 'listArtifacts' | 'readArtifact' | 'getEcosystem',
+  args: Record<string, unknown>,
+  sessionId: string,
+  fallback: () => Promise<T>,
+): Promise<T> {
+  const bridge =
+    typeof window !== 'undefined'
+      ? (window as unknown as {
+          harnessMate?: {
+            services?: {
+              call: (
+                contract: string,
+                method: string,
+                args: unknown[],
+                options?: unknown,
+              ) => Promise<{ value?: { ok?: boolean; value?: T } }>;
+            };
+          };
+        }).harnessMate
+      : undefined;
+  if (bridge?.services?.call) {
+    const res = await bridge.services.call('agy.runtime.v1', method, [args], { sessionId });
+    if (res?.value?.ok && res.value.value !== undefined) {
+      return res.value.value;
+    }
+    throw new Error(`agy.runtime.v1.${method} failed`);
+  }
+  return fallback();
+}
+
 export interface ArtifactLineComment {
   file: string;
   line: number;
@@ -50,9 +81,14 @@ export function AgyArtifactReviewPanel({
     if (session.harnessKind !== 'agy' || initialArtifacts || useNativeWorkspace) return;
     setLoading(true);
     try {
-      const res = await daemonApi.listAgyArtifacts(session.id);
-      setArtifacts(res.artifacts);
-      if (res.artifacts[0] && !selectedName) {
+      const res = await callAgyRuntimeOrDaemon(
+        'listArtifacts',
+        { sessionId: session.id },
+        session.id,
+        () => daemonApi.listAgyArtifacts(session.id),
+      );
+      setArtifacts(res.artifacts ?? []);
+      if (res.artifacts?.[0] && !selectedName) {
         setSelectedName(res.artifacts[0].name);
       }
     } catch {
@@ -69,10 +105,14 @@ export function AgyArtifactReviewPanel({
   useEffect(() => {
     if (!selectedName || initialContent?.name === selectedName || useNativeWorkspace) return;
     let active = true;
-    void daemonApi
-      .readAgyArtifact(session.id, selectedName)
+    void callAgyRuntimeOrDaemon(
+      'readArtifact',
+      { sessionId: session.id, name: selectedName },
+      session.id,
+      () => daemonApi.readAgyArtifact(session.id, selectedName),
+    )
       .then((res) => {
-        if (active) setContent(res.artifact);
+        if (active) setContent(res.artifact ?? null);
       })
       .catch(() => {
         if (active) setContent(null);
@@ -277,10 +317,14 @@ export function AgyEcosystemPanel({
   useEffect(() => {
     if (session.harnessKind !== 'agy' || initialSnapshot) return;
     let active = true;
-    void daemonApi
-      .getAgyEcosystem(session.id)
+    void callAgyRuntimeOrDaemon(
+      'getEcosystem',
+      { sessionId: session.id },
+      session.id,
+      () => daemonApi.getAgyEcosystem(session.id),
+    )
       .then((res) => {
-        if (active) setSnapshot(res.ecosystem);
+        if (active) setSnapshot(res.ecosystem ?? null);
       })
       .catch(() => {});
     return () => {

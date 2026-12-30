@@ -207,10 +207,16 @@ export function createDefaultSessionDataPlugin(
           updatedAt: b.updatedAt ?? Date.now(),
         });
         const exactPatch: Partial<{
+          lastModel: string | null;
+          lastActualModel: string | null;
+          lastEffort: ReasoningEffort | null;
           nativeSessionId: string | null;
           syncedUpToSeq: number;
           driverUsed: ContextInjectionDriver | null;
         }> = {};
+        if (b.lastModel === null && saved.lastModel != null) exactPatch.lastModel = null;
+        if (b.lastActualModel === null && saved.lastActualModel != null) exactPatch.lastActualModel = null;
+        if (b.lastEffort === null && saved.lastEffort != null) exactPatch.lastEffort = null;
         if (b.nativeSessionId === null) exactPatch.nativeSessionId = null;
         if (b.syncedUpToSeq === 0) exactPatch.syncedUpToSeq = 0;
         if (b.driverUsed === null) exactPatch.driverUsed = null;

@@ -264,6 +264,40 @@ export function registerFilesAttachmentsRulesCompatRoutes(
       return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? 'Invalid attachment' });
     }
     try {
+      // Zero-copy local file/directory reference: restricted to loopback desktop client.
+      if (parsed.data.kind === 'file_ref' && parsed.data.sourcePath && !parsed.data.dataBase64) {
+        if (getRequestPrincipal(request)?.kind !== 'local' || !isLoopbackAddress(request.socket.remoteAddress)) {
+          return reply.code(403).send({ error: '仅限本机桌面端添加本地文件路径引用' });
+        }
+        const resolved = path.resolve(parsed.data.sourcePath);
+        if (parsed.data.sourcePath.includes('\0') || !path.isAbsolute(parsed.data.sourcePath)) {
+          return reply.code(400).send({ error: '本地文件引用需要有效的绝对路径' });
+        }
+        const { instanceId, legacy } = resolveSessionAttachmentsService(pluginManager, {
+          workspaceId: session.workspaceId,
+          sessionId: session.id,
+        });
+        if (legacy && typeof (legacy as unknown as AttachmentService).saveSessionAttachment === 'function') {
+          const attachment = (legacy as unknown as AttachmentService).saveSessionAttachment(id, parsed.data);
+          return reply.code(201).send({ attachment, instanceId });
+        }
+        if (!fs.existsSync(resolved)) {
+          return reply.code(404).send({ error: `找不到本地文件：${resolved}` });
+        }
+        const stat = fs.statSync(resolved);
+        const isDir = stat.isDirectory();
+        return reply.code(201).send({
+          attachment: {
+            id: `att_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+            kind: 'file_ref',
+            name: path.basename(resolved) || resolved,
+            path: resolved,
+            mimeType: isDir ? 'inode/directory' : parsed.data.mimeType ?? inferMimeType(resolved),
+            sizeBytes: isDir ? 0 : stat.size,
+          },
+          instanceId,
+        });
+      }
       const { instanceId, peer, legacy } = resolveSessionAttachmentsService(pluginManager, {
         workspaceId: session.workspaceId,
         sessionId: session.id,

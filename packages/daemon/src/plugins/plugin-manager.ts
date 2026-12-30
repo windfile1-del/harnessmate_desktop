@@ -59,6 +59,14 @@ import { PluginSecretStore } from '../plugin-host/isolation/plugin-secrets.js';
 import { GLOBAL_WORKSPACE_SCOPE, PluginPermissionService } from '../plugin-host/permissions/permissions.js';
 import { CURATED_PLUGIN_CATALOG } from './plugin-catalog.js';
 import { PluginDevWatcher, type DevPluginLink } from './plugin-dev-mode.js';
+import { DesktopPluginEdits, createPagePlugin, exportPluginFiles, readPluginUpdate, type DesktopEditRequest, type BundledRevision } from './desktop-plugin-edits.js';
+import { DesktopImportQueue } from './desktop-import-queue.js';
+import {
+  archiveInboxEntry,
+  inspectPluginInbox,
+  PluginInboxWatcher,
+  type PluginInboxScanResult,
+} from './plugin-inbox.js';
 import { PluginRegistryService } from './plugin-registry.js';
 
 export interface PluginTurnHookContext {
@@ -74,6 +82,20 @@ interface LoadedPluginRecord {
   runtime?: PluginRuntime;
   packageRoot?: string;
   digest?: string;
+}
+
+// The desktop peer grant is host-owned, never read from a package manifest.
+function hasLocalTrust(info: InstalledPluginInfo): boolean {
+  return !!info.desktopPeer || !!info.devTrustedLocal ||
+    (info.sourceKind === 'bundled' &&
+      (info.executionMode === 'in-process' || BUNDLED_TRUSTED_LOCAL_IDS.has(info.id)));
+}
+
+interface DesktopReview {
+  id: string;
+  directory: string;
+  digest: string;
+  expected: string | null;
 }
 
 export class PluginRevisionConflictError extends PluginApiError {
@@ -92,7 +114,10 @@ export interface PluginManagerOptions {
   pluginSecrets?: PluginSecretStore;
   crashPolicy?: CrashPolicy;
   bundledPluginsDir?: string;
+  hostVersion?: string;
   onDevReload?: () => void;
+  onInboxChanged?: () => void;
+  isBusy?: () => boolean;
 }
 
 function resolveBundledPluginsDir(explicitDir?: string): string | undefined {
@@ -118,6 +143,16 @@ export class PluginManager {
   private instances = new Map<string, LoadedPluginRecord>();
   private readonly pluginHarnesses = new Map<string, { adapter: HarnessAdapter; config: string }>();
   private mutation = Promise.resolve();
+  private switchingBundled?: Promise<void>;
+  private readonly developmentRoots = new Map<string, string>();
+  private readonly edits: DesktopPluginEdits;
+  private readonly inbox: PluginInboxWatcher;
+  private readonly hostVersion: string;
+  private inboxChangeListener?: () => void;
+  readonly desktopImports = new DesktopImportQueue(
+    () => this.isBusy(), (review,watch,peer) => this.desktopImport(review,watch,peer));
+  private readonly isBusy: () => boolean;
+  private readonly notifyChange: () => void;
   private registryChanged = false;
   private readonly composition: PluginComposition;
   private readonly safeComposition?: PluginComposition;
@@ -151,10 +186,22 @@ export class PluginManager {
     this.kernelDb = options?.kernelDb;
     this.getInstanceConfig = options?.getInstanceConfig;
     this.bundledPluginsDir = resolveBundledPluginsDir(options?.bundledPluginsDir);
+    this.hostVersion = options?.hostVersion || process.env.HARNESSMATE_HOST_VERSION || '0.6.2';
+    this.inboxChangeListener = options?.onInboxChanged;
     const bundledIds = discoverBundledPluginIds(this.bundledPluginsDir);
     this.composition = new PluginComposition(this.dataDir, bundledIds);
     if (options?.safeMode) this.safeComposition = new PluginComposition(this.dataDir, bundledIds);
     this.registryService = new PluginRegistryService(this.dataDir);
+    this.isBusy = options?.isBusy ?? (() => false);
+    this.notifyChange = () => options?.onDevReload?.();
+    this.inbox = new PluginInboxWatcher(this.dataDir, this.bundledPluginsDir, () => this.emitInboxChanged());
+    this.edits = new DesktopPluginEdits(this.dataDir, async id => {
+      try { await this.desktopEdit({ id, action: 'refresh' }, true); }
+      catch (error) {
+        this.appendHostLog(id, 'error', '自定义插件重载失败 ' + String(error));
+        throw error;
+      }
+    });
     this.devWatcher = new PluginDevWatcher(this.dataDir, (pluginId, filename) => {
       this.appendHostLog(pluginId, 'info', `检测到源码变更${filename ? ` (${filename})` : ''}，正在热重载…`);
       void this.reloadDevPlugin(pluginId, false).catch((err: unknown) => {
@@ -175,7 +222,14 @@ export class PluginManager {
       });
       this.isolated = new IsolatedPluginManager({
         dataDirectory: this.dataDir,
-        requestHost: options?.requestHost,
+        requestHost: async input => {
+          // In-process transport only. This is never registered as an HTTP endpoint.
+          if (input.path === '/api/v1/plugins/desktop-project' && input.method === 'POST') {
+            return this.desktopProject(input.body as Record<string,string>);
+          }
+          if (!options?.requestHost) throw new Error('无本地宿主连接');
+          return options.requestHost(input);
+        },
         authRegistry: options?.authRegistry,
         kernelDb: this.kernelDb,
         host: this.host,
@@ -332,7 +386,7 @@ export class PluginManager {
     const inst = this.instances.get(instanceId);
     if (!inst) return true;
     if (!inst.info.enabled || inst.runtime?.failed) return false;
-    const isInProcess = inst.info.executionMode === 'in-process' && (inst.info.sourceKind === 'bundled' || Boolean(inst.info.devTrustedLocal));
+    const isInProcess = inst.info.executionMode === 'in-process' && hasLocalTrust(inst.info);
     if (inst.info.main && !isInProcess && this.isolated && !this.isolated.getActive(instanceId)?.process.alive) {
       return false;
     }
@@ -792,9 +846,352 @@ export class PluginManager {
     });
   }
 
+  private bundledRecord({ pack, dir }: BundledRevision, enabled: boolean): LoadedPluginRecord {
+    return {
+      info: { ...pack.manifest, builtin: true, sourceKind: 'bundled', instanceId: pack.manifest.id,
+        enabled, sourcePath: null, loadError: null,
+        hasRuntimeHook: Boolean(pack.manifest.contributes.hooks?.length), packageDigest: pack.digest },
+      packageRoot: dir, digest: pack.digest,
+    };
+  }
+
+  private async replaceBundled(next: Map<string, LoadedPluginRecord>, commit: () => void) {
+    const previous = new Map(this.plugins);
+    const active = [...this.instances.keys()].filter(id => this.host.status(id)?.state === 'ACTIVE');
+    let release!: () => void;
+    this.switchingBundled = new Promise<void>(resolve => { release = resolve; });
+    try {
+      await this.activate(next);
+      await this.isolated?.awaitPendingDisposals();
+      for (const id of active) {
+        const status = this.host.status(id);
+        if (status?.state !== 'ACTIVE') throw new Error(`${id} 更新失败：${status?.error ?? status?.state}`);
+      }
+      commit();
+    } catch (error) {
+      await this.activate(previous);
+      await this.isolated?.awaitPendingDisposals();
+      throw error;
+    } finally {
+      this.switchingBundled = undefined;
+      release();
+    }
+  }
+
+  /** Only accepted from the desktop parent process, never from the HTTP bridge. */
+  private readUpdate(directory:string) {
+    if (this.safeComposition || this.compositionError || !this.bundledPluginsDir) throw Error('当前不能更新插件');
+    return readPluginUpdate(directory,this.bundledPluginsDir,id=>{
+      const old=this.plugins.get(id);
+      if (this.developmentRoots.has(id)||this.edits.status(id).directory) throw Error(id+' 正在监听工作目录，已保留本地修改');
+      return old?.info.sourceKind==='bundled'&&old.digest?{digest:old.digest,release:this.edits.status(id).release}:undefined;
+    });
+  }
+
+  desktopPreview(directory: string) {
+    if (this.safeComposition || this.compositionError) throw new Error('请先退出恢复模式');
+    if (fs.existsSync(path.join(directory,'harnessmate-update.json'))) return this.readUpdate(directory).review;
+    const pack = readPluginPackage(directory);
+    const {id, name, version, permissions, executionMode} = pack.manifest;
+    const old = this.plugins.get(id);
+    if (!old?.info.builtin) this.validateManifest(pack.manifest, this.plugins, true);
+    return {id, name, version, permissions, executionMode, builtin: !!old?.info.builtin,
+      directory, digest: pack.digest, expected: old?.digest ?? null};
+  }
+
+  async desktopProject(input:Record<string,string>):Promise<unknown> {
+    const {action,directory,id} = input;
+    if (this.safeComposition || this.compositionError) throw new Error('恢复模式不能修改插件');
+    if (!directory || !path.isAbsolute(directory) || fs.realpathSync(directory)!==directory) throw new Error('工作区目录无效');
+    if (action==='create') return {...createPagePlugin(directory),state:'created',next:'编辑 ui/index.html 和 harnessmate-plugin.json，然后 check 和 connect'};
+    if (action==='export' && id) return this.desktopEdit({action:'copy',id,directory});
+    if (action==='baseline' && id && this.bundledPluginsDir && this.plugins.get(id)?.info.builtin) {
+      return {from:readPluginPackage(path.join(this.bundledPluginsDir,id)).digest};
+    }
+    if (action==='status') {
+      const currentId=id||this.desktopImports.status(directory,input.sessionId!)?.id||readPluginPackage(directory).manifest.id;
+      const record=this.plugins.get(currentId);
+      const info=record?.info;
+      const edit=info?.builtin?this.edits.status(currentId,record?.digest):undefined;
+      return {id:currentId,version:info?.version,digest:record?.digest,enabled:info?.enabled,release:edit?.release,
+        runtime:info && this.host.status(info.instanceId??currentId)?.state,
+        linked:edit?edit.directory===directory&&edit.watching:info?.devSourceDir===directory&&this.devWatcher.isWatching(currentId),
+        error:edit?.error||info?.loadError,request:this.desktopImports.status(directory,input.sessionId!)};
+    }
+    const review=this.desktopPreview(directory);
+    if(id&&id!==review.id) throw new Error('插件 ID 与工作目录不匹配');
+    if(action==='check') return {...review,state:'validated',unchanged:review.id!=='@update'&&review.digest===review.expected};
+    if(action==='reload') {
+      const current=this.plugins.get(review.id);
+      if (current?.info.builtin && this.edits.status(review.id).directory===directory) {
+        await this.desktopEdit({id:review.id,action:'refresh'},true);
+      } else if (current?.info.devSourceDir===directory) {
+        await this.reloadDevPlugin(review.id,false);
+        this.notifyChange();
+      } else throw new Error('此目录未关联，请先 connect');
+      const status=await this.desktopProject({...input,action:'status',id:review.id}) as {digest?:string};
+      return {...status,savedDigest:review.digest,loaded:status.digest===review.digest};
+    }
+    if (!['connect','install'].includes(action!) || !input.sessionId) throw new Error('不支持的操作');
+    if(action==='connect'&&review.id==='@update')throw Error('更新包请使用 install');
+    return this.desktopImports.submit(review,action==='connect',input.sessionId);
+  }
+
+  async desktopImport(review: DesktopReview, watch: boolean, peer=true) {
+    const { id, directory, digest, expected } = review;
+    if (!id || !digest || expected === undefined || !path.isAbsolute(directory) ||
+        fs.realpathSync(directory) !== directory) throw new Error('请重新选择插件目录并确认版本');
+    if (id==='@update') return this.serialize(async()=>{
+      if (!peer || watch || this.isBusy()) throw Error('请在空闲时确认安装更新包');
+      const batch=this.readUpdate(directory);
+      if(batch.review.digest!==digest||expected!==batch.review.expected)throw new PluginRevisionConflictError();
+      await this.edits.installBatch(batch.items,batch.review.version,async(targets,commit)=>{
+        const next=new Map(this.plugins);
+        for(const [name,target] of targets)next.set(name,this.bundledRecord(target,next.get(name)!.info.enabled));
+        await this.replaceBundled(next,commit);
+      });
+      this.notifyChange();
+      return batch.review;
+    });
+    if (this.plugins.get(id)?.info.builtin) {
+      if (!peer) throw new Error('修改内置插件需要本机信任');
+      if (!expected) throw new PluginRevisionConflictError();
+      return this.desktopEdit({action:watch?'watch':'install',id, directory, digest, expected});
+    }
+    const plugins = watch ? await this.linkDevPlugin(directory, peer?id:undefined, review)
+      : await this.installPlugin({mode:'local_dir', dirPath:directory, expectedDigest:digest,
+          expectedInstalledDigest:expected, trustCode:true}, peer?review:undefined);
+    this.notifyChange();
+    const plugin = plugins.find(p=>p.id===id);
+    return {id, digest:plugin?.packageDigest, active:plugin?.runtimeState==='ACTIVE',
+      directory:watch?directory:undefined, error:plugin?.loadError};
+  }
+
+  private emitInboxChanged(): void {
+    try { this.inboxChangeListener?.(); } catch { /* Best-effort UI notification. */ }
+  }
+
+  setInboxChangeListener(listener: () => void): void {
+    this.inboxChangeListener = listener;
+  }
+
+  startInboxWatch(): void {
+    if (this.safeComposition || this.compositionError) return;
+    this.inbox.start();
+  }
+
+  getPluginInboxDir(): string {
+    return this.inbox.ensureDir();
+  }
+
+  setPluginInboxDir(nextDir: string | null): PluginInboxScanResult {
+    this.inbox.setDir(nextDir);
+    return this.scanPluginInbox();
+  }
+
+  scanPluginInbox(): PluginInboxScanResult {
+    return inspectPluginInbox({
+      dataDir: this.dataDir,
+      inboxDir: this.inbox.getDir(),
+      defaultInboxDir: this.inbox.defaultDir,
+      isCustomDir: this.inbox.isCustomDir(),
+      bundledPluginsDir: this.bundledPluginsDir,
+      hostVersion: this.hostVersion,
+      safeMode: Boolean(this.safeComposition || this.compositionError),
+      jobs: this.desktopImports.listJobs(),
+      getLivePlugin: (id) => {
+        const record = this.plugins.get(id);
+        if (!record) return undefined;
+        const editStatus = record.info.sourceKind === 'bundled' ? this.edits.status(id, record.digest) : undefined;
+        return {
+          id,
+          name: record.info.name,
+          version: record.info.version,
+          builtin: Boolean(record.info.builtin),
+          sourceKind: record.info.sourceKind,
+          digest: record.digest,
+          executionMode: record.info.executionMode,
+          release: editStatus?.release,
+          isWatchingWorkdir: Boolean(editStatus?.directory),
+          isDevWatcherActive: this.developmentRoots.has(id) || this.devWatcher.isWatching(id),
+        };
+      },
+      validateStandalone: (pack) => this.validateManifest(pack.manifest, this.plugins, true),
+    });
+  }
+
+  installPluginInbox(req: {
+    sourcePath: string;
+    digest: string;
+    expected: string | null;
+    peer: boolean;
+  }) {
+    if (this.safeComposition || this.compositionError) throw new Error('请先退出恢复模式');
+    const scan = this.scanPluginInbox();
+    const pkg = scan.packages.find((item) => item.sourcePath === req.sourcePath);
+    if (!pkg) throw new Error('收件箱中已找不到该更新包，请刷新检测');
+    if (pkg.status !== 'ready') throw new Error(pkg.reason || '该更新包当前不可安装');
+    if (!pkg.digest || pkg.digest !== req.digest || pkg.expected !== req.expected) {
+      throw new PluginRevisionConflictError();
+    }
+    if (pkg.builtin && !req.peer) throw new Error('更新内置插件需要本机信任');
+    const job = this.desktopImports.enqueueApproved(
+      pkg.sourcePath,
+      {
+        id: pkg.reviewId,
+        directory: pkg.directory,
+        digest: pkg.digest,
+        expected: pkg.expected,
+        builtin: pkg.builtin,
+      },
+      false,
+      req.peer,
+      {
+        onStateChange: () => this.emitInboxChanged(),
+        onApplied: () => {
+          try { archiveInboxEntry(pkg.sourcePath, this.inbox.getDir()); } catch { /* Best-effort archive. */ }
+          this.notifyChange();
+        },
+      },
+    );
+    return {
+      job,
+      busy: this.isBusy(),
+      package: pkg,
+    };
+  }
+
+  cancelPluginInbox(sourcePath: string) {
+    const cancelled = this.desktopImports.cancel(sourcePath);
+    if (cancelled) this.emitInboxChanged();
+    return { cancelled };
+  }
+
+  archivePluginInbox(sourcePath: string) {
+    const archivedTo = archiveInboxEntry(sourcePath, this.inbox.getDir());
+    this.emitInboxChanged();
+    return { archivedTo };
+  }
+
+  listCustomizedBundledPlugins() {
+    return {
+      safeMode: !!this.safeComposition,
+      items: this.edits.listCustomized((id) => this.plugins.get(id)?.digest),
+    };
+  }
+
+  desktopRecoveryBatch(action: 'rollback-all' | 'reset-all') {
+    return this.serialize(async () => {
+      if (!this.bundledPluginsDir) throw new Error('当前环境没有预装插件目录');
+      if ((this.safeComposition || this.compositionError) && action !== 'reset-all') {
+        throw new Error('恢复模式只能恢复随包原版');
+      }
+      if (this.isBusy()) throw new Error('有活动轮次，请等待结束后再回退插件');
+      const result = await this.edits.recoverBatch(
+        action,
+        (id) => {
+          const old = this.plugins.get(id);
+          if (old?.info.sourceKind !== 'bundled') return undefined;
+          const dir = path.join(this.bundledPluginsDir!, id);
+          if (!fs.existsSync(dir)) return undefined;
+          const pack = readPluginPackage(dir);
+          if (pack.manifest.id !== id) return undefined;
+          return { dir, pack };
+        },
+        async (targets, commit) => {
+          const next = new Map(this.plugins);
+          for (const [id, target] of targets) {
+            const old = next.get(id);
+            if (!old) continue;
+            next.set(id, this.bundledRecord(target, old.info.enabled));
+          }
+          await this.replaceBundled(next, commit);
+        },
+      );
+      if (result.count > 0) {
+        this.notifyChange();
+        for (const id of result.ids) {
+          this.appendHostLog(id, 'info', `批量恢复 ${action} · ${this.plugins.get(id)?.digest?.slice(0, 12)}`);
+        }
+      }
+      return result;
+    });
+  }
+
+  desktopEdit(req: DesktopEditRequest, automatic = false) {
+    return this.serialize(() => this.desktopEditUnlocked(req, automatic));
+  }
+
+  private async desktopEditUnlocked(req: DesktopEditRequest, automatic = false) {
+    const { id, action } = req;
+    const old = this.plugins.get(id);
+    if (action === 'copy' && old?.packageRoot && !old.info.builtin && req.directory) {
+      const pack = readPluginPackage(old.packageRoot);
+      if (pack.digest !== old.digest || pack.manifest.id !== id) throw new PluginRevisionConflictError();
+      return { directory: exportPluginFiles(req.directory, id, pack.files) };
+    }
+    if (!/^[a-z0-9][a-z0-9._-]{0,95}$/.test(id) || old?.info.sourceKind !== 'bundled'
+        || !old.packageRoot || !old.digest || !this.bundledPluginsDir) throw new Error('找不到对应的内置插件');
+    if (action === 'status') return { ...this.edits.status(id, old.digest), safeMode: !!this.safeComposition };
+    if ((this.safeComposition || this.compositionError) && action !== 'reset') throw new Error('恢复模式只能恢复随包原版');
+    if (this.developmentRoots.has(id)) throw new Error('源码监听正在接管此插件，请在普通模式自定义');
+    if (this.isBusy() && !['copy', 'preview', 'detach'].includes(action)) {
+      if (automatic) { this.edits.schedule(id, 1000); return { pending: true }; }
+      throw new Error('有活动轮次，请等待结束后再切换插件');
+    }
+    const dir = path.join(this.bundledPluginsDir, id);
+    const pack = readPluginPackage(dir);
+    if (pack.manifest.id !== id) throw new Error('内置插件身份不匹配');
+    const result = await this.edits.change(req, { dir, pack }, { dir: old.packageRoot, digest: old.digest },
+      async (target, commit) => {
+        if (target.dir === old.packageRoot && target.pack.digest === old.digest) return commit();
+        await this.replaceBundled(new Map(this.plugins).set(id, this.bundledRecord(target, old.info.enabled)), commit);
+      });
+    if (action !== 'copy' && action !== 'preview') {
+      this.notifyChange();
+      this.appendHostLog(id, 'info', `自定义插件 ${action} · ${this.plugins.get(id)?.digest?.slice(0, 12)}`);
+    }
+    return result;
+  }
+
+  /** Only the local source launcher supplies these immutable build directories.
+   * Installed plugins and the HTTP DevMode API never acquire bundled trust. */
+  applyBundledBuild(root: string, ids: readonly string[], busy: (changedIds?: readonly string[]) => boolean): Promise<'busy' | 'unchanged' | 'applied'> {
+    return this.serialize(async () => {
+      if (this.safeComposition || this.compositionError) throw new Error('恢复模式下不能替换预装插件');
+      const next = new Map(this.plugins);
+      const changed = new Map<string, string>();
+      for (const id of ids) {
+        const old = this.plugins.get(id);
+        if (this.edits.status(id).customized) throw new Error(`请先恢复 ${id} 的随包版本，避免覆盖自定义修改`);
+        if (!/^[a-z0-9][a-z0-9._-]{0,95}$/.test(id) || old?.info.sourceKind !== 'bundled') {
+          throw new Error(`只能更新已预装的插件：${id}`);
+        }
+        const dir = path.join(root, id);
+        if (fs.realpathSync(dir) !== dir) throw new Error('开发产物目录不能是链接');
+        const pack = readPluginPackage(dir);
+        if (pack.manifest.id !== id || pack.manifest.executionMode !== old.info.executionMode) {
+          throw new Error(`插件身份或执行模式变化，请重新启动：${id}`);
+        }
+        if (pack.digest === old.digest) continue;
+        next.set(id, this.bundledRecord({ pack, dir }, old.info.enabled));
+        changed.set(id, dir);
+      }
+      if (!changed.size) return 'unchanged';
+      if (busy([...changed.keys()])) return 'busy';
+      await this.replaceBundled(next, () => {});
+      for (const [id, dir] of changed) {
+        this.developmentRoots.set(id, dir);
+        this.appendHostLog(id, 'info', `开发构建已切换 ${next.get(id)?.digest?.slice(0, 12)}`);
+      }
+      return 'applied';
+    });
+  }
+
   private async loadRegistry(): Promise<void> {
     this.hasLoadedRegistryFlag = true;
     const next = new Map<string, LoadedPluginRecord>();
+    const originals = new Map<string, LoadedPluginRecord>();
     try {
       this.composition.reload(this.getDisabledIds(), Boolean(this.safeComposition));
       this.compositionError = undefined;
@@ -808,26 +1205,26 @@ export class PluginManager {
         .sort((a, b) => a.name.localeCompare(b.name));
       for (const entry of bundledDirs) {
         if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
-        const dir = path.join(this.bundledPluginsDir, entry.name);
+        const dir = this.developmentRoots.get(entry.name) ?? path.join(this.bundledPluginsDir, entry.name);
         if (!fs.existsSync(path.join(dir, MANIFEST_FILE))) continue;
         try {
           const pack = readPluginPackage(dir);
           const enabled = this.desiredEnabled(pack.manifest.id, true);
-          next.set(pack.manifest.id, {
-            info: {
-              ...pack.manifest,
-              builtin: true,
-              sourceKind: 'bundled',
-              instanceId: pack.manifest.id,
-              enabled,
-              sourcePath: null,
-              hasRuntimeHook: Boolean(pack.manifest.contributes.hooks?.length),
-              loadError: null,
-              packageDigest: pack.digest,
-            },
-            packageRoot: dir,
-            digest: pack.digest,
-          });
+          const id = pack.manifest.id;
+          const baseline = this.bundledRecord({ pack, dir }, enabled);
+          next.set(id, baseline);
+          if (!this.safeComposition && !this.compositionError && !this.developmentRoots.has(id)) {
+            try {
+              const custom = this.edits.restore(pack);
+              if (custom) {
+                originals.set(id, baseline);
+                next.set(id, this.bundledRecord(custom, enabled));
+              }
+            } catch (error) {
+              this.edits.fail(id, error);
+              this.appendHostLog(id, 'error', '已使用随包原版 ' + String(error));
+            }
+          }
         } catch (error) {
           this.appendHostLog(entry.name, 'error', `预装插件加载失败: ${error instanceof Error ? error.message : String(error)}`);
         }
@@ -850,7 +1247,8 @@ export class PluginManager {
         }
         if (next.has(pack.manifest.id)) throw new Error('插件 ID 重复');
         if (this.devWatcher.has(pack.manifest.id)) continue; // do not initialize the shadowed package
-        this.validateManifest(pack.manifest, next);
+        const peer = !!(pointer?.currentLocal && pointer.currentTrusted && pointer.currentDigest === pack.digest);
+        this.validateManifest(pack.manifest, next, peer);
         if (pointer?.currentDigest === pack.digest && requiresPluginTrust(manifest) && !pointer.currentTrusted) {
           // Keep a verified snapshot discoverable, but expose no executable
           // contributions or runtime until the user previews and accepts it.
@@ -866,6 +1264,7 @@ export class PluginManager {
         this.checkPackageTrust(pack, pointer?.currentDigest, pointer?.currentTrusted);
         const enabled = this.desiredEnabled(pack.manifest.id, false);
         const record = await this.prepare(pack, directory, root, enabled, Boolean(pointer?.previous));
+        if (peer) record.info.desktopPeer = true;
         next.set(pack.manifest.id, record);
       } catch (error) {
         const previous = [...this.plugins.values()].find((record) => record.info.sourcePath === root);
@@ -925,6 +1324,16 @@ export class PluginManager {
     else this.devWatcher.startAllWatchers();
 
     await this.activate(next);
+    const restored = new Map(this.plugins);
+    for (const [id, baseline] of originals) {
+      if (this.enabledInstanceIds(id).some(instance => this.host.status(instance)?.state === 'FAILED')) {
+        this.edits.fail(id, '自定义版本启动失败，已使用随包原版');
+        restored.set(id, baseline);
+        originals.delete(id);
+      }
+    }
+    if ([...restored].some(([id, record]) => record !== this.plugins.get(id))) await this.activate(restored);
+    this.edits.watch(new Set(originals.keys()));
   }
 
   private tryPrevious(root: string): string | undefined {
@@ -947,14 +1356,12 @@ export class PluginManager {
       const { info, digest, packageRoot } = pkg;
       const enabled = !entry.disabled && !info.requiresReconfirmation && (!info.loadError || Boolean(packageRoot)) &&
         (!this.safeComposition || info.builtin);
-      const trustedLocal = Boolean(
-        info.devTrustedLocal || (info.sourceKind === 'bundled' && BUNDLED_TRUSTED_LOCAL_IDS.has(info.id)),
-      );
+      const trustedLocal = hasLocalTrust(info);
       const isInProcessPackage = Boolean(
         info.main &&
         packageRoot &&
         info.executionMode === 'in-process' &&
-        (info.sourceKind === 'bundled' || info.devTrustedLocal),
+        trustedLocal,
       );
       const revision = JSON.stringify([
         digest,
@@ -993,7 +1400,11 @@ export class PluginManager {
           config: { ...this.getInstanceConfig?.(entry.id), ...entry.config },
           apply: async (ctx: HostPluginContext, cfg: Readonly<Record<string, unknown>>) => {
             this.loadedInProcessEntries.add(entryFile);
-            const mod = (await import(pathToFileURL(entryFile).href)) as {
+            const url = pathToFileURL(entryFile);
+            // A full rescan can find new bytes at the same URL. Development builds
+            // also change the directory so imports of sibling modules are fresh.
+            if (digest) url.searchParams.set('revision', digest);
+            const mod = (await import(url.href)) as {
               apply?: (c: HostPluginContext, config: Readonly<Record<string, unknown>>) => void | Promise<void>;
               default?: { apply?: (c: HostPluginContext, config: Readonly<Record<string, unknown>>) => void | Promise<void> } | ((c: HostPluginContext, config: Readonly<Record<string, unknown>>) => void | Promise<void>);
             };
@@ -1124,7 +1535,7 @@ export class PluginManager {
     return record;
   }
 
-  validateManifest(manifest: PluginManifest, occupied = this.plugins): void {
+  validateManifest(manifest: PluginManifest, occupied = this.plugins, desktopPeer = false): void {
     const normalized = normalizePluginManifest(manifest);
     if (manifest.id.startsWith('core.') || manifest.id.startsWith('broken.')) throw new Error('插件 ID 使用了保留前缀');
     for (const service of normalized.provides ?? []) {
@@ -1132,7 +1543,7 @@ export class PluginManager {
         throw new PluginApiError('E_PERMISSION_DENIED', `服务 ${service} 为内置核心服务，不允许第三方提供`);
       }
       if (isBuiltinPublicService(service)) {
-        if (!normalized.permissions?.includes(`service:provide:${service}`)) {
+        if (!desktopPeer && !normalized.permissions?.includes(`service:provide:${service}`)) {
           throw new PluginApiError('E_PERMISSION_DENIED', `替换公共服务 ${service} 必须在 permissions 中声明 service:provide:${service}`);
         }
       } else if (!isPeerContractName(service) && !isThirdPartyCustomServiceName(service)) {
@@ -1224,6 +1635,13 @@ export class PluginManager {
     return this.getInstancePackageRoot(pluginId);
   }
 
+  // During a hot swap the old instance can already be stopped while the
+  // candidate is still starting. Resolve UI assets only from a settled instance.
+  async getPluginUiRoot(id: string) {
+    if (this.switchingBundled && !this.isInstanceEnabled(id)) await this.switchingBundled;
+    return this.getPluginPackageRoot(id);
+  }
+
   getDataPanel(pluginId: string, panelId: string) {
     const plugin = this.plugins.get(pluginId)?.info;
     if (!plugin || !this.isPluginEnabled(pluginId)) return undefined;
@@ -1240,10 +1658,7 @@ export class PluginManager {
     const providedContracts = this.host.listServiceProviders()
       .filter((p) => p.instanceId === instanceId)
       .map(({ contract, version, metadata }) => ({ contract, version, ...(metadata ? { metadata } : {}) }));
-    const isInProcessBundled = Boolean(info.executionMode === 'in-process' && info.sourceKind === 'bundled');
-    const isTrustedLocal = Boolean(
-      isInProcessBundled || info.devTrustedLocal || (info.sourceKind === 'bundled' && BUNDLED_TRUSTED_LOCAL_IDS.has(info.id)),
-    );
+    const isTrustedLocal = hasLocalTrust(info);
     const runtimeMode = isTrustedLocal ? 'trusted-local' :
       (info.main || info.entry) ? 'isolated' : 'declarative';
     return {
@@ -1316,8 +1731,7 @@ export class PluginManager {
   /** Raw desktop resource services are reserved to bundled/trusted-local pages, not sandboxed plugin pages. */
   isTrustedLocalUiCaller(instanceId: string): boolean {
     const info = (this.instances.get(instanceId) ?? this.plugins.get(instanceId))?.info;
-    return Boolean(info?.devTrustedLocal || (info?.sourceKind === 'bundled'
-      && (info.executionMode === 'in-process' || BUNDLED_TRUSTED_LOCAL_IDS.has(info.id))));
+    return !!info && hasLocalTrust(info);
   }
 
   isInstanceEnabled(instanceId: string): boolean {
@@ -1382,8 +1796,9 @@ export class PluginManager {
         }
         const occupied = new Map(this.plugins);
         occupied.delete(pluginId);
-        this.validateManifest(pack.manifest, occupied);
+        this.validateManifest(pack.manifest, occupied, record.info.desktopPeer);
         candidate = await this.prepare(pack, record.packageRoot, record.info.sourcePath!, true, Boolean(record.info.canRollback));
+        if (record.info.desktopPeer) candidate.info.desktopPeer = true;
         if (record.info.devMode) {
           candidate.info.devMode = true;
           candidate.info.devSourceDir = record.info.devSourceDir;
@@ -1499,14 +1914,19 @@ export class PluginManager {
       .map(([instanceId]) => instanceId);
   }
 
-  installPlugin(req: InstallPluginRequest): Promise<InstalledPluginInfo[]> {
+  installPlugin(req: InstallPluginRequest, review?: DesktopReview): Promise<InstalledPluginInfo[]> {
     return this.serialize(async () => {
       if (this.safeComposition || this.compositionError) throw new PluginApiError('E_NOT_SUPPORTED', '请恢复组合配置并正常启动后安装插件');
       const pack = await this.resolveInstallPackageAsync(req);
+      if (review) {
+        if (this.isBusy()) throw new Error('请等待活动轮次结束后更新插件');
+        if (req.mode !== 'local_dir' || req.dirPath !== review.directory || review.id !== pack.manifest.id ||
+            review.digest !== pack.digest || review.expected !== req.expectedInstalledDigest) throw new PluginRevisionConflictError();
+      }
       if (req.expectedDigest && req.expectedDigest !== pack.digest) throw new Error('插件文件已更改，请重新预览');
       const trusted = requiresPluginTrust(pack.manifest);
       if (trusted && (!req.trustCode || !req.expectedDigest)) throw new Error('请预览并确认信任此插件包');
-      this.validateManifest(pack.manifest);
+      this.validateManifest(pack.manifest, this.plugins, !!review);
       const id = pack.manifest.id;
       this.appendHostLog(id, 'info', `正在安装插件 v${pack.manifest.version} (${req.mode})`);
       const old = this.checkInstalledDigest(id, req.expectedInstalledDigest);
@@ -1528,7 +1948,7 @@ export class PluginManager {
       // A no-op reimport must not rotate an older, distinct rollback revision.
       // Still verify the installed bytes: a damaged copy must remain repairable.
       if (sameRevision && old?.packageRoot && !old.info.loadError && old.digest === pack.digest &&
-          (!trusted || pointer.currentTrusted) && old.packageRoot === revisionDirectory(root, pointer.current)) {
+          (!review || pointer.currentLocal) && (!trusted || pointer.currentTrusted) && old.packageRoot === revisionDirectory(root, pointer.current)) {
         try {
           if (readPluginPackage(old.packageRoot, old.digest).digest === pack.digest) return this.listInstalled();
         } catch { /* replace the damaged copy with the reviewed package below */ }
@@ -1541,6 +1961,7 @@ export class PluginManager {
       const previous = sameRevision ? pointer.previous : pointer?.current ?? (legacy ? writeRevision(root, legacy.files) : undefined);
       const previousDigest = sameRevision ? pointer.previousDigest : pointer?.currentDigest ?? old?.digest ?? legacy?.digest;
       const previousTrusted = sameRevision ? pointer.previousTrusted : pointer?.currentTrusted;
+      const previousLocal = sameRevision ? pointer.previousLocal : pointer?.currentLocal;
       const enabled = this.desiredEnabled(id, false);
       let candidate: LoadedPluginRecord | undefined;
       let revision: string | undefined;
@@ -1551,6 +1972,7 @@ export class PluginManager {
         const saved = readPluginPackage(directory, pack.digest);
         if (saved.digest !== pack.digest) throw new PluginApiError('E_CONFLICT', '待安装插件包内容发生变化');
         candidate = await this.prepare(saved, directory, root, enabled, Boolean(previous));
+        if (review) candidate.info.desktopPeer = true;
         this.isolated?.clearCrashHistory(id);
         const next = new Map(previousRecords);
         for (const [otherId, record] of next) {
@@ -1579,7 +2001,8 @@ export class PluginManager {
           }
         }
         writeRevisionPointer(root, { current: revision, previous, currentDigest: candidate.digest,
-          previousDigest, currentTrusted: trusted, previousTrusted });
+          previousDigest, currentTrusted: trusted || !!review, previousTrusted,
+          currentLocal: !!review, previousLocal });
       } catch (error) {
         if (candidate?.runtime !== old?.runtime) candidate?.runtime?.retire();
         if (activating) {
@@ -1610,6 +2033,11 @@ export class PluginManager {
       }
       const previousRecords = new Map(this.plugins);
       const current = previousRecords.get(id);
+      if (current?.info.sourceKind === 'bundled' && this.edits.status(id, current.digest).customized) {
+        const action = this.safeComposition || this.compositionError ? 'reset' : 'rollback';
+        await this.desktopEditUnlocked({ action, id });
+        return this.listInstalled();
+      }
       const root = current?.info.sourcePath;
       const pointer = root ? readRevisionPointer(root) : undefined;
       if (!root || !pointer?.previous) throw new Error('没有可回退的版本');
@@ -1623,12 +2051,14 @@ export class PluginManager {
       this.checkPackageTrust(pack, pointer.previousDigest, pointer.previousTrusted);
       const occupied = new Map(previousRecords);
       occupied.delete(id);
-      this.validateManifest(pack.manifest, occupied);
+      const peer = !!(pointer.previousLocal && pointer.previousTrusted && pointer.previousDigest === pack.digest);
+      this.validateManifest(pack.manifest, occupied, peer);
       const currentPackage = current?.runtime && current.packageRoot ? readPluginPackage(current.packageRoot, current.digest) : undefined;
       if (currentPackage && currentPackage.digest !== current?.digest) {
         throw new Error('当前版本文件已变更，请在安全模式中回退');
       }
       const candidate = await this.prepare(pack, directory, root, this.desiredEnabled(pack.manifest.id, false), true);
+      if (peer) candidate.info.desktopPeer = true;
       this.isolated?.clearCrashHistory(id);
       try {
         await this.activate(new Map(previousRecords).set(id, candidate));
@@ -1638,7 +2068,8 @@ export class PluginManager {
         }
         writeRevisionPointer(root, { current: pointer.previous, previous: pointer.current,
           currentDigest: pack.digest, previousDigest: pointer.currentDigest,
-          currentTrusted: pointer.previousTrusted, previousTrusted: pointer.currentTrusted });
+          currentTrusted: pointer.previousTrusted, previousTrusted: pointer.currentTrusted,
+          currentLocal: pointer.previousLocal, previousLocal: pointer.currentLocal });
       } catch (error) {
         candidate.runtime?.retire();
         if (currentPackage && current?.packageRoot) {
@@ -1711,12 +2142,13 @@ export class PluginManager {
     if (pack.manifest.id !== link.id || (link.current && pack.digest !== link.current.digest)) {
       throw new PluginApiError('E_CONFLICT', '开发插件的 ID 或保存版本摘要不匹配');
     }
-    if (link.trustedLocal && (!pack.manifest.main || !link.current)) {
-      throw new PluginApiError('E_NOT_SUPPORTED', '可信本地运行须使用带 main 的代码插件');
+    if (link.trustedLocal && !link.current) {
+      throw new PluginApiError('E_NOT_SUPPORTED', '可信本地运行须使用已确认的代码快照');
     }
-    this.validateManifest(pack.manifest, new Map(occupied));
+    this.validateManifest(pack.manifest, new Map(occupied), link.desktopPeer);
     const record = await this.prepare(pack, directory, link.dirPath, enabled, Boolean(link.previous));
-    Object.assign(record.info, { devMode: true, devSourceDir: link.dirPath, devTrustedLocal: link.trustedLocal });
+    Object.assign(record.info, { devMode: true, devSourceDir: link.dirPath, devTrustedLocal: link.trustedLocal,
+      desktopPeer: !!link.desktopPeer && !!link.trustedLocal });
     return record;
   }
 
@@ -1770,28 +2202,37 @@ export class PluginManager {
     if (link.previous) this.removeRevision(root, link.previous.revision);
   }
 
-  linkDevPlugin(dirPath: string, trustedId?: string): Promise<InstalledPluginInfo[]> {
+  linkDevPlugin(dirPath: string, trustedId?: string, review?: DesktopReview): Promise<InstalledPluginInfo[]> {
     return this.serialize(async () => {
       if (this.safeComposition || this.compositionError) throw new PluginApiError('E_NOT_SUPPORTED', '请恢复组合配置并正常启动后关联开发插件');
       const resolvedDir = fs.realpathSync(dirPath);
       const pack = readPluginPackage(resolvedDir);
       const id = pack.manifest.id;
+      if (review) {
+        if (trustedId && this.isBusy()) throw new Error('请等待活动轮次结束后关联插件');
+        if (review.id !== id || pack.digest !== review.digest || review.directory !== resolvedDir) throw new PluginRevisionConflictError();
+        this.checkInstalledDigest(id, review.expected);
+      }
+      if (this.plugins.get(id)?.info.builtin) throw new Error('请通过桌面插件详情自定义内置插件');
       if (trustedId && (trustedId !== id || resolvedDir !== dirPath)) {
         throw new PluginApiError('E_CONFLICT', '开发目录或插件 ID 已变更，请重新确认信任');
       }
-      if (trustedId && !this.isolated) throw new PluginApiError('E_NOT_SUPPORTED', '当前宿主未启用代码插件进程');
-      this.validateManifest(pack.manifest);
+      if (trustedId && !this.isolated && pack.manifest.main && pack.manifest.executionMode !== 'in-process') throw new PluginApiError('E_NOT_SUPPORTED', '当前宿主未启用代码插件进程');
       const existing = this.devWatcher.get(id);
       const sameSource = existing?.dirPath === resolvedDir ? existing : undefined;
-      const trustedLocal = Boolean(trustedId || sameSource?.trustedLocal);
-      const link: DevPluginLink = { ...sameSource, id, dirPath: resolvedDir, linkedAt: Date.now(), trustedLocal };
-      if (sameSource?.current?.digest === pack.digest && sameSource.trustedLocal === trustedLocal) {
+      const desktopPeer = review ? !!trustedId : !!sameSource?.desktopPeer;
+      this.validateManifest(pack.manifest, this.plugins, desktopPeer);
+      const trustedLocal = Boolean(trustedId || (!review && sameSource?.trustedLocal));
+      const link: DevPluginLink = { ...(desktopPeer && !sameSource?.desktopPeer ? {} : sameSource),
+        id, dirPath: resolvedDir, linkedAt: Date.now(), trustedLocal, desktopPeer };
+      if (link.current?.digest === pack.digest && sameSource?.trustedLocal === trustedLocal) {
         await this.activateDevRevision(link);
       } else {
         await this.stageDevRevision(link, pack);
       }
       if (!sameSource && existing) this.removeDevRevisions(existing);
       this.appendHostLog(id, 'info', `已关联${trustedLocal ? '可信本地' : ''}开发目录: ${resolvedDir}`);
+      this.notifyChange();
       return this.listInstalled();
     });
   }
@@ -1801,6 +2242,11 @@ export class PluginManager {
       if (this.safeComposition || this.compositionError) throw new PluginApiError('E_NOT_SUPPORTED', '请恢复组合配置并正常启动后重载开发插件');
       const link = this.devWatcher.get(id);
       if (!link) throw new PluginApiError('E_INVALID_INPUT', `插件 ${id} 未处于开发模式`);
+      if(link.desktopPeer&&this.isBusy()) {
+        if(force)throw Error('请等待活动轮次结束后重载');
+        this.devWatcher.defer(id);
+        return this.listInstalled();
+      }
       try {
         if (!this.desiredEnabled(id, false)) return this.listInstalled();
         if (fs.realpathSync(link.dirPath) !== link.dirPath) {
@@ -1833,12 +2279,12 @@ export class PluginManager {
     return this.serialize(async () => {
       const link = this.devWatcher.get(id);
       if (!link?.trustedLocal) throw new PluginApiError('E_INVALID_INPUT', '插件未获得可信本地授权');
-      this.devWatcher.set({ ...link, trustedLocal: false });
+      this.devWatcher.set({ ...link, trustedLocal: false, desktopPeer: false });
       const next = new Map(this.plugins);
       const record = next.get(id);
       if (record) {
         this.isolated?.clearCrashHistory(id);
-        next.set(id, { ...record, info: { ...record.info, devTrustedLocal: false } });
+        next.set(id, { ...record, info: { ...record.info, devTrustedLocal: false, desktopPeer:false } });
         await this.activate(next);
         await this.isolated?.awaitPendingDisposals();
       }
@@ -1916,7 +2362,10 @@ export class PluginManager {
   }
 
   async close(): Promise<void> {
+    this.inbox.close();
+    this.desktopImports.close();
     this.devWatcher.close();
+    this.edits.close();
     await this.mutation;
     for (const record of this.plugins.values()) record.runtime?.retire();
     await this.isolated?.close();

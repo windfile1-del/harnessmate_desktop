@@ -41,6 +41,8 @@ import {
   ResolveNativeRequestResponseSchema,
   UpsertAgyInstanceRequestSchema,
   asBindingGeneration,
+  asActivityId,
+  asNativeAgentId,
   asRuntimeId,
   asWorkflowId,
   type AgyAuthState,
@@ -57,7 +59,7 @@ import type { KernelDatabase } from '../../db/kernel-db.js';
 import type { Session } from '@harnessmate/protocol';
 import { listAgySessionArtifacts, readAgySessionArtifact } from '../../harnesses/agy/agy-artifacts.js';
 import { AgyAuthService } from '../../harnesses/agy/agy-auth-service.js';
-import { listAgySubagentRecords, readAgySubagentDetail } from '../../harnesses/agy/agy-child-work.js';
+import { listAgySubagentRecords, readAgyDiskSwarmSnapshot, readAgySubagentDetail } from '../../harnesses/agy/agy-child-work.js';
 import { AgyAdapter, createAgyDriverFactory } from '../../harnesses/agy/agy-driver.js';
 import { collectAgyEcosystemSnapshot } from '../../harnesses/agy/agy-ecosystem.js';
 import { resolveAgyProfileDirectories } from '../../harnesses/agy/agy-profile-manager.js';
@@ -366,7 +368,7 @@ export function createAgyDriverPlugin(
 
       // Managed adapters and local profile store for THIS plugin instance
       const activeHandles = new Set<AdapterSessionHandle>();
-      const registeredEntries = new Map<string, { harnessId: string; profileInstanceId: string; adapter: HarnessAdapter }>();
+      const registeredEntries = new Map<string, { harnessId: string; profileInstanceId: string; adapter: HarnessAdapter; stopWarmup?: () => void }>();
       const localProfiles = new Map<string, AgyProfileConfig>();
       const preparedHooksByRef = new Map<string, NativeRuntimeHooks>();
       const acknowledgedSettlements = new Set<string>();
@@ -432,7 +434,13 @@ export function createAgyDriverPlugin(
             enabled: opts.instanceConfig?.enabled ?? opts.profile?.enabled ?? true,
           },
         });
+        registeredEntries.get(opts.harnessId)?.stopWarmup?.();
+        const enabled = opts.instanceConfig?.enabled ?? opts.profile?.enabled ?? true;
+        const stopWarmup = enabled && wrapped instanceof AgyAdapter
+          ? wrapped.startOfficialAcpWorkerWarmup()
+          : undefined;
         registeredEntries.set(opts.harnessId, {
+          stopWarmup,
           harnessId: opts.harnessId,
           profileInstanceId: opts.profileInstanceId,
           adapter: wrapped,
@@ -816,7 +824,168 @@ export function createAgyDriverPlugin(
           const resolved = await resolveSessionOrError(sessionId);
           if (!resolved.ok) return resolved.error;
           const targetHarnessId = harnessId ?? resolved.session.harnessId;
-          const projection = nativeRegistry.getProjectionForSession(resolved.session.id, targetHarnessId);
+          let projection = nativeRegistry.getProjectionForSession(resolved.session.id, targetHarnessId);
+
+          // Hydrate read-only snapshot projection from disk & live handle state when native runtime is enabled
+          if (projection.enabled && resolved.adapter) {
+            const hasLiveHandle = [...activeHandles].some(
+              (h) => h.nativeSessionId && h.nativeSessionId === resolved.session.nativeSessionId,
+            );
+            const effectiveStatus =
+              projection.status === 'attached' || hasLiveHandle || resolved.session.status === 'running'
+                ? 'attached'
+                : resolved.session.nativeSessionId
+                  ? 'attached'
+                  : projection.status;
+            const nowMs = Date.now();
+            const nativeSessionId = resolved.session.nativeSessionId;
+            const agents = [...projection.agents];
+            const relations = [...projection.relations];
+            const workflows = [...projection.workflows];
+            const rootAgentId = asNativeAgentId(`root:${resolved.session.id}`);
+            const rootEv = {
+              sourceKind: 'native_snapshot' as const,
+              freshness: 'snapshot' as const,
+              observedAt: nowMs,
+            };
+
+            if (agents.length === 0) {
+              agents.push({
+                id: rootAgentId,
+                lineage: 'confirmed',
+                role: { kind: 'known', value: 'Coordinator', evidence: rootEv },
+                label: { kind: 'known', value: '主 Agent', evidence: rootEv },
+                foreground: {
+                  kind: 'known',
+                  value: resolved.session.status === 'running' ? 'running' : 'idle',
+                  evidence: rootEv,
+                },
+                status: {
+                  kind: 'known',
+                  value: resolved.session.status === 'running' ? 'running' : 'waiting',
+                  evidence: rootEv,
+                },
+                launchWorkIds: [],
+                revision: 1,
+              });
+            }
+
+            if (nativeSessionId) {
+              try {
+                const launchCtx = resolved.adapter.getLaunchContextSync();
+                const diskSubs = listAgySubagentRecords(launchCtx.appDataPath, nativeSessionId);
+                const existingAgentIds = new Set(agents.map((a) => String(a.id)));
+                const parentId = agents[0]?.id ?? rootAgentId;
+
+                for (const sub of diskSubs) {
+                  const safeRawId = (sub.conversationId || sub.id).replace(/[^a-zA-Z0-9_.:-]/g, '_');
+                  const subAgentId = asNativeAgentId(safeRawId.match(/^[a-zA-Z0-9]/) ? safeRawId : `sub_${safeRawId}`);
+                  if (!existingAgentIds.has(String(subAgentId))) {
+                    existingAgentIds.add(String(subAgentId));
+                    const stRaw = sub.status.toLowerCase();
+                    const workVal =
+                      stRaw.includes('running') || stRaw.includes('alive')
+                        ? ('running' as const)
+                        : stRaw.includes('kill') || stRaw.includes('stop') || stRaw.includes('cancel')
+                          ? ('cancelled' as const)
+                          : stRaw.includes('fail') || stRaw.includes('error')
+                            ? ('failed' as const)
+                            : ('waiting' as const);
+                    const subEv = {
+                      sourceKind: 'native_snapshot' as const,
+                      freshness: 'snapshot' as const,
+                      observedAt: sub.updatedAt ?? nowMs,
+                    };
+                    const displayLabel = (sub.swarmRosterName || sub.role || sub.typeName || sub.id.slice(0, 10)).slice(0, 160);
+                    agents.push({
+                      id: subAgentId,
+                      lineage: 'confirmed',
+                      role: {
+                        kind: 'known',
+                        value: (sub.role || sub.typeName || 'subagent').slice(0, 160),
+                        evidence: subEv,
+                      },
+                      label: {
+                        kind: 'known',
+                        value: displayLabel,
+                        evidence: subEv,
+                      },
+                      foreground: {
+                        kind: 'known',
+                        value: workVal === 'running' ? 'running' : 'idle',
+                        evidence: subEv,
+                      },
+                      status: {
+                        kind: 'known',
+                        value: workVal,
+                        evidence: subEv,
+                      },
+                      launchWorkIds: [],
+                      revision: 1,
+                    });
+                    relations.push({
+                      parentAgentId: parentId,
+                      childAgentId: subAgentId,
+                      confidence: 'snapshot_confirmed',
+                      evidence: subEv,
+                    });
+                  }
+                }
+
+                const diskSwarm = readAgyDiskSwarmSnapshot(launchCtx.appDataPath, nativeSessionId);
+                if (diskSwarm && !workflows.some((w) => w.detail.kind === 'swarm')) {
+                  const safeSwarmId = diskSwarm.swarmId.replace(/[^a-zA-Z0-9_.:-]/g, '_');
+                  const swarmWfId = asWorkflowId(`swarm:${safeSwarmId}`);
+                  const workerIds = diskSwarm.members
+                    .filter((m) => m.role !== 'coordinator')
+                    .map((m) => {
+                      const cid = (m.conversationId || m.name).replace(/[^a-zA-Z0-9_.:-]/g, '_');
+                      return asNativeAgentId(cid.match(/^[a-zA-Z0-9]/) ? cid : `w_${cid}`);
+                    });
+                  const anyRunning = diskSwarm.members.some(
+                    (m) => !m.killed && m.phase.toLowerCase() === 'running',
+                  );
+                  const swarmEv = {
+                    sourceKind: 'native_snapshot' as const,
+                    freshness: 'snapshot' as const,
+                    observedAt: nowMs,
+                  };
+                  workflows.push({
+                    id: swarmWfId,
+                    originActivityId: asActivityId(`act:${resolved.session.id}`),
+                    state: {
+                      kind: 'known',
+                      value: anyRunning ? 'running' : 'waiting',
+                      evidence: swarmEv,
+                    },
+                    revision: Math.max(1, diskSwarm.totalBoardMessages),
+                    detail: {
+                      kind: 'swarm',
+                      objective: (diskSwarm.goal?.line || diskSwarm.title || '').slice(0, 1000) || undefined,
+                      coordinatorId: parentId,
+                      workerIds,
+                      board: {
+                        kind: 'known',
+                        value: diskSwarm.board.length > 0 ? 'available' : 'upstream_limited',
+                        evidence: swarmEv,
+                      },
+                    },
+                  });
+                }
+              } catch {
+                // Non-fatal disk read error
+              }
+            }
+
+            projection = {
+              ...projection,
+              status: effectiveStatus,
+              agents,
+              relations,
+              workflows,
+            };
+          }
+
           const snapshot = NativeSnapshotResponseSchema.parse({
             schemaVersion: AGY_NATIVE_CONTRACT_VERSION,
             contractRevision: AGY_NATIVE_CONTRACT_REVISION,
@@ -882,7 +1051,7 @@ export function createAgyDriverPlugin(
           const projection = nativeRegistry.getProjectionForSession(resolved.session.id, resolved.session.harnessId);
           const flags = nativeRegistry.getFeatureFlags();
           const reader = flags.enabled ? nativeRegistry.getTimelineReaderPort() : null;
-          const page = reader
+          let page = reader
             ? reader.readTimeline({
                 binding: projection.binding,
                 scopeKind,
@@ -899,6 +1068,52 @@ export function createAgyDriverPlugin(
                   ? 'timeline_reader_unregistered'
                   : 'native_runtime_disabled',
               };
+          if (
+            flags.enabled &&
+            scopeKind === 'agent' &&
+            page.items.length === 0 &&
+            resolved.adapter &&
+            resolved.session.nativeSessionId
+          ) {
+            try {
+              const launchCtx = resolved.adapter.getLaunchContextSync();
+              const detail = readAgySubagentDetail(launchCtx.appDataPath, resolved.session.nativeSessionId, scopeId);
+              const detailMessages = detail?.messages ?? [];
+              if (detail && detailMessages.length > 0) {
+                const nowMs = Date.now();
+                const lim = Math.min(limit ?? 100, detailMessages.length);
+                const slice = detailMessages.slice(-lim);
+                page = {
+                  revision: detailMessages.length,
+                  items: slice.map((m, idx) => {
+                    const ts = m.createdAt ? Date.parse(m.createdAt) || nowMs : nowMs;
+                    const toolTitle = m.toolCalls?.[0]?.name ? `工具: ${m.toolCalls[0].name}` : undefined;
+                    return {
+                      entryId: `disk_${m.stepIndex}_${idx}`,
+                      seq: idx + 1,
+                      timestamp: ts,
+                      kind: m.role === 'tool' ? ('tool' as const) : ('assistant_text' as const),
+                      actorKind: m.role === 'user' ? ('user' as const) : ('child' as const),
+                      actorId: scopeId.slice(0, 128),
+                      actorLabel: (detail.swarmRosterName || detail.role || detail.typeName || scopeId).slice(0, 160),
+                      ...(toolTitle ? { title: toolTitle } : {}),
+                      text: m.text.slice(0, 8192),
+                      truncated: m.text.length > 8192,
+                      evidence: {
+                        sourceKind: 'native_snapshot' as const,
+                        freshness: 'snapshot' as const,
+                        observedAt: ts,
+                      },
+                    };
+                  }),
+                  nextPageToken: null,
+                  hasMore: false,
+                };
+              }
+            } catch {
+              // Non-fatal disk timeline read error
+            }
+          }
           const validated = NativeTimelineResponseSchema.parse({
             schemaVersion: AGY_NATIVE_CONTRACT_VERSION,
             binding: projection.binding,
@@ -924,7 +1139,7 @@ export function createAgyDriverPlugin(
           const parsedWorkflowId = asWorkflowId(workflowId);
           const flags = nativeRegistry.getFeatureFlags();
           const reader = flags.enabled ? nativeRegistry.getWorkflowResourceReaderPort() : null;
-          const page = reader
+          let page = reader
             ? reader.readWorkflowResource({
                 binding: projection.binding,
                 workflowId: parsedWorkflowId,
@@ -942,6 +1157,54 @@ export function createAgyDriverPlugin(
                 nextPageToken: null,
                 hasMore: false,
               };
+
+          // Fallback to real read-only disk Swarm board.jsonl when in-memory reader has no board feed
+          if (
+            flags.enabled &&
+            parsedResource.data === 'board' &&
+            (!page.available || page.items.length === 0) &&
+            resolved.adapter &&
+            resolved.session.nativeSessionId
+          ) {
+            try {
+              const launchCtx = resolved.adapter.getLaunchContextSync();
+              const diskSwarm = readAgyDiskSwarmSnapshot(launchCtx.appDataPath, resolved.session.nativeSessionId);
+              if (diskSwarm && diskSwarm.board.length > 0) {
+                const nowMs = Date.now();
+                const memberByName = new Map(diskSwarm.members.map((m) => [m.name, m]));
+                page = {
+                  revision: diskSwarm.totalBoardMessages,
+                  available: true,
+                  items: diskSwarm.board.map((msg) => {
+                    const authorMember = memberByName.get(msg.agent);
+                    const rawAuthorCid = authorMember?.conversationId?.replace(/[^a-zA-Z0-9_.:-]/g, '_');
+                    const authorAgentId = rawAuthorCid
+                      ? asNativeAgentId(rawAuthorCid.match(/^[a-zA-Z0-9]/) ? rawAuthorCid : `w_${rawAuthorCid}`)
+                      : undefined;
+                    const createdAt = msg.time ? Date.parse(msg.time) || nowMs : nowMs;
+                    return {
+                      kind: 'board_post' as const,
+                      postId: `board_${msg.seq}`,
+                      ...(authorAgentId ? { authorAgentId } : {}),
+                      authorLabel: `${msg.agent}${msg.kind ? ` · ${msg.kind}` : ''}`.slice(0, 120),
+                      summary: msg.text.slice(0, 4000),
+                      truncated: msg.text.length > 4000,
+                      createdAt,
+                      evidence: {
+                        sourceKind: 'native_snapshot' as const,
+                        freshness: 'snapshot' as const,
+                        observedAt: createdAt,
+                      },
+                    };
+                  }),
+                  nextPageToken: null,
+                  hasMore: false,
+                };
+              }
+            } catch {
+              // ignore disk fallback errors
+            }
+          }
           const validated = NativeWorkflowResourceResponseSchema.safeParse({
             schemaVersion: AGY_NATIVE_CONTRACT_VERSION,
             binding: projection.binding,
@@ -1481,12 +1744,14 @@ export function createAgyDriverPlugin(
             return peerErr('UNSUPPORTED_ACTION', 'Session is not bound to an AGY adapter');
           }
           if (!resolved.session.nativeSessionId) {
-            return peerOk({ subagents: [] });
+            return peerOk({ subagents: [], swarm: null } as unknown as { subagents: Array<Record<string, unknown>> });
           }
           const launchCtx = resolved.adapter.getLaunchContextSync();
+          const swarm = readAgyDiskSwarmSnapshot(launchCtx.appDataPath, resolved.session.nativeSessionId);
           return peerOk({
             subagents: listAgySubagentRecords(launchCtx.appDataPath, resolved.session.nativeSessionId) as unknown as Array<Record<string, unknown>>,
-          });
+            ...(swarm ? { swarm: swarm as unknown as Record<string, unknown> } : { swarm: null }),
+          } as unknown as { subagents: Array<Record<string, unknown>> });
         },
 
         async readSubagentDetail({ sessionId, subagentId }) {
@@ -1814,6 +2079,7 @@ export function createAgyDriverPlugin(
               profile,
             });
           } else {
+            registeredEntries.get(profile.instanceId)?.stopWarmup?.();
             registeredEntries.delete(profile.instanceId);
             params.registry.unregisterProviderDriver(providerInstanceId, 'agy', profile.instanceId);
           }
@@ -1856,6 +2122,7 @@ export function createAgyDriverPlugin(
             params.config.agyProfiles.splice(idx, 1);
             params.onConfigSave?.();
           }
+          registeredEntries.get(profileInstanceId)?.stopWarmup?.();
           registeredEntries.delete(profileInstanceId);
           params.registry.unregisterProviderDriver(providerInstanceId, 'agy', profileInstanceId);
           params.onUsageCacheInvalidate?.(profileInstanceId);
@@ -2027,6 +2294,7 @@ export function createAgyDriverPlugin(
         }
         activeHandles.clear();
         params.registry.unregisterProviderDriver(providerInstanceId);
+        for (const entry of registeredEntries.values()) entry.stopWarmup?.();
         registeredEntries.clear();
       });
     },

@@ -180,6 +180,7 @@ export interface CollaborationBridgePort {
     binding: Parameters<NonNullable<CollaborationBridgePort['compileContext']>>[0]['binding'];
     upToSeq: number;
     excludeTurnId: string;
+    currentUserText?: string;
     omitHandoff?: boolean;
   }): Promise<CompiledContextPacket | null>;
   compileContext?(params: {

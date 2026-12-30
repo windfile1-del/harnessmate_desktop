@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { CommandEvidenceV1Schema } from '@harnessmate/protocol';
 
 export function workspacePath(raw:string,cwd:string){
   const clean=raw.trim().replace(/^\/(?=[a-z]:[\\/])/i,'');
@@ -8,9 +9,21 @@ export function workspacePath(raw:string,cwd:string){
 }
 
 export function nonzeroExit(raw:unknown, output:string){
+  const fields=raw&&typeof raw==='object'?raw as Record<string,unknown>:{};
+  if (fields.commandEvidence !== undefined) {
+    try {
+      const parsed = CommandEvidenceV1Schema.safeParse(fields.commandEvidence);
+      if (parsed.success) {
+        const ev = parsed.data;
+        if (ev.outcome === 'exited') return ev.exitCode !== 0;
+        return ev.outcome === 'timeout' || ev.outcome === 'output_limit' || ev.outcome === 'spawn_error';
+      }
+    } catch {
+      // Fall through defensively on malformed/hostile objects.
+    }
+  }
   const check=(value:unknown)=>
     (typeof value==='string'||typeof value==='number')&&/^-?\d+$/.test(String(value))?Number(value)!==0:undefined;
-  const fields=raw&&typeof raw==='object'?raw as Record<string,unknown>:{};
   const direct=check(fields.exit_code??fields.exitCode??fields.ExitCode);
   if(direct!==undefined)return direct;
   const trimmed=output.trim();

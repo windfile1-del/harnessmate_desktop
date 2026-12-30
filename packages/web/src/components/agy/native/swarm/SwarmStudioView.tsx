@@ -19,8 +19,10 @@ import {
   computeNextTabIndex,
   type NativeWorkbenchViewProps,
 } from '../shared';
+import { useAgyDiskContext } from '../shared/disk-context';
 import { SwarmActivityPanel } from './SwarmActivityPanel';
 import { SwarmBoardPanel } from './SwarmBoardPanel';
+import { SwarmHiveCanvas, normalizeDiskPhase, type HiveNodeItem } from './SwarmHiveCanvas';
 import { SwarmWorkersPanel } from './SwarmWorkersPanel';
 import {
   SWARM_OFFICIAL_CLI_BOARD_HINT,
@@ -96,6 +98,38 @@ export function SwarmStudioView({
   initialTab = 'overview',
 }: SwarmStudioViewProps) {
   const [activeTab, setActiveTab] = useState<SwarmStudioTab>(initialTab);
+  const disk = useAgyDiskContext();
+  const diskSwarm = disk?.swarm ?? null;
+
+  const diskHiveWorkers = useMemo<HiveNodeItem[]>(() => {
+    if (!diskSwarm) return [];
+    return diskSwarm.members
+      .filter((m) => m.role !== 'coordinator')
+      .map((m) => {
+        const st = normalizeDiskPhase(m.phase, m.killed);
+        return {
+          id: m.conversationId || m.name,
+          conversationId: m.conversationId,
+          name: m.name,
+          role: 'worker' as const,
+          state: st,
+          stateLabel: m.killed ? '已结束' : m.phase,
+          model: m.model,
+          task: m.taskDescription,
+        };
+      });
+  }, [diskSwarm]);
+
+  const diskCoordinator = useMemo(
+    () => diskSwarm?.members.find((m) => m.role === 'coordinator') ?? null,
+    [diskSwarm],
+  );
+
+  const handleLaunchSwarm = disk?.launchModeCommand
+    ? async (prompt: string) => {
+        await disk.launchModeCommand!('/swarm', prompt);
+      }
+    : undefined;
 
   const model = useMemo(
     () =>
@@ -126,8 +160,52 @@ export function SwarmStudioView({
   };
 
   if (!projection) {
+    if (diskSwarm) {
+      return (
+        <div className="space-y-3" data-testid="np08-swarm-studio" data-swarm-source="disk">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={onBackToChat}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+            >
+              <ArrowLeft size={12} aria-hidden="true" />
+              <span>返回主 Agent 聊天</span>
+            </button>
+            <span className="rounded-full bg-[var(--accent-indigo-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-indigo)]">
+              原生磁盘 Swarm 快照（只读）
+            </span>
+          </div>
+          <SwarmHiveCanvas
+            title={diskSwarm.title}
+            goalLine={diskSwarm.goal?.line || diskSwarm.goal?.title}
+            coordinatorName={diskCoordinator?.name ?? 'coordinator'}
+            coordinatorState={diskCoordinator ? normalizeDiskPhase(diskCoordinator.phase, diskCoordinator.killed) : 'waiting'}
+            workers={diskHiveWorkers}
+            board={diskSwarm.board}
+            threads={diskSwarm.threads}
+            loadWorkerDetail={disk?.loadSubagentDetail}
+            onLaunchSwarm={handleLaunchSwarm}
+            onRefresh={() => {
+              disk?.refresh();
+              onRefresh();
+            }}
+          />
+        </div>
+      );
+    }
     return (
       <div className="space-y-3" data-testid="np08-swarm-studio" data-swarm-empty="no_projection">
+        {handleLaunchSwarm && (
+          <SwarmHiveCanvas
+            workers={[]}
+            onLaunchSwarm={handleLaunchSwarm}
+            onRefresh={() => {
+              disk?.refresh();
+              onRefresh();
+            }}
+          />
+        )}
         <CapabilityUnavailable
           title="Swarm Studio 暂无原生投影"
           gate="unknown"
@@ -147,6 +225,43 @@ export function SwarmStudioView({
   const bindingKey = `${projection.binding.runtimeId}:${projection.binding.generation}`;
 
   if (!wf) {
+    if (diskSwarm) {
+      return (
+        <div className="space-y-3" data-testid="np08-swarm-studio" data-swarm-source="disk">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={onBackToChat}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+            >
+              <ArrowLeft size={12} aria-hidden="true" />
+              <span>返回主 Agent 聊天</span>
+            </button>
+            <div className="flex items-center gap-1.5">
+              <span className="rounded-full bg-[var(--accent-indigo-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-indigo)]">
+                原生磁盘 Swarm 快照
+              </span>
+              <EntityStatusBadge kind="runtime" status={projection.status} compact />
+            </div>
+          </div>
+          <SwarmHiveCanvas
+            title={diskSwarm.title}
+            goalLine={diskSwarm.goal?.line || diskSwarm.goal?.title}
+            coordinatorName={diskCoordinator?.name ?? 'coordinator'}
+            coordinatorState={diskCoordinator ? normalizeDiskPhase(diskCoordinator.phase, diskCoordinator.killed) : 'waiting'}
+            workers={diskHiveWorkers}
+            board={diskSwarm.board}
+            threads={diskSwarm.threads}
+            loadWorkerDetail={disk?.loadSubagentDetail}
+            onLaunchSwarm={handleLaunchSwarm}
+            onRefresh={() => {
+              disk?.refresh();
+              onRefresh();
+            }}
+          />
+        </div>
+      );
+    }
     return (
       <div className="space-y-3" data-testid="np08-swarm-studio" data-swarm-empty="no_workflow">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -160,6 +275,17 @@ export function SwarmStudioView({
           </button>
           <EntityStatusBadge kind="runtime" status={projection.status} compact />
         </div>
+
+        {handleLaunchSwarm && (
+          <SwarmHiveCanvas
+            workers={[]}
+            onLaunchSwarm={handleLaunchSwarm}
+            onRefresh={() => {
+              disk?.refresh();
+              onRefresh();
+            }}
+          />
+        )}
 
         <CapabilityUnavailable
           title="尚未观察到原生 Swarm 工作流"
@@ -316,6 +442,56 @@ export function SwarmStudioView({
       {/* Tab Content */}
       {activeTab === 'overview' && (
         <div className="space-y-3" data-testid="np08-tab-panel-overview">
+          {/* Interactive Swarm Hive Honeycomb Visualization */}
+          <SwarmHiveCanvas
+            title={diskSwarm?.title ?? wf.detail.objective ?? `Swarm ${wf.id}`}
+            goalLine={diskSwarm?.goal?.line ?? wf.detail.objective}
+            coordinatorName={diskCoordinator?.name ?? 'coordinator'}
+            coordinatorState={wf.state.kind === 'known' && wf.state.value === 'running' ? 'running' : 'waiting'}
+            workers={
+              model.workers.length + model.verifiers.length > 0
+                ? [...model.workers, ...model.verifiers].map((m) => {
+                    const matchDisk = diskSwarm?.members.find(
+                      (dm) => dm.conversationId === m.agent.id || dm.name === m.displayName,
+                    );
+                    const stateVal = m.agent.status?.kind === 'known' ? m.agent.status.value : 'unknown';
+                    const hiveState: HiveNodeItem['state'] =
+                      stateVal === 'running' || stateVal === 'queued'
+                        ? 'running'
+                        : stateVal === 'waiting'
+                          ? 'waiting'
+                          : stateVal === 'requires_action'
+                            ? 'requires_action'
+                            : stateVal === 'failed'
+                              ? 'failed'
+                              : stateVal === 'cancelled'
+                                ? 'killed'
+                                : 'unknown';
+                    return {
+                      id: m.agent.id,
+                      conversationId: matchDisk?.conversationId ?? m.agent.id,
+                      name: matchDisk?.name ?? m.displayName,
+                      role: model.verifiers.some((v) => v.agent.id === m.agent.id) ? 'verifier' : 'worker',
+                      state: hiveState,
+                      stateLabel: stateVal,
+                      model: matchDisk?.model,
+                      task: matchDisk?.taskDescription,
+                      pendingApprovals: m.pendingApprovals.length,
+                    };
+                  })
+                : diskHiveWorkers
+            }
+            board={diskSwarm?.board ?? []}
+            threads={diskSwarm?.threads ?? []}
+            selectedWorkerId={route.selectedAgentId}
+            onSelectWorker={(w) => onNavigate({ selectedAgentId: w.id as NativeAgentId })}
+            loadWorkerDetail={disk?.loadSubagentDetail}
+            onRefresh={() => {
+              disk?.refresh();
+              onRefresh();
+            }}
+          />
+
           {/* Coordinator & Objective Card */}
           <section className="space-y-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3">
             <div className="flex flex-wrap items-start justify-between gap-2">

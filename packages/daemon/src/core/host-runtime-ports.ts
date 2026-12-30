@@ -386,7 +386,7 @@ export function createHostRuntimePorts(deps: HostRuntimePortDeps): {
       }));
       return { effectiveText, expandedCommand, compactTerminalChips };
     },
-    async prepareTurnHandoff({ session, harnessId, harnessKind, binding, upToSeq, excludeTurnId, omitHandoff }) {
+    async prepareTurnHandoff({ session, harnessId, harnessKind, binding, upToSeq, excludeTurnId, currentUserText, omitHandoff }) {
       if (omitHandoff) return null;
       const pm = deps.getPluginManager();
       const handoffPeer = resolveOptionalSessionHandoffProvider(pm, {
@@ -405,6 +405,7 @@ export function createHostRuntimePorts(deps: HostRuntimePortDeps): {
           targetHarnessKind: harnessKind,
           binding,
           upToSeq,
+          currentUserText,
           excludeTurnId,
         });
       }
@@ -430,6 +431,7 @@ export function createHostRuntimePorts(deps: HostRuntimePortDeps): {
               }
             : null,
           upToSeq,
+          currentUserText,
           excludeTurnId,
         }),
       );
@@ -438,8 +440,8 @@ export function createHostRuntimePorts(deps: HostRuntimePortDeps): {
         preview: packet.preview as unknown as import('@harnessmate/protocol').ContextPreview,
         snapshot: packet.snapshot as unknown as import('./handoff-snapshot.js').HandoffSnapshot,
         deliveryLifecycle: {
-          stagePending: ({ turnId, driver, fromInstanceId }) => {
-            void handoffPeer.service.stagePending({
+          stagePending: async ({ turnId, driver, fromInstanceId, bindingPrepared }) => {
+            const staged = unwrapPeerServiceResult(await handoffPeer.service.stagePending({
               sessionId: session.id,
               targetHarnessId: harnessId,
               turnId,
@@ -449,23 +451,23 @@ export function createHostRuntimePorts(deps: HostRuntimePortDeps): {
               estimatedChars: packet.deltaMarkdown.length,
               redactedCount: packet.redaction?.redactedCount ?? 0,
               isWarmBinding: packet.preview.isWarmBinding,
-              forceFreshNativeSession: packet.forceFreshNativeSession,
+              forceFreshNativeSession: !bindingPrepared && packet.forceFreshNativeSession,
               forceFreshReason: packet.forceFreshReason,
               snapshot: packet.snapshot,
-            });
-            return `${session.id}:${harnessId}:${turnId ?? Date.now()}`;
+            }));
+            return staged.handoffId;
           },
-          confirmDelivery: (handoffId) => {
-            void handoffPeer.service.confirmDelivery({ handoffId });
+          confirmDelivery: async (handoffId) => {
+            unwrapPeerServiceResult(await handoffPeer.service.confirmDelivery({ handoffId }));
           },
-          failDelivery: (handoffId, resetBinding = false, uncertain = false) => {
-            void handoffPeer.service.failDelivery({
+          failDelivery: async (handoffId, resetBinding = false, uncertain = false) => {
+            unwrapPeerServiceResult(await handoffPeer.service.failDelivery({
               handoffId,
               sessionId: session.id,
               targetHarnessId: harnessId,
               resetBinding,
               uncertain,
-            });
+            }));
           },
         },
       };

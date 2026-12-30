@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { desktopInputs, desktopOutputs } from './desktop-fingerprint.mjs';
+import { watchPlugins } from './watch-plugins.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -39,9 +40,10 @@ function assertPortFree(port) {
 
 try {
   const args = process.argv.slice(2);
-  if (args.some((arg) => !['--rebuild', '--build-only', '--software-rendering', '--agy-acp-worker'].includes(arg))) {
-    throw new Error('用法：Start-HarnessMate.cmd [--rebuild] [--build-only] [--software-rendering] [--agy-acp-worker]');
+  if (args.some((arg) => !['--rebuild', '--build-only', '--software-rendering', '--agy-acp-worker', '--watch-plugins'].includes(arg))) {
+    throw new Error('用法：Start-HarnessMate.cmd [--rebuild] [--build-only] [--software-rendering] [--agy-acp-worker] [--watch-plugins]');
   }
+  const watch = args.includes('--watch-plugins');
   const rebuild = args.includes('--rebuild');
   const buildOnly = args.includes('--build-only');
   const electronArgs = args.includes('--software-rendering')
@@ -70,6 +72,7 @@ try {
   };
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.HARNESSMATE_SOURCE_RELOAD_PLUGIN;
+  delete env.HARNESSMATE_PLUGIN_DEV_DIR;
   fs.mkdirSync(electronProfile, { recursive: true });
   let electron;
   try {
@@ -79,6 +82,7 @@ try {
   }
 
   const requiredBuilds = [
+    ...(watch ? ['packages/daemon/dist/bundled-plugins-metafile.json'] : []),
     'plugins/bundled/hm.plugin.v10-html-native/ui/index.html',
     'plugins/bundled/hm.plugin.v10-html-native/ui/module.mjs',
     'packages/daemon/dist/index.js', 'packages/web/dist/index.html', 'packages/electron/dist/main.js',
@@ -111,12 +115,26 @@ try {
   console.log(`正在启动 HarnessMate 桌面版（端口 ${port}）…`);
   const log = fs.openSync(path.join(electronProfile, 'startup.log'), 'w');
   try {
-    const child = spawn(electron, electronArgs, { cwd: root, env, detached: true, stdio: ['ignore', log, log] });
+    if (watch) {
+      const dir = fs.mkdtempSync(path.join(temp, 'plugin-watch-'));
+      // Never serve an in-progress edit of a raw manifest, JS file or UI asset.
+      fs.cpSync(path.join(root, 'plugins/bundled'), path.join(dir, 'base'), {
+        recursive: true, filter(file) {
+          if (fs.lstatSync(file).isSymbolicLink()) throw new Error('插件不能包含链接 ' + file);
+          return true;
+        },
+      });
+      env.HARNESSMATE_PLUGIN_DEV_DIR = dir;
+    }
+    const child = spawn(electron, electronArgs, { cwd: root, env, detached: !watch, stdio: ['ignore', log, log] });
     await new Promise((resolve, reject) => {
       child.once('spawn', resolve);
       child.once('error', reject);
     });
-    child.unref();
+    if (watch) {
+      const stop = watchPlugins(root, env);
+      child.once('exit', () => stop());
+    } else child.unref();
   } finally {
     fs.closeSync(log);
   }

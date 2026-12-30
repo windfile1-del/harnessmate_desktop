@@ -1,6 +1,7 @@
 import type {
   ApprovalDecision,
   Attachment,
+  CommandEvidenceV1,
   ContextInjectionDriver,
   DailyTokenBucket,
   DiscoveredCliSession,
@@ -157,10 +158,12 @@ export type NormalizedAdapterEvent =
       status: 'success' | 'error' | 'cancelled';
       output?: string;
       diff?: string;
+      commandEvidence?: CommandEvidenceV1;
     }
   | {
       type: 'approval.requested';
       turnId: string;
+      toolCallId?: string;
       nativeRequestId: string;
       kind?: RuntimeRequestKind;
       toolName: string;
@@ -201,6 +204,43 @@ export type NormalizedAdapterEvent =
     }
   | { type: 'diagnostic.log'; level: 'info' | 'warn' | 'error'; stream: 'stdout' | 'stderr' | 'protocol'; message: string };
 
+export interface NativeSideChatInput {
+  text: string;
+  model?: string | null;
+  reasoningEffort?: ReasoningEffort | null;
+  signal?: AbortSignal;
+}
+
+export interface NativeSideChatResult {
+  text: string;
+  model?: string | null;
+}
+
+export type ConfirmedInterruptOutcome =
+  | 'cancelled'
+  | 'completed'
+  | 'failed'
+  | 'idle'
+  | 'unconfirmed';
+
+export interface ConfirmedInterruptResult {
+  /**
+   * Confirmed terminal outcome for the target turn:
+   * - 'cancelled' | 'completed' | 'failed': driver observed a real terminal event for the turn.
+   * - 'idle': no active turn was running in the driver.
+   * - 'unconfirmed': stop could not be confirmed (timeout, invalid cancel ack, RPC failure, or abnormal worker exit).
+   */
+  outcome: ConfirmedInterruptOutcome;
+  /** Turn ID associated with this settlement, when known. */
+  turnId?: string;
+  /** Human-readable diagnostic/error message when outcome is 'unconfirmed' or 'failed'. */
+  message?: string;
+  /** Optional machine-readable error code when outcome is 'unconfirmed' or 'failed'. */
+  code?: string;
+  /** True when the underlying driver handle/worker is no longer reusable and should be released. */
+  handleDisposed?: boolean;
+}
+
 export interface AdapterSessionHandle {
   readonly nativeSessionId: string | null;
   readonly pluginMcpAvailable?: boolean;
@@ -213,6 +253,22 @@ export interface AdapterSessionHandle {
   runNativeCommand?(command: string, args: string): Promise<string | DriverCommandReceipt>;
   injectContext?(payload: ContextSyncPayload): Promise<ContextInjectionDriver>;
   interrupt(): Promise<void>;
+  /**
+   * Optional terminal-confirmed interrupt path for drivers that distinguish
+   * cancel acknowledgement from actual turn termination.
+   * When present, the host waits for the driver's real terminal state and
+   * corresponding persisted host events instead of fabricating cancellation
+   * on a fixed short timer.
+   */
+  interruptConfirmed?(options?: {
+    turnId?: string;
+    reason?: string;
+  }): Promise<ConfirmedInterruptResult>;
+  /**
+   * Optional upper bound (ms) for host-side safety fallback while awaiting
+   * `interruptConfirmed` and terminal event persistence.
+   */
+  readonly confirmedStopTimeoutMs?: number;
   requestNativeSessionCancel?(): boolean;
   resolveApproval(nativeRequestId: string, decision: ApprovalDecision, comment?: string): Promise<void>;
   /** Optional zero-log in-memory channel for secret_request delivery directly to harness stdin/memory. */
@@ -224,6 +280,11 @@ export interface AdapterSessionHandle {
   syncPermissionMode?(mode: PermissionMode): void;
   /** Mid-turn non-cancelling steering input (supported on versions advertising supportsActiveSteering). */
   steerTurn?(input: TurnInput): Promise<void>;
+  /**
+   * Optional non-polluting native side-chat query against this live session
+   * (e.g. a formal CLI/ACP `/btw` endpoint that never mutates the main timeline).
+   */
+  askNativeSideChat?(input: NativeSideChatInput): Promise<NativeSideChatResult>;
   /** True when non-daemon background processes or scheduled timers keep the native session alive. */
   hasActiveBackgroundWork?(): boolean;
   /** Optional structured retention reasons keeping the handle alive in the warm pool (AGY Native Parity). */
@@ -236,6 +297,12 @@ export interface AdapterSessionHandle {
   onEvent(listener: (event: NormalizedAdapterEvent) => void): () => void;
 }
 
+export interface AdapterUsageCreditsInfo {
+  hasCredits: boolean;
+  unlimited: boolean;
+  balance?: string | number | null;
+}
+
 export interface AdapterUsageLimitResult {
   loggedIn: boolean;
   accountLabel: string | null;
@@ -243,11 +310,19 @@ export interface AdapterUsageLimitResult {
   authMethod: string | null;
   billingTier?: InstanceBillingTier;
   gatewayUrl?: string | null;
+  workspaceName?: string | null;
+  accountId?: string | null;
+  ordinaryUsageAllowed?: boolean | null;
+  spendControlReached?: boolean | null;
+  rateLimitReachedType?: string | null;
+  credits?: AdapterUsageCreditsInfo | null;
   rateLimits: RateLimitWindow[];
   resetCreditsAvailable?: number;
   lifetimeTokens?: number;
   peakDailyTokens?: number;
   currentStreakDays?: number;
+  longestStreakDays?: number;
+  longestRunningTurnSec?: number;
   dailyBuckets?: DailyTokenBucket[];
   error?: string | null;
 }
@@ -286,7 +361,14 @@ export interface HarnessAdapter {
   readonly supportedCommands?: DriverCommandCapability[];
   readonly isCustom?: boolean;
   readonly supportsStrictReadOnly?: boolean;
+  /** True only when the CLI/protocol formally exposes a non-polluting native side-chat endpoint. */
+  readonly supportsNativeSideChat?: boolean;
   readonly pluginMcpTransport?: 'http' | 'acp';
+  /** Optional non-polluting native side-chat query bound to an existing nativeSessionId. */
+  askNativeSideChat?(input: NativeSideChatInput & {
+    cwd: string;
+    nativeSessionId: string;
+  }): Promise<NativeSideChatResult>;
 
   /** Passive health check: must NOT spawn stateful sessions or create side effects. */
   probePassive?(): Promise<HarnessInfo>;

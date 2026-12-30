@@ -11,8 +11,8 @@ import { DataPanel } from './DataPanel';
 import { FailoverPanel } from './Failover';
 import { CheckpointReview, GitWorkspaceActions } from './GitActions';
 import { TerminalPanel, cleanOutput } from './TerminalPanel';
-import { useEffect,useRef,useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
-import type { CanonicalEvent, GitStatusSummary, GitFileDiffResult, SessionCheckpointRecord, SessionTaskState, WorkspaceFileEntry } from '@harnessmate/protocol';
+import { useCallback,useEffect,useMemo,useRef,useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import type { CanonicalEvent, GitStatusSummary, GitFileDiffResult, SessionCheckpointRecord, SessionTaskState, TaskLedgerCompareInputsResult, WorkspaceFileEntry } from '@harnessmate/protocol';
 import type { TrustedModulePageBridge } from '../../slots/TrustedPluginModuleHost';
 import type { PublicSlotItemSummary } from '../../slots/surface-mounter';
 import type { DeskApp } from './desk-types';
@@ -22,9 +22,19 @@ import { Icon } from './blue-ui';
 import { RoomReviewCard } from './WorkPages';
 import { buildTimeline,type Step } from './RoomProjection';
 import { MountedPage } from './WorkspacePages';
+import { VerificationRecords } from './VerificationRecords';
+import {
+  createCompareInputsController,
+  latestSessionLedgerEventKey,
+  makeCompareContextKey,
+  planTasksLedgerSync,
+  type CompareInputsController,
+  type CompareInputsControllerState,
+  type TasksLedgerSyncState,
+} from './verification-records';
 
-export type InspectTab=`panel:${string}`|`slot:${string}`|'side-chat'|'rules'|'compression'|'git'|'files'|'terminal'|'task-log'|'tasks'|'usage'|'overview'|'split'|'relay-marks'|'review'|'file-detail'|'checkpoint';
-export interface InspectView {tab:InspectTab; log?:LiveToolActivity; path?:string; line?:number; endLine?:number; diff?:boolean; staged?:boolean; checkpoint?:SessionCheckpointRecord; requestId?:string}
+export type InspectTab=`panel:${string}`|`slot:${string}`|'agy-subagents'|'codex-subagents'|'side-chat'|'rules'|'compression'|'git'|'files'|'terminal'|'task-log'|'tasks'|'usage'|'overview'|'split'|'relay-marks'|'review'|'file-detail'|'checkpoint';
+export interface InspectView {tab:InspectTab; log?:LiveToolActivity; path?:string; line?:number; endLine?:number; diff?:boolean; staged?:boolean; checkpoint?:SessionCheckpointRecord; requestId?:string; agySurface?:string; agySubagentId?:string; codexTab?:string; codexThreadId?:string}
 interface LocalPathInfo {
   exists: boolean;
   path: string;
@@ -57,15 +67,105 @@ export function useInspection<T>(app:DeskApp,url?:string,rev=0) {
 }
 export function usePeerLedger(app:DeskApp,sessionId?:string,workspaceId?:string,active=true,rev=0) {
   const key=active&&sessionId?`${sessionId}:${workspaceId??''}`:'';
-  const [state,setState]=useState<{key:string;data?:SessionTaskState;error?:string}>({key:''});
+  const requestSeq=useRef(0);
+  const [state,setState]=useState<{key:string;data?:SessionTaskState;error?:string;refreshing?:boolean}>({key:''});
   useEffect(()=>{
     if(!key||!sessionId||!app.connected)return;
+    const reqId=++requestSeq.current;
     const ctl=new AbortController();
+    setState(prev=>prev.key===key?{...prev,refreshing:true}:{key,refreshing:true});
     app.api.invoke<SessionTaskState>('session.ledger.v1','get',[sessionId],{sessionId,workspaceId,signal:ctl.signal})
-      .then(data=>{if(!ctl.signal.aborted)setState({key,data});},err=>{if(!ctl.signal.aborted)setState({key,error:humanError(err)});});
-    return()=>ctl.abort();
+      .then(data=>{
+        if(ctl.signal.aborted||reqId!==requestSeq.current)return;
+        if(data&&typeof data==='object'&&typeof data.sessionId==='string'&&data.sessionId!==sessionId)return;
+        setState({key,data,refreshing:false});
+      },err=>{
+        if(ctl.signal.aborted||reqId!==requestSeq.current)return;
+        setState({key,error:humanError(err),refreshing:false});
+      });
+    return()=>{
+      ctl.abort();
+      if(reqId===requestSeq.current)requestSeq.current+=1;
+    };
   },[app.api,app.connected,key,sessionId,workspaceId,rev]);
-  return state.key===key?state:{key};
+  return state.key===key?state:{key,refreshing:false};
+}
+
+export interface PeerLedgerCompareState {
+  comparing: boolean;
+  result: TaskLedgerCompareInputsResult | null;
+  error: string | null;
+  notice: string | null;
+  run: () => void;
+  clear: () => void;
+}
+
+export function usePeerLedgerCompare(
+  app: DeskApp,
+  sessionId?: string,
+  workspaceId?: string,
+  ledgerData?: SessionTaskState,
+  ledgerRefreshing = false,
+  active = true,
+): PeerLedgerCompareState {
+  const ledgerVersion = ledgerData?.version ?? null;
+  const contextKey = active && app.connected ? makeCompareContextKey(sessionId, ledgerVersion) : '';
+  const apiRef = useRef(app.api);
+  apiRef.current = app.api;
+  const controllerRef = useRef<CompareInputsController | null>(null);
+  const [state, setState] = useState<CompareInputsControllerState>({
+    key: '',
+    comparing: false,
+    result: null,
+    error: null,
+    notice: null,
+  });
+
+  useEffect(() => {
+    const controller = createCompareInputsController({
+      invoke: (contract, method, args, scope) => apiRef.current.invoke(contract, method, args, scope),
+      onChange: (next) => setState(next),
+    });
+    controllerRef.current = controller;
+    return () => {
+      controller.dispose();
+      if (controllerRef.current === controller) {
+        controllerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    controllerRef.current?.syncContext({
+      sessionId: sessionId ?? '',
+      workspaceId,
+      ledgerVersion,
+      verifications: ledgerData?.verifications,
+      connected: app.connected,
+      active,
+      ledgerRefreshing,
+    });
+  }, [sessionId, workspaceId, ledgerVersion, ledgerData?.verifications, app.connected, active, ledgerRefreshing]);
+
+  const run = useCallback(() => {
+    controllerRef.current?.trigger();
+  }, []);
+
+  const clear = useCallback(() => {
+    controllerRef.current?.clear();
+  }, []);
+
+  if (!contextKey || state.key !== contextKey) {
+    return { comparing: false, result: null, error: null, notice: null, run, clear };
+  }
+  return {
+    comparing: state.comparing,
+    result: state.result,
+    error: state.error,
+    notice: state.notice,
+    run,
+    clear,
+  };
 }
 const Loading=({error}:{error?:string})=><p className="aside-note" role="status">{error??'正在读取真实记录…'}</p>;
 function Card({title,icon='paper',top,children}:{title:string;icon?:string;top?:ReactNode;children:ReactNode}) {
@@ -79,6 +179,399 @@ const PathButton=({path,run}:{path:string;run:()=>void;})=><button className="fi
 const localTime=(at:number)=>new Date(at).toLocaleString('zh-CN');
 type Result={stdout:string;stderr:string;exitCode:number;timedOut:boolean};
 
+interface AgyNativeSubagentMessage {
+  stepIndex: number;
+  role: 'user' | 'assistant' | 'system' | 'tool';
+  text: string;
+  thinking?: string;
+  model?: string;
+  toolCalls?: Array<{ name: string; summary?: string }>;
+  createdAt?: string;
+}
+
+interface AgyNativeSubagentSummary {
+  id: string;
+  conversationId?: string;
+  role?: string;
+  typeName?: string;
+  status: string;
+  summary?: string;
+  updatedAt?: number;
+  model?: string;
+  swarmRosterName?: string;
+  isSwarmMember?: boolean;
+}
+
+interface AgyNativeSubagentDetail extends AgyNativeSubagentSummary {
+  transcriptLines: string[];
+  messages?: AgyNativeSubagentMessage[];
+  rawText?: string;
+  truncated: boolean;
+}
+
+interface AgyNativeSwarmHint {
+  title: string;
+  members: Array<{ name: string; role: string; phase: string; killed?: boolean }>;
+  totalBoardMessages?: number;
+}
+
+export function AgyNativeSubagentsCard({
+  app,
+  sessionId,
+  initialOpen = false,
+  selectedSubagentId,
+  onOpenWorkbench,
+}: {
+  app: DeskApp;
+  sessionId: string;
+  initialOpen?: boolean;
+  selectedSubagentId?: string;
+  onOpenWorkbench?: (surface: string, agentId?: string) => void;
+}) {
+  const [open, setOpen] = useState(initialOpen || Boolean(selectedSubagentId));
+  const [rev, setRev] = useState(0);
+  const [expandedId, setExpandedId] = useState<string | null>(selectedSubagentId ?? null);
+  const [details, setDetails] = useState<Record<string, { loading: boolean; data?: AgyNativeSubagentDetail; error?: string }>>({});
+  const listUrl = open && sessionId ? `${sessionUrl(sessionId)}/agy/subagents` : undefined;
+  const list = useInspection<{ subagents: AgyNativeSubagentSummary[]; swarm?: AgyNativeSwarmHint | null }>(app, listUrl, rev);
+
+  const loadDetail = useCallback((subagentId: string) => {
+    if (!app.connected || !sessionId) return;
+    setDetails((prev) => ({ ...prev, [subagentId]: { loading: true, data: prev[subagentId]?.data } }));
+    void app.api
+      .get<{ subagent: AgyNativeSubagentDetail }>(
+        `${sessionUrl(sessionId)}/agy/subagents/${enc(subagentId)}`,
+      )
+      .then(
+        (res) => setDetails((prev) => ({ ...prev, [subagentId]: { loading: false, data: res.subagent } })),
+        (err) => setDetails((prev) => ({ ...prev, [subagentId]: { loading: false, error: humanError(err) } })),
+      );
+  }, [app.api, app.connected, sessionId]);
+
+  useEffect(() => {
+    if (!selectedSubagentId) return;
+    setOpen(true);
+    setExpandedId(selectedSubagentId);
+    loadDetail(selectedSubagentId);
+  }, [selectedSubagentId, loadDetail]);
+
+  const toggleDetail = (subagentId: string) => {
+    if (expandedId === subagentId) {
+      setExpandedId(null);
+      return;
+    }
+    setExpandedId(subagentId);
+    if (details[subagentId]?.data || details[subagentId]?.loading || !app.connected) return;
+    loadDetail(subagentId);
+  };
+
+  const swarm = list.data?.swarm ?? null;
+
+  return (
+    <Card
+      title="AGY 原生子代理"
+      top={
+        <div className="flex" style={{ gap: 6, alignItems: 'center' }}>
+          <span className="badge">CLI 原生</span>
+          {open && (
+            <button
+              type="button"
+              className="text-btn"
+              onClick={() => {
+                setDetails({});
+                setRev((n) => n + 1);
+                if (expandedId) loadDetail(expandedId);
+              }}
+            >
+              刷新
+            </button>
+          )}
+          {!initialOpen && (
+            <button
+              type="button"
+              className="text-btn"
+              data-act="agy-native-subagents-toggle"
+              aria-expanded={open}
+              onClick={() => setOpen((v) => !v)}
+            >
+              {open ? '收起' : '展开'}
+            </button>
+          )}
+        </div>
+      }
+    >
+      <p className="aside-note">点击任意 Antigravity 原生子代理或 Swarm 成员，即可在侧边栏直接查看其真实对话轨迹。</p>
+      {open && swarm && (
+        <div className="v10-agy-swarm-banner">
+          <div>
+            <strong>Swarm 蜂群：{swarm.title}</strong>
+            <small>{Math.max(0, swarm.members.length - 1)} 成员 · {swarm.totalBoardMessages ?? 0} 条看板消息</small>
+          </div>
+          {onOpenWorkbench && (
+            <button type="button" className="btn subtle" onClick={() => onOpenWorkbench('swarm')}>
+              打开蜂群视图
+            </button>
+          )}
+        </div>
+      )}
+      {open && (
+        list.error ? (
+          <p className="aside-note" role="status">读取 AGY 原生子 Agent 失败：{list.error}</p>
+        ) : !list.data ? (
+          <p className="aside-note" role="status">正在读取 AGY 原生子 Agent 记录…</p>
+        ) : list.data.subagents.length === 0 ? (
+          <p className="aside-note">当前会话暂无 CLI 原生子 Agent 记录。</p>
+        ) : (
+          <div className="v10-agy-subagent-list" data-testid="v10-agy-native-subagents">
+            {list.data.subagents.map((sub) => {
+              const isExp = expandedId === sub.id || (sub.conversationId && expandedId === sub.conversationId);
+              const det = details[sub.id] ?? (sub.conversationId ? details[sub.conversationId] : undefined);
+              const msgs = det?.data?.messages ?? [];
+              const detailText = det?.data
+                ? (det.data.transcriptLines?.length
+                    ? det.data.transcriptLines.join('\n')
+                    : (det.data.rawText || '暂无轨迹详情'))
+                : '';
+              return (
+                <div key={sub.id} className="v10-agy-subagent-item">
+                  <button
+                    type="button"
+                    className="file-row"
+                    aria-expanded={Boolean(isExp)}
+                    onClick={() => toggleDetail(sub.id)}
+                  >
+                    <Icon name="spark" size={13} />
+                    <span>
+                      <strong>{sub.role || sub.swarmRosterName || sub.typeName || sub.id.slice(0, 10)}</strong>
+                      {sub.isSwarmMember && <> · <span className="badge">Swarm</span></>}
+                      {' · '}
+                      <small>{sub.status}</small>
+                    </span>
+                    <Icon name={isExp ? 'down' : 'chevron'} size={11} />
+                  </button>
+                  {sub.summary && <p className="aside-note" style={{ marginTop: 2 }}>{sub.summary}</p>}
+                  {isExp && (
+                    <div className="v10-agy-subagent-detail">
+                      {det?.loading ? (
+                        <span>正在加载子 Agent 对话…</span>
+                      ) : det?.error ? (
+                        <span>加载失败：{det.error}</span>
+                      ) : msgs.length > 0 ? (
+                        <div className="v10-agy-chat-list">
+                          {msgs.map((m, idx) => (
+                            <article key={`${m.stepIndex}-${idx}`} className={`v10-agy-chat-msg is-${m.role}`}>
+                              <header>
+                                <strong>{m.role === 'assistant' ? (sub.swarmRosterName ? '@' + sub.swarmRosterName : '子代理') : m.role === 'user' ? '用户' : m.role === 'system' ? '任务指令' : '工具输出'}</strong>
+                                {m.createdAt && <small>{new Date(m.createdAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</small>}
+                              </header>
+                              {m.thinking && (
+                                <details className="v10-agy-chat-think">
+                                  <summary>思考过程</summary>
+                                  <pre>{m.thinking}</pre>
+                                </details>
+                              )}
+                              {m.text && <pre className="v10-agy-chat-body">{m.text}</pre>}
+                              {m.toolCalls && m.toolCalls.length > 0 && (
+                                <div className="v10-agy-chat-tools">
+                                  {m.toolCalls.map((tc, ti) => <code key={ti}>{tc.name}</code>)}
+                                </div>
+                              )}
+                            </article>
+                          ))}
+                          {det?.data?.truncated && <p className="aside-note">…（较早消息已截断）</p>}
+                        </div>
+                      ) : (
+                        <>
+                          {detailText}
+                          {det?.data?.truncated && '\n…（轨迹已截断）'}
+                        </>
+                      )}
+                      {onOpenWorkbench && (
+                        <div style={{ marginTop: 6 }}>
+                          <button type="button" className="text-btn" onClick={() => onOpenWorkbench(sub.isSwarmMember ? 'swarm' : 'subagents', sub.conversationId || sub.id)}>
+                            在 AGY 工作台中展开 →
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )
+      )}
+    </Card>
+  );
+}
+
+interface CodexDesktopSubagent {
+  id: string;
+  threadId?: string;
+  role: string;
+  actionLabel: string;
+  status: 'running' | 'completed' | 'failed';
+  model?: string | null;
+  reasoningEffort?: string | null;
+  prompt?: string;
+  summary: string;
+}
+
+interface CodexTranscriptMsg {
+  index: number;
+  role: 'user' | 'assistant' | 'tool' | 'system';
+  text: string;
+  thinking?: string;
+  toolCalls?: Array<{ name: string; summary?: string }>;
+  createdAt?: string;
+}
+
+export function codexDesktopRouteUrl(app: DeskApp, sessionId: string, extra = ''): string | undefined {
+  const s = app.session;
+  if (!s || s.id !== sessionId || s.harnessKind !== 'codex') return undefined;
+  const h = app.harnesses.find((item) => item.id === s.harnessId) ?? app.harnesses.find((item) => item.kind === 'codex');
+  const inst = h?.providerInstanceId || 'harness-codex';
+  return `/api/v1/plugin-instances/${enc(inst)}/routes/desktop?sessionId=${enc(sessionId)}${extra}`;
+}
+
+export function CodexNativeSubagentsCard({
+  app,
+  sessionId,
+  initialOpen = false,
+  selectedThreadId,
+  onOpenWorkbench,
+}: {
+  app: DeskApp;
+  sessionId: string;
+  initialOpen?: boolean;
+  selectedThreadId?: string;
+  onOpenWorkbench?: (tab: string, threadId?: string) => void;
+}) {
+  const [open, setOpen] = useState(initialOpen || Boolean(selectedThreadId));
+  const [rev, setRev] = useState(0);
+  const [expandedId, setExpandedId] = useState<string | null>(selectedThreadId ?? null);
+  const [details, setDetails] = useState<Record<string, { loading: boolean; messages?: CodexTranscriptMsg[]; truncated?: boolean; error?: string }>>({});
+  const listUrl = open ? codexDesktopRouteUrl(app, sessionId, '&action=snapshot') : undefined;
+  const list = useInspection<{ ok?: boolean; value?: { subagents?: CodexDesktopSubagent[] } }>(app, listUrl, rev);
+  const subagents = list.data?.value?.subagents ?? [];
+
+  const loadDetail = useCallback((threadId: string) => {
+    const url = codexDesktopRouteUrl(app, sessionId, `&action=subagent-transcript&threadId=${enc(threadId)}`);
+    if (!url || !app.connected) return;
+    setDetails((prev) => ({ ...prev, [threadId]: { loading: true, messages: prev[threadId]?.messages } }));
+    void app.api
+      .get<{ ok?: boolean; value?: { messages?: CodexTranscriptMsg[]; truncated?: boolean } }>(url)
+      .then(
+        (res) => setDetails((prev) => ({ ...prev, [threadId]: { loading: false, messages: res?.value?.messages ?? [], truncated: res?.value?.truncated } })),
+        (err) => setDetails((prev) => ({ ...prev, [threadId]: { loading: false, error: humanError(err) } })),
+      );
+  }, [app, sessionId]);
+
+  useEffect(() => {
+    if (!selectedThreadId) return;
+    setOpen(true);
+    setExpandedId(selectedThreadId);
+    loadDetail(selectedThreadId);
+  }, [selectedThreadId, loadDetail]);
+
+  const toggleDetail = (sub: CodexDesktopSubagent) => {
+    const key = sub.threadId || sub.id;
+    if (expandedId === key) { setExpandedId(null); return; }
+    setExpandedId(key);
+    if (!sub.threadId || details[key]?.messages || details[key]?.loading) return;
+    loadDetail(sub.threadId);
+  };
+
+  return (
+    <Card
+      title="Codex 原生子代理"
+      top={
+        <div className="flex" style={{ gap: 6, alignItems: 'center' }}>
+          <span className="badge">Codex 原生</span>
+          {open && (
+            <button type="button" className="text-btn" onClick={() => { setDetails({}); setRev((n) => n + 1); }}>
+              刷新
+            </button>
+          )}
+          {!initialOpen && (
+            <button type="button" className="text-btn" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+              {open ? '收起' : '展开'}
+            </button>
+          )}
+        </div>
+      }
+    >
+      <p className="aside-note">查看 Codex 通过 <code>spawn_agent</code> 启动的原生子代理协作与独立对话记录。</p>
+      {open && (
+        list.error ? (
+          <p className="aside-note" role="status">读取 Codex 子代理失败：{list.error}</p>
+        ) : !list.data ? (
+          <p className="aside-note" role="status">正在读取 Codex 原生子代理…</p>
+        ) : subagents.length === 0 ? (
+          <p className="aside-note">当前会话暂无 Codex 原生子代理记录。</p>
+        ) : (
+          <div className="v10-agy-subagent-list" data-testid="v10-codex-native-subagents">
+            {subagents.map((sub) => {
+              const key = sub.threadId || sub.id;
+              const isExp = expandedId === key;
+              const det = details[key];
+              const msgs = det?.messages ?? [];
+              return (
+                <div key={key} className="v10-agy-subagent-item">
+                  <button type="button" className="file-row" aria-expanded={isExp} onClick={() => toggleDetail(sub)}>
+                    <Icon name="nodes" size={13} />
+                    <span>
+                      <strong>{sub.role}</strong>
+                      {' · '}
+                      <small>{sub.status === 'running' ? '运行中' : sub.status === 'failed' ? '失败' : '已完成'}</small>
+                    </span>
+                    <Icon name={isExp ? 'down' : 'chevron'} size={11} />
+                  </button>
+                  {(sub.prompt || sub.summary) && <p className="aside-note" style={{ marginTop: 2 }}>{(sub.prompt || sub.summary).slice(0, 140)}</p>}
+                  {isExp && (
+                    <div className="v10-agy-subagent-detail">
+                      {det?.loading ? (
+                        <span>正在加载子代理对话…</span>
+                      ) : det?.error ? (
+                        <span>加载失败：{det.error}</span>
+                      ) : msgs.length > 0 ? (
+                        <div className="v10-agy-chat-list">
+                          {msgs.map((m, idx) => (
+                            <article key={`${m.index}-${idx}`} className={`v10-agy-chat-msg is-${m.role}`}>
+                              <header>
+                                <strong>{m.role === 'assistant' ? sub.role : m.role === 'user' ? '任务输入' : m.role === 'tool' ? '工具输出' : '系统'}</strong>
+                                {m.createdAt && <small>{new Date(m.createdAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</small>}
+                              </header>
+                              {m.thinking && <details className="v10-agy-chat-think"><summary>推理摘要</summary><pre>{m.thinking}</pre></details>}
+                              {m.text && <pre className="v10-agy-chat-body">{m.text}</pre>}
+                              {m.toolCalls && m.toolCalls.length > 0 && (
+                                <div className="v10-agy-chat-tools">{m.toolCalls.map((tc, ti) => <code key={ti}>{tc.name}</code>)}</div>
+                              )}
+                            </article>
+                          ))}
+                        </div>
+                      ) : (
+                        <span>{sub.summary || '尚未生成可读取的独立子线程 Rollout 对话。'}</span>
+                      )}
+                      {onOpenWorkbench && (
+                        <div style={{ marginTop: 6 }}>
+                          <button type="button" className="text-btn" onClick={() => onOpenWorkbench('agents', sub.threadId || sub.id)}>
+                            在 Codex 工作台中展开 →
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )
+      )}
+    </Card>
+  );
+}
+
 const INSPECTOR_SLOT_CONTEXT = { slotPresentation: 'inspector' };
 export function RoomInspector({app,bridge,inspectorSlots=[],activity,autoLaunch,view,choose,close,marks,jump,openFile,onTasksChanged}:{app:DeskApp;bridge?:TrustedModulePageBridge;inspectorSlots?:readonly PublicSlotItemSummary[];activity?:string;autoLaunch?:{kind:'web'|'windows';grantId:string;url?:string};view:InspectView;choose:(v:InspectView)=>void;close:()=>void;marks:readonly Step[];jump:(id:string)=>void;openFile:(path:string,diff?:boolean,staged?:boolean)=>void;onTasksChanged:()=>void}) {
   const {session:s,workspace:w}=app;
@@ -91,6 +584,8 @@ export function RoomInspector({app,bridge,inspectorSlots=[],activity,autoLaunch,
   const tab=view.tab;
   const panels=listDataPanels(app.plugins).filter(entry=>entry.title!=='任务账本');
   const coreTabs: Array<readonly [InspectTab,string]>=[...nativeTabs];
+  if(s?.harnessKind==='agy')coreTabs.unshift(['agy-subagents','AGY 子代理']);
+  if(s?.harnessKind==='codex')coreTabs.unshift(['codex-subagents','Codex 子代理']);
  if(view.log)coreTabs.splice(3,0,['task-log','任务日志']);
   const extTabs=[
     ...panels.map(entry=>[entry.tab,entry.title] as const),
@@ -101,6 +596,7 @@ export function RoomInspector({app,bridge,inspectorSlots=[],activity,autoLaunch,
   const [previewMode,setPreviewMode]=useState<'render'|'source'>('render');
   const [previewNonce,setPreviewNonce]=useState(0);
   const [draggingInspect,setDraggingInspect]=useState(false);
+  const [wideInspect,setWideInspect]=useState(false);
   useEffect(()=>setLineLimit(800),[view.path,view.diff,view.staged]);
   useEffect(()=>{
     setPreviewMode(/\.(?:html?|svg)$/i.test(view.path??'')?'render':'source');
@@ -112,8 +608,8 @@ export function RoomInspector({app,bridge,inspectorSlots=[],activity,autoLaunch,
       if(!layout)return;
       try{
         const saved=Number(localStorage.getItem('hm.v10.inspectW'));
-        if(Number.isFinite(saved)&&saved>=320&&saved<=1400){
-          const maxAllowed=Math.max(340,Math.round(window.innerWidth*0.58));
+        if(Number.isFinite(saved)&&saved>=320&&saved<=1600){
+          const maxAllowed=Math.max(360,Math.round(window.innerWidth*0.85));
           layout.style.setProperty('--inspect-w',`${Math.min(saved,maxAllowed)}px`);
         }
       }catch{/* optional */}
@@ -122,6 +618,24 @@ export function RoomInspector({app,bridge,inspectorSlots=[],activity,autoLaunch,
     window.addEventListener('resize',clampSaved);
     return ()=>window.removeEventListener('resize',clampSaved);
   },[]);
+  const toggleWideInspect=()=>{
+    const layout=panel.current?.closest<HTMLElement>('.layout');
+    if(!layout)return;
+    setWideInspect(prev=>{
+      const next=!prev;
+      if(next){
+        const widePx=Math.max(520,Math.min(1480,Math.round(window.innerWidth*0.72)));
+        layout.style.setProperty('--inspect-w',`${widePx}px`);
+      }else{
+        layout.style.removeProperty('--inspect-w');
+        try{
+          const saved=Number(localStorage.getItem('hm.v10.inspectW'));
+          if(Number.isFinite(saved)&&saved>=320&&saved<=1200)layout.style.setProperty('--inspect-w',`${saved}px`);
+        }catch{/* optional */}
+      }
+      return next;
+    });
+  };
   const startInspectResize=(e:ReactPointerEvent<HTMLDivElement>)=>{
     const aside=panel.current;
     const layout=aside?.closest<HTMLElement>('.layout');
@@ -129,8 +643,9 @@ export function RoomInspector({app,bridge,inspectorSlots=[],activity,autoLaunch,
     e.preventDefault();
     const startX=e.clientX;
     const startW=aside.getBoundingClientRect().width;
-    const maxW=Math.max(460,Math.round(window.innerWidth*0.76));
+    const maxW=Math.max(520,Math.round(window.innerWidth*0.85));
     setDraggingInspect(true);
+    setWideInspect(false);
     const el=e.currentTarget;
     el.setPointerCapture?.(e.pointerId);
     const apply=(clientX:number)=>{
@@ -157,10 +672,59 @@ export function RoomInspector({app,bridge,inspectorSlots=[],activity,autoLaunch,
     layout?.style.removeProperty('--inspect-w');
     try{localStorage.removeItem('hm.v10.inspectW');}catch{/* optional */}
   };
+  const ledgerActive=tab==='tasks'||tab==='overview';
+  const ledgerEventKey=useMemo(()=>latestSessionLedgerEventKey(app.events,id),[app.events,id]);
+  const ledgerSyncRef=useRef<TasksLedgerSyncState>({sessionId:'',key:null,active:false});
+  const ledgerRefreshTimerRef=useRef<number|null>(null);
+  const cancelLedgerRefreshTimer=()=>{
+    if(ledgerRefreshTimerRef.current!==null){
+      window.clearTimeout(ledgerRefreshTimerRef.current);
+      ledgerRefreshTimerRef.current=null;
+    }
+  };
+  const refreshLedgerNow=()=>{
+    cancelLedgerRefreshTimer();
+    ledgerSyncRef.current={sessionId:id,key:ledgerEventKey,active:ledgerActive};
+    setRevision(i=>i+1);
+  };
+  useEffect(()=>{
+    const decision=planTasksLedgerSync(ledgerSyncRef.current,{
+      sessionId:id,
+      connected:app.connected,
+      ledgerActive,
+      tasksTabOpen:tab==='tasks',
+      eventKey:ledgerEventKey,
+    });
+    if(decision.kind==='reset'){
+      cancelLedgerRefreshTimer();
+      ledgerSyncRef.current=decision.next;
+      return;
+    }
+    if(decision.kind==='cancel'){
+      cancelLedgerRefreshTimer();
+      return;
+    }
+    if(decision.kind==='schedule_refresh'){
+      cancelLedgerRefreshTimer();
+      ledgerRefreshTimerRef.current=window.setTimeout(()=>{
+        ledgerRefreshTimerRef.current=null;
+        ledgerSyncRef.current={sessionId:id,key:ledgerEventKey,active:true};
+        setRevision(i=>i+1);
+      },120);
+    }
+    return()=>cancelLedgerRefreshTimer();
+  },[tab,id,app.connected,ledgerEventKey,ledgerActive]);
   const files=useInspection<{files:WorkspaceFileEntry[]}>(app,tab==='files'&&id?root+'/files?q='+enc(q):undefined,revision);
   const git=useInspection<{git:GitStatusSummary}>(app,tab==='git'&&id?root+'/git':undefined,revision);
   const checkpoints=useInspection<{checkpoints:SessionCheckpointRecord[]}>(app,tab==='git'&&id?root+'/checkpoints':undefined,revision);
-  const ledger=usePeerLedger(app,id,s?.workspaceId,tab==='tasks'||tab==='overview',revision);
+  const ledger=usePeerLedger(app,id,s?.workspaceId,ledgerActive,revision);
+  const ledgerCompare=usePeerLedgerCompare(app,id,s?.workspaceId,ledger.data,Boolean(ledger.refreshing),tab==='tasks');
+  const clearCompareRef=useRef(ledgerCompare.clear);
+  clearCompareRef.current=ledgerCompare.clear;
+  const refreshLedgerAndClearCompare=()=>{
+    clearCompareRef.current();
+    refreshLedgerNow();
+  };
   const rawKind:PreviewKind=view.path?classifyPreviewKind(view.path):'text';
   const localInfo=useInspection<LocalPathInfo>(app,tab==='file-detail'&&id&&view.path&&!view.diff?root+'/resolve-local-path?path='+enc(view.path):undefined);
   const effectiveKind:PreviewKind=localInfo.data?.previewKind??rawKind;
@@ -189,12 +753,33 @@ export function RoomInspector({app,bridge,inspectorSlots=[],activity,autoLaunch,
       if(index>=0&&!taskState.steps.some(x=>x.id===steps[index]?.id))throw Error('任务已更新，请刷新后重试。');
       const next=index<0?[...taskState.steps,{id:crypto.randomUUID(),title,status:'pending',updatedAt:Date.now()}]:taskState.steps.map(x=>x.id===steps[index]?.id?{...x,status:checked?'done':'pending',updatedAt:Date.now()}:x);
       await app.api.invoke<SessionTaskState>('session.ledger.v1','update',[id,{steps:next}],scope);
+      clearCompareRef.current();
       setNewTask('');setRevision(i=>i+1);onTasksChanged();
     });
   };
   const usage=app.verifiedContext;
+  const agyRuntimeSlot=inspectorSlots.find(item=>item.key==='agy-native-runtime');
+  const codexSlot=inspectorSlots.find(item=>item.key==='codex-activity');
+  const openAgyWorkbenchSurface=(surface:string,agentId?:string)=>{
+    if(agyRuntimeSlot)choose({tab:`slot:${agyRuntimeSlot.registrationKey}`,agySurface:surface,agySubagentId:agentId});
+    else app.go('plugin-pages');
+  };
+  const openCodexWorkbenchTab=(codexTab:string,threadId?:string)=>{
+    if(codexSlot)choose({tab:`slot:${codexSlot.registrationKey}`,codexTab,codexThreadId:threadId});
+    else app.go('plugin-pages');
+  };
   let body:ReactNode;
   switch(tab) {
+    case 'agy-subagents':
+      body=s.harnessKind==='agy'
+        ?<AgyNativeSubagentsCard key={'agy-sub-tab:'+id} app={app} sessionId={id} initialOpen selectedSubagentId={view.agySubagentId} onOpenWorkbench={openAgyWorkbenchSurface}/>
+        :<p className="aside-note">当前会话未绑定 Antigravity CLI 引擎。</p>;
+      break;
+    case 'codex-subagents':
+      body=s.harnessKind==='codex'
+        ?<CodexNativeSubagentsCard key={'codex-sub-tab:'+id} app={app} sessionId={id} initialOpen selectedThreadId={view.codexThreadId} onOpenWorkbench={openCodexWorkbenchTab}/>
+        :<p className="aside-note">当前会话未绑定 Codex 引擎。</p>;
+      break;
     case 'side-chat':
       body=<SideChat app={app} path={root+'/side-chat'}/>;break;
     case 'rules':
@@ -274,11 +859,11 @@ export function RoomInspector({app,bridge,inspectorSlots=[],activity,autoLaunch,
         value===undefined?<Loading error={data.error}/>:<div className="p6-code-frame"><div className="p6-code-head"><Icon name={view.diff?'git':'paper'} size={13}/><span>{basename}</span><span className="badge">{lines.length} 行</span>{diff.data?.binary&&<span className="badge warn">二进制文件</span>}{diff.data?.truncated&&<span className="badge warn">差异已截断</span>}</div>{diff.data?.binary?<p className="aside-note" style={{padding:'12px'}}>此文件为二进制内容，无法逐行展示文本差异。</p>:<div className="p6-code-grid" aria-label={view.diff?'文件差异':'文件内容'}>{lines.slice(0,lineLimit).map((line,idx)=><div className={'p6-code-line'+(view.diff&&line.startsWith('+')&&!line.startsWith('+++')?' add':view.diff&&line.startsWith('-')&&!line.startsWith('---')?' del':'')} key={idx}><span>{idx+1}</span><code>{line||' '}</code></div>)}</div>}{lines.length>lineLimit&&<button className="text-btn" type="button" onClick={()=>setLineLimit(n=>n+800)}>继续显示（剩余 {lines.length-lineLimit} 行）</button>}</div>}<div className="p6-drawer-actions"><button type="button" className="btn subtle" onClick={()=>choose({tab:view.diff?'git':'files'})}><Icon name="back" size={13}/>{view.diff?'返回审查':'返回文件列表'}</button>{isHtmlPreviewable&&!isOutside&&<button type="button" className="btn" disabled={busy} onClick={()=>void openInBuiltInBrowser()}><Icon name="play" size={13}/>内置浏览器打开</button>}{view.diff&&view.path&&!locked&&<button type="button" className="btn caution" disabled={busy} onClick={()=>void execute(async()=>{if(!await app.confirm('还原文件改动',`将丢弃 ${view.path} 的未提交更改，此操作不可撤销。`))return;await app.api.request(root+'/git/discard',{method:'POST',body:{filePath:view.path}});app.notify('已还原文件改动','ok');setRevision(i=>i+1);choose({tab:'git'});})}>还原改动</button>}{view.path&&!view.diff&&!isOutside&&text.data&&!locked&&<button className="btn primary" type="button" disabled={busy} onClick={()=>void execute(async()=>{await attachPath(app,id,view.path!);app.notify('已加入上下文','ok');close();})}><Icon name="plus" size={13}/>加入上下文</button>}</div></article>;break;
     }
     case 'review':
-      body=view.requestId?<><RoomReviewCard app={app} requestId={view.requestId}/><EditDirectories app={app} id={id}/></>:<p className="aside-note">未找到当前请求。</p>;break;
+      body=view.requestId?<><RoomReviewCard app={app} requestId={view.requestId}/><EditDirectories app={app} id={id} cwd={s.cwd}/></>:<p className="aside-note">未找到当前请求。</p>;break;
     case 'checkpoint':
       body=view.checkpoint&&<CheckpointReview key={view.checkpoint.checkpointId} app={app} checkpoint={view.checkpoint} root={root} locked={locked} back={()=>choose({tab:'git'})} changed={()=>setRevision(i=>i+1)}/>;break;
     case 'tasks':
-      body=<Card title="任务账本" top={<span className="badge good">{done} / {steps.length}</span>}>{ledger.data?<>{steps.map((x,i)=><label key={x.id} className={'task-item'+(x.status==='done'?' done':'')}><input type="checkbox" checked={x.status==='done'} disabled={locked||busy} onChange={e=>void updateTask(i,'',e.target.checked)}/><span>{x.title}</span></label>)}<form className="inline-form" onSubmit={e=>{e.preventDefault();if(newTask.trim())void updateTask(-1,newTask.trim(),false);}}><input aria-label="新增任务标题" placeholder="添加一个任务" maxLength={80} value={newTask} onChange={e=>setNewTask(e.target.value)} disabled={locked||busy}/><button className="btn" aria-label="添加任务" disabled={locked||busy||!newTask.trim()}><Icon name="plus" size={14}/></button></form></>:<Loading error={ledger.error}/>}</Card>;break;
+      body=<><Card title="任务账本" top={<span className="badge good">{done} / {steps.length}</span>}>{ledger.data?<>{steps.map((x,i)=><label key={x.id} className={'task-item'+(x.status==='done'?' done':'')}><input type="checkbox" checked={x.status==='done'} disabled={locked||busy} onChange={e=>void updateTask(i,'',e.target.checked)}/><span>{x.title}</span></label>)}<form className="inline-form" onSubmit={e=>{e.preventDefault();if(newTask.trim())void updateTask(-1,newTask.trim(),false);}}><input aria-label="新增任务标题" placeholder="添加一个任务" maxLength={80} value={newTask} onChange={e=>setNewTask(e.target.value)} disabled={locked||busy}/><button className="btn" aria-label="添加任务" disabled={locked||busy||!newTask.trim()}><Icon name="plus" size={14}/></button></form></>:<Loading error={ledger.error}/>}</Card><VerificationRecords key={id} verifications={ledger.data?.verifications} loading={!ledger.data&&!ledger.error} refreshing={Boolean(ledger.refreshing)} error={ledger.error} onRefresh={refreshLedgerAndClearCompare} refreshDisabled={!app.connected||Boolean(ledger.refreshing)} onCompare={ledgerCompare.run} comparing={ledgerCompare.comparing} compareDisabled={!app.connected||!ledger.data||Boolean(ledger.refreshing)||ledgerCompare.comparing} compareResult={ledgerCompare.result} compareError={ledgerCompare.error} compareNotice={ledgerCompare.notice}/></>;break;
     case 'task-log':
       body=view.log?<TaskLog key={view.log.stepId} app={app} id={id} tool={view.log} openFile={p=>openFile(p)}/>:null;break;
     case 'terminal':
@@ -296,8 +881,13 @@ export function RoomInspector({app,bridge,inspectorSlots=[],activity,autoLaunch,
       if(tab.startsWith('slot:')){
         const key=tab.slice(5);
         const slotItem=inspectorSlots.find(item=>item.registrationKey===key);
+        const agyExtra=slotItem?.key==='agy-native-runtime'
+          ?{...(view.agySurface?{initialSurface:view.agySurface}:{}),...(view.agySubagentId?{selectedAgentId:view.agySubagentId}:{})}
+          :slotItem?.key==='codex-activity'
+            ?{...(view.codexTab?{initialTab:view.codexTab}:{}),...(view.codexThreadId?{selectedThreadId:view.codexThreadId}:{})}
+            :{};
         body=slotItem&&bridge
-          ?<MountedPage key={slotItem.registrationKey} bridge={bridge} page={slotItem} app={app} context={slotItem.key?.startsWith('interaction.')?{...INSPECTOR_SLOT_CONTEXT,activity,canControl:s.permissionMode!=='plan'&&s.status!=='archived'&&s.importMode!=='mirror',...(slotItem.key==='interaction.web'&&autoLaunch?.kind==='web'?{autoConnectGrant:autoLaunch.grantId,...(autoLaunch.url?{autoUrl:autoLaunch.url}:{})}:{})}:INSPECTOR_SLOT_CONTEXT} minHeight={360}/>
+          ?<MountedPage key={slotItem.registrationKey+(view.agySurface?':'+view.agySurface:'')+(view.agySubagentId?':'+view.agySubagentId:'')+(view.codexTab?':'+view.codexTab:'')+(view.codexThreadId?':'+view.codexThreadId:'')} bridge={bridge} page={slotItem} app={app} context={slotItem.key?.startsWith('interaction.')?{...INSPECTOR_SLOT_CONTEXT,activity,canControl:s.permissionMode!=='plan'&&s.status!=='archived'&&s.importMode!=='mirror',...(slotItem.key==='interaction.web'&&autoLaunch?.kind==='web'?{autoConnectGrant:autoLaunch.grantId,...(autoLaunch.url?{autoUrl:autoLaunch.url}:{})}:{})}:{...INSPECTOR_SLOT_CONTEXT,...agyExtra}}/>
           :<p role="status">插件检视页已停用或不可用。</p>;
         break;
       }
@@ -306,7 +896,7 @@ export function RoomInspector({app,bridge,inspectorSlots=[],activity,autoLaunch,
         body=entry?<DataPanel app={app} entry={entry} onOpen={close}/>:<p role="status">插件面板已停用或不可用。</p>;
         break;
       }
-      body=<><EditDirectories app={app} id={id}/><Card title="当前接力点" icon="switch"><Fact name="当前引擎">{app.harnesses.find(h=>h.id===s.harnessId)?.displayName??s.harnessId}</Fact><Fact name="当前模型">{formatCliModelFallbackLabel(s.actualModel??s.model)??'引擎默认值'}</Fact><Fact name="连接"><span className={'badge '+(app.connected?'good':'bad')}>{app.connected?'本地在线':'本地离线'}</span></Fact></Card><Card title="任务进展" top={<button className="text-btn" type="button" onClick={()=>choose({tab:'tasks'})}>看账本 <Icon name="chevron" size={11}/></button>}><div className="meter"><i style={{width:steps.length? `${Math.floor(100*done/steps.length)}%`:'0%'}}/></div><p className="meter-label"><span>会话任务</span><span className="mono">{done} / {steps.length}</span></p>{steps.slice(0,3).map(x=><p className="task-mini" key={x.id}><Icon name={x.status==='done'?'check':'circle'} size={12}/>{x.title}</p>)}</Card><Card title="等待你处理" icon="shield"><button type="button" className="text-btn" onClick={()=>app.go('approval')}>打开审批队列 ({s.pendingApprovalCount}) <Icon name="chevron" size={11}/></button></Card></>;
+      body=<><EditDirectories app={app} id={id} cwd={s.cwd}/><Card title="当前接力点" icon="switch"><Fact name="当前引擎">{app.harnesses.find(h=>h.id===s.harnessId)?.displayName??s.harnessId}</Fact><Fact name="当前模型">{formatCliModelFallbackLabel(s.actualModel??s.model)??'引擎默认值'}</Fact><Fact name="连接"><span className={'badge '+(app.connected?'good':'bad')}>{app.connected?'本地在线':'本地离线'}</span></Fact></Card>{s.harnessKind==='agy'&&<AgyNativeSubagentsCard key={'agy-sub:'+id} app={app} sessionId={id} onOpenWorkbench={openAgyWorkbenchSurface}/>}{s.harnessKind==='codex'&&<CodexNativeSubagentsCard key={'codex-sub:'+id} app={app} sessionId={id} onOpenWorkbench={openCodexWorkbenchTab}/>}<Card title="任务进展" top={<button className="text-btn" type="button" onClick={()=>choose({tab:'tasks'})}>看账本 <Icon name="chevron" size={11}/></button>}><div className="meter"><i style={{width:steps.length? `${Math.floor(100*done/steps.length)}%`:'0%'}}/></div><p className="meter-label"><span>会话任务</span><span className="mono">{done} / {steps.length}</span></p>{steps.slice(0,3).map(x=><p className="task-mini" key={x.id}><Icon name={x.status==='done'?'check':'circle'} size={12}/>{x.title}</p>)}</Card><Card title="等待你处理" icon="shield"><button type="button" className="text-btn" onClick={()=>app.go('approval')}>打开审批队列 ({s.pendingApprovalCount}) <Icon name="chevron" size={11}/></button></Card></>;
   }
-  return <aside ref={panel} id="inspector" className="inspector open" aria-label="会话侧录" onKeyDown={e=>{if(e.key==='Escape'&&!e.nativeEvent.isComposing){e.stopPropagation();close();}else if(e.key==='ArrowLeft'||e.key==='ArrowRight'){if(!(e.target instanceof HTMLButtonElement)||!e.target.classList.contains('inspect-tab'))return;const idx=tabs.findIndex(t=>t[0]===tab);const next=(idx+(e.key==='ArrowRight'?1:tabs.length-1)+tabs.length)%tabs.length;const nextTab=tabs[next];if(!nextTab)return;e.preventDefault();choose({tab:nextTab[0]});panel.current?.querySelector<HTMLButtonElement>('[data-tab="'+CSS.escape(nextTab[0])+'"]')?.focus();}}}><div role="separator" aria-orientation="vertical" aria-label="调整右侧工具面板宽度" title="拖拽调整宽度（双击还原）" className={`inspector-resizer${draggingInspect?' is-dragging':''}`} onPointerDown={startInspectResize} onDoubleClick={resetInspectWidth}/><div className="inspect-head"><div className="inspect-title"><div className="inspect-title-copy"><span className="inspect-kicker">INSPECTOR</span><h2>会话工具</h2></div><div className="inspect-head-actions">{(tab==='git'||tab==='files'||tab==='tasks'||tab==='overview')&&<button type="button" className="iconbtn inspect-icon-btn" aria-label="刷新" title="刷新" onClick={()=>setRevision(i=>i+1)}><Icon name="history" size={14}/></button>}<button type="button" className="iconbtn inspect-icon-btn close-inspect" aria-label="关闭侧窗" title="关闭侧窗" onClick={close}><Icon name="close" size={15}/></button></div></div><nav className="inspect-tabs" aria-label="侧录分类"><div className="inspect-tabs-row inspect-tabs-core">{coreTabs.map(([key,label])=><button type="button" className={'inspect-tab'+(key===tab?' current':'')} data-tab={key} aria-pressed={key===tab} key={key} onClick={()=>choose({tab:key})}>{label}</button>)}</div>{extTabs.length>0&&<div className="inspect-tabs-row inspect-tabs-ext" aria-label="扩展视图"><span className="inspect-ext-label">扩展</span>{extTabs.map(([key,label])=><button type="button" className={'inspect-tab inspect-tab-ext'+(key===tab?' current':'')} data-tab={key} aria-pressed={key===tab} key={key} onClick={()=>choose({tab:key})}>{label}</button>)}</div>}</nav></div><div className="inspect-body" key={tab}>{!app.connected?<p className="aside-note">本地服务未连接。</p>:body}</div></aside>;
+  return <aside ref={panel} id="inspector" className="inspector open" aria-label="会话侧录" onKeyDown={e=>{if(e.key==='Escape'&&!e.nativeEvent.isComposing){e.stopPropagation();close();}else if(e.key==='ArrowLeft'||e.key==='ArrowRight'){if(!(e.target instanceof HTMLButtonElement)||!e.target.classList.contains('inspect-tab'))return;const idx=tabs.findIndex(t=>t[0]===tab);const next=(idx+(e.key==='ArrowRight'?1:tabs.length-1)+tabs.length)%tabs.length;const nextTab=tabs[next];if(!nextTab)return;e.preventDefault();choose({tab:nextTab[0]});panel.current?.querySelector<HTMLButtonElement>('[data-tab="'+CSS.escape(nextTab[0])+'"]')?.focus();}}}><div role="separator" aria-orientation="vertical" aria-label="调整右侧工具面板宽度" title="拖拽调整宽度（双击还原）" className={`inspector-resizer${draggingInspect?' is-dragging':''}`} onPointerDown={startInspectResize} onDoubleClick={resetInspectWidth}/><div className="inspect-head"><div className="inspect-title"><div className="inspect-title-copy"><span className="inspect-kicker">INSPECTOR</span><h2>会话工具</h2></div><div className="inspect-head-actions">{(tab==='git'||tab==='files'||tab==='tasks'||tab==='overview')&&<button type="button" className="iconbtn inspect-icon-btn" aria-label="刷新" title={tab==='tasks'?'刷新账本（仅读取账本，不运行命令）':'刷新'} onClick={()=>{if(tab==='tasks')refreshLedgerAndClearCompare();else setRevision(i=>i+1);}}><Icon name="history" size={14}/></button>}<button type="button" className="iconbtn inspect-icon-btn" aria-label={wideInspect?'恢复侧窗默认宽度':'展开宽屏视图'} aria-pressed={wideInspect} title={wideInspect?'恢复侧窗默认宽度':'展开宽屏视图'} onClick={toggleWideInspect}><Icon name="columns" size={14}/></button><button type="button" className="iconbtn inspect-icon-btn close-inspect" aria-label="关闭侧窗" title="关闭侧窗" onClick={close}><Icon name="close" size={15}/></button></div></div><nav className="inspect-tabs" aria-label="侧录分类"><div className="inspect-tabs-row inspect-tabs-core">{coreTabs.map(([key,label])=><button type="button" className={'inspect-tab'+(key===tab?' current':'')} data-tab={key} aria-pressed={key===tab} key={key} onClick={()=>choose({tab:key})}>{label}</button>)}</div>{extTabs.length>0&&<div className="inspect-tabs-row inspect-tabs-ext" aria-label="扩展视图"><span className="inspect-ext-label">扩展</span>{extTabs.map(([key,label])=><button type="button" className={'inspect-tab inspect-tab-ext'+(key===tab?' current':'')} data-tab={key} aria-pressed={key===tab} key={key} onClick={()=>choose({tab:key})}>{label}</button>)}</div>}</nav></div><div className="inspect-body" data-slot-mode={tab.startsWith('slot:')?'true':undefined} key={tab}>{!app.connected?<p className="aside-note">本地服务未连接。</p>:body}</div></aside>;
 }

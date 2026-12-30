@@ -6,13 +6,59 @@ export interface Step {
   started?:number; duration?:number; outcome?:string; path?: string; gitReview?: boolean; requestId?: string;
 }
 export interface Message {
-  id: string; key?:string; interim?:boolean; streaming?:boolean; engine?: string; at: number; text: string; kind: 'user' | 'assistant' | 'event'; files?: string[];
+  id: string; key?:string; interim?:boolean; streaming?:boolean; engine?: string; at: number; seq?: number; text: string; kind: 'user' | 'assistant' | 'event'; files?: string[];
 }
 export interface Run {
-  turnId?:string; id: string; engine?: string; at: number; steps: Step[];
+  turnId?:string; id: string; engine?: string; at: number; seq?: number; steps: Step[];
   state: 'ready' | 'running' | 'waiting' | 'failed' | 'cancelled';
 }
 export type TimelineRecord = Message | (Run & { kind: 'run' });
+
+export type ChronologicalTimelineEntry<TBlock extends { seq?: number; createdAt?: number } = { seq?: number; createdAt?: number }> =
+  | { kind: 'row'; row: TimelineRecord; index: number }
+  | { kind: 'rich'; item: TBlock };
+
+export function interleaveTimelineWithRichBlocks<TBlock extends { seq?: number; createdAt?: number }>(
+  rows: readonly TimelineRecord[],
+  richItems: readonly TBlock[],
+): ChronologicalTimelineEntry<TBlock>[] {
+  if (richItems.length === 0) {
+    return rows.map((row, index) => ({ kind: 'row', row, index }));
+  }
+  if (rows.length === 0) {
+    return richItems.map((item) => ({ kind: 'rich', item }));
+  }
+  const sortedRich = [...richItems].sort((a, b) => {
+    const aSeq = typeof a.seq === 'number' && Number.isFinite(a.seq) && a.seq > 0 ? a.seq : Number.MAX_SAFE_INTEGER;
+    const bSeq = typeof b.seq === 'number' && Number.isFinite(b.seq) && b.seq > 0 ? b.seq : Number.MAX_SAFE_INTEGER;
+    if (aSeq !== bSeq) return aSeq - bSeq;
+    return (a.createdAt ?? 0) - (b.createdAt ?? 0);
+  });
+  const out: ChronologicalTimelineEntry<TBlock>[] = [];
+  let richIdx = 0;
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!;
+    const rowSeq = row.seq;
+    if (typeof rowSeq === 'number' && Number.isFinite(rowSeq)) {
+      while (richIdx < sortedRich.length) {
+        const item = sortedRich[richIdx]!;
+        const itemSeq = item.seq;
+        if (typeof itemSeq === 'number' && Number.isFinite(itemSeq) && itemSeq > 0 && itemSeq < rowSeq) {
+          out.push({ kind: 'rich', item });
+          richIdx += 1;
+        } else {
+          break;
+        }
+      }
+    }
+    out.push({ kind: 'row', row, index: i });
+  }
+  while (richIdx < sortedRich.length) {
+    out.push({ kind: 'rich', item: sortedRich[richIdx]! });
+    richIdx += 1;
+  }
+  return out;
+}
 const str = (x: unknown) => typeof x === 'string' ? x : '';
 const record = (x: unknown): Record<string, unknown> => x !== null && typeof x === 'object' && !Array.isArray(x) ? x as Record<string, unknown> : {};
 const pathPart = (x: unknown) => {
@@ -445,7 +491,7 @@ export function buildTimeline(events: readonly CanonicalEvent[], source: string,
         boundary(turn);
         const list=groups.get(turn)??[];
         const id=list.length?turn+':'+ev.seq:turn||String(ev.seq);
-        const next:Run&{kind:'run'}={kind:'run',id,turnId:turn,at:ev.createdAt,engine,steps:[],state:'running'};
+        const next:Run&{kind:'run'}={kind:'run',id,turnId:turn,at:ev.createdAt,seq:ev.seq,engine,steps:[],state:'running'};
         list.push(next);groups.set(turn,list);runs.set(turn,next);out.push(next);run=next;
       }
       return run;
@@ -453,7 +499,7 @@ export function buildTimeline(events: readonly CanonicalEvent[], source: string,
     switch (ev.type as string) {
       case 'message.user': {
         const files=Array.isArray(p.attachments) ? p.attachments.map(a=>str(record(a).name)).filter(Boolean) : [];
-        out.push({kind:'user',id:p.steered?turn+':steer:'+ev.seq:turn||String(ev.seq),engine,at:ev.createdAt,text:str(p.text),files});
+        out.push({kind:'user',id:p.steered?turn+':steer:'+ev.seq:turn||String(ev.seq),engine,at:ev.createdAt,seq:ev.seq,text:str(p.text),files});
         break;
       }
       case 'message.assistant.delta': case 'message.assistant.completed': {
@@ -474,7 +520,7 @@ export function buildTimeline(events: readonly CanonicalEvent[], source: string,
         if(!msg&&!text)break;
         if(!msg){
           boundary(turn);
-          msg={kind:'assistant',key:'reply:'+ev.seq,id:turn||String(ev.seq),engine,at:ev.createdAt,text:''};
+          msg={kind:'assistant',key:'reply:'+ev.seq,id:turn||String(ev.seq),engine,at:ev.createdAt,seq:ev.seq,text:''};
           out.push(msg);assistant.set(key,msg);lastMessage.set(turn,msg);
         }
         if(done){
@@ -623,15 +669,15 @@ export function buildTimeline(events: readonly CanonicalEvent[], source: string,
           const baseMsg=str(p.message)||str(p.errorMessage)||'本轮执行失败';
           const code=str(p.code)||str(p.failureClass);
           const text=code&&!baseMsg.includes(code)?`${baseMsg} (${code})`:baseMsg;
-          out.push({kind:'event',id:'error:'+ev.seq,at:ev.createdAt,text});
+          out.push({kind:'event',id:'error:'+ev.seq,at:ev.createdAt,seq:ev.seq,text});
         }else if(ev.type==='turn.cancelled'&&!(groups.get(turn)?.length)){
-          out.push({kind:'event',id:'cancelled:'+ev.seq,at:ev.createdAt,text:'本轮已手动停止'});
+          out.push({kind:'event',id:'cancelled:'+ev.seq,at:ev.createdAt,seq:ev.seq,text:'本轮已手动停止'});
         }
         break;
       }
       case 'session.harness_switched': {
         const from = str(p.fromHarnessId), to=str(p.toHarnessId);
-        if (from&&to)out.push({kind:'event',id:'handoff:'+ev.seq,at:ev.createdAt,text:`接力 · ${from} → ${to}`});
+        if (from&&to)out.push({kind:'event',id:'handoff:'+ev.seq,at:ev.createdAt,seq:ev.seq,text:`接力 · ${from} → ${to}`});
         break;
       }
     }

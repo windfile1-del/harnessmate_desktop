@@ -27,7 +27,7 @@ export interface ContextCompilerStorePort {
   ): void;
   readEvents?(sessionId: string, afterSeq: number, throughSeq: number): Promise<CanonicalEvent[]>;
   iterateEvents?(sessionId: string, afterSeq?: number, throughSeq?: number): Iterable<CanonicalEvent>;
-  readTurnItems?(sessionId: string, opts: { afterSeq: number; limit: number }): Promise<TurnBlockRecord[]>;
+  readTurnItems?(sessionId: string, opts: { afterSeq: number; afterItemId?: string; limit: number }): Promise<TurnBlockRecord[]>;
   listTurnItems?(sessionId: string, opts?: { afterSeq?: number; limit?: number }): TurnBlockRecord[];
   getLastHandoffReceipt?(
     sessionId: string,
@@ -66,9 +66,10 @@ export interface HandoffDeliveryLifecycle {
     turnId?: string | null;
     driver: ContextInjectionDriver;
     fromInstanceId?: string | null;
-  }): string;
-  confirmDelivery(handoffId: string): void;
-  failDelivery(handoffId: string, resetBinding?: boolean, uncertain?: boolean): void;
+    bindingPrepared?: boolean;
+  }): string | Promise<string>;
+  confirmDelivery(handoffId: string): void | Promise<void>;
+  failDelivery(handoffId: string, resetBinding?: boolean, uncertain?: boolean): void | Promise<void>;
 }
 
 export interface CompiledContextPacket {
@@ -122,6 +123,7 @@ interface CompiledTurn {
     diffExcerpt: string;
   }>;
   assistantText: string;
+  interrupted?: 'cancelled' | 'failed';
   errorMessage: string | null;
 }
 
@@ -192,7 +194,7 @@ export class ContextCompiler {
     const { session, targetHarnessId, targetHarnessKind, binding } = opts;
     const referenceOnly = targetHarnessKind === 'agy' || targetHarnessKind === 'acp';
     const syncMode = opts.syncMode ?? session.contextSyncMode ?? 'auto';
-    const budgetTokens = opts.budgetTokens ?? this.options.budgetTokens;
+    let budgetTokens = opts.budgetTokens ?? this.options.budgetTokens;
     const targetSeq = opts.upToSeq ?? session.lastSeq;
 
     const latestHandoff = this.store.getLatestHandoffRecord(session.id, targetHarnessId);
@@ -206,10 +208,10 @@ export class ContextCompiler {
       : null;
 
     let syncedUpToSeq =
-      syncMode === 'full_ledger' || uncertainPreviousDelivery
+      !binding?.nativeSessionId || syncMode === 'full_ledger' || uncertainPreviousDelivery
         ? 0
         : Math.min(binding?.syncedUpToSeq ?? 0, targetSeq);
-    let isWarmBinding = Boolean(syncedUpToSeq > 0);
+    let isWarmBinding = syncedUpToSeq > 0;
 
     const taskState = 'getOrCreate' in this.taskLedger
       ? this.taskLedger.getOrCreate(session)
@@ -289,22 +291,48 @@ export class ContextCompiler {
     let rawWorkspaceTruthBlock = buildWorkspaceText(mutatedSinceTargetLastTurn, mutatedFiles);
 
     // Check warm context window budget overflow -> auto-fresh native thread
+    // Only evaluate overflow when this warm binding actually needs to inject
+    // external context (cross-harness turns or subagent cohort results).
+    // Same-engine continuations (including native compaction or retrying an
+    // interrupted turn on the same harness) must keep their existing native
+    // thread instead of splitting into a new thread.
     if (isWarmBinding) {
+      const prelimTurns = groupEventsIntoTurns(rawEvents, session.harnessId, opts.excludeTurnId);
+      const hasExternalCohortResults = rawEvents.some(
+        (ev) =>
+          ev.type === 'subagent.cohort_completed' &&
+          typeof ev.payload.summaryMarkdown === 'string' &&
+          ev.payload.summaryMarkdown.trim().length > 0,
+      );
+      const hasCrossHarnessTurns = prelimTurns.some(
+        (turn) =>
+          (turn.userText || turn.assistantText || turn.tools.length > 0) &&
+          turn.harnessId !== targetHarnessId,
+      );
+      const needsExternalHandoff = hasCrossHarnessTurns || hasExternalCohortResults;
       const fixedTokensPre =
         estimateTokens(rawWorkspaceTruthBlock) + estimateTokens(ledgerMarkdown.trim()) + 320;
+      // Only trust the wire report for this exact engine, thread and model.
+      // Session-wide usage accumulates across engines and cannot drive resets.
+      const report = rawEvents.slice().reverse().map(ev => ev.type === 'usage.updated'
+        ? ev.payload.contextSnapshot as Record<string,unknown> | undefined : undefined)
+        .find(s => s && s.harnessId === targetHarnessId && s.nativeSessionId === binding?.nativeSessionId &&
+          s.requestedModel === binding?.lastModel && (s.actualModel ?? null) === (binding?.lastActualModel ?? null) &&
+          (session.harnessId !== targetHarnessId || session.model === s.requestedModel));
+      const explicit = opts.modelContextWindow !== undefined && opts.nativeUsedTokens !== undefined;
+      const window = explicit ? opts.modelContextWindow : report?.modelContextWindow;
+      const used = explicit ? opts.nativeUsedTokens : report?.contextTokens;
       let windowOverflow = false;
-      if (opts.modelContextWindow !== undefined && opts.nativeUsedTokens !== undefined) {
-        const workReserve = Math.min(
-          Math.max(16_000, Math.ceil(opts.modelContextWindow * 0.25)),
-          Math.ceil(opts.modelContextWindow * 0.5),
-        );
-        const currentUserTokens = estimateTokens(opts.currentUserText ?? '');
-        const remainingWindow =
-          opts.modelContextWindow - opts.nativeUsedTokens - currentUserTokens - workReserve;
-        windowOverflow = remainingWindow < 1_000 || remainingWindow < fixedTokensPre + 400;
+      if (needsExternalHandoff &&
+          typeof window === 'number' && Number.isSafeInteger(window) && window > 0 &&
+          typeof used === 'number' && Number.isSafeInteger(used) && used >= 0) {
+        const workReserve = Math.min(Math.max(16_000, Math.ceil(window * .25)), Math.ceil(window * .5));
+        const remainingWindow = window - used - estimateTokens(opts.currentUserText ?? '') - workReserve;
+        windowOverflow = remainingWindow < Math.min(budgetTokens, Math.max(2000, fixedTokensPre + 400));
+        if (!windowOverflow) budgetTokens = Math.min(budgetTokens, remainingWindow);
       }
-      const tightBudgetOverflow = !referenceOnly && budgetTokens - fixedTokensPre < 600;
-      if (windowOverflow || tightBudgetOverflow) {
+      // A verbose ledger alone must not evict a valid native thread.
+      if (windowOverflow) {
         forceFreshNativeSession = true;
         forceFreshReason = 'context_budget_overflow';
         syncedUpToSeq = 0;
@@ -328,10 +356,15 @@ export class ContextCompiler {
           : extractLastHandoffReceiptFromEvents(await this.readEventsRange(session.id,0,targetSeq),targetHarnessId,binding.nativeSessionId))
       : undefined;
     const turns = groupEventsIntoTurns(rawEvents, session.harnessId, opts.excludeTurnId);
+    // Cohort events belong to the parent session and have no turnId. Read them
+    // independently of the transcript, including on a warm same-engine resume.
+    const results = rawEvents.filter(ev => ev.type === 'subagent.cohort_completed'
+      && typeof ev.payload.summaryMarkdown === 'string' && ev.payload.summaryMarkdown.trim());
+    const interruptions = turns.filter(t => t.interrupted && t.userText);
     const rawUnsyncedTurns = turns.filter(
       (turn) =>
         (turn.userText || turn.assistantText || turn.tools.length > 0) &&
-        (!isWarmBinding || turn.harnessId !== targetHarnessId),
+        (!isWarmBinding || turn.harnessId !== targetHarnessId || turn.interrupted),
     );
 
     const redactCtx: HandoffRedactContext = {
@@ -377,7 +410,7 @@ export class ContextCompiler {
     }
 
     const needsHistory =
-      unsyncedTurns.length > 0 ||
+      results.length > 0 || unsyncedTurns.length > 0 ||
       (!isWarmBinding && hasLedgerFacts && targetSeq > 1) ||
       (forceFreshNativeSession && (unsyncedTurns.length > 0 || hasLedgerFacts));
 
@@ -391,7 +424,39 @@ export class ContextCompiler {
 
     // Reserve the recent user/answer pairs before allocating optional ledger detail.
     const reserve = 300 + (previous ? estimateTokens(Object.keys(previous.sectionHashes).join(', ')) : 0);
-    const usable = Math.max(0,budgetTokens-reserve);
+    // Reserve a recovery lane BEFORE ledger, symbol outlines and recent turns.
+    // A cancelled turn is evidence of an attempt, never authority to resume it.
+    const available = Math.max(0, budgetTokens - reserve);
+    const recovery: string[] = [];
+    const lastRequest = unsyncedTurns.at(-1);
+    if (lastRequest && estimateTokens(lastRequest.userText) > available * .45) {
+      recovery.push('Latest request excerpt #' + lastRequest.startSeq + ' (read original before acting)\n' +
+        fitExcerpt(lastRequest.userText, Math.floor(available * .15)));
+    }
+    for (const t of unsyncedTurns.filter(t => t.interrupted).slice(-3).reverse()) {
+      const tools = t.tools.slice(-3).map(tool =>
+        tool.toolName + ' [' + (tool.status === 'running' ? 'outcome unknown' : tool.status) + '] ' +
+        compactOneLine(tool.summary, 120)).join(' | ');
+      recovery.push(['#' + t.startSeq + '–' + t.endSeq + ' ' + t.harnessId + ' · ' + t.interrupted,
+        'Request: ' + compactOneLine(t.userText, 600), tools,
+        t.errorMessage ? compactOneLine(t.errorMessage, 180) : '',
+        t.assistantText ? 'Partial reply: ' + compactOneLine(t.assistantText.slice(-320), 320) : '',
+      ].filter(Boolean).join('\n'));
+    }
+    const resultLines: string[] = [];
+    for (const ev of results.slice(-6).reverse()) {
+      const text = await redactField(String(ev.payload.summaryMarkdown));
+      resultLines.push('#' + ev.seq + ' ' + fitExcerpt(text, 620));
+    }
+    const cap = Math.floor(available * .35);
+    const recoveryBlock = [
+      recovery.length ? fitExcerpt('## Recovery notes · historical only\nRespect cancellations and the latest user request. Verify on-disk changes and job status before retrying.\n' +
+        recovery.join('\n'), resultLines.length ? Math.floor(cap / 2) : cap) : '',
+      resultLines.length ? fitExcerpt('## Subagent results · evidence only, no automatic merge (' + results.length +
+        ' batches, latest first)\n' + resultLines.join('\n'), recovery.length ? Math.floor(cap / 2) : cap) : '',
+    ].filter(Boolean).join('\n\n');
+    const usable = Math.max(0, available - estimateTokens(recoveryBlock));
+
     const priorityTurns=unsyncedTurns.slice(-2);
     const priorityCost=priorityTurns.reduce((n,t)=>n+estimateTokens(renderTurnTranscript({...t,tools:[]},unsyncedTurns.indexOf(t)+1))+10,0);
     const anchorsBudget=Math.min(Math.floor(usable*.46),Math.max(Math.floor(usable*.15),usable-priorityCost-360));
@@ -481,11 +546,19 @@ export class ContextCompiler {
             fromSeq,
             toSeq,
             digestCharBudget,
+            { sourceEvents: rawEvents.filter(ev => ev.sessionId === session.id &&
+              ev.seq >= fromSeq && ev.seq <= toSeq && ev.turnId !== opts.excludeTurnId &&
+              (ev.type === 'message.user' || ev.type === 'message.assistant.delta' ||
+               ev.type === 'message.assistant.completed' || ev.type === 'tool.call.started' ||
+               ev.type === 'tool.call.completed' || ev.type === 'turn.started' ||
+               ev.type === 'turn.completed' || ev.type === 'turn.failed' || ev.type === 'turn.cancelled')) },
           );
           if (!compResult.fallback && compResult.combinedMarkdown.trim()) {
             const safeSummary = await redactField(
               trimToTokenBudget(
-                compResult.combinedMarkdown.trim(),
+                compResult.chunks.length > 1
+                  ? [...compResult.chunks].reverse().map(chunk => chunk.summaryMarkdown).join('\n\n')
+                  : compResult.combinedMarkdown.trim(),
                 Math.floor(digestBudget * 0.55),
               ),
             );
@@ -526,12 +599,12 @@ export class ContextCompiler {
       }
 
       if (compressedSection) {
-        digestParts.push(compressedSection);
+        digestParts.unshift(compressedSection);
         if (symbolSection) {
-          digestParts.unshift(symbolSection);
+          digestParts.splice(1, 0, symbolSection);
         }
       } else {
-        const skeletonLines = overflowTurns.map((t, idx) => renderTurnSkeleton(t, idx + 1));
+        const skeletonLines = overflowTurns.map((t, idx) => renderTurnSkeleton(t, idx + 1)).reverse();
         digestParts.push(
           trimToTokenBudget(
             `### Compressed Earlier Un-Synced Turns (${overflowTurns.length} turns)\n${skeletonLines.join('\n')}`,
@@ -555,13 +628,14 @@ export class ContextCompiler {
       ? `## ${isWarmBinding ? 'Incremental Transcript' : 'Recent Conversation Transcript'} (${verbatimTurns.length} turns)\n\n${verbatimBlock}`
       : '';
     const coreSections = [
+      { id: 'recovery', source: 'conversation', text: recoveryBlock },
       { id: 'workspace', source: 'git', text: workspace },
       { id: 'ledger', source: 'ledger', text: ledger },
       { id: 'digest', source: 'conversation', text: digestBlock ? `## Earlier Context Digest\n\n${digestBlock}` : '' },
       { id: 'transcript', source: 'conversation', text: renderedVerbatim },
     ];
     const extraSections: typeof coreSections = [];
-    let remainingTokens=usable-coreSections.reduce((sum,sec)=>sum+estimateTokens(sec.text)+2,0);
+    let remainingTokens=available-coreSections.reduce((sum,sec)=>sum+estimateTokens(sec.text)+2,0);
     const isolatedSections = this.collectIsolatedSections
       ? await this.collectIsolatedSections({
           sessionId: session.id,
@@ -599,7 +673,7 @@ export class ContextCompiler {
     // Only state sections are safe to deduplicate against an older delivery.
     const priorState=previous && {
       ...previous,
-      sectionHashes:Object.fromEntries(Object.entries(previous.sectionHashes).filter(([id])=>id!=='transcript'&&id!=='digest')),
+      sectionHashes:Object.fromEntries(Object.entries(previous.sectionHashes).filter(([id])=>id!=='transcript'&&id!=='digest'&&id!=='recovery')),
     };
     const snapshot = composeSnapshot(sectionText, priorState, { redact: true });
     const totalRedactedCount = compilerRedactedCount + (snapshot.redactedCount ?? 0);
@@ -607,7 +681,7 @@ export class ContextCompiler {
       redactedCategories.add(cat);
     }
 
-    const ignored = new Set(['digest', 'transcript']);
+    const ignored = new Set(['digest', 'transcript', 'recovery']);
     const removed = previous ? Object.keys(previous.sectionHashes)
       .filter((id) => !ignored.has(id) && snapshot.sectionHashes[id] === undefined) : [];
     const syncNeeded = needsHistory || Boolean(previous &&
@@ -656,7 +730,7 @@ export class ContextCompiler {
         content: [
           {
             type: 'output_text',
-            text: `Acknowledged. I have synced the HarnessMate Task State Ledger (v${taskState.version}) and workspace state through event #${targetSeq}.`,
+            text: `[HarnessMate history marker · ledger v${taskState.version} through #${targetSeq} · ${overflowCount} earlier turns outside the recent window · ${omittedInfo.count} omitted items. This is an automated marker, not a model acknowledgement.]`,
           },
         ],
       });
@@ -699,6 +773,16 @@ export class ContextCompiler {
       syncedUpToSeq,
       currentLastSeq: targetSeq,
       unsyncedTurnCount: unsyncedTurns.length,
+      coverage: {
+        retainedTurns: verbatimTurns.length,
+        shortenedTurns: shortened.length,
+        earlierTurns: overflowCount,
+        omittedItems: omittedInfo.count,
+        interruptedTurns: interruptions.length,
+        cohortResults: results.length,
+        native: forceFreshNativeSession ? 'reset' : binding?.nativeSessionId ? 'resume' : 'new',
+        reason: forceFreshReason,
+      },
       estimatedTokens,
       budgetTokens,
       driverPlanned,
@@ -720,10 +804,10 @@ export class ContextCompiler {
       (session.harnessId !== targetHarnessId ? session.harnessId : null);
 
     const deliveryLifecycle: HandoffDeliveryLifecycle = {
-      stagePending: ({ turnId, driver, fromInstanceId }) => {
-        if (forceFreshNativeSession) {
+      stagePending: async ({ turnId, driver, fromInstanceId, bindingPrepared }) => {
+        if (forceFreshNativeSession && !bindingPrepared) {
           if (compilerStore.resetBinding) {
-            void compilerStore.resetBinding(session.id, targetHarnessId, session.harnessId === targetHarnessId);
+            await compilerStore.resetBinding(session.id, targetHarnessId, session.harnessId === targetHarnessId);
           } else {
             compilerStore.setSessionBindingExact?.(session.id, targetHarnessId, {
               nativeSessionId: null,
@@ -764,11 +848,11 @@ export class ContextCompiler {
       confirmDelivery: (handoffId) => {
         compilerStore.updateHandoffDeliveryStatus(handoffId, 'confirmed', Date.now());
       },
-      failDelivery: (handoffId, resetBinding = false, uncertain = false) => {
+      failDelivery: async (handoffId, resetBinding = false, uncertain = false) => {
         compilerStore.updateHandoffDeliveryStatus(handoffId, uncertain ? 'uncertain' : 'failed');
         if (resetBinding) {
           if (compilerStore.resetBinding) {
-            void compilerStore.resetBinding(session.id, targetHarnessId, session.harnessId === targetHarnessId);
+            await compilerStore.resetBinding(session.id, targetHarnessId, session.harnessId === targetHarnessId);
           } else {
             compilerStore.setSessionBindingExact?.(session.id, targetHarnessId, {
               nativeSessionId: null,
@@ -885,7 +969,7 @@ async function inspectWorkspaceTruth(
         .filter((c) => !c.path.replace(/\\/g, '/').startsWith('.harnessmate/'))
         .sort((a, b) => a.path.localeCompare(b.path));
       for (const c of relevantChanges) {
-        digest.update(`${c.status}:${c.path.replace(/\\/g, '/')}`).update('\n');
+        digest.update(`${c.status ?? 'changed'}:${c.path.replace(/\\/g, '/')}`).update('\n');
       }
       if (typeof (git as { diff?: unknown }).diff === 'string') {
         digest.update(String((git as { diff?: string }).diff));
@@ -893,7 +977,7 @@ async function inspectWorkspaceTruth(
       if (relevantChanges.length > 0) {
         lines.push(`- **Uncommitted Changes (${relevantChanges.length} files)**:`);
         for (const c of relevantChanges.slice(0, 18)) {
-          lines.push(`  - \`${c.status}\` ${c.path}`);
+          lines.push(`  - \`${c.status ?? "changed"}\` ${c.path}`);
         }
         if (relevantChanges.length > 18) {
           lines.push(`  - ... (+${relevantChanges.length - 18} more files)`);
@@ -1045,11 +1129,12 @@ async function collectOmittedItemIds(
   includeAllIds: boolean,
 ): Promise<{ count: number; itemIds: string[]; displayedItemIds: string[] }> {
   const overflowTurnIds = new Set(overflowTurns.map((t) => t.turnId));
-  const itemsInRange: TurnBlockRecord[] = [];
+  const itemsInRange: Array<Pick<TurnBlockRecord, 'itemId'|'turnId'|'seq'|'outputOmitted'>> = [];
   let cursorSeq = syncedUpToSeq;
-  while (cursorSeq < targetSeq) {
+  let afterItemId: string | undefined;
+  while (cursorSeq < targetSeq || afterItemId !== undefined) {
     const batch = store.readTurnItems
-      ? await store.readTurnItems(sessionId, { afterSeq: cursorSeq, limit: 2000 })
+      ? await store.readTurnItems(sessionId, { afterSeq: cursorSeq, afterItemId, limit: 2000 })
       : store.listTurnItems
         ? store.listTurnItems(sessionId, { afterSeq: cursorSeq, limit: 2000 })
         : [];
@@ -1061,12 +1146,13 @@ async function collectOmittedItemIds(
         break;
       }
       if (item.blockType !== 'reasoning') {
-        itemsInRange.push(item);
+        itemsInRange.push({itemId:item.itemId,turnId:item.turnId,seq:item.seq,outputOmitted:item.outputOmitted});
       }
     }
-    const lastSeq = batch[batch.length - 1]!.seq;
-    if (reachedEnd || batch.length < 2000 || lastSeq <= cursorSeq) break;
-    cursorSeq = lastSeq;
+    const last = batch.at(-1)!;
+    if (reachedEnd || last.seq < cursorSeq || (last.seq === cursorSeq && (!afterItemId || afterItemId === last.itemId))) break;
+    cursorSeq = last.seq;
+    afterItemId = store.readTurnItems ? last.itemId : undefined;
   }
 
   const itemsByTurn = new Map<string, string[]>();
@@ -1241,7 +1327,13 @@ function groupEventsIntoTurns(
         }
         break;
       }
+      case 'turn.cancelled': {
+        turn.interrupted = 'cancelled';
+        turn.errorMessage = 'Cancelled; partial results only';
+        break;
+      }
       case 'turn.failed': {
+        turn.interrupted = 'failed';
         turn.errorMessage = String(p.message ?? 'Turn failed');
         break;
       }
@@ -1305,8 +1397,9 @@ function renderAssistantWithToolsForInject(turn: CompiledTurn): string {
 
   if (turn.assistantText) {
     parts.push(turn.assistantText);
-  } else if (turn.errorMessage) {
-    parts.push(`Turn failed with error: ${compactOneLine(turn.errorMessage, 300)}`);
+  }
+  if (turn.errorMessage) {
+    parts.push(`Turn interrupted: ${compactOneLine(turn.errorMessage, 300)}`);
   }
 
   return parts.length > 1 ? parts.join('\n\n') : '';
@@ -1337,6 +1430,20 @@ export function estimateTokens(text: string): number {
     else other++;
   }
   return Math.ceil(cjk * 0.65 + other * 0.28);
+}
+
+function fitExcerpt(text: string, budget: number): string {
+  if (estimateTokens(text) <= budget) return text;
+  const marker = '\n[… excerpt …]\n';
+  if (budget <= estimateTokens(marker)) return '';
+  let low = 0, high = text.length;
+  const excerpt = (n: number) => text.slice(0, Math.ceil(n * .68)) + marker + text.slice(text.length - Math.floor(n * .32));
+  while (low + 1 < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (estimateTokens(excerpt(mid)) <= budget) low = mid;
+    else high = mid;
+  }
+  return excerpt(low);
 }
 
 function trimToTokenBudget(text:string,maxTokens:number):string {

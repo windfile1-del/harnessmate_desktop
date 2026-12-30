@@ -107,9 +107,9 @@ export function ApplicationEntryHost() {
     [resolvedPlugin],
   );
 
-  const handleRecovered = useCallback(() => {
+  const handleRecovered = useCallback(async () => {
+    await refreshPlugins().catch(() => {});
     clearApplicationFailure();
-    void refreshPlugins().catch(() => {});
   }, [clearApplicationFailure, refreshPlugins]);
 
   if (!initialized && loading) {

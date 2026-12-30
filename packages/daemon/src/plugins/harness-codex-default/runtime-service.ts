@@ -10,6 +10,11 @@ import { resolveDriverForScope } from '../../core/driver-peer-router.js';
 import { findSessionWithProvider, resolveSessionRuntimeProvider } from '../../core/session-peer-router.js';
 import type { HostPluginContext } from '../../plugin-host/runtime/lifecycle.js';
 import type { KernelRuntimeBag } from '../bundled-entries/_kernel-runtime.js';
+import {
+  aggregateCodexDesktopData,
+  readCodexSubagentTranscript,
+  resolveDefaultCodexHome,
+} from './desktop-inspector.js';
 
 const activityKinds = {
   'ext:codex.plan': 'plan',
@@ -115,5 +120,87 @@ export function registerCodexRuntime(ctx: HostPluginContext, kernel: KernelRunti
   };
 
   ctx.provide(CODEX_RUNTIME_CONTRACT, service, { version: CODEX_RUNTIME_CONTRACT_VERSION });
+
+  // Codex Desktop Workbench inspection route (`/api/v1/plugin-instances/:id/routes/desktop`)
+  ctx.routes?.register(
+    '/desktop',
+    async (req) => {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const action = String(req.query.action ?? body.action ?? 'snapshot');
+      const sessionId = String(req.query.sessionId ?? body.sessionId ?? '');
+      const found = await findCodexSession(sessionId);
+      if (!found) {
+        return { status: 404, body: { ok: false, error: { code: 'not_found', message: '未找到绑定的 Codex 会话' } } };
+      }
+      const { session, provider, driver } = found;
+      const configuredInst = kernel.config.harnessInstances?.find(
+        (inst) => inst.driverId === 'codex' && inst.instanceId === driver.adapter.id,
+      );
+      const codexHome = resolveDefaultCodexHome(configuredInst?.homeDir);
+
+      if (action === 'subagent-transcript') {
+        const threadId = String(req.query.threadId ?? body.threadId ?? '');
+        if (!threadId) {
+          return { status: 400, body: { ok: false, error: { code: 'invalid_request', message: '缺少 threadId' } } };
+        }
+        const transcript = readCodexSubagentTranscript(codexHome, session.nativeSessionId, threadId);
+        return { status: 200, body: { ok: true, value: { threadId, ...transcript } } };
+      }
+
+      const page = await provider.service.listTurnItems({
+        sessionId: session.id,
+        blockTypes: [
+          ...Object.keys(activityKinds),
+          'ext:codex.subagent',
+          'ext:codex.context_telemetry',
+        ],
+        limit: 2000,
+      });
+      if (!page.ok) {
+        return { status: 500, body: { ok: false, error: page.error } };
+      }
+      const activity: CodexSessionActivity[] = [];
+      for (const item of page.value.items) {
+        const kind = activityKinds[item.blockType as keyof typeof activityKinds];
+        if (!kind || item.instanceId !== session.harnessId || item.payload?.nativeThreadId !== session.nativeSessionId) continue;
+        activity.push({
+          itemId: item.itemId,
+          turnId: item.turnId,
+          kind,
+          title: item.title,
+          text: item.textBody,
+          status: item.status,
+          updatedAt: item.updatedAt,
+          details: item.payload,
+        });
+      }
+      activity.sort((a, b) => b.updatedAt - a.updatedAt);
+      const desktop = aggregateCodexDesktopData({
+        sessionHarnessId: session.harnessId,
+        nativeThreadId: session.nativeSessionId,
+        items: page.value.items,
+        codexHome,
+        cwd: session.cwd,
+      });
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          value: {
+            sessionId: session.id,
+            status: session.status,
+            permissionMode: session.permissionMode,
+            model: session.actualModel ?? session.model,
+            reasoningEffort: session.reasoningEffort,
+            nativeThreadId: session.nativeSessionId,
+            activity: activity.slice(0, 24),
+            ...desktop,
+          },
+        },
+      };
+    },
+    { auth: 'local' },
+  );
+
   ctx.effect(() => () => { active = false; });
 }

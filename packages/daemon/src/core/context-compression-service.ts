@@ -49,6 +49,8 @@ export class ContextCompressionError extends Error {
 export interface CompressRangeOptions {
   forceRecompute?: boolean;
   forceLocal?: boolean;
+  /** Same-provider, in-process handoff only. The public service never accepts events. */
+  sourceEvents?: readonly CanonicalEvent[];
   /** Offset added to 1-based turn index when displaying turn ranges from sub-slices. */
   turnNumberOffset?: number;
 }
@@ -514,7 +516,7 @@ function collectTurnsForCompression(
     switch (ev.type) {
       case 'message.user': {
         const text = String(p.text ?? '');
-        turn.userText = text;
+        turn.userText = [turn.userText, text].filter(Boolean).join('\n');
         turn.rawChars += text.length;
         break;
       }
@@ -574,6 +576,10 @@ function collectTurnsForCompression(
         }
         break;
       }
+      case 'turn.cancelled': {
+        turn.errorMessage = 'Cancelled; results may be incomplete';
+        break;
+      }
       case 'turn.failed': {
         turn.errorMessage = String(p.message ?? 'Turn failed');
         turn.rawChars += turn.errorMessage.length;
@@ -610,6 +616,9 @@ function buildLocalChunkSummary(
 
   const intentNotes=turns.filter(t=>t.userText).map(t=>
     'T'+t.turnIndex+': '+compactText(t.userText,Math.max(24,Math.min(100,Math.floor(budgetChars*.45/turns.length)))));
+  // Reserve space for outcomes of interrupted work before lower-priority file lists.
+  if (errors.length) lines.push('- **Interrupted / failed**: ' + errors.slice(-2).map(t =>
+    'T' + t.turnIndex + ' ' + compactText(t.errorMessage ?? '', 54)).join(' | '));
   if (intentNotes.length)lines.push('- **Intents**: '+intentNotes.join(' | '));
 
   if (touchedFiles.length > 0) {
@@ -633,15 +642,6 @@ function buildLocalChunkSummary(
     .map((t) => `T${t.turnIndex}: ${compactText(t.assistantText, 120)}`);
   if (recentConclusions.length > 0) {
     lines.push(`- **Outcomes**: ${recentConclusions.join(' | ')}`);
-  }
-
-  if (errors.length > 0) {
-    lines.push(
-      `- **Errors (${errors.length})**: ${errors
-        .slice(-2)
-        .map((e) => `T${e.turnIndex}: ${compactText(e.errorMessage ?? '', 90)}`)
-        .join(' | ')}`,
-    );
   }
 
   const joined = lines.join('\n');
@@ -1055,10 +1055,10 @@ export class ContextCompressionService implements ContextCompressorProvider {
     const endSeq = Math.max(startSeq, Math.floor(toSeq));
     const totalBudget = Math.max(300, Math.floor(budgetChars));
 
-    const allEvents = this.store.listEventsAsync
+    const allEvents = opts.sourceEvents ?? (this.store.listEventsAsync
       ? await this.store.listEventsAsync(sessionId, Math.max(0, startSeq - 1), endSeq)
-      : [...this.store.iterateEvents(sessionId, Math.max(0, startSeq - 1), endSeq)];
-    const rawEvents = allEvents.filter((ev) => ev.seq >= startSeq && ev.seq <= endSeq);
+      : [...this.store.iterateEvents(sessionId, Math.max(0, startSeq - 1), endSeq)]);
+    const rawEvents = allEvents.filter((ev) => ev.sessionId === sessionId && ev.seq >= startSeq && ev.seq <= endSeq);
 
     const turns = collectTurnsForCompression(
       rawEvents,
@@ -1090,7 +1090,7 @@ export class ContextCompressionService implements ContextCompressorProvider {
     const summarizerId = opts.forceLocal ? null : config.summarizerInstanceId;
     const modeTag = summarizerId
       ? `llm:${summarizerId}:${config.summarizerModel ?? ''}`
-      : 'local:deterministic-v2:'+perChunkBudget;
+      : 'local:deterministic-v3:'+perChunkBudget;
 
     const chunks: CompressedTurnChunk[] = [];
     let llmCallsMade = 0;
@@ -1111,6 +1111,7 @@ export class ContextCompressionService implements ContextCompressorProvider {
         u: t.userText,
         a: t.assistantText,
         f: t.files,
+        h: t.harnessId, index: t.turnIndex, tools: t.tools,
         err: t.errorMessage,
       }));
       const sourceItemsHash = createHash('sha256')

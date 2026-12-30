@@ -108,6 +108,7 @@ export const DEFAULT_STRIP_ENV_KEYS = [
   'HARNESSMATE_LOCAL_TOKEN',
   'HARNESSMATE_DATA_DIR',
   'HARNESSMATE_SESSION_MCP_TOKEN',
+  'HM_API_KEY',
 ] as const;
 
 function buildChildEnv(

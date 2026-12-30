@@ -12,13 +12,29 @@ export function apply(ctx: HostPluginContext, config: Readonly<Record<string, un
   const profilesRootDir =
     kernel.paths.agyProfilesDir ?? path.join(os.homedir(), '.harnessmate-desktop', 'agy-profiles');
 
+  const productionNativeDefaults = !process.env.VITEST
+    ? {
+        enabled: true,
+        nativeLifecycle: true,
+        nativePermissions: true,
+        nativeCommands: true,
+        nativeWorkflowObservation: true,
+        nativeTasksObservation: true,
+        observatoryTap: true,
+        acpV2Preview: false,
+      }
+    : undefined;
+
   const plugin = createAgyDriverPlugin({
     kernelDb: kernel.kernelDb,
     registry: kernel.registry,
     config: kernel.config,
     profilesRootDir,
     overrides: kernel.customAdapters ?? [],
-    initialNativeFeatureFlags: kernel.nativeFeatureFlags,
+    initialNativeFeatureFlags: {
+      ...productionNativeDefaults,
+      ...kernel.nativeFeatureFlags,
+    },
     getSessionManager: () => ctx.host?.get<SessionManager>('session.manager.internal'),
     getPluginManager: () => kernel.pluginManager,
     onConfigSave: kernel.onConfigSave,

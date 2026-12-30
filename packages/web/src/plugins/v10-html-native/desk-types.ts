@@ -81,9 +81,13 @@ export interface DeskApp {
   appendDraft(text: string): void;
   attachFiles(list: readonly File[]): Promise<void>;
   attachReference(path:string): Promise<void>;
+  attachLocalPaths?(paths: readonly string[]): Promise<number>;
   detachFile(id: string): void;
   sendDraft(): Promise<string|void>;
+  sendText?(text: string): Promise<boolean>;
   interrupt(): Promise<void>;
   togglePin(id: string): Promise<void>;
+  archiveSession?(id: string, archived: boolean): Promise<boolean>;
+  deleteSession?(id: string): Promise<boolean>;
   onTriageChanged?(row:import('@harnessmate/protocol').SessionTriageState):void;
 }

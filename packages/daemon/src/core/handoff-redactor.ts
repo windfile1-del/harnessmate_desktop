@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 export type HandoffRedactionSource = 'handoff_compile' | 'handoff_snapshot' | 'mcp_session_read';
 
 export interface HandoffRedactContext {
@@ -131,6 +133,21 @@ export function redactHandoffTextSync(text: string): RedactionResult {
 
 export class HandoffRedactor {
   private readonly hookTimeoutMs: number;
+  // Cache only fingerprints of clean, unchanged inputs. Never retain raw history,
+  // skip a plugin hook, or reuse a prior hook result across sessions.
+  private readonly cleanInputs = new Set<string>();
+
+  private builtinPass(text: string): RedactionResult {
+    if (text.length < 256) return redactHandoffTextSync(text);
+    const key = createHash('sha256').update(text, 'utf16le').digest('hex');
+    if (this.cleanInputs.has(key)) return { text, redactedCount: 0, categories: [] };
+    const result = redactHandoffTextSync(text);
+    if (result.redactedCount === 0) {
+      if (this.cleanInputs.size >= 2048) this.cleanInputs.delete(this.cleanInputs.values().next().value!);
+      this.cleanInputs.add(key);
+    }
+    return result;
+  }
   private readonly hooks: HandoffRedactHook[] = [];
 
   constructor(options?: { hookTimeoutMs?: number; hooks?: HandoffRedactHook[] }) {
@@ -159,7 +176,7 @@ export class HandoffRedactor {
       return { text, redactedCount: 0, categories: [] };
     }
 
-    const initial = redactHandoffTextSync(text);
+    const initial = this.builtinPass(text);
     let current = initial.text;
     let totalCount = initial.redactedCount;
     const categories = new Set<string>(initial.categories);

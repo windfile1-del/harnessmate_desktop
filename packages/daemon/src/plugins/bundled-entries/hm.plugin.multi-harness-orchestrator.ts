@@ -20,6 +20,11 @@ export function apply(ctx: HostPluginContext, config: Readonly<Record<string, un
     registry: kernel.registry,
     getPluginManager: () => kernel.pluginManager,
     bridge: {
+      async commitCohort(sessionId, payload) {
+        const sm = getSm();
+        if (!sm) throw new Error('Session runtime is unavailable');
+        await sm.emitCanonicalAsync(sessionId, 'subagent.cohort_completed', payload, null);
+      },
       emitCanonical: (sessionId, type, payload, turnId) => {
         const sm = getSm();
         if (sm) {

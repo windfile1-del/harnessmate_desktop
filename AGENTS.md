@@ -83,3 +83,23 @@ This repository uses a minimal-kernel, peer-plugin architecture. All product UI 
 - Public AGY service DTO fields (including verifiedByHost and driverId) are not proof of user intent or target identity. Consumer native commands require the original runtime provenance proof from a trusted entrypoint, forwarded through the command port without re-minting from caller data. Missing provenance fails closed; permissive configuration cannot override this for consumer OAuth.
 - Do not advertise manual consumer account switching as authorization for quota pooling. Custom AGY agents and their subagents may use a higher quota rate; default launches must not silently add --agent. These provider-specific rules do not add a general kernel plugin permission layer.
 - Regression tests must use synthetic CLIs and D-drive temporary directories. Do not probe a real account to measure quota, billing multipliers or ban behavior.
+
+## Documentation Maintenance & Context Hygiene (2026-12-29)
+
+1. **Mandatory Sync on Every Source Change**:
+   - Any feature, bug fix, behavior/config/schema change, or plugin release that modifies source code MUST update docs in the same turn/commit:
+     - Append a concise entry (≤ 3 lines: date, `[feat|fix|chore|docs]`, scope/plugin ID, summary, key paths, verification/release) to `docs/changelog/YYYY-MM.md`. On month rollover, create the new shard and add its link to `docs/CHANGELOG.md`.
+     - If the change resolves an item in `docs/KNOWN-ISSUES.md`, remove it immediately; if a real bug/limitation is discovered and deferred, add it there instead of leaving it only in chat artifacts.
+     - If `packages/plugin-api/src` changes, run `pnpm contracts:generate` and pass `pnpm contracts:check` to keep `docs/plugin-api/*.md` current.
+     - Only create a standalone topic doc (`docs/<topic>.md`) when usage/design exceeds ~20 lines, and register it in `docs/INDEX.md` in the same edit.
+
+2. **Context Hygiene (Anti-Bloat Rules)**:
+   - Read `docs/INDEX.md` FIRST and open only the single relevant doc. Do NOT recursively scan `docs/` or preload `docs/archive/`, `docs/plugin-decoupling-batch-*`, `docs/phase-agy-native-parity/`, `docs/overnight-qa-*/`, or past `docs/changelog/*.md` unless the task explicitly needs history.
+   - Keep `docs/INDEX.md` ≤ 100 lines, `docs/CHANGELOG.md` ≤ 50 lines (shard index only), and `docs/KNOWN-ISSUES.md` ≤ 120 lines (active unresolved items only).
+   - Keep changelog entries terse (no raw logs, full diffs, or verbose postmortems). Move superseded plans/topic docs to `docs/archive/`.
+   - Store durable project bugs and decisions in repo `docs/`, never solely inside conversation artifacts or scratch directories.
+
+3. **Active Runtime Notes**:
+   - `packages/daemon/src/plugins/bundled-entries/core.harness.agy.ts` enables `productionNativeDefaults` (including `nativeLifecycle: true`) outside `VITEST`; keep concurrent steering guards in `harnesses/agy/native/runtime/controller.ts`.
+   - Running portable builds load active snapshots from `~/.harnessmate-desktop/plugin-updates/`; rebuilding `plugins/bundled/` alone does not update a live desktop app. To deliver hot-updates for one-click install, drop a directory or `.zip` update package (or run `pnpm publish:plugin-update --version <ver> --plugins <id1,id2> [--zip] [--notes "..."]`) into the plugin inbox: default `~/.harnessmate-desktop/plugin-inbox/` (check `~/.harnessmate-desktop/plugin-inbox.config.json` `inboxDir` if customized). See `docs/plugin-api/desktop-plugin-customization.md`. (`hm_plugin_project` `publish`/`install` remains supported.)
+   - Before publishing `hm.plugin.v10-html-native` hot-updates, verify `ui/module.mjs` stays under `2 MiB` (for compatibility with older daemons enforcing `MAX_UI_ASSET_BYTES = 2 MiB`); keep explicit `rollupOptions.input` + `minify: 'esbuild'` in `packages/web/vite.v10-native.module.config.ts` and do NOT switch back to Vite `build.lib` ES mode.

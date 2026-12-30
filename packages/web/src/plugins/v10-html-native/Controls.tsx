@@ -1,4 +1,5 @@
 import type { HarnessInfo, HarnessModelInfo, PermissionMode, ReasoningEffort, Session } from '@harnessmate/protocol';
+import { HandoffHistory, HandoffPreview } from './HandoffPanel';
 import { AtelierSelect } from './AtelierSelect';
 import { ReasoningEffortSchema } from '@harnessmate/protocol';
 import { formatCliModelFallbackLabel } from './engine-profiles';
@@ -7,9 +8,10 @@ import { Empty, Icon } from './blue-ui';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react';
 import type { DeskApp } from './desk-types';
 import { readV10Preferences } from "./tools-preferences";
+import { canEditTurnOptions, getServiceTierDescriptor } from './turn-options';
 
 type Kind = 'model' | 'effort' | 'engine' | 'context' | 'recipes' | 'new';
-const widths: Record<Kind, number> = { model: 264, effort: 264, engine: 292, context: 374, recipes: 462, new: 555 };
+const widths: Record<Kind, number> = { model: 264, effort: 264, engine: 340, context: 446, recipes: 462, new: 555 };
 const pctFormat = new Intl.NumberFormat('zh-CN');
 const href = (s: Session) => `/api/v1/sessions/${encodeURIComponent(s.id)}`;
 
@@ -376,6 +378,34 @@ function UnifiedModelEffortDialog({app,s,h,initialShowModels}:{app:DeskApp;s:Ses
   const tier=effortTier(shownEffort);
   const fillRatio=efforts.length<=1?(efforts.length===1?1:0):shownIdx/(efforts.length-1);
   const atMax=efforts.length>0&&shownIdx===efforts.length-1;
+  const serviceTierDesc=getServiceTierDescriptor(h);
+  const supportsFast=Boolean(serviceTierDesc?.options.some(o=>o.value==='fast'));
+  const rawServiceTier=app.turnOptionDrafts?.serviceTier??serviceTierDesc?.defaultValue??'default';
+  const isFast=supportsFast&&String(rawServiceTier)==='fast';
+  const canToggleFast=supportsFast&&canEditTurnOptions(s,app.connected);
+  const fastHint=!supportsFast
+    ? `${effortHint} · 当前引擎（${h.displayName}）暂不支持 Fast 加速档`
+    : isFast
+      ? 'Fast 极速模式已开启（点击切回标准速度档）'
+      : '点击开启 Fast 极速模式（加快响应，可能增加用量）';
+  const toggleFast=()=>{
+    if(!supportsFast){
+      app.notify(`当前引擎（${h.displayName}）暂不支持 Fast 加速档；仅支持该参数的引擎（如 Codex）可真实切换。`,'info');
+      return;
+    }
+    if(!canToggleFast){
+      app.notify('当前会话状态暂不可切换速度档，请待空闲后重试。','info');
+      return;
+    }
+    const nextTier=isFast?'default':'fast';
+    app.setTurnOption?.('serviceTier',nextTier);
+    app.notify(
+      nextTier==='fast'
+        ? '已开启 Fast 极速模式（下一轮生效，将加快响应并可能增加用量）。'
+        : '已切回 Standard 标准速度档（下一轮生效）。',
+      'ok',
+    );
+  };
   const normalizeModelPatch=resolvedEntry&&s.model&&resolvedEntry.id!==s.model?{model:resolvedEntry.id}:{};
 
   const applyModel=async (m:HarnessModelInfo|null)=>{
@@ -415,12 +445,23 @@ function UnifiedModelEffortDialog({app,s,h,initialShowModels}:{app:DeskApp;s:Ses
 
   const listOpen=showModels||efforts.length===0;
 
-  return <div className="hm-me-shell" data-tier={tier}>
+  return <div className="hm-me-shell" data-tier={tier} data-fast={isFast?'true':'false'}>
     <section className="hm-me-card" aria-label="思考强度与当前模型">
       <div className="hm-me-top">
-        <span className="hm-me-bolt-wrap" data-tier={tier} title={effortHint}>
+        <button
+          type="button"
+          className={`hm-me-bolt-wrap${isFast?' is-fast':''}`}
+          data-tier={tier}
+          data-fast={isFast?'true':'false'}
+          data-fast-supported={supportsFast?'true':'false'}
+          aria-pressed={isFast}
+          aria-disabled={!canToggleFast}
+          aria-label={isFast?'关闭 Fast 极速模式':'开启 Fast 极速模式'}
+          title={fastHint}
+          onClick={toggleFast}
+        >
           <EffortBolt size={14}/>
-        </span>
+        </button>
         <strong className="hm-me-level" data-tier={tier} aria-live="polite">{effortLabel}</strong>
         <button type="button" className="hm-me-close" aria-label="关闭" onClick={app.closeDialog}><Icon name="close" size={12}/></button>
       </div>
@@ -436,6 +477,7 @@ function UnifiedModelEffortDialog({app,s,h,initialShowModels}:{app:DeskApp;s:Ses
           <div
             className="hm-effort-slider"
             data-tier={tier}
+            data-fast={isFast?'true':'false'}
             data-dragging={dragIndex!==null?'true':'false'}
             style={{'--fill-ratio':String(fillRatio)} as CSSProperties}
           >
@@ -444,7 +486,7 @@ function UnifiedModelEffortDialog({app,s,h,initialShowModels}:{app:DeskApp;s:Ses
                 const pct=efforts.length<=1?1:i/(efforts.length-1);
                 return <span key={ev} className={`hm-slider-dot${i<=shownIdx?' is-passed':''}`} style={{left:`calc(13px + (100% - 26px) * ${pct})`}}/>;
               })}
-              <div className="hm-slider-fill" data-tier={tier}>
+              <div className="hm-slider-fill" data-tier={tier} data-fast={isFast?'true':'false'}>
                 <span className="hm-slider-ribbon r1"/>
                 <span className="hm-slider-ribbon r2"/>
                 <span className="hm-slider-stars">
@@ -636,8 +678,8 @@ function EngineDialog({app,s,preset}:{app:DeskApp;s:Session;preset?:Recipe}) {
     const rawEffort=usePreset?preset!.effort:null;
     const reasoningEffort=rawEffort&&getActualEfforts(target,targetModel).includes(rawEffort)?rawEffort:null;
     try{
-      await app.api.request(`${href(s)}/switch-harness`,{method:'POST',body:{targetHarnessId:target.id,targetModel,reasoningEffort,syncMode:sync}});
-      app.closeDialog();await app.refresh();app.notify('已在当前会话切换引擎。','ok');
+      await app.api.request(`${href(s)}/switch-harness`,{method:'POST',body:{targetHarnessId:target.id,...(usePreset?{targetModel,reasoningEffort}:{}),syncMode:sync}});
+      app.closeDialog();await app.refresh();app.notify('已切换引擎，发送下一条消息时交接。','ok');
     }catch(error){app.notify(error instanceof Error?error.message:'切换引擎失败。','error');}
     finally{applying.current=false;setBusy(false);}
   }}>
@@ -713,9 +755,11 @@ function EngineDialog({app,s,preset}:{app:DeskApp;s:Session;preset?:Recipe}) {
           <summary>高级交接</summary>
           <label className="hm-eng-adv-opt">
             <input type="radio" name={modesId} checked={sync==='full_ledger'} disabled={busy} onChange={()=>setSync('full_ledger')}/>
-            <span>全量账本 + 最近窗口</span>
+            <span>下次重发账本和最近对话</span>
           </label>
         </details>
+        <small>{sync==='auto'?'优先恢复原会话，缺少绑定时重建上下文。':sync==='delta_only'?'按上次同步位置补齐，缺少绑定时从头整理。':'成功后恢复智能交接。长历史仍受窗口限制。'}</small>
+        <HandoffPreview app={app} session={s} target={targetId} mode={sync}/>
       </div>
 
       <div className="hm-eng-actions">
@@ -892,6 +936,7 @@ function ContextDialog({app,s,h}:{app:DeskApp;s:Session;h?:HarnessInfo}) {
     </div></div>
     <dl className="p9-context-parts" aria-label="本地会话组成">{parts.map(p=><div key={p.id} data-p9-part={p.id}>
       <dt><span className={`p9-dot ${p.id}`} aria-hidden="true"/>{p.label}</dt><dd>{p.desc}</dd><dd className="p9-part-number" aria-label={`${p.value} 项`}>{p.value}</dd></div>)}</dl>
+    <HandoffHistory app={app} session={s}/>
     <div className="p9-context-foot"><p><Icon name="shield" size={13}/><span>{snapshot?'圆环显示引擎的真实上下文占用。下方计数不代表 Token 或账号配额。':'只统计当前已加载的记录；引擎未提供可核验的 Token 占用与窗口。'}</span></p>
       {isMutable(app,s)&&<><button type="button" className="btn subtle p9-context-attach" onClick={()=>input.current?.click()}><Icon name="plus" size={14}/>添加图片</button>
         <input ref={input} type="file" accept="image/*" multiple hidden onChange={e=>{

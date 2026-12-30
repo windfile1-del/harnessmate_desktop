@@ -10,14 +10,16 @@ import {
 } from '@harnessmate/plugin-api';
 
 const SESSION_LEDGER_CONTRACT = 'session.ledger.v1';
-import type { CanonicalEvent, Session } from '@harnessmate/protocol';
+import type { CanonicalEvent, ReasoningEffort, Session } from '@harnessmate/protocol';
 import {
   createSessionExplorerDataPortFromClient,
   SessionExplorerService,
   type SessionExplorerHooks,
+  type SideChatStorePort,
 } from '../../core/session-explorer-service.js';
 import type { TaskLedgerService } from '../../core/task-ledger-service.js';
 import type { HarnessRegistry } from '../../harnesses/registry.js';
+import type { AdapterSessionHandle, HarnessAdapter } from '../../harnesses/types.js';
 import type { HostPlugin } from '../../plugin-host/runtime/lifecycle.js';
 import type { PluginManager } from '../plugin-manager.js';
 import { SessionDataClient } from '../../core/session-data-client.js';
@@ -67,6 +69,41 @@ function toSessionDto(session: Session): SessionRecordDto {
   };
 }
 
+export function resolveSideChatExecutionConfig(params: {
+  session: Pick<Session, 'harnessId' | 'harnessKind' | 'model' | 'reasoningEffort'>;
+  adapter: Pick<HarnessAdapter, 'id' | 'kind' | 'capabilities'>;
+  requestedModel?: string | null;
+  requestedEffort?: ReasoningEffort | null;
+}): {
+  isSameEngine: boolean;
+  model: string | null;
+  reasoningEffort: ReasoningEffort | null;
+} {
+  const isSameEngine =
+    params.adapter.id === params.session.harnessId &&
+    params.adapter.kind === params.session.harnessKind;
+  // Never bleed the main session's model into a different engine when no explicit model was requested
+  const model =
+    params.requestedModel !== undefined
+      ? params.requestedModel
+      : isSameEngine
+        ? params.session.model
+        : null;
+  // Inherit reasoningEffort only when targeting the same engine and model, unless explicitly requested
+  const rawEffort =
+    params.requestedEffort !== undefined
+      ? params.requestedEffort
+      : isSameEngine && model === params.session.model
+        ? (params.session.reasoningEffort ?? null)
+        : null;
+  const supported = params.adapter.capabilities.reasoningEfforts;
+  const reasoningEffort =
+    rawEffort && (supported.length === 0 || supported.includes(rawEffort))
+      ? rawEffort
+      : null;
+  return { isSameEngine, model, reasoningEffort };
+}
+
 export interface SessionCollaborationRuntimeBridge {
   emitCanonical?: (
     sessionId: string,
@@ -78,6 +115,8 @@ export interface SessionCollaborationRuntimeBridge {
   deleteSession?: SessionExplorerHooks['deleteSession'];
   addWorkspace?: SessionExplorerHooks['addWorkspace'];
   tryNativeFork?: SessionExplorerHooks['tryNativeFork'];
+  getLiveHandle?: (sessionId: string, harnessId: string) => AdapterSessionHandle | null | undefined;
+  sideChatStore?: SideChatStorePort;
   onSessionImported?: SessionExplorerHooks['onSessionImported'];
 }
 
@@ -135,23 +174,87 @@ export function createSessionCollaborationPlugin(params: {
         tryNativeFork: params.bridge?.tryNativeFork,
         deleteSession: params.bridge?.deleteSession,
         getTaskLedger,
+        sideChatStore: params.bridge?.sideChatStore,
         onSessionImported: params.bridge?.onSessionImported,
-        askSideChatModel: async (session, prompt, harnessId, model) => {
+        askSideChatModel: async (session, prompt, harnessId, model, options) => {
           const targetId = harnessId || session.harnessId;
           const adapter = params.registry.get(targetId);
           if (!adapter) {
             throw new Error(`未找到可用引擎：${targetId}`);
           }
+          const execCfg = resolveSideChatExecutionConfig({
+            session,
+            adapter,
+            requestedModel: model,
+            requestedEffort: options?.reasoningEffort,
+          });
+
+          // Prefer genuine non-polluting native side chat only when targeting the same engine + model + effort
+          // and the driver formally advertises native side-chat support.
+          const matchesMainConfig =
+            execCfg.isSameEngine &&
+            (execCfg.model ?? null) === (session.model ?? null) &&
+            (execCfg.reasoningEffort ?? null) === (session.reasoningEffort ?? null);
+          const supportsNative = Boolean(
+            adapter.supportsNativeSideChat || adapter.capabilitiesV2?.supportsNativeSideChat,
+          );
+          if (matchesMainConfig && supportsNative) {
+            const liveHandle = params.bridge?.getLiveHandle?.(session.id, targetId) ?? null;
+            const rawQuestion = options?.userText || prompt;
+            const nativeAbort = new AbortController();
+            const nativeTimer = setTimeout(() => nativeAbort.abort(), 90_000);
+            try {
+              if (liveHandle?.askNativeSideChat) {
+                const nativeRes = await liveHandle.askNativeSideChat({
+                  text: rawQuestion,
+                  model: execCfg.model,
+                  reasoningEffort: execCfg.reasoningEffort,
+                  signal: nativeAbort.signal,
+                });
+                if (nativeRes.text && nativeRes.text.trim()) {
+                  return {
+                    text: nativeRes.text.trim(),
+                    mode: 'native',
+                    model: nativeRes.model !== undefined ? nativeRes.model : execCfg.model,
+                    reasoningEffort: execCfg.reasoningEffort,
+                  };
+                }
+              } else if (session.nativeSessionId && adapter.askNativeSideChat) {
+                const nativeRes = await adapter.askNativeSideChat({
+                  cwd: session.cwd,
+                  nativeSessionId: session.nativeSessionId,
+                  text: rawQuestion,
+                  model: execCfg.model,
+                  reasoningEffort: execCfg.reasoningEffort,
+                  signal: nativeAbort.signal,
+                });
+                if (nativeRes.text && nativeRes.text.trim()) {
+                  return {
+                    text: nativeRes.text.trim(),
+                    mode: 'native',
+                    model: nativeRes.model !== undefined ? nativeRes.model : execCfg.model,
+                    reasoningEffort: execCfg.reasoningEffort,
+                  };
+                }
+              }
+            } catch {
+              // Honestly fall back to read-only context-injection mode when native side-chat fails
+            } finally {
+              clearTimeout(nativeTimer);
+            }
+          }
+
           const turnId = `scturn_${crypto.randomBytes(5).toString('hex')}`;
           const handle = await adapter.createSession({
             cwd: session.cwd,
-            model: model !== undefined ? model : session.model,
-            reasoningEffort: session.reasoningEffort ?? null,
+            model: execCfg.model,
+            reasoningEffort: execCfg.reasoningEffort,
             permissionMode: 'plan',
             strictReadOnly: true,
           });
           let accumulated = '';
           let finalText = '';
+          let confirmedModel: string | null = execCfg.model;
           try {
             const reply = await new Promise<string>((resolve, reject) => {
               let settled = false;
@@ -171,7 +274,11 @@ export function createSessionCollaborationPlugin(params: {
                 });
               }, 90_000);
               const unsub = handle.onEvent((ev) => {
-                if (ev.type === 'message.assistant.delta' && ev.text) {
+                if (ev.type === 'model.confirmed' && ev.actualModel) {
+                  confirmedModel = ev.actualModel;
+                } else if (ev.type === 'config.confirmed' && ev.model) {
+                  confirmedModel = ev.model;
+                } else if (ev.type === 'message.assistant.delta' && ev.text) {
                   accumulated += ev.text;
                 } else if (ev.type === 'message.assistant.completed' && ev.text) {
                   finalText = ev.text;
@@ -189,14 +296,19 @@ export function createSessionCollaborationPlugin(params: {
               void handle.sendTurn({
                 turnId,
                 text: prompt,
-                model: model !== undefined ? model : session.model,
-                reasoningEffort: session.reasoningEffort ?? null,
+                model: execCfg.model,
+                reasoningEffort: execCfg.reasoningEffort,
                 permissionMode: 'plan',
               }).catch((err) => {
                 finish(() => reject(err instanceof Error ? err : new Error(String(err))));
               });
             });
-            return reply || null;
+            return {
+              text: reply || null,
+              mode: 'context_injection',
+              model: confirmedModel,
+              reasoningEffort: execCfg.reasoningEffort,
+            };
           } finally {
             await handle.dispose().catch(() => {});
           }
@@ -210,6 +322,9 @@ export function createSessionCollaborationPlugin(params: {
         text: msg.text,
         harnessId: msg.harnessId ?? 'unknown',
         model: msg.model ?? null,
+        ...(msg.reasoningEffort !== undefined ? { reasoningEffort: msg.reasoningEffort } : {}),
+        ...(msg.mode ? { mode: msg.mode } : {}),
+        ...(msg.contextMeta ? { contextMeta: msg.contextMeta } : {}),
         createdAt: msg.createdAt,
       });
 
@@ -264,6 +379,9 @@ export function createSessionCollaborationPlugin(params: {
               text: request.text,
               harnessId: request.harnessId,
               model: request.model,
+              ...(request.reasoningEffort !== undefined
+                ? { reasoningEffort: request.reasoningEffort as ReasoningEffort | null }
+                : {}),
             });
             return peerOk({
               messages: res.messages.map((m) => mapSideChat(request.sessionId, m)),

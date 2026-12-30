@@ -302,7 +302,8 @@ export function apply(ctx: HostPluginContext): void {
       );
       if (query.workspaceId || query.sessionId) {
         const selectedByCategory: Record<string, string | null> = {};
-        for (const category of [
+        for (const category of new Set([
+          ...registry.listDrivers(),
           'codex',
           'claude',
           'acp',
@@ -317,7 +318,7 @@ export function apply(ctx: HostPluginContext): void {
           'copilot',
           'goose',
           'kiro',
-        ]) {
+        ])) {
           const res = pluginManager.resolveServiceSelection(`harness.driver.${category}.v1`, {
             workspaceId: query.workspaceId,
             sessionId: query.sessionId,

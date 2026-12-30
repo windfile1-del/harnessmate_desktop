@@ -1,4 +1,7 @@
 import { PEER_CONTRACTS, type SessionDataServiceV1 } from '@harnessmate/plugin-api';
+import { HarnessWiringService } from '../../core/gateway/harness-wiring.js';
+import { LocalGatewayServer } from '../../core/gateway/server.js';
+import { GatewayStore } from '../../core/gateway/store.js';
 import { UsageService } from '../../core/usage-service.js';
 import {
   modelCatalogContract,
@@ -12,6 +15,10 @@ import { requireKernelRuntime } from './_kernel-runtime.js';
 
 export function apply(ctx: HostPluginContext): void {
   const kernel = requireKernelRuntime(ctx, 'core.account-usage');
+  const gatewayStore = new GatewayStore(kernel.paths.dataDir);
+  const gatewayServer = new LocalGatewayServer(gatewayStore);
+  const harnessWiring = new HarnessWiringService(kernel, gatewayStore, gatewayServer);
+
   const usage = new UsageService(null, kernel.registry, {
     getSessionDataServices: () => {
       const pm = kernel.pluginManager;
@@ -21,8 +28,15 @@ export function apply(ctx: HostPluginContext): void {
         .map((p) => pm.host.getServiceByInstance<SessionDataServiceV1>(p.instanceId, PEER_CONTRACTS.sessionData))
         .filter((svc): svc is SessionDataServiceV1 => Boolean(svc));
     },
+    getGatewayCalls: (sinceMs) => gatewayStore.readUsageAsLocalCalls(sinceMs),
   });
-  registerUsagePage(ctx, usage, () => kernel.pluginManager);
+
+  registerUsagePage(ctx, usage, () => kernel.pluginManager, {
+    store: gatewayStore,
+    server: gatewayServer,
+    wiring: harnessWiring,
+  });
+
   ctx.provide('usage', usage);
   ctx.provide(usageContract, {
     listAccounts: usage.collectAccountUsage.bind(usage),
@@ -42,5 +56,21 @@ export function apply(ctx: HostPluginContext): void {
       return { models, defaultModelId, health, healthMessage };
     },
   } satisfies ModelCatalog);
-  ctx.effect(() => () => usage.dispose());
+
+  ctx.effect(() => {
+    if (gatewayStore.getServerConfig().enabled) {
+      void gatewayServer.start().catch((err) => {
+        kernel.report(err);
+      });
+    }
+    const warmTimer = setTimeout(() => {
+      usage.prewarmModelCalls();
+    }, 1500);
+    warmTimer.unref?.();
+    return () => {
+      clearTimeout(warmTimer);
+      usage.dispose();
+      void gatewayServer.stop();
+    };
+  });
 }

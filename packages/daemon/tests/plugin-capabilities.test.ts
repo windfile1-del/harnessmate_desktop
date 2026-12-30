@@ -10,7 +10,8 @@ it('authorizes V3 actions and model tools by workspace and revision, and rebinds
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-plugin-capabilities-'));
   const firstDir = fs.mkdtempSync(path.join(dataDir, 'first-'));
   const otherDir = fs.mkdtempSync(path.join(dataDir, 'other-'));
-  let daemon = createDaemon({ dataDir, port: 0 });
+  const bundledPluginsDir=path.resolve('../../plugins/bundled');
+  let daemon = createDaemon({ dataDir, port: 0, bundledPluginsDir });
   const pluginId = 'user.session-toolkit';
   const sessions: Array<{ config: AdapterSessionConfig; emit?: (event: NormalizedAdapterEvent) => void; disposed: boolean }> = [];
   const stubAdapter = () => {
@@ -49,6 +50,11 @@ it('authorizes V3 actions and model tools by workspace and revision, and rebinds
     const originalDigest = installed().packageDigest;
     expect((await post('/api/v1/plugin-instances/hm.plugin.developer-tools/routes/preview/program', { manifest, programId: 'unique_lines', text: 'beta\nalpha\nbeta' })).json())
       .toEqual({ output: 'alpha\nbeta' });
+    // The normal desktop now has a model tool before any third-party grant.
+    // Check discovery, then remove that optional provider for the zero-tool test.
+    expect((await status(session)).modelTools.count).toBe(1);
+    await daemon.pluginManager.togglePlugin('hm.plugin.developer-tools',false);
+    expect((await status(session)).modelTools.count).toBe(0);
     expect((await status(session)).pluginActions.find(({ command }: { command: string }) => command === 'unique-lines').reason).toContain('授权');
     expect((await action(session, 'unique-lines', 'b\na\nb')).statusCode).toBe(400);
     expect((await grant(workspace.id, 'action:unique-lines')).statusCode).toBe(200);
@@ -99,7 +105,7 @@ it('authorizes V3 actions and model tools by workspace and revision, and rebinds
     expect((await post(`/api/v1/plugins/${pluginId}/rollback`)).statusCode).toBe(200);
     expect((await action(session, 'unique-lines', 'a')).statusCode).toBe(200);
     await daemon.stop();
-    daemon = createDaemon({ dataDir, port: 0 });
+    daemon = createDaemon({ dataDir, port: 0, bundledPluginsDir });
     await daemon.start();
     expect((await permissions(workspace.id)).json().permissions).toEqual(expect.arrayContaining([
       expect.objectContaining({ capability: 'action:unique-lines', granted: true }),

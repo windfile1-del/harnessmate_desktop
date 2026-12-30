@@ -3,16 +3,16 @@ import type { PluginPanelField, PluginPanelSnapshot, PluginTurnEvent, PluginTurn
 import { AtelierSelect } from './AtelierSelect';
 import { copyPanelSummary, eventNames, panelSummary, panelUrl, type PanelEntry } from './data-panels';
 import type { DeskApp } from './desk-types';
+import { formatCompactVerificationList } from './verification-records';
 
-function column(field:PluginPanelField,row:PluginTurnRow) {
+export function formatDataPanelColumn(field:PluginPanelField,row:PluginTurnRow) {
   switch(field){
     case 'time':return new Date(row.timestamp).toLocaleString();
     case 'session':return row.sessionTitle;
     case 'harness':return row.harnessId??'未知';
     case 'status':return eventNames[row.event]+(row.imported?' · 已导入':'');
     case 'changed_files':return row.files?.join('、')||'暂无记录';
-    case 'verifications':return row.verifications?.map(v=>
-      ({pass:'通过',fail:'失败',unknown:'待确认'}[v.status])+' · '+v.command).join('；')||'待确认';
+    case 'verifications':return formatCompactVerificationList(row.verifications);
   }
 }
 
@@ -73,7 +73,7 @@ function PanelBody({app,entry,sessionId,onOpen}:{app:DeskApp;entry:PanelEntry;se
         .split('\n').map((line,i)=><p className="aside-note" key={i}>{line}</p>)}
       {!data.rows.length&&<p>暂无符合条件的轮次。</p>}
       {data.rows.map(row=><article key={row.sessionId+':'+row.turnId+':'+row.seq}>
-        {panel.columns.map(({field,label},i)=><p key={i} className="kv"><span>{label}</span><span>{column(field,row)}</span></p>)}
+        {panel.columns.map(({field,label},i)=><p key={i} className="kv"><span>{label}</span><span>{formatDataPanelColumn(field,row)}</span></p>)}
         {panel.openTurn&&<button className="text-btn" type="button" onClick={()=>{onOpen?.();app.openSession(row.sessionId,row.turnId);}}>定位到轮次</button>}
       </article>)}
       {data.total>data.pageSize&&<div className="flex" aria-label="插件数据分页">

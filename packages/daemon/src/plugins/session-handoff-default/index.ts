@@ -30,8 +30,9 @@ import {
   type ContextCompilerStorePort,
 } from '../../core/context-compiler.js';
 import type { ContextCompressorProvider } from '../../core/context-compression-service.js';
-import { resolveDriverForScope } from '../../core/driver-peer-router.js';
+import { canUseNativeBinding, resolveDriverForScope } from '../../core/driver-peer-router.js';
 import type { getGitStatusSummary } from '../../core/git-service.js';
+import { readContinuityRange } from '../../core/continuity-range.js';
 import { SessionDataClient } from '../../core/session-data-client.js';
 import { renderTaskLedgerMarkdown } from '../../core/task-ledger-service.js';
 import type { KernelDatabase } from '../../db/kernel-db.js';
@@ -267,34 +268,13 @@ export function createSessionHandoffPlugin(params: {
         },
         readEvents: async (sessionId, afterSeq, throughSeq) => {
           const dataClient = getDataClient();
-          if (dataClient) {
-            const events: CanonicalEvent[] = [];
-            let cursor = afterSeq;
-            while (cursor < throughSeq) {
-              const page = await dataClient.listEvents({ sessionId, afterSeq: cursor, limit: 500 });
-              if (!page.events.length) break;
-              for (const ev of page.events) {
-                if (ev.seq > throughSeq) break;
-                events.push({
-                  sessionId: ev.sessionId,
-                  seq: ev.seq,
-                  turnId: ev.turnId ?? null,
-                  type: ev.type as CanonicalEventType,
-                  payload: ev.payload,
-                  createdAt: ev.createdAt,
-                });
-                cursor = ev.seq;
-              }
-              if (!page.hasMore || page.events[page.events.length - 1]!.seq >= throughSeq) break;
-            }
-            return events;
-          }
+          if (dataClient) return readContinuityRange(dataClient, sessionId, afterSeq, throughSeq);
           return params.store?.iterateEvents ? [...params.store.iterateEvents(sessionId, afterSeq, throughSeq)] : [];
         },
         readTurnItems: async (sessionId, opts) => {
           const dataClient = getDataClient();
           if (dataClient) {
-            const page = await dataClient.listTurnItems({ sessionId, afterSeq: opts.afterSeq, limit: opts.limit });
+            const page = await dataClient.listTurnItems({ sessionId, afterSeq: opts.afterSeq, afterItemId: opts.afterItemId, limit: opts.limit });
             return page.items as unknown as TurnBlockRecord[];
           }
           return params.store?.listTurnItems ? params.store.listTurnItems(sessionId, opts) : [];
@@ -376,8 +356,15 @@ export function createSessionHandoffPlugin(params: {
           deltaMarkdown: deltaRes.text,
           objective: redactedObjective,
           portableItems: redactedPortableItems,
+          snapshot: {
+            ...packet.snapshot,
+            sections: await Promise.all(packet.snapshot.sections.map(async section =>
+              ({ ...section, text: await redactText(section.text) }))),
+          },
           preview: {
             ...packet.preview,
+            deltaTurnSummary: await Promise.all(packet.preview.deltaTurnSummary.map(async item =>
+              ({ ...item, userPreview: await redactText(item.userPreview) }))),
             compiledMarkdown: redactedCompiledMarkdown,
             ledgerMarkdown: redactedLedgerMarkdown,
             estimatedTokens: Math.max(1, estimateTokens(redactedCompiledMarkdown)),
@@ -420,7 +407,9 @@ export function createSessionHandoffPlugin(params: {
           if (!adapter) {
             return peerErr('not_found', `Harness not registered: ${targetId}`);
           }
-          const binding = await resolveBinding(session.id, targetId);
+          const trusted = !kernelDb || canUseNativeBinding(kernelDb, params.registry, session.id, targetId,
+            resolvedAdapter?.providerInstanceId ?? adapter.providerInstanceId, session.harnessId);
+          const binding = trusted ? await resolveBinding(session.id, targetId) : null;
           const packet = await compiler.compile({
             session,
             targetHarnessId: targetId,
@@ -430,7 +419,7 @@ export function createSessionHandoffPlugin(params: {
           });
           const preview = compiler.options.autoAttach
             ? packet.preview
-            : { ...packet.preview, syncNeeded: false };
+            : { ...packet.preview, syncNeeded: false, compiledMarkdown: '自动交接已关闭，本轮不会注入交接内容。' };
           return peerOk({ preview: preview as unknown as Record<string, unknown> });
         },
         async compile(request) {

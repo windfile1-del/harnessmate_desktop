@@ -88,11 +88,12 @@ function ExtensionBody({app,bridge,item,sidebar}:{app:DeskApp;bridge:Bridge;item
   return <>{error&&<p role="alert">{error}</p>}{ready?<MountedPage app={app} bridge={bridge} page={item} context={slotContext}/>:<small>正在连接会话…</small>}</>;
 }
 
-export function ExtensionTray({app,bridge,items,sidebar=false}:{app:DeskApp;bridge:Bridge;items:Item[];sidebar?:boolean}){
+export function ExtensionTray({app,bridge,items,sidebar=false,status=false}:{app:DeskApp;bridge:Bridge;items:Item[];sidebar?:boolean;status?:boolean}){
   const [selected,select]=useState('');
-  const panels=listDataPanels(app.plugins).filter(p=>p.panel.placements?.includes(sidebar?'sidebar_tool':'composer_action'));
+  const panels=status?[]:listDataPanels(app.plugins).filter(p=>p.panel.placements?.includes(sidebar?'sidebar_tool':'composer_action'));
   const all=[...items,...panels];
-  const active=all.find(i=>i.registrationKey===selected);
+  const keyOf=(item:typeof all[number])=>('panel' in item?'panel':item.slot)+':'+item.registrationKey;
+  const active=all.find(i=>keyOf(i)===selected);
   const dialog=useRef<HTMLDialogElement>(null);
   const button=useRef<HTMLButtonElement>(null);
   useEffect(()=>{
@@ -103,18 +104,19 @@ export function ExtensionTray({app,bridge,items,sidebar=false}:{app:DeskApp;brid
   },[!!active]);
   useEffect(()=>{select('');},[app.route.page,app.session?.id]);
   if(!all.length)return null;
-  const label=all.length===1?all[0]!.title:sidebar?'侧栏扩展':'输入扩展';
   function close(){select('');button.current?.focus();}
   return <>
-    <button ref={button} type="button" className={sidebar?'navitem extension-launch':'btn subtle extension-launch'} title={label}
-      aria-label={label} onClick={()=>select(all[0]!.registrationKey)}><Icon name="plugin" size={15}/>{sidebar&&label}</button>
-    {active&&<dialog ref={dialog} className="extension-tray" aria-label={label} onCancel={e=>{e.preventDefault();close();}}>
+    <div className="plugin-direct-links" data-placement={sidebar?'sidebar':status?'appbar':'composer'}>
+      {all.map(item=><button key={keyOf(item)} type="button" className={sidebar?'navitem extension-launch':'btn subtle extension-launch'}
+        title={item.pluginName+' · '+item.title} aria-label={item.title} aria-haspopup="dialog"
+        onClick={event=>{button.current=event.currentTarget;select(keyOf(item));}}>
+        <Icon name="plugin" size={15}/><span>{item.title}</span></button>)}
+    </div>
+    {active&&<dialog ref={dialog} className="extension-tray" aria-label={active.title} onCancel={e=>{e.preventDefault();close();}}>
       <header><strong>{active.title}</strong><span>{active.pluginName}</span>
         <button type="button" className="iconbtn" aria-label="关闭扩展" onClick={close}><Icon name="close"/></button></header>
-      {all.length>1&&<div className="trace-tabs">{all.map(item=><button type="button" key={item.registrationKey}
-        aria-pressed={item===active} onClick={()=>select(item.registrationKey)}>{item.title}</button>)}</div>}
       {'panel' in active?<DataPanel app={app} entry={active} onOpen={close}/>:
-        <ExtensionBody key={active.registrationKey} app={app} bridge={bridge} item={active} sidebar={sidebar}/>}
+        <ExtensionBody key={keyOf(active)} app={app} bridge={bridge} item={active} sidebar={sidebar||status}/>}
     </dialog>}
   </>;
 }

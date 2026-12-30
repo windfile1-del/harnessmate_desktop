@@ -8,6 +8,7 @@ const authorization = 'Bearer ' + process.env.${pluginMcpTokenEnv};
 const input = createInterface({ input: process.stdin });
 const headers = { authorization, 'content-type': 'application/json', accept: 'application/json, text/event-stream' };
 let checkingLease = false;
+let consecutiveForbidden = 0;
 const checkLease = setInterval(async () => {
   if (checkingLease) return;
   checkingLease = true;
@@ -16,9 +17,14 @@ const checkLease = setInterval(async () => {
       method: 'POST',
       headers,
       body: JSON.stringify({ jsonrpc: '2.0', method: 'ping' }),
-      signal: AbortSignal.timeout(2000),
+      signal: AbortSignal.timeout(4000),
     });
-    if (response.status === 403) input.close();
+    if (response.status === 403) {
+      consecutiveForbidden += 1;
+      if (consecutiveForbidden >= 3) input.close();
+    } else if (response.ok) {
+      consecutiveForbidden = 0;
+    }
   } catch {
     // The CLI transport can recover from a temporary daemon connection failure.
   } finally {
@@ -35,7 +41,7 @@ input.on('line', async (line) => {
       method: 'POST',
       headers,
       body: line,
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(120000),
     });
     if (!response.ok) throw new Error('tool bridge unavailable');
     if (response.status === 202 || response.status === 204) return;

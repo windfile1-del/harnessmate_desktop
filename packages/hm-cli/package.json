@@ -1,0 +1,12 @@
+{
+  "name": "@harnessmate/hm-cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": { "hm": "./src/cli.mjs" },
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node src/cli.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}

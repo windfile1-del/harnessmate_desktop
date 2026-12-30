@@ -461,7 +461,10 @@ export function SandboxedPluginFrame({
   }, [doc, pluginId, effectiveInstanceId, slot, slotId]);
 
   const isFullSizeSlot =
-    slot === 'application.shell' || slot === 'workspace.pages' || slot === 'session.stage.embedded';
+    slot === 'application.shell' ||
+    slot === 'workspace.pages' ||
+    slot === 'session.stage.embedded' ||
+    slot === 'inspector.tabs';
   const compactExpanded = compact && !isFullSizeSlot && height > 60;
 
   // Position the iframe before paint so pointer targets stay put as it opens.

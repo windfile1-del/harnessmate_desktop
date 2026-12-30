@@ -18,6 +18,8 @@ test('new batch planning is a distinct page, and cannot launch without a real ba
   const html=renderToStaticMarkup(<ParallelPages app={app}/>);
   expect(html).toContain('data-view="batch-new"');
   expect(html).toContain('p7-batch-inputs');
+  expect(html).toContain('思考强度 A');
+  expect(html).toContain('思考强度 B');
   expect(html).toMatch(/disabled="">准备两条工作树/);
 });
 test('redacted preview omits raw tool arguments, attachment data, draft, and structured workspace path',()=>{

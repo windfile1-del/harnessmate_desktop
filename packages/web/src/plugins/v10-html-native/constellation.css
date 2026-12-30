@@ -515,6 +515,7 @@
 .v10-root .hmc-jewel.ready { background: var(--good); }
 .v10-root .hmc-jewel.running { background: #0284c7; box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.16); }
 .v10-root .hmc-jewel.approval { background: var(--warning); box-shadow: 0 0 0 3px var(--warn-bg); }
+.v10-root .hmc-jewel.error { background: var(--bad); box-shadow: 0 0 0 3px var(--bad-bg); }
 .v10-root .hmc-jewel.offline { background: var(--muted2); opacity: 0.6; }
 
 .v10-root .hmc-role {
@@ -596,6 +597,7 @@
 .v10-root .hmc-cap-sub.running { color: #0284c7; }
 .v10-root[data-theme=dark] .hmc-cap-sub.running { color: #38bdf8; }
 .v10-root .hmc-cap-sub.approval { color: var(--warning); }
+.v10-root .hmc-cap-sub.error { color: var(--bad); }
 .v10-root .hmc-cap-sub.ready { color: var(--good); }
 
 /* Bottom Minimal Hint & Repulsion Toggle */

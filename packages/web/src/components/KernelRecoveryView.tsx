@@ -16,6 +16,7 @@ import {
 } from '../api/peer-contracts';
 import {
   kernelRecoveryClient,
+  type CustomizedBundledPluginStatus,
   type KernelCompositionSnapshot,
 } from '../kernel/recovery-client';
 
@@ -32,7 +33,7 @@ export interface KernelRecoveryViewProps {
   errorMessage?: string;
   restartRequired?: boolean;
   restartReason?: string;
-  onRecovered?: () => void;
+  onRecovered?: () => void | Promise<void>;
 }
 
 const REASON_HEADINGS: Record<NonNullable<KernelRecoveryViewProps['reasonKind']>, { title: string; summary: string }> = {
@@ -78,6 +79,7 @@ export function KernelRecoveryView({
 }: KernelRecoveryViewProps) {
   const [plugins, setPlugins] = useState<InstalledPluginInfo[]>([]);
   const [composition, setComposition] = useState<KernelCompositionSnapshot | null>(null);
+  const [customizedBundled, setCustomizedBundled] = useState<CustomizedBundledPluginStatus[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ kind: 'error' | 'info' | 'success'; text: string } | null>(null);
@@ -92,13 +94,15 @@ export function KernelRecoveryView({
   const loadDiagnostics = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     try {
-      const [pluginsRes, compRes] = await Promise.all([
+      const [pluginsRes, compRes, customizedRes] = await Promise.all([
         kernelRecoveryClient.listPlugins(signal),
         kernelRecoveryClient.getComposition(signal).catch(() => null),
+        kernelRecoveryClient.listCustomizedBundledPlugins().catch(() => ({ safeMode: false, items: [] })),
       ]);
       if (signal?.aborted) return;
       setPlugins(pluginsRes.plugins ?? []);
       setComposition(compRes);
+      setCustomizedBundled(customizedRes.items ?? []);
     } catch (err) {
       if (signal?.aborted) return;
       setFeedback({
@@ -132,15 +136,26 @@ export function KernelRecoveryView({
         : undefined,
     [plugins, boundLayoutId],
   );
+  const boundLayoutCustomized = useMemo(
+    () => (boundLayoutPlugin ? customizedBundled.find((item) => item.id === boundLayoutPlugin.id) : undefined),
+    [boundLayoutPlugin, customizedBundled],
+  );
 
-  const runAction = async (label: string, fn: () => Promise<void>, successMessage: string) => {
+  const runAction = async (
+    label: string,
+    fn: () => Promise<void>,
+    successMessage: string,
+    options?: { recover?: boolean },
+  ) => {
     setBusyAction(label);
     setFeedback(null);
     try {
       await fn();
       await loadDiagnostics();
       setFeedback({ kind: 'success', text: successMessage });
-      onRecovered?.();
+      if (options?.recover !== false) {
+        await onRecovered?.();
+      }
     } catch (err) {
       setFeedback({
         kind: 'error',
@@ -165,11 +180,21 @@ export function KernelRecoveryView({
     );
   };
 
-  const handleRestart = async () => {
-    setBusyAction('restart');
+  const rollbackTargetPlugin = async (plugin: InstalledPluginInfo) => {
+    const isBundled = Boolean(plugin.builtin || plugin.sourceKind === 'bundled');
+    if (isBundled && kernelRecoveryClient.canCustomizeBundledPlugin()) {
+      const applied = await kernelRecoveryClient.customizeBundledPlugin('rollback', plugin.id);
+      if (!applied) throw new Error('已取消操作');
+      return;
+    }
+    await kernelRecoveryClient.rollbackPlugin(plugin.id);
+  };
+
+  const handleRestart = async (safeMode = false) => {
+    setBusyAction(safeMode ? 'restart-safe' : 'restart');
     setFeedback(null);
     try {
-      const res = await kernelRecoveryClient.requestRestart();
+      const res = await kernelRecoveryClient.requestRestart(safeMode ? { safeMode: true } : undefined);
       if (!res.initiated) {
         setNeedsRestart(true);
         setRestartHint(res.reason ?? '请手动刷新或重启应用窗口。');
@@ -190,6 +215,11 @@ export function KernelRecoveryView({
   const [installPath, setInstallPath] = useState('');
   const [installPreview, setInstallPreview] = useState<Awaited<ReturnType<typeof kernelRecoveryClient.previewInstall>>>();
   const [trustInstall, setTrustInstall] = useState(false);
+  const selectedRecoveryPlugin = useMemo(
+    () => (recoveryId ? plugins.find((p) => getPluginInstanceId(p) === recoveryId || p.id === recoveryId) : undefined),
+    [plugins, recoveryId],
+  );
+  const canCustomizeBundled = kernelRecoveryClient.canCustomizeBundledPlugin();
   const heading = REASON_HEADINGS[reasonKind] ?? REASON_HEADINGS.empty_composition;
   const busy = busyAction !== null;
 
@@ -291,10 +321,187 @@ export function KernelRecoveryView({
           </div>
         )}
 
+        <section
+          aria-label="一键回退与紧急恢复"
+          className="space-y-2.5 rounded-xl p-3.5"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            border: '1px solid var(--border-strong)',
+          }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-[12px] font-semibold text-[var(--text-primary)]">
+              一键回退与紧急恢复
+            </h2>
+            {customizedBundled.length > 0 && (
+              <span className="text-[11px] text-[var(--text-muted)]">
+                检测到 {customizedBundled.length} 个热更新/自定义内置插件
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {boundLayoutPlugin && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  void runAction(
+                    `回退当前布局 ${boundLayoutPlugin.name}`,
+                    () => rollbackTargetPlugin(boundLayoutPlugin),
+                    `已将 ${boundLayoutPlugin.id} 回退到上一可用版本`,
+                  )
+                }
+                className="hm-recovery-primary inline-flex cursor-pointer items-center gap-1.5 rounded-xl px-3.5 py-2 text-[12px] font-medium disabled:opacity-50"
+                style={{ backgroundColor: 'var(--accent-indigo)' }}
+              >
+                <Undo2 size={13} />
+                {boundLayoutCustomized && !boundLayoutCustomized.hasPreviousRevision
+                  ? '回退当前布局到随包原版'
+                  : '回退当前布局到上一版本'}
+              </button>
+            )}
+
+            {boundLayoutPlugin && (boundLayoutPlugin.builtin || boundLayoutPlugin.sourceKind === 'bundled') && canCustomizeBundled && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  void runAction(
+                    `恢复随包原版 ${boundLayoutPlugin.name}`,
+                    async () => {
+                      const applied = await kernelRecoveryClient.customizeBundledPlugin('reset', boundLayoutPlugin.id);
+                      if (!applied) throw new Error('已取消操作');
+                    },
+                    `已将 ${boundLayoutPlugin.id} 恢复为随包原版`,
+                  )
+                }
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] px-3 py-2 text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-45"
+              >
+                <RotateCcw size={13} />
+                恢复当前布局为随包原版
+              </button>
+            )}
+
+            {customizedBundled.length > 0 && canCustomizeBundled && (
+              <>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void runAction(
+                      '回退全部热更新插件',
+                      async () => {
+                        const applied = await kernelRecoveryClient.customizeBundledPlugin('rollback-all', '');
+                        if (!applied) throw new Error('已取消操作');
+                      },
+                      '已将全部热更新插件回退到上一版本',
+                    )
+                  }
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] px-3 py-2 text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                >
+                  <Undo2 size={13} />
+                  回退全部热更新（{customizedBundled.length}）
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void runAction(
+                      '全部恢复随包原版',
+                      async () => {
+                        const applied = await kernelRecoveryClient.customizeBundledPlugin('reset-all', '');
+                        if (!applied) throw new Error('已取消操作');
+                      },
+                      '已将全部内置插件恢复为随包原版',
+                    )
+                  }
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] px-3 py-2 text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                >
+                  <RotateCcw size={13} />
+                  全部恢复随包原版
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleRestart(true)}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] px-3 py-2 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45"
+            >
+              <AlertTriangle size={13} />
+              安全模式重启（跳过热更新）
+            </button>
+          </div>
+
+          {customizedBundled.length > 0 && (
+            <div className="space-y-1.5 pt-1">
+              {customizedBundled.map((item) => (
+                <div
+                  key={item.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-[11.5px]"
+                >
+                  <div className="min-w-0">
+                    <span className="font-mono-code font-medium text-[var(--text-primary)]">{item.id}</span>
+                    {item.release && (
+                      <span className="ml-2 text-[var(--text-muted)]">更新版 {item.release}</span>
+                    )}
+                    {item.error && (
+                      <div className="text-[11px] text-[var(--accent-rose)]">{item.error}</div>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void runAction(
+                          `回退 ${item.id}`,
+                          async () => {
+                            if (canCustomizeBundled) {
+                              const applied = await kernelRecoveryClient.customizeBundledPlugin('rollback', item.id);
+                              if (!applied) throw new Error('已取消操作');
+                            } else {
+                              await kernelRecoveryClient.rollbackPlugin(item.id);
+                            }
+                          },
+                          `已回退 ${item.id}`,
+                        )
+                      }
+                      className="cursor-pointer rounded-md border border-[var(--border-hairline)] px-2 py-0.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                    >
+                      {item.hasPreviousRevision ? '回退上一版' : '还原原版'}
+                    </button>
+                    {canCustomizeBundled && item.hasPreviousRevision && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          void runAction(
+                            `还原原版 ${item.id}`,
+                            async () => {
+                              const applied = await kernelRecoveryClient.customizeBundledPlugin('reset', item.id);
+                              if (!applied) throw new Error('已取消操作');
+                            },
+                            `已将 ${item.id} 恢复为随包原版`,
+                          )
+                        }
+                        className="cursor-pointer rounded-md border border-[var(--border-hairline)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                      >
+                        随包原版
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
         <section className="space-y-2 rounded-xl border p-3">
           <h2>从本地目录安装恢复插件</h2>
           <input aria-label="恢复插件目录" value={installPath} onChange={e => { setInstallPath(e.target.value); setInstallPreview(undefined); setTrustInstall(false); }} className="w-full bg-transparent border p-2" placeholder="D:/plugins/management-lite" />
-          <button disabled={busy || !installPath.trim()} onClick={() => void runAction('预览安装', async () => { setInstallPreview(await kernelRecoveryClient.previewInstall({ mode: 'local_dir', dirPath: installPath.trim() })); }, '已读取包摘要，请核对来源')}>预览包</button>
+          <button disabled={busy || !installPath.trim()} onClick={() => void runAction('预览安装', async () => { setInstallPreview(await kernelRecoveryClient.previewInstall({ mode: 'local_dir', dirPath: installPath.trim() })); }, '已读取包摘要，请核对来源', { recover: false })}>预览包</button>
           {installPreview && <div><p>{installPreview.manifest.name} · {installPreview.manifest.version} · {installPreview.digest}</p>
             {installPreview.requiresTrust && <label><input type="checkbox" checked={trustInstall} onChange={e => setTrustInstall(e.target.checked)} />信任此代码来源</label>}
             <button disabled={busy || (installPreview.requiresTrust && !trustInstall)} onClick={() => void runAction('安装恢复插件', async () => { await kernelRecoveryClient.install({ mode: 'local_dir', dirPath: installPath.trim(), expectedDigest: installPreview.digest, expectedInstalledDigest: installPreview.installedDigest, trustCode: trustInstall }); setInstallPreview(undefined); }, '插件已安装，可启用并选择实例绑定')}>安装此修订</button>
@@ -304,7 +511,10 @@ export function KernelRecoveryView({
           <select className="w-full rounded border bg-transparent p-2" aria-label="恢复实例" value={recoveryId} onChange={e => setRecoveryId(e.target.value)}><option value="">选择实例</option>{plugins.map(p => <option key={getPluginInstanceId(p)} value={getPluginInstanceId(p)}>{p.name} · {getPluginInstanceId(p)} · {p.enabled ? '启用' : '停用'}</option>)}</select>
           <button className="rounded-lg border px-3 py-1.5" disabled={busy || !recoveryId} onClick={() => void runAction('启用实例', () => kernelRecoveryClient.togglePlugin(recoveryId, true).then(() => {}), '已启用实例')}>启用</button>
           <button className="rounded-lg border px-3 py-1.5" disabled={busy || !recoveryId} onClick={() => void runAction('停用实例', () => kernelRecoveryClient.togglePlugin(recoveryId, false).then(() => {}), '已停用实例')}>停用</button>
-          <button className="rounded-lg border px-3 py-1.5" disabled={busy || !recoveryId} onClick={() => void runAction('回退实例', () => kernelRecoveryClient.rollbackPlugin(recoveryId).then(() => {}), '已回退实例')}>上一修订</button>
+          <button className="rounded-lg border px-3 py-1.5" disabled={busy || !recoveryId} onClick={() => void runAction('回退实例', () => selectedRecoveryPlugin ? rollbackTargetPlugin(selectedRecoveryPlugin) : kernelRecoveryClient.rollbackPlugin(recoveryId).then(() => {}), '已回退实例')}>上一修订</button>
+          {selectedRecoveryPlugin && (selectedRecoveryPlugin.builtin || selectedRecoveryPlugin.sourceKind === 'bundled') && canCustomizeBundled && (
+            <button className="rounded-lg border px-3 py-1.5" disabled={busy} onClick={() => void runAction('恢复随包原版', async () => { const applied = await kernelRecoveryClient.customizeBundledPlugin('reset', selectedRecoveryPlugin.id); if (!applied) throw new Error('已取消操作'); }, `已将 ${selectedRecoveryPlugin.id} 恢复为随包原版`)}>恢复原版</button>
+          )}
           <input className="rounded border bg-transparent p-2" aria-label="恢复绑定契约" placeholder="能力契约" value={recoveryContract} onChange={e => setRecoveryContract(e.target.value)} />
           <button className="rounded-lg border px-3 py-1.5" disabled={busy || !recoveryId || !recoveryContract} onClick={() => void runAction('恢复能力绑定', () => kernelRecoveryClient.setCompositionBinding(recoveryContract, recoveryId).then(() => {}), '已恢复能力绑定')}>绑定选中实例</button>
         </section>
@@ -362,6 +572,64 @@ export function KernelRecoveryView({
                 <PowerOff size={13} />
                 停用当前布局
               </button>
+            )}
+
+            {boundLayoutPlugin && (boundLayoutPlugin.builtin || boundLayoutPlugin.sourceKind === 'bundled') && kernelRecoveryClient.canCustomizeBundledPlugin() && (
+              <>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void runAction(
+                      `切回上一版本 ${boundLayoutPlugin.name}`,
+                      async () => {
+                        const applied = await kernelRecoveryClient.customizeBundledPlugin('rollback', boundLayoutPlugin.id);
+                        if (!applied) throw new Error('已取消操作');
+                      },
+                      `已将 ${boundLayoutPlugin.id} 切回上一版本`,
+                    )
+                  }
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] px-3 py-2 text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                >
+                  <Undo2 size={13} />
+                  切回内置插件上一版本
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void runAction(
+                      `恢复随包原版 ${boundLayoutPlugin.name}`,
+                      async () => {
+                        const applied = await kernelRecoveryClient.customizeBundledPlugin('reset', boundLayoutPlugin.id);
+                        if (!applied) throw new Error('已取消操作');
+                      },
+                      `已将 ${boundLayoutPlugin.id} 恢复为随包原版`,
+                    )
+                  }
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] px-3 py-2 text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                >
+                  <RotateCcw size={13} />
+                  恢复随包原版
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void runAction(
+                      '从目录安装插件更新包',
+                      async () => {
+                        const applied = await kernelRecoveryClient.customizeBundledPlugin('install-local', '');
+                        if (!applied) throw new Error('已取消操作');
+                      },
+                      '已从本地目录安装插件更新包',
+                    )
+                  }
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] px-3 py-2 text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                >
+                  从目录安装更新包
+                </button>
+              </>
             )}
 
             {boundLayoutPlugin && !boundLayoutPlugin.builtin && boundLayoutPlugin.sourceKind !== 'bundled' && (

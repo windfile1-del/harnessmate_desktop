@@ -48,7 +48,7 @@ export function wireAgyNativeRuntime(
 ): () => void {
   const lifecycle = new AgyReactiveRuntimeController({ publisher: registry });
   const child = new ChildSessionRouter();
-  const swarm = new AgySwarmObserver({ gates: { swarmEnabled: true, boardFeedEnabled: false } });
+  const swarm = new AgySwarmObserver({ gates: { swarmEnabled: true, boardFeedEnabled: true } });
   const boost = new BoostWorkflowObserver();
   const teamwork = new AgyTeamworkWorkflowObserver({ featureGates: { teamworkEnabled: true } });
   const dynamic = new DynamicWorkflowObserver({ strictMode: true });

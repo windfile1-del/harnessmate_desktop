@@ -69,31 +69,89 @@ function createEmptyNativeSlice(): NativeSessionRuntimeSlice {
   };
 }
 
+async function callAgyRuntime<T>(
+  method: string,
+  input: Record<string, unknown>,
+  sessionId: string,
+): Promise<T> {
+  if (!workbenchBridge) {
+    throw new NativeClientError('AGY 工作台桥接尚未就绪', 503, 'ENDPOINT_UNAVAILABLE');
+  }
+  const envelope = (await workbenchBridge.services.call(
+    'agy.runtime.v1',
+    method,
+    [input],
+    { sessionId },
+  )) as {
+    value?: {
+      ok?: boolean;
+      value?: T & {
+        __nativeError?: {
+          statusCode?: number;
+          code?: string;
+          message?: string;
+          retryable?: boolean;
+          details?: Record<string, string | number | boolean | null>;
+        };
+      };
+      error?: { code?: string; message?: string };
+    };
+  };
+  const payload = envelope?.value;
+  if (!payload || payload.ok === false) {
+    throw new NativeClientError(
+      payload?.error?.message ?? `AGY 运行时调用失败 (${method})`,
+      400,
+      (payload?.error?.code as never) ?? 'INVALID_REQUEST',
+    );
+  }
+  const value = payload.value;
+  if (value && typeof value === 'object' && '__nativeError' in value && value.__nativeError) {
+    const ne = value.__nativeError;
+    throw new NativeClientError(
+      ne.message ?? `AGY 原生操作失败 (${method})`,
+      ne.statusCode ?? 400,
+      (ne.code as never) ?? 'INVALID_REQUEST',
+      { retryable: ne.retryable, details: ne.details },
+    );
+  }
+  return value as T;
+}
+
 function createWorkbenchBridgeTransport(): NativeRuntimeTransport {
   return {
     mode: 'http',
     async getSnapshot(sessionId: string, signal?: AbortSignal) {
       if (!workbenchBridge) return defaultNativeTransport.getSnapshot(sessionId, signal);
-      return workbenchBridge.call('api.fetch', {
-        path: `/api/v1/sessions/${encodeURIComponent(sessionId)}/native/snapshot`,
-      }) as ReturnType<NativeRuntimeTransport['getSnapshot']>;
+      const res = await callAgyRuntime<{ snapshot: Awaited<ReturnType<NativeRuntimeTransport['getSnapshot']>> }>(
+        'getSnapshot',
+        { sessionId },
+        sessionId,
+      );
+      return res.snapshot;
     },
     async getCapabilities(sessionId: string, signal?: AbortSignal) {
       if (!workbenchBridge) return defaultNativeTransport.getCapabilities(sessionId, signal);
-      return workbenchBridge.call('api.fetch', {
-        path: `/api/v1/sessions/${encodeURIComponent(sessionId)}/native/capabilities`,
-      }) as ReturnType<NativeRuntimeTransport['getCapabilities']>;
+      const res = await callAgyRuntime<{ capabilities: Awaited<ReturnType<NativeRuntimeTransport['getCapabilities']>> }>(
+        'getCapabilities',
+        { sessionId },
+        sessionId,
+      );
+      return res.capabilities;
     },
     async getEvents(sessionId, params, signal) {
       if (!workbenchBridge) return defaultNativeTransport.getEvents(sessionId, params, signal);
-      const q = new URLSearchParams();
-      q.set('after', String(params.afterSeq));
-      if (params.limit !== undefined) q.set('limit', String(params.limit));
-      if (params.cursor) q.set('cursor', params.cursor);
-      if (params.generation) q.set('generation', params.generation);
-      return workbenchBridge.call('api.fetch', {
-        path: `/api/v1/sessions/${encodeURIComponent(sessionId)}/native/events?${q.toString()}`,
-      }) as ReturnType<NativeRuntimeTransport['getEvents']>;
+      return callAgyRuntime<Awaited<ReturnType<NativeRuntimeTransport['getEvents']>>>(
+        'readEvents',
+        {
+          sessionId,
+          afterSeq: params.afterSeq,
+          ...(params.limit !== undefined ? { limit: params.limit } : {}),
+          ...(params.cursor ? { cursor: params.cursor } : {}),
+          ...(params.generation ? { generation: params.generation } : {}),
+        },
+        sessionId,
+      );
     },
     async getActivityTimeline(
       sessionId: string,
@@ -104,13 +162,17 @@ function createWorkbenchBridgeTransport(): NativeRuntimeTransport {
       if (!workbenchBridge) {
         return defaultNativeTransport.getActivityTimeline(sessionId, activityId, params, signal);
       }
-      const q = new URLSearchParams();
-      if (params?.pageToken) q.set('pageToken', params.pageToken);
-      if (params?.limit !== undefined) q.set('limit', String(params.limit));
-      const qs = q.toString();
-      return workbenchBridge.call('api.fetch', {
-        path: `/api/v1/sessions/${encodeURIComponent(sessionId)}/native/activities/${encodeURIComponent(activityId)}/timeline${qs ? `?${qs}` : ''}`,
-      }) as Promise<NativeTimelinePageResponse>;
+      return callAgyRuntime<NativeTimelinePageResponse>(
+        'readTimeline',
+        {
+          sessionId,
+          scopeKind: 'activity',
+          scopeId: activityId,
+          ...(params?.pageToken ? { pageToken: params.pageToken } : {}),
+          ...(params?.limit !== undefined ? { limit: params.limit } : {}),
+        },
+        sessionId,
+      );
     },
     async getAgentTimeline(
       sessionId: string,
@@ -121,13 +183,17 @@ function createWorkbenchBridgeTransport(): NativeRuntimeTransport {
       if (!workbenchBridge) {
         return defaultNativeTransport.getAgentTimeline(sessionId, agentId, params, signal);
       }
-      const q = new URLSearchParams();
-      if (params?.pageToken) q.set('pageToken', params.pageToken);
-      if (params?.limit !== undefined) q.set('limit', String(params.limit));
-      const qs = q.toString();
-      return workbenchBridge.call('api.fetch', {
-        path: `/api/v1/sessions/${encodeURIComponent(sessionId)}/native/agents/${encodeURIComponent(agentId)}/timeline${qs ? `?${qs}` : ''}`,
-      }) as Promise<NativeTimelinePageResponse>;
+      return callAgyRuntime<NativeTimelinePageResponse>(
+        'readTimeline',
+        {
+          sessionId,
+          scopeKind: 'agent',
+          scopeId: agentId,
+          ...(params?.pageToken ? { pageToken: params.pageToken } : {}),
+          ...(params?.limit !== undefined ? { limit: params.limit } : {}),
+        },
+        sessionId,
+      );
     },
     async getWorkflowResource(
       sessionId: string,
@@ -139,39 +205,46 @@ function createWorkbenchBridgeTransport(): NativeRuntimeTransport {
       if (!workbenchBridge) {
         return defaultNativeTransport.getWorkflowResource(sessionId, workflowId, resource, params, signal);
       }
-      const q = new URLSearchParams();
-      if (params?.pageToken) q.set('pageToken', params.pageToken);
-      if (params?.limit !== undefined) q.set('limit', String(params.limit));
-      const qs = q.toString();
-      return workbenchBridge.call('api.fetch', {
-        path: `/api/v1/sessions/${encodeURIComponent(sessionId)}/native/workflows/${encodeURIComponent(workflowId)}/${encodeURIComponent(resource)}${qs ? `?${qs}` : ''}`,
-      }) as Promise<NativeWorkflowResourcePageResponse>;
+      return callAgyRuntime<NativeWorkflowResourcePageResponse>(
+        'readWorkflowResource',
+        {
+          sessionId,
+          workflowId,
+          resource,
+          ...(params?.pageToken ? { pageToken: params.pageToken } : {}),
+          ...(params?.limit !== undefined ? { limit: params.limit } : {}),
+        },
+        sessionId,
+      );
     },
     async submitCommand(sessionId: string, body: NativeCommandSubmitRequest, signal?: AbortSignal) {
       if (!workbenchBridge) return defaultNativeTransport.submitCommand(sessionId, body, signal);
-      return workbenchBridge.call('api.fetch', {
-        path: `/api/v1/sessions/${encodeURIComponent(sessionId)}/native/commands`,
-        method: 'POST',
-        body,
-      }) as ReturnType<NativeRuntimeTransport['submitCommand']>;
+      const res = await callAgyRuntime<{ body: Awaited<ReturnType<NativeRuntimeTransport['submitCommand']>> }>(
+        'submitCommand',
+        { sessionId, body },
+        sessionId,
+      );
+      return res.body;
     },
     async dispatchControl(sessionId: string, body: NativeControlRequest, signal?: AbortSignal) {
       if (!workbenchBridge) return defaultNativeTransport.dispatchControl(sessionId, body, signal);
-      return workbenchBridge.call('api.fetch', {
-        path: `/api/v1/sessions/${encodeURIComponent(sessionId)}/native/control`,
-        method: 'POST',
-        body,
-      }) as ReturnType<NativeRuntimeTransport['dispatchControl']>;
+      const res = await callAgyRuntime<{ body: Awaited<ReturnType<NativeRuntimeTransport['dispatchControl']>> }>(
+        'dispatchControl',
+        { sessionId, body },
+        sessionId,
+      );
+      return res.body;
     },
     async resolveNativeRequest(sessionId, approvalId, req, signal) {
       if (!workbenchBridge) {
         return defaultNativeTransport.resolveNativeRequest(sessionId, approvalId, req, signal);
       }
-      return workbenchBridge.call('api.fetch', {
-        path: `/api/v1/sessions/${encodeURIComponent(sessionId)}/native/requests/${encodeURIComponent(approvalId)}/resolve`,
-        method: 'POST',
-        body: req,
-      }) as ReturnType<NativeRuntimeTransport['resolveNativeRequest']>;
+      const res = await callAgyRuntime<{ body: Awaited<ReturnType<NativeRuntimeTransport['resolveNativeRequest']>> }>(
+        'resolveNativeRequest',
+        { sessionId, requestId: approvalId, body: req },
+        sessionId,
+      );
+      return res.body;
     },
   };
 }
@@ -398,13 +471,9 @@ export const useAppStore = create<WorkbenchState>((set, get) => {
         : activeTransport.getAgentTimeline(sessionId, scope.id as NativeAgentId, { pageToken }, signal),
     loadNativeWorkflowResource: (sessionId, workflowId, resource, pageToken, signal) =>
       activeTransport.getWorkflowResource(sessionId, workflowId, resource, { pageToken }, signal),
-    switchHarness: async (sessionId, req) => {
+    switchHarness: async (_sessionId, req) => {
       if (workbenchBridge) {
-        await workbenchBridge.call('api.fetch', {
-          path: `/api/v1/sessions/${encodeURIComponent(sessionId)}/switch-harness`,
-          method: 'POST',
-          body: req,
-        });
+        await workbenchBridge.call('session.switchHarness', req);
       }
     },
     openInspectorFile: (sessionId: string, path: string, line?: number) => {
@@ -416,6 +485,9 @@ export const useAppStore = create<WorkbenchState>((set, get) => {
     },
     setInspectorTab: (tab) => {
       void workbenchBridge?.call('shell.setInspectorTab', { tab }).catch(() => {});
+    },
+    setDraftText: (text: string) => {
+      void workbenchBridge?.call('composer.setDraft', { text }).catch(() => {});
     },
   };
 

@@ -8,7 +8,7 @@ import {
   Layers,
   ShieldAlert,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { NativeAgentId } from '../../../../lib/native-client';
 import {
   CapabilityUnavailable,
@@ -19,6 +19,10 @@ import {
   NativeRequestCard,
   type NativeWorkbenchViewProps,
 } from '../shared';
+import {
+  useAgyDiskContext,
+  type AgyDiskSubagentDetail,
+} from '../shared/disk-context';
 import { ChildTimelinePanel } from './ChildTimelinePanel';
 import {
   buildAgentBreadcrumbs,
@@ -56,6 +60,54 @@ export function SubagentManagerView({
 }: NativeWorkbenchViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [filterMode, setFilterMode] = useState<AgentFilterMode>('all');
+  const disk = useAgyDiskContext();
+  const diskSubagents = disk?.subagents ?? [];
+  const [selectedDiskId, setSelectedDiskId] = useState<string | null>(null);
+  const [diskDetail, setDiskDetail] = useState<{
+    id: string;
+    loading: boolean;
+    data: AgyDiskSubagentDetail | null;
+    error?: string;
+  } | null>(null);
+
+  const activeDiskSubId = useMemo(() => {
+    if (!diskSubagents.length) return null;
+    if (route.selectedAgentId) {
+      const m = diskSubagents.find(
+        (d) => d.id === route.selectedAgentId || d.conversationId === route.selectedAgentId || d.swarmRosterName === route.selectedAgentId,
+      );
+      if (m) return m.id;
+    }
+    if (selectedDiskId && diskSubagents.some((d) => d.id === selectedDiskId)) return selectedDiskId;
+    return diskSubagents[0]!.id;
+  }, [diskSubagents, route.selectedAgentId, selectedDiskId]);
+
+  useEffect(() => {
+    if (!activeDiskSubId || !disk?.loadSubagentDetail) {
+      setDiskDetail(null);
+      return;
+    }
+    let cancelled = false;
+    setDiskDetail({ id: activeDiskSubId, loading: true, data: null });
+    void disk
+      .loadSubagentDetail(activeDiskSubId)
+      .then((data) => {
+        if (!cancelled) setDiskDetail({ id: activeDiskSubId, loading: false, data });
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setDiskDetail({
+            id: activeDiskSubId,
+            loading: false,
+            data: null,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDiskSubId, disk?.loadSubagentDetail]);
 
   const tree = useMemo(
     () => (projection ? buildSubagentTreeProjection(projection, pendingApprovals) : null),
@@ -102,6 +154,163 @@ export function SubagentManagerView({
   );
 
   if (!projection || !tree) {
+    if (diskSubagents.length > 0) {
+      const activeSub = diskSubagents.find((d) => d.id === activeDiskSubId) ?? diskSubagents[0]!;
+      return (
+        <div className="space-y-3" data-testid="np05-subagent-manager" data-source="disk">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              data-testid="np05-back-to-main"
+              onClick={onBackToChat}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+            >
+              <ArrowLeft size={12} aria-hidden="true" />
+              <span>返回主 Agent 聊天</span>
+            </button>
+            <span className="rounded-full bg-[var(--accent-indigo-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-indigo)]">
+              原生子代理轨迹 · {diskSubagents.length} 个成员
+            </span>
+          </div>
+
+          <div className={isNarrowViewport ? 'space-y-3' : 'grid grid-cols-1 gap-3 lg:grid-cols-12'}>
+            <div className={isNarrowViewport ? 'space-y-1.5' : 'space-y-1.5 lg:col-span-5'}>
+              {diskSubagents.map((sub) => {
+                const selected = sub.id === activeSub.id;
+                return (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedDiskId(sub.id);
+                      onNavigate({ selectedAgentId: sub.id as NativeAgentId });
+                    }}
+                    className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border p-2.5 text-left text-[11.5px] transition-colors hover:bg-[var(--bg-hover)]"
+                    style={{
+                      backgroundColor: selected ? 'var(--bg-active)' : 'var(--bg-surface)',
+                      borderColor: selected ? 'var(--border-focus)' : 'var(--border-hairline)',
+                    }}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Bot size={12.5} className="shrink-0 text-[var(--accent-indigo)]" aria-hidden="true" />
+                        <span className="truncate font-medium text-[var(--text-primary)]">
+                          {sub.role || sub.swarmRosterName || sub.typeName || sub.id.slice(0, 10)}
+                        </span>
+                        {sub.isSwarmMember && (
+                          <span className="rounded bg-[var(--accent-indigo-soft)] px-1.5 py-0.5 text-[9.5px] text-[var(--accent-indigo)]">
+                            Swarm
+                          </span>
+                        )}
+                      </div>
+                      {sub.summary && (
+                        <p className="mt-0.5 truncate text-[10.5px] text-[var(--text-muted)]">{sub.summary}</p>
+                      )}
+                    </div>
+                    <span className="shrink-0 rounded-md bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono-code text-[10px] text-[var(--text-secondary)]">
+                      {sub.status}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className={isNarrowViewport ? '' : 'lg:col-span-7'}>
+              <section className="space-y-2.5 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2">
+                  <div>
+                    <h4 className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                      {activeSub.role || activeSub.swarmRosterName || activeSub.id}
+                    </h4>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono-code text-[10px] text-[var(--text-muted)]">
+                      <span>{activeSub.id}</span>
+                      {activeSub.model && <span>· {activeSub.model}</span>}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      disk?.refresh();
+                      onRefresh();
+                    }}
+                    className="cursor-pointer rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2 py-1 text-[10.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    刷新对话
+                  </button>
+                </div>
+
+                <div className="max-h-96 space-y-2 overflow-y-auto pr-1">
+                  {diskDetail?.loading ? (
+                    <p className="text-[11.5px] text-[var(--text-muted)]">正在读取子代理对话记录…</p>
+                  ) : diskDetail?.error ? (
+                    <p className="text-[11.5px] text-[var(--accent-rose)]">读取失败：{diskDetail.error}</p>
+                  ) : diskDetail?.data?.messages && diskDetail.data.messages.length > 0 ? (
+                    diskDetail.data.messages.map((msg, idx) => (
+                      <article
+                        key={`${msg.stepIndex}-${idx}`}
+                        className="rounded-xl border border-[var(--border-hairline)] p-2.5 text-[11.5px]"
+                        style={{
+                          backgroundColor:
+                            msg.role === 'assistant'
+                              ? 'var(--bg-elevated)'
+                              : msg.role === 'system'
+                                ? 'var(--accent-indigo-soft)'
+                                : 'var(--bg-surface)',
+                        }}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-[var(--text-muted)]">
+                          <span className="font-semibold text-[var(--text-primary)]">
+                            {msg.role === 'assistant'
+                              ? activeSub.role || '子代理'
+                              : msg.role === 'user'
+                                ? '用户'
+                                : msg.role === 'system'
+                                  ? '任务指令'
+                                  : '工具返回'}
+                          </span>
+                          {msg.createdAt && <span>{new Date(msg.createdAt).toLocaleTimeString('zh-CN')}</span>}
+                        </div>
+                        {msg.thinking && (
+                          <details className="mt-1 text-[10.5px] text-[var(--text-muted)]">
+                            <summary className="cursor-pointer select-none">思考过程</summary>
+                            <pre className="mt-1 whitespace-pre-wrap break-words font-sans">{msg.thinking}</pre>
+                          </details>
+                        )}
+                        {msg.text && (
+                          <pre className="mt-1 whitespace-pre-wrap break-words font-sans leading-relaxed text-[var(--text-primary)]">
+                            {msg.text}
+                          </pre>
+                        )}
+                        {msg.toolCalls && msg.toolCalls.length > 0 && (
+                          <div className="mt-1.5 flex flex-wrap gap-1">
+                            {msg.toolCalls.map((tc, tIdx) => (
+                              <span
+                                key={tIdx}
+                                className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono-code text-[10px] text-[var(--accent-indigo)]"
+                              >
+                                {tc.name}
+                                {tc.summary ? `(${tc.summary.slice(0, 48)})` : ''}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </article>
+                    ))
+                  ) : diskDetail?.data?.rawText ? (
+                    <pre className="whitespace-pre-wrap break-words font-mono-code text-[10.5px] text-[var(--text-secondary)]">
+                      {diskDetail.data.rawText}
+                    </pre>
+                  ) : (
+                    <p className="text-[11px] text-[var(--text-muted)]">暂无子代理对话内容。</p>
+                  )}
+                </div>
+              </section>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <CapabilityUnavailable
         title="Subagent Manager 暂无原生数据"

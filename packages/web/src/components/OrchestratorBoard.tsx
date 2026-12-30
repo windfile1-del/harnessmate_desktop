@@ -89,6 +89,11 @@ export function ParallelExecutionBoardView({
   const [targetInstanceId, setTargetInstanceId] = useState(
     () => harnesses[0]?.id ?? parentSession.harnessId,
   );
+  const [model, setModel] = useState('');
+  const [effort, setEffort] = useState<NonNullable<DelegateSubagentRequest['reasoningEffort']> | ''>('');
+  const target = harnesses.find(h => h.id === targetInstanceId);
+  const selectedModel = target?.models?.find(m => m.id === (model || target.defaultModelId));
+  const efforts = selectedModel?.supportedEfforts?.length ? selectedModel.supportedEfforts : target?.capabilities?.reasoningEfforts ?? [];
   const [roleTitle, setRoleTitle] = useState('');
   const [prompt, setPrompt] = useState('');
   const [isolation, setIsolation] = useState<SubagentIsolation>('worktree_write');
@@ -108,6 +113,8 @@ export function ParallelExecutionBoardView({
     try {
       await onDelegate({
         targetInstanceId,
+        ...(model ? { model } : {}),
+        ...(effort && efforts.includes(effort) ? { reasoningEffort: effort } : {}),
         roleTitle: roleTitle.trim(),
         prompt: prompt.trim(),
         isolation,
@@ -211,7 +218,7 @@ export function ParallelExecutionBoardView({
               <span className="text-[var(--text-muted)]">目标引擎实例</span>
               <select
                 value={targetInstanceId}
-                onChange={(e) => setTargetInstanceId(e.target.value)}
+                onChange={(e) => { setTargetInstanceId(e.target.value); setModel(''); setEffort(''); }}
                 className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2 py-1 text-[11.5px] text-[var(--text-primary)]"
               >
                 {harnesses.map((h) => {
@@ -222,6 +229,20 @@ export function ParallelExecutionBoardView({
                     </option>
                   );
                 })}
+              </select>
+            </label>
+            <label className="space-y-1 text-[11px]">
+              <span>子任务模型</span>
+              <select aria-label="子任务模型" value={model} onChange={e=>{setModel(e.target.value);setEffort('');}}>
+                <option value="">引擎默认</option>
+                {target?.models?.map(m=><option key={m.id} value={m.id}>{m.id}</option>)}
+              </select>
+            </label>
+            <label className="space-y-1 text-[11px]">
+              <span>思考强度</span>
+              <select aria-label="思考强度" value={effort} onChange={e=>setEffort(e.target.value as typeof effort)}>
+                <option value="">自动</option>
+                {efforts.map(v=><option key={v} value={v}>{v}</option>)}
               </select>
             </label>
             <label className="space-y-1 text-[11px]">

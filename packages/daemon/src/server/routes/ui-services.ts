@@ -1,5 +1,8 @@
 import type { FastifyInstance } from 'fastify';
-import { AGY_ACCOUNTS_CONTRACT, PEER_CONTRACTS, PluginApiError, type ResolveServiceSelectionOptions } from '@harnessmate/plugin-api';
+import {
+  AGY_ACCOUNTS_CONTRACT, PEER_CONTRACTS, PluginApiError, isPeerContractName,
+  isThirdPartyCustomServiceName, type ResolveServiceSelectionOptions,
+} from '@harnessmate/plugin-api';
 import type { PluginManager } from '../../plugins/plugin-manager.js';
 import {
   isCallablePeerMethod, isHostHarnessOperation, isHostPrivateService, requiresResourcePeerAuthorization,
@@ -73,7 +76,11 @@ export function registerUiServices(app: FastifyInstance, plugins: PluginManager)
       explicitInstanceId: typeof body.instanceId === 'string' ? body.instanceId : undefined,
       workspaceId: typeof body.workspaceId === 'string' ? body.workspaceId : undefined,
       sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
-      allowSingleCandidate: false,
+      // A page can discover an independent extension without a new host binding.
+      // Keep explicit bindings and all platform resource authorization intact.
+      allowSingleCandidate: body.allowSingleCandidate === true && !isPeerContractName(contract)
+        && isThirdPartyCustomServiceName(contract) && !requiresResourcePeerAuthorization(contract),
+      versionRange: typeof body.versionRange === 'string' ? body.versionRange : undefined,
     };
     const denyResource = () => reply.code(403).send({
       code: 'E_PERMISSION_DENIED', error: '该资源操作仅对受信任的本机桌面页面开放',

@@ -8,6 +8,15 @@ import { AttachmentSchema } from '@harnessmate/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Attachment, CanonicalEvent, HarnessInfo, InstalledPluginInfo, Session, SessionTriageState, Workspace, WorkspaceFileEntry } from '@harnessmate/protocol';
 import type { DeskApi, DeskApp, DeskDialog, DeskRoute, PageId, PendingSend, VerifiedContext } from './desk-types';
+import {
+  buildSendFingerprint,
+  buildSendTurnBody,
+  readScopedTurnOptionDrafts,
+  resolveTurnOptionsForSend,
+  setScopedTurnOption,
+  type ScopedTurnOptionStore,
+  type TurnOptionDraftValue,
+} from './turn-options';
 
 interface Model {
   workspaces:Workspace[];sessions:Session[];harnesses:HarnessInfo[];plugins:readonly InstalledPluginInfo[];slashCommands:readonly Workflow[];
@@ -291,10 +300,14 @@ export function useDeskApp(api:DeskApi) {
   const [draftIds,setDraftIds]=useState(storedDraftIds);
   const [drafts,assignDrafts]=useState<Record<string,Draft>>({});
   const draftsRef=useRef<Record<string,Draft>>({});
+  const [turnOptionStore,assignTurnOptionStore]=useState<ScopedTurnOptionStore>({});
+  const turnOptionStoreRef=useRef<ScopedTurnOptionStore>({});
   const authoredDrafts=useRef(new Set<string>());
   const lastPoll=useRef<(()=>Promise<void>)|undefined>(undefined);
   const sendQueue=useRef(new Map<string,{key:string; fingerprint:string; busy:boolean; target?:string}>());
   const selectedRef=useRef<string|null>(null);
+  const activeSessionRef=useRef<Session|null>(null);
+  const connectedRef=useRef(false);
   const [focusTurn,setFocusTurn]=useState<string>();
   const [dialog,setDialog]=useState<DeskDialog|null>(null);
   const [tone,assignTone]=useState<'dark'|'light'>(()=>{
@@ -316,6 +329,17 @@ export function useDeskApp(api:DeskApi) {
   const eventCacheRef=useRef(new Map<string,CachedSessionHistory>());
   const loadingMoreRef=useRef(false);
   const session=header.sessions.find((s)=>s.id===selected)??null;
+  activeSessionRef.current=session;
+  connectedRef.current=connected;
+  const setTurnOption=useCallback((optionKey:string,value:TurnOptionDraftValue|undefined)=>{
+    const currentSession=activeSessionRef.current;
+    if(!currentSession||currentSession.id!==selectedRef.current)return;
+    const sendingNow=Boolean(sendQueue.current.get(currentSession.id)?.busy);
+    const next=setScopedTurnOption(turnOptionStoreRef.current,currentSession,optionKey,value,connectedRef.current,sendingNow);
+    if(next===turnOptionStoreRef.current)return;
+    turnOptionStoreRef.current=next;
+    assignTurnOptionStore(next);
+  },[]);
   // A room keeps the workspace of the conversation. The overview, by
   // contrast, follows the user's explicit project choice even if the previous
   // conversation is still available through Back.
@@ -779,7 +803,22 @@ export function useDeskApp(api:DeskApi) {
     const text=draft.text.trim()||(chips.length?'请分析所附终端输出。':'');
     if(!text&&!draft.attachments.length)return;
     if(session.status==='running'&&(!expectedTurnId||chips.length||draft.attachments.length||text.startsWith('/')))return;
-    const fingerprint=JSON.stringify([session.harnessId,text,draft.attachments.map((a)=>a.id),chips.map(c=>c.id)]);
+    const isSlashCommand=/^\/[\w.-]+(?:\s|$)/.test(text);
+    const activeHarness=header.harnesses.find((h)=>h.id===session.harnessId);
+    const scopedTurnDrafts=readScopedTurnOptionDrafts(turnOptionStoreRef.current,session);
+    const resolvedTurnOptions=resolveTurnOptionsForSend(activeHarness,scopedTurnDrafts);
+    if(!isSlashCommand&&!resolvedTurnOptions.ok){
+      notify(resolvedTurnOptions.error,'error');
+      return;
+    }
+    const turnOptions=resolvedTurnOptions.ok?resolvedTurnOptions.turnOptions:undefined;
+    const fingerprint=buildSendFingerprint({
+      harnessId:session.harnessId,
+      text,
+      attachmentIds:draft.attachments.map((a)=>a.id),
+      chipIds:chips.map((c)=>c.id),
+      turnOptions,
+    });
     const prior=sendQueue.current.get(id);
     if(prior?.busy)return;
     const requestId=prior?.fingerprint===fingerprint ? prior.key : crypto.randomUUID();
@@ -827,6 +866,7 @@ export function useDeskApp(api:DeskApi) {
       }
       // Clear composer immediately and show an optimistic pending turn while the
       // daemon prepares checkpoints / starts the CLI engine. Roll back on failure.
+      if(!resolvedTurnOptions.ok)throw new FinalSendError(resolvedTurnOptions.error);
       const sentText=text||'请结合附带的图片或文件进行分析。';
       optimisticCleared=true;
       setPendingSend({
@@ -842,9 +882,9 @@ export function useDeskApp(api:DeskApi) {
         chips:current.chips?.filter(c=>!chips.some(sent=>sent.id===c.id)),
         attachments:current.attachments.filter((a)=>!draft.attachments.some((old)=>old.id===a.id)),
       }));
-      const receipt=await api.request<import('@harnessmate/plugin-api').SendTurnRuntimeReceipt>(`/api/v1/sessions/${encodeURIComponent(id)}/turns`,{method:'POST',body:{
-        text:sentText,expectedTurnId:target,attachments:draft.attachments, ...(chips.length?{terminalContexts:chips}:{}),requestId,
-      }});
+      const receipt=await api.request<import('@harnessmate/plugin-api').SendTurnRuntimeReceipt>(`/api/v1/sessions/${encodeURIComponent(id)}/turns`,{method:'POST',body:buildSendTurnBody({
+        text:sentText,expectedTurnId:target,attachments:draft.attachments,terminalContexts:chips,requestId,turnOptions,
+      })});
       checkSendReceipt(receipt);
       sendQueue.current.delete(id);
       await lastPoll.current?.();
@@ -858,6 +898,69 @@ export function useDeskApp(api:DeskApi) {
       }
       sendQueue.current.set(id,{key:requestId,fingerprint,busy:false,target});
       notify(`未确认发送：${describe(error)}`,'error');
+    }
+  };
+  const sendText=async(rawText:string):Promise<boolean>=>{
+    const text=rawText.trim();
+    if(!text||!session||session.id!==selectedRef.current||!connected||session.importMode==='mirror'||
+      session.status==='archived'||session.status==='running'||session.status==='awaiting_approval')return false;
+    const id=session.id;
+    const activeHarness=header.harnesses.find((h)=>h.id===session.harnessId);
+    const scopedTurnDrafts=readScopedTurnOptionDrafts(turnOptionStoreRef.current,session);
+    const resolvedTurnOptions=resolveTurnOptionsForSend(activeHarness,scopedTurnDrafts);
+    if(!resolvedTurnOptions.ok){
+      notify(resolvedTurnOptions.error,'error');
+      return false;
+    }
+    const turnOptions=resolvedTurnOptions.turnOptions;
+    const fingerprint=buildSendFingerprint({
+      harnessId:session.harnessId,
+      text,
+      attachmentIds:[],
+      chipIds:[],
+      turnOptions,
+    });
+    const prior=sendQueue.current.get(id);
+    if(prior?.busy)return false;
+    const requestId=prior?.fingerprint===fingerprint ? prior.key : crypto.randomUUID();
+    sendQueue.current.set(id,{key:requestId,fingerprint,busy:true});
+    try{
+      setPendingSend({
+        sessionId:id,
+        requestId,
+        text,
+        attachments:[],
+        createdAt:Date.now(),
+        steered:false,
+      });
+      const receipt=await api.request<import('@harnessmate/plugin-api').SendTurnRuntimeReceipt>(
+        `/api/v1/sessions/${encodeURIComponent(id)}/turns`,
+        {
+          method:'POST',
+          body:buildSendTurnBody({
+            text,
+            attachments:[],
+            terminalContexts:[],
+            requestId,
+            turnOptions,
+          }),
+        },
+      );
+      checkSendReceipt(receipt);
+      sendQueue.current.delete(id);
+      await lastPoll.current?.();
+      setPendingSend((cur)=>cur?.requestId===requestId?undefined:cur);
+      return true;
+    }catch(error){
+      setPendingSend((cur)=>cur?.requestId===requestId?undefined:cur);
+      if(error instanceof FinalSendError){
+        sendQueue.current.delete(id);
+        notify(error.message,'error');
+        return false;
+      }
+      sendQueue.current.set(id,{key:requestId,fingerprint,busy:false});
+      notify(`未确认发送：${describe(error)}`,'error');
+      return false;
     }
   };
   const attachFiles=async(list:readonly File[])=>{
@@ -917,12 +1020,21 @@ export function useDeskApp(api:DeskApi) {
   };
 
   const settledDraft=selected?drafts[selected]??emptyDraft:emptyDraft;
+  const activeHarness=session?header.harnesses.find((h)=>h.id===session.harnessId):undefined;
+  const activeTurnOptionDrafts=readScopedTurnOptionDrafts(turnOptionStore,session);
+  const activeTurnOptionResolution=useMemo(
+    ()=>resolveTurnOptionsForSend(activeHarness,activeTurnOptionDrafts),
+    [activeHarness,activeTurnOptionDrafts],
+  );
   const verifiedContext=useMemo(()=>exactContext(events,session),[events,session]);
   const apiRefresh=async()=>{await refresh();await lastPoll.current?.();};
   const app:DeskApp={
     api,route,dialog,session,workspace,workspaces:header.workspaces,sessions:header.sessions,onTriageChanged,
     harnesses:header.harnesses,plugins:header.plugins,slashCommands:header.slashCommands,finish:finish?.sessionId===selected?finish:undefined,events,eventsLoading,eventsMore:hasMore,pendingSend:pendingSend?.sessionId===selected?pendingSend:undefined,connected,tone,
     reducedMotion:!motion,pinned,terminalContexts:settledDraft.chips,
+    turnOptions:activeTurnOptionResolution.ok?activeTurnOptionResolution.turnOptions:undefined,
+    turnOptionDrafts:activeTurnOptionDrafts,
+    setTurnOption,
     attachTerminal:chip=>{if(selected)updateDraft(selected,d=>{
       if((d.chips?.length??0)>=12)throw Error('每次最多引用 12 段终端输出。');
       return {...d,chips:[...(d.chips??[]),chip]};
@@ -944,7 +1056,29 @@ export function useDeskApp(api:DeskApi) {
     },
     setDraft:(text)=>{if(selected)updateDraft(selected,(d)=>({...d,text:text.slice(0,256_000)}));},
     appendDraft:(text)=>{if(selected)updateDraft(selected,(d)=>({...d,text:(d.text?d.text+'\n'+text:text).slice(0,256_000)}));},
-    attachFiles,attachReference:async(path)=>{
+    attachFiles,attachLocalPaths:async(paths)=>{
+      if(!session||session.id!==selectedRef.current||session.importMode==='mirror'||session.status==='archived')throw Error('当前会话不允许添加文件引用。');
+      const id=session.id;
+      let added=0;
+      for(const raw of paths.slice(0,16)){
+        const clean=raw.trim();
+        if(!clean)continue;
+        try{
+          const {attachment}=await api.request<{attachment:Attachment}>(`/api/v1/sessions/${encodeURIComponent(id)}/attachments`,{
+            method:'POST',
+            body:{name:clean.split(/[\\/]/).filter(Boolean).at(-1)||clean,kind:'file_ref',sourcePath:clean},
+          });
+          if(selectedRef.current!==id)break;
+          updateDraft(id,(draft)=>{
+            const targetPath=attachment.path??clean;
+            if(draft.attachments.some((item)=>item.kind==='file_ref'&&(item.path===targetPath||item.relativePath===targetPath)))return draft;
+            return {...draft,attachments:[...draft.attachments,attachment]};
+          });
+          added+=1;
+        }catch(error){notify(`添加本地文件引用失败：${describe(error)}`,'error');}
+      }
+      return added;
+    },attachReference:async(path)=>{
       if(!session||session.id!==selectedRef.current||session.importMode==='mirror'||session.status==='archived')throw Error('当前会话不允许添加文件引用。');
       const id=session.id;
       // The upload endpoint is for file bytes. Workspace references use the canonical
@@ -957,7 +1091,7 @@ export function useDeskApp(api:DeskApi) {
         ?draft
         :{...draft,attachments:[...draft.attachments,{id:crypto.randomUUID(),kind:'file_ref',name:entry.name,path:entry.fullPath,relativePath:entry.relativePath,sizeBytes:entry.sizeBytes}]});
     },detachFile:(id)=>{if(selected)updateDraft(selected,(d)=>({...d,attachments:d.attachments.filter((a)=>a.id!==id)}));},
-    sendDraft,interrupt:async()=>{
+    sendDraft,sendText,interrupt:async()=>{
       if(!session||session.id!==selectedRef.current)return;
       const targetId=session.id;
       setPendingSend((cur)=>cur?.sessionId===targetId?undefined:cur);
@@ -968,7 +1102,71 @@ export function useDeskApp(api:DeskApi) {
         await apiRefresh();
         notify('已停止本轮','ok');
       }catch(error){notify(`停止失败：${describe(error)}`,'error');}
-    },togglePin,
+    },
+    archiveSession:async(id:string,archived:boolean)=>{
+      const target=header.sessions.find((s)=>s.id===id);
+      if(!target||!connectedRef.current)return false;
+      if(target.status==='running'||target.status==='awaiting_approval'){
+        notify('运行中或待审批的会话请先停止后再归档','error');
+        return false;
+      }
+      if(archived&&!await confirm('归档会话',`归档「${target.title}」后将从左侧项目栏移除，可在「会话档案 → 已归档」中查看或恢复，历史记录不会被删除。`))return false;
+      try{
+        await api.request(`/api/v1/sessions/${encodeURIComponent(id)}`,{method:'PATCH',body:{archived}});
+        await apiRefresh();
+        notify(archived?'已归档会话，可在「会话档案 → 已归档」查看':'已恢复到项目栏','ok');
+        return true;
+      }catch(error){
+        notify(`${archived?'归档':'恢复'}失败：${describe(error)}`,'error');
+        return false;
+      }
+    },
+    deleteSession:async(id:string)=>{
+      const target=header.sessions.find((s)=>s.id===id);
+      if(!target||!connectedRef.current)return false;
+      if(target.status==='running'||target.status==='awaiting_approval'){
+        notify('请先停止正在运行或等待审批的会话，再彻底删除','error');
+        return false;
+      }
+      if(!await confirm('彻底删除会话',`将永久删除「${target.title}」及其全部对话记录，且无法恢复。如只是暂时隐藏，建议选择「归档会话」。`))return false;
+      try{
+        await api.request(`/api/v1/sessions/${encodeURIComponent(id)}`,{method:'DELETE'});
+        eventCacheRef.current.delete(id);
+        void deletePersistedSessionHistory(id);
+        sendQueue.current.delete(id);
+        authoredDrafts.current.delete(id);
+        if(draftsRef.current[id]){
+          const nextDrafts={...draftsRef.current};
+          delete nextDrafts[id];
+          draftsRef.current=nextDrafts;
+          assignDrafts(nextDrafts);
+        }
+        setDraftIds((ids)=>{if(!ids.has(id))return ids;const next=new Set(ids);next.delete(id);return next;});
+        try{
+          localStorage.removeItem(key(id));
+          localStorage.removeItem(key(id)+':owned');
+          if(readPref('session')===id)localStorage.removeItem('hm-native-v10:session');
+        }catch{/* storage may be disabled */}
+        setHeader((prev)=>({...prev,sessions:prev.sessions.filter((s)=>s.id!==id)}));
+        if(selectedRef.current===id){
+          selectedRef.current=null;
+          setSelected(null);
+          setEvents([]);
+          setHasMore(false);
+          setPendingSend(undefined);
+          setRoute((cur)=>cur.page==='work'?{page:'home'}:cur.page==='archive-detail'&&cur.id===id?{page:'history'}:cur);
+        }else{
+          setRoute((cur)=>cur.page==='archive-detail'&&cur.id===id?{page:'history'}:cur);
+        }
+        await refresh();
+        notify('已彻底删除会话','ok');
+        return true;
+      }catch(error){
+        notify(`删除失败：${describe(error)}`,'error');
+        return false;
+      }
+    },
+    togglePin,
   };
   return {app,draftIds,feedback,confirmation,resolveConfirm,focusTurn,clearFocusedTurn:()=>setFocusTurn(undefined),syncError,loadError,
     retryConnection:apiRefresh};

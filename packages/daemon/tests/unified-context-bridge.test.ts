@@ -9,6 +9,10 @@ import { ClaudeStreamJsonAdapter } from '../src/harnesses/claude-adapter.js';
 import { CodexAppServerAdapter } from '../src/harnesses/codex-adapter.js';
 import { createDaemon, type DaemonInstance } from '../src/server/app.js';
 
+// Full Windows bundles start the peer plugins in separate processes. Give
+// startup its own headroom without relaxing the per-turn idle/ledger checks.
+const bundledPluginsDir = process.env.HM_ORCHESTRATION_TEST_BUNDLE_ROOT;
+const fixtureTimeout = bundledPluginsDir ? 90_000 : 20_000;
 const tempDirs: string[] = [];
 const daemons: DaemonInstance[] = [];
 
@@ -335,6 +339,7 @@ describe('v0.3.0 Unified Multi-Harness Session & Lossless Context Bridge', () =>
     };
 
     const daemon = createDaemon({
+      bundledPluginsDir,
       dataDir,
       port: 0,
       hostOverride: '127.0.0.1',
@@ -533,7 +538,7 @@ describe('v0.3.0 Unified Multi-Harness Session & Lossless Context Bridge', () =>
       { ...agyContext, contextTokens: 48000 },
     ]);
     expect(usage[1]?.payload.usage).toMatchObject({ contextTokens: 24000, modelContextWindow: 1048576 });
-  }, 20_000);
+  }, fixtureTimeout);
 
   it('T3 & T4: falls back cleanly when Codex thread/inject_items fails and supports 1-click Failover with auto-retry', async () => {
     const dataDir = makeTempDir('hm-fallback-data-');
@@ -600,6 +605,7 @@ describe('v0.3.0 Unified Multi-Harness Session & Lossless Context Bridge', () =>
     );
 
     const daemon = createDaemon({
+      bundledPluginsDir,
       dataDir,
       port: 0,
       hostOverride: '127.0.0.1',
@@ -705,5 +711,5 @@ describe('v0.3.0 Unified Multi-Harness Session & Lossless Context Bridge', () =>
       .filter((e) => e.type === 'message.user')
       .map((e) => String(e.payload.text));
     expect(userTexts).toEqual(['Seed context ALPHA-9', 'Deploy step BETA-2', 'Deploy step BETA-2']);
-  }, 20_000);
+  }, fixtureTimeout);
 });

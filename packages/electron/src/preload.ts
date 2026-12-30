@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type {
   DesktopMenuContributionDto,
   DesktopViewFrame,
@@ -39,6 +39,35 @@ contextBridge.exposeInMainWorld('harnessMateBridge', {
   buildId: process.env.HARNESSMATE_SOURCE_RUN === '1' ? process.env.HARNESSMATE_BUILD_ID : undefined,
   daemonUrl: `http://127.0.0.1:${daemonPort}`,
   pickDirectory: (): Promise<string | null> => ipcRenderer.invoke('dialog:pickDirectory'),
+  customizePlugin: (action: string, id = '', extra?: Record<string, unknown>) =>
+    ipcRenderer.invoke('desktop:customizePlugin', action, id, extra),
+  onPluginInboxChanged: (
+    listener: (payload: { readyCount: number; scannedAt: number; inboxDir?: string }) => void,
+  ) => {
+    const dispatch = (
+      _event: Electron.IpcRendererEvent,
+      payload: { readyCount?: unknown; scannedAt?: unknown; inboxDir?: unknown },
+    ) => {
+      listener({
+        readyCount: typeof payload?.readyCount === 'number' ? payload.readyCount : 0,
+        scannedAt: typeof payload?.scannedAt === 'number' ? payload.scannedAt : Date.now(),
+        ...(typeof payload?.inboxDir === 'string' ? { inboxDir: payload.inboxDir } : {}),
+      });
+    };
+    ipcRenderer.on('desktop:pluginInboxChanged', dispatch);
+    return () => {
+      ipcRenderer.off('desktop:pluginInboxChanged', dispatch);
+    };
+  },
+  pickFiles: (): Promise<string[]> => ipcRenderer.invoke('dialog:pickFiles'),
+  getPathForFile: (file: File): string | null => {
+    try {
+      const resolved = webUtils.getPathForFile(file);
+      return resolved && resolved.trim() ? resolved : null;
+    } catch {
+      return null;
+    }
+  },
   pluginLocalFolder: (owner: string, method: string, data?: Record<string, unknown>): Promise<unknown> =>
     ipcRenderer.invoke('plugin-local-folder:call', owner, method, data),
   openExternal: (url: string): Promise<void> => ipcRenderer.invoke('shell:openExternal', url),

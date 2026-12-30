@@ -11,13 +11,15 @@
     "dev:daemon": "pnpm --filter @harnessmate/daemon dev",
     "dev:web": "pnpm --filter @harnessmate/web dev",
     "dev:electron": "pnpm --filter @harnessmate/electron dev",
+    "dev:plugins": "node scripts/start-desktop.mjs --watch-plugins",
     "build": "pnpm -r build",
     "pack:exe": "pnpm build && pnpm --filter @harnessmate/electron pack:exe",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm contracts:check && pnpm -r --workspace-concurrency=1 test",
     "contracts:generate": "pnpm --filter @harnessmate/plugin-api build && node scripts/plugin-contracts.mjs",
     "contracts:check": "pnpm --filter @harnessmate/plugin-api build && node scripts/plugin-contracts.mjs --check",
-    "create:plugin": "node scripts/create-plugin.mjs"
+    "create:plugin": "node scripts/create-plugin.mjs",
+    "publish:plugin-update": "node scripts/publish-plugin-update.mjs"
   },
   "devDependencies": {
     "typescript": "^5.8.2",

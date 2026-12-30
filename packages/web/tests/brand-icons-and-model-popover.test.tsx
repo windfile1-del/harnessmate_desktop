@@ -5,6 +5,7 @@ import { approvedIcons } from '../src/plugins/v10-html-native/approved-icons';
 import { EngineLogo, ModelLogo, resolveEngineBrandKey, resolveModelBrandKey } from '../src/plugins/v10-html-native/brand-icons';
 import { ComposerControls, ComposerDialogs } from '../src/plugins/v10-html-native/Controls';
 import type { DeskApp } from '../src/plugins/v10-html-native/desk-types';
+import { resolveTurnOptionsForSend } from '../src/plugins/v10-html-native/turn-options';
 
 describe('official brand icon resolution', () => {
   it('maps all AGY accounts uniformly to antigravity and each CLI engine to its real brand', () => {
@@ -177,5 +178,63 @@ describe('unified model and animated effort slider popover', () => {
     expect(engineHtml).toContain('data-brand="kimi"');
     expect(engineHtml).not.toContain('p7-model-radio-group');
     expect(engineHtml).not.toContain('p7-mini-efforts');
+  });
+
+  it('wires lightning bolt Fast toggle to serviceTier optionDescriptor and particle speed flag', () => {
+    const codexWithTier: HarnessInfo = {
+      ...harness,
+      optionDescriptors: [
+        {
+          key: 'serviceTier',
+          label: 'Service Tier',
+          kind: 'select',
+          defaultValue: 'default',
+          options: [
+            { value: 'default', label: 'Standard' },
+            { value: 'fast', label: 'Fast' },
+          ],
+        },
+      ],
+    } as HarnessInfo;
+
+    const standardHtml = renderToStaticMarkup(
+      <ComposerDialogs app={{ ...baseApp, harnesses: [codexWithTier], dialog: { kind: 'effort' } }} />,
+    );
+    expect(standardHtml).toContain('data-fast-supported="true"');
+    expect(standardHtml).toContain('data-fast="false"');
+    expect(standardHtml).toContain('aria-pressed="false"');
+
+    const fastHtml = renderToStaticMarkup(
+      <ComposerDialogs
+        app={{
+          ...baseApp,
+          harnesses: [codexWithTier],
+          turnOptionDrafts: { serviceTier: 'fast' },
+          dialog: { kind: 'effort' },
+        }}
+      />,
+    );
+    expect(fastHtml).toContain('data-fast="true"');
+    expect(fastHtml).toContain('aria-pressed="true"');
+
+    const unsupportedHtml = renderToStaticMarkup(
+      <ComposerDialogs app={{ ...baseApp, harnesses: [harness], dialog: { kind: 'effort' } }} />,
+    );
+    expect(unsupportedHtml).toContain('data-fast-supported="false"');
+    expect(unsupportedHtml).toContain('aria-disabled="true"');
+
+    expect(resolveTurnOptionsForSend(codexWithTier, { serviceTier: 'fast' })).toEqual({
+      ok: true,
+      turnOptions: { serviceTier: 'fast' },
+    });
+    expect(resolveTurnOptionsForSend(codexWithTier, { serviceTier: 'default' })).toEqual({
+      ok: true,
+      turnOptions: { serviceTier: 'default' },
+    });
+    expect(resolveTurnOptionsForSend(codexWithTier, { serviceTier: 'turbo' }).ok).toBe(false);
+    expect(resolveTurnOptionsForSend(harness, { serviceTier: 'fast' })).toEqual({
+      ok: true,
+      turnOptions: undefined,
+    });
   });
 });

@@ -239,8 +239,10 @@ describe('B6-W3: Kernel Decoupling, Dual Data Providers, Build Reachability & Em
       ...fs.readdirSync(entryDir).filter((name) => name.endsWith('.ts') && !name.startsWith('_')).map((name) => name.slice(0, -3)),
       'hm.plugin.developer-tools',
     ];
-    expect(Object.keys(bundledMeta.bundles).sort()).toEqual(expectedIds
-      .map((id) => `plugins/bundled/${id}/runtime/index.mjs`).sort());
+    expect(Object.keys(bundledMeta.bundles).sort()).toEqual([
+      ...expectedIds.map((id) => `plugins/bundled/${id}/runtime/index.mjs`),
+      'plugins/bundled/core.harness.hm/runtime/hm-worker.mjs',
+    ].sort());
     expect(bundledMeta.violations).toEqual([]);
     for (const [bundlePath, info] of Object.entries(bundledMeta.bundles)) {
       expect(info.bytes).toBeGreaterThan(0);

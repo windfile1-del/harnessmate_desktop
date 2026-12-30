@@ -1,0 +1,18 @@
+{
+  "id": "core.harness.hm",
+  "name": "HarnessMate CLI",
+  "version": "0.1.0",
+  "description": "原生编程引擎。设置 HM_BASE_URL、HM_MODEL 和可选的 HM_API_KEY 后重启服务。文件修改和命令由当前会话策略审批。",
+  "author": "HarnessMate",
+  "category": "harness",
+  "main": "runtime/index.mjs",
+  "executionMode": "in-process",
+  "provides": ["harness.driver.v1", "harness.driver.hm.v1", "harness.hm"],
+  "contributes": {
+    "settingsVersion": 1,
+    "settings": {
+      "apiBaseUrl": { "type": "string", "description": "兼容端点，包含 /v1。只有与 HM_BASE_URL 匹配的地址才能使用 HM_API_KEY。" },
+      "model": { "type": "string", "description": "支持工具调用的模型 ID，默认读取 HM_MODEL。" }
+    }
+  }
+}

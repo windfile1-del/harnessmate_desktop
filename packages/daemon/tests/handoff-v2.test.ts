@@ -190,6 +190,48 @@ afterEach(async () => {
 });
 
 describe('Handoff Protocol v2 & Task Ledger Enhancements', () => {
+  it('recovers a cancelled request under compression, retains unknown tool state and never trusts a missing native id', async () => {
+    const dir=makeTempDir('hm-recovery-');
+    const store=createTestStore(dir);
+    const session=seedWorkspaceAndSession(store,dir);
+    const {compiler}=makeCompiler(store);
+    const append=(type:import('@harnessmate/protocol').CanonicalEvent['type'],payload:Record<string,unknown>)=>
+      store.appendEvent(session.id,type,{harnessId:'codex',...payload},'lost',Date.now());
+    append('message.user',{text:'Recover the interrupted build'});
+    append('tool.call.started',{toolCallId:'job',toolName:'shell',summary:'run build'});
+    append('message.assistant.delta',{text:'partial answer'});
+    const cancelled=append('turn.cancelled',{});
+    for(let n=0;n<90;n++) session.lastSeq=appendTurnEvents(store,session.id,'later'+n,'agy','history '+n,'回答'.repeat(400));
+    const opts={session,targetHarnessId:'codex',targetHarnessKind:'codex' as const,budgetTokens:3000};
+    const packet=await compiler.compile({...opts,binding:{nativeSessionId:null,syncedUpToSeq:cancelled.seq} as import('@harnessmate/protocol').SessionHarnessBinding});
+    expect(packet.preview.isWarmBinding).toBe(false);
+    expect(packet.preview.coverage?.earlierTurns).toBeGreaterThan(50);
+    expect(packet.preview.coverage?.interruptedTurns).toBe(1);
+    expect(packet.preview.estimatedTokens).toBeLessThanOrEqual(3000);
+    for(const text of [packet.deltaMarkdown,JSON.stringify(packet.portableItems)]){
+      expect(text).toContain('Recover the interrupted build');
+      expect(text).toContain('outcome unknown');
+      expect(text).toContain('cancelled');
+    }
+  });
+
+  it('delivers turnless cohort results once across an input boundary, even for warm AGY',async()=>{
+    const dir=makeTempDir('hm-cohort-');
+    const store=createTestStore(dir);
+    const session=seedWorkspaceAndSession(store,dir);
+    const {compiler}=makeCompiler(store);
+    const seq=appendTurnEvents(store,session.id,'warm','agy','start tests','running');
+    const done=store.appendEvent(session.id,'subagent.cohort_completed',{cohortId:'batch',summaryMarkdown:'sub_42 tests failed'},null,Date.now());
+    session.lastSeq=done.seq;
+    const compile=(watermark:number)=>compiler.compile({session,targetHarnessId:'agy',targetHarnessKind:'agy',
+      binding:{nativeSessionId:'native-A',syncedUpToSeq:watermark} as import('@harnessmate/protocol').SessionHarnessBinding});
+    const pending=await compile(seq);
+    expect(pending.syncNeeded).toBe(true);
+    expect(pending.preview.coverage?.cohortResults).toBe(1);
+    expect(pending.deltaMarkdown).toContain('sub_42 tests failed');
+    expect((await compile(done.seq)).syncNeeded).toBe(false);
+  });
+
   it('packs complete recent Chinese turns and applies confirmed receipts across the watermark',async()=>{
   const dir=makeTempDir('hm-handoff-struct-');
   const store=createTestStore(dir);
@@ -419,7 +461,7 @@ describe('1. HandoffRedactor, Snapshot, Compiler & Fail-Closed Hooks', () => {
       expect(store.listHandoffRecords(session.id)).toHaveLength(0);
 
       // Simulate crash right after stagePending() before confirmDelivery()
-      const stagedHandoffId = warmPacket.deliveryLifecycle!.stagePending({
+      const stagedHandoffId = await warmPacket.deliveryLifecycle!.stagePending({
         turnId: 't3',
         driver: 'codex_inject_items',
       });
@@ -1142,6 +1184,10 @@ describe('1. HandoffRedactor, Snapshot, Compiler & Fail-Closed Hooks', () => {
       expect(page2.item.hasMore).toBe(false);
       expect(page2.item.nextTextOffset).toBeNull();
 
+      const fragment = JSON.parse((await callMcp('tools/call', {
+        name:'hm_session_read', arguments:{itemId:'item_tool_big',textOffset:136,maxChars:100},
+      })).json().result.content[0].text);
+      expect(fragment.item.textBody).not.toContain('abcdefghij123456');
       // Range query excludes reasoning and filters by afterSeq / beforeSeq
       const range = JSON.parse(
         (

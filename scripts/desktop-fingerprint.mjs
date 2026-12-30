@@ -37,7 +37,8 @@ export function desktopInputs(root) {
     commit, node: process.versions.node, platform: process.platform + '-' + process.arch,
     lock: digest(root, ['pnpm-lock.yaml']),
     build: digest(root, ['package.json', 'pnpm-workspace.yaml', 'tsconfig.base.json', 'scripts/start-desktop.mjs',
-      'scripts/desktop-fingerprint.mjs', 'scripts/build-bundled-plugins.mjs', 'docs/plugin-api/ai-builder-context.md']),
+      'scripts/desktop-fingerprint.mjs', 'scripts/build-bundled-plugins.mjs', 'scripts/watch-plugins.mjs',
+      'packages/hm-cli/src', 'docs/plugin-api/ai-builder-context.md']),
     modules,
     bundled: digest(root, ['plugins/bundled'], file => !/\/(ui|runtime)\//.test(file)),
   };

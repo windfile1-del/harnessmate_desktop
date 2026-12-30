@@ -1,11 +1,23 @@
 import { AtelierSelect } from './AtelierSelect';
 import { TreeActions } from './GitActions';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
-import type { ForkSessionResult, GitWorktreeEntry, HarnessAccountUsage, SessionCompressionStatus, SideChatMessage } from '@harnessmate/protocol';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import type { ForkSessionResult, GitWorktreeEntry, HarnessAccountUsage, ReasoningEffort, SessionCompressionStatus, SideChatMessage } from '@harnessmate/protocol';
 import type { DeskApp } from './desk-types';
 import { Answer, CopyButton } from './Answer';
 import { Icon, Surface } from './blue-ui';
 import { disabledProvider, ServiceNotice } from './OptionalService';
+import {
+  applySideChatEngineChange,
+  applySideChatModelChange,
+  buildSideChatRequestPayload,
+  DEFAULT_SIDE_CHAT_SELECTION,
+  EFFORT_LABELS,
+  formatSideChatModeLabel,
+  resolveModelDisplayName,
+  resolveSideChatSelection,
+  SIDE_CHAT_QUICK_PROMPTS,
+  type SideChatSelectionState,
+} from './side-chat-state';
 
 interface Props { app:DeskApp; path:string }
 const problem=(error:unknown)=>error instanceof Error?error.message:String(error);
@@ -52,36 +64,65 @@ function Panel({title,children}:{title:string;children:ReactNode}) {
 export function SideChat({app,path}:Props) {
   const {data,setData,controls,busy,run}=usePanel<{messages:SideChatMessage[]}>({app,path});
   const [text,setText]=useState('');
-  const [engine,setEngine]=useState('');
+  const [selection,setSelection]=useState<SideChatSelectionState>(DEFAULT_SIDE_CHAT_SELECTION);
   const [pendingPrompt,setPendingPrompt]=useState<string|null>(null);
   const list=useRef<HTMLDivElement>(null);
   const entries=data?.messages??[];
   const locked=busy||!data||!app.connected||app.session?.status==='archived'||app.session?.importMode==='mirror';
+  const sessionId=app.session?.id??'';
+
+  useEffect(()=>{
+    setSelection(DEFAULT_SIDE_CHAT_SELECTION);
+  },[sessionId]);
+
+  const resolved=useMemo(
+    ()=>resolveSideChatSelection(selection,app.session,app.harnesses),
+    [selection,app.session,app.harnesses],
+  );
+  const readyHarnesses=useMemo(
+    ()=>app.harnesses.filter(h=>h.health==='ready'),
+    [app.harnesses],
+  );
+  const latestContextLabel=useMemo(()=>{
+    for(let i=entries.length-1;i>=0;i--){
+      const label=entries[i]?.contextMeta?.summaryLabel;
+      if(label)return label;
+    }
+    if(app.session&&app.session.lastSeq>0){
+      return `只读同步主会话最新上下文（seq #${app.session.lastSeq}）`;
+    }
+    return '只读读取主会话上下文，不污染主时间线';
+  },[entries,app.session]);
+
   useEffect(()=>{if(list.current)list.current.scrollTop=list.current.scrollHeight;},[entries.length,pendingPrompt]);
-  const submitSideChat=()=>{
-    const promptText=text.trim();
+
+  const submitSideChat=(overridePrompt?:string)=>{
+    const promptText=(overridePrompt??text).trim();
     if(locked||!promptText)return;
-    setText('');
+    if(overridePrompt===undefined)setText('');
     setPendingPrompt(promptText);
+    const body=buildSideChatRequestPayload(promptText,selection,app.session,app.harnesses);
     void run(async ()=>{
       try{
-        return await app.api.request<{messages:SideChatMessage[]}>(path,{method:'POST',body:{
-          text:promptText,...(engine?{harnessId:engine}:{})
-        }});
+        return await app.api.request<{messages:SideChatMessage[]}>(path,{method:'POST',body});
       }catch(err){
-        setText((cur)=>cur.trim()?cur:promptText);
+        if(overridePrompt===undefined)setText((cur)=>cur.trim()?cur:promptText);
         throw err;
       }finally{
         setPendingPrompt(null);
       }
     },value=>{setData(value);});
   };
+
   async function promote() {
-    if(locked||!entries.length||!await app.confirm('转为独立会话','用这段侧聊创建分叉会话，并切换到新会话。'))return;
-    await run(()=>app.api.request<ForkSessionResult>(path+'/promote',{method:'POST',body:{}}),result=>{
+    if(locked||!entries.length||!await app.confirm('转为分叉会话','用这段侧聊创建独立分叉会话，并切换到新会话。'))return;
+    await run(()=>app.api.request<ForkSessionResult>(path+'/promote',{method:'POST',body:{
+      ...(resolved.effectiveHarnessId?{targetHarnessId:resolved.effectiveHarnessId}:{}),
+    }}),result=>{
       void app.refresh();app.openSession(result.session.id);
     });
   }
+
   async function clear() {
     if(locked||!entries.length||!await app.confirm('清空侧聊','此操作会删除本会话的侧聊记录，无法撤销。'))return;
     await run(()=>app.api.request<{ok:boolean}>(path,{method:'DELETE'}),result=>{
@@ -89,48 +130,116 @@ export function SideChat({app,path}:Props) {
       setData({messages:[]});
     });
   }
+
+  const modeLabel=formatSideChatModeLabel(resolved.expectedMode);
+  const resetToMain=()=>setSelection(DEFAULT_SIDE_CHAT_SELECTION);
+
   return <Panel title="侧聊">
-    <p>结合主会话近期上下文单独讨论，不污染主时间线；每次提问都会实际调用所选模型（只读模式）。</p>
+    <div className="side-chat-head" aria-label="侧聊运行状态">
+      <div className="side-chat-pills">
+        <span className="side-pill" data-tone={resolved.expectedMode==='native'?'native':'readonly'}>{modeLabel}</span>
+        <span className="side-pill" data-tone="target" title={`${resolved.engineDisplayName} · ${resolved.modelDisplayName}`}>
+          {resolved.engineDisplayName} · {resolved.modelDisplayName}
+          {resolved.effectiveEffort?` · ${resolved.effectiveEffort}`:''}
+        </span>
+        {resolved.isFollowingMain
+          ?<span className="side-pill" data-tone="follow">跟随主会话</span>
+          :<button type="button" className="side-pill side-pill-btn" disabled={locked} onClick={resetToMain} title="恢复继承主会话的引擎、模型与思考强度">跟随主会话</button>}
+      </div>
+      <p className="side-chat-context">{latestContextLabel}</p>
+    </div>
     {controls}
     <div className="side-messages" ref={list}>
-      {entries.map(m=>{
+      {entries.length===0&&!pendingPrompt&&<div className="side-empty">
+        <p>结合主会话最新上下文单独讨论，绝不写入主时间线；默认继承主会话引擎与模型，也可切换其他引擎横向对比。</p>
+        <div className="side-quick-prompts" role="group" aria-label="快捷提问">
+          {SIDE_CHAT_QUICK_PROMPTS.map(item=><button key={item.label} type="button" className="side-quick-chip" disabled={locked} onClick={()=>submitSideChat(item.prompt)}>{item.label}</button>)}
+        </div>
+      </div>}
+      {entries.map((m,idx)=>{
         const isFailureStub=m.role==='assistant'&&m.text.startsWith('（侧聊未能从模型获取回答');
         const actorName=m.role==='user'?'你':(app.harnesses.find(h=>h.id===m.harnessId||h.kind===m.harnessId)?.displayName??m.harnessId??'助手');
-        return <article key={m.id}>
-          <strong>{actorName}</strong>
+        const msgModelLabel=resolveModelDisplayName(app.harnesses,m.harnessId,m.model);
+        const prevUserPrompt=isFailureStub&&idx>0&&entries[idx-1]?.role==='user'?entries[idx-1]?.text:undefined;
+        return <article key={m.id} data-role={m.role} data-error={isFailureStub||undefined}>
+          <div className="side-msg-head">
+            <strong>{actorName}</strong>
+            <div className="side-msg-badges">
+              {msgModelLabel&&<span className="side-meta-tag">{msgModelLabel}</span>}
+              {m.reasoningEffort&&<span className="side-meta-tag">{m.reasoningEffort}</span>}
+              {m.role==='assistant'&&<span className="side-meta-tag" data-tone={m.mode==='native'?'native':'readonly'}>{formatSideChatModeLabel(m.mode)}</span>}
+            </div>
+          </div>
           {m.role==='user'?<p className="turn-text">{m.text}</p>:<Answer text={m.text}/>}
-          {!isFailureStub&&<>
-            <CopyButton text={m.text} label="复制"/>
-            <button type="button" className="text-btn" disabled={locked} onClick={()=>app.appendDraft(m.text)}>带到主草稿</button>
-          </>}
+          {m.role==='assistant'&&m.contextMeta?.summaryLabel&&<p className="side-msg-context">{m.contextMeta.summaryLabel}</p>}
+          <div className="side-msg-actions">
+            {!isFailureStub&&<>
+              <CopyButton text={m.text} label="复制"/>
+              <button type="button" className="text-btn" disabled={locked} onClick={()=>app.appendDraft(m.text)}>带到主草稿</button>
+            </>}
+            {isFailureStub&&prevUserPrompt&&<button type="button" className="text-btn" disabled={locked} onClick={()=>submitSideChat(prevUserPrompt)}>重试</button>}
+          </div>
         </article>;
       })}
       {pendingPrompt&&<>
-        <article>
-          <strong>你</strong>
+        <article data-role="user">
+          <div className="side-msg-head"><strong>你</strong></div>
           <p className="turn-text">{pendingPrompt}</p>
         </article>
         <div className="v10-live-status" role="status" aria-live="polite" data-phase="thinking">
           <div className="v10-live-status-head">
             <span className="v10-live-pulse" aria-hidden="true"/>
-            <strong>{app.harnesses.find(h=>h.id===(engine||app.session?.harnessId))?.displayName||engine||app.session?.harnessId||'引擎'}</strong>
-            <span>侧聊模型思考中…</span>
+            <strong>{resolved.engineDisplayName}</strong>
+            <span>{resolved.modelDisplayName} · {modeLabel}思考中…</span>
           </div>
         </div>
       </>}
     </div>
-    <form onSubmit={e=>{e.preventDefault();submitSideChat();}}>
-      <AtelierSelect aria-label="侧聊引擎" value={engine} onChange={e=>setEngine(e.target.value)} disabled={locked}>
-        <option value="">当前引擎</option>
-        {app.harnesses.filter(h=>h.health==='ready').map(h=><option value={h.id} key={h.id}>{h.displayName}</option>)}
-      </AtelierSelect>
+    <form className="side-chat" onSubmit={e=>{e.preventDefault();submitSideChat();}}>
+      <div className="side-chat-pickers">
+        <AtelierSelect
+          aria-label="侧聊引擎"
+          value={selection.engine}
+          onChange={e=>setSelection(prev=>applySideChatEngineChange(prev,e.target.value,app.session))}
+          disabled={locked}
+        >
+          <option value="">跟随主会话（{resolved.mainEngineDisplayName}）</option>
+          {readyHarnesses.map(h=><option value={h.id} key={h.id}>{h.displayName}</option>)}
+        </AtelierSelect>
+        <AtelierSelect
+          aria-label="侧聊模型"
+          value={selection.model}
+          onChange={e=>setSelection(prev=>applySideChatModelChange(prev,e.target.value,app.session,app.harnesses))}
+          disabled={locked}
+        >
+          <option value="">
+            {resolved.isFollowingMainEngine
+              ?`跟随主会话（${app.session?.model?resolveModelDisplayName(app.harnesses,app.session.harnessId,app.session.model):'引擎默认'}）`
+              :`引擎默认${resolved.targetHarness?.defaultModelId?`（${resolveModelDisplayName(app.harnesses,resolved.targetHarness.id,resolved.targetHarness.defaultModelId)}）`:''}`}
+          </option>
+          {resolved.models.map(m=><option value={m.id} key={m.id}>{m.displayName||m.id}</option>)}
+        </AtelierSelect>
+        {resolved.supportedEfforts.length>0&&<AtelierSelect
+          aria-label="侧聊思考强度"
+          value={selection.reasoningEffort}
+          onChange={e=>setSelection(prev=>({...prev,reasoningEffort:(e.target.value||'') as ''|ReasoningEffort}))}
+          disabled={locked}
+        >
+          <option value="">
+            {resolved.isFollowingMainEngine&&!selection.model&&app.session?.reasoningEffort
+              ?`跟随主会话（${app.session.reasoningEffort}）`
+              :'默认思考强度'}
+          </option>
+          {resolved.supportedEfforts.map(eff=><option value={eff} key={eff}>{EFFORT_LABELS[eff]??eff}</option>)}
+        </AtelierSelect>}
+      </div>
       <textarea aria-label="侧聊问题" rows={3} value={text} maxLength={16000} disabled={locked}
         onChange={e=>setText(e.target.value)}
         onKeyDown={e=>{if(!e.nativeEvent.isComposing&&e.keyCode!==229&&e.key==='Enter'&&!e.shiftKey){e.preventDefault();submitSideChat();}}}
         placeholder="提问，不写入主时间线（Enter 发送，Shift + Enter 换行）"/>
-      <div className="flex">
+      <div className="flex side-chat-actions">
         <button className="btn primary" disabled={locked||!text.trim()}>{pendingPrompt?'思考中…':'发送侧聊'}</button>
-        <button type="button" className="btn" disabled={locked||!entries.length} onClick={()=>void promote()}>转为独立会话</button>
+        <button type="button" className="btn" disabled={locked||!entries.length} onClick={()=>void promote()}>转为分叉</button>
         <button type="button" className="text-btn" disabled={locked||!entries.length} onClick={()=>void clear()}>清空</button>
       </div>
     </form>

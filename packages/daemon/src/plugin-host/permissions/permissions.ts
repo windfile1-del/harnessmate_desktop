@@ -224,7 +224,7 @@ export class PluginPermissionService {
       const grant = this.matchGrant(pool, plugin, item.capability, currentDeclared);
       return {
         ...item,
-        granted: Boolean(grant),
+        granted: Boolean(grant) || !!plugin.desktopPeer,
         coverFuture: grant?.coverFuture ?? false,
         ...(grant && grant.digest !== plugin.packageDigest ? { inheritedFromDigest: grant.digest } : {}),
       };
@@ -232,7 +232,7 @@ export class PluginPermissionService {
   }
 
   isGranted(plugin: InstalledPluginInfo, capability: string, workspaceId?: string): boolean {
-    if (plugin.builtin) return true;
+    if (plugin.builtin || plugin.desktopPeer) return true;
     if (!plugin.packageDigest) return false;
     // Section 18: V1 entry + onEvent auto-granted events:turn
     if (plugin.entry && capability === 'events:turn') return true;

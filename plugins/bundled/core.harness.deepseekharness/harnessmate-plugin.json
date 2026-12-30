@@ -31,6 +31,14 @@
         "type": "array",
         "description": "额外 --patch 配置文件路径列表"
       },
+      "apiBaseUrl": {
+        "type": "string",
+        "description": "DEEPSEEK_BASE_URL 兼容 API 地址"
+      },
+      "authToken": {
+        "type": "string",
+        "description": "DEEPSEEK_API_KEY 凭据（留空保持不变）"
+      },
       "instances": {
         "type": "array"
       }

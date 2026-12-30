@@ -198,6 +198,14 @@ export class PluginCapabilities {
       }
     }
 
+    // Built-in packages have no persisted grants. Expose explicitly declared
+    // model tools through the same versioned lease and session approval broker.
+    for (const plugin of this.packageContributions(true)) {
+      if (plugin.builtin && plugin.packageDigest && plugin.permissions?.includes('tools:model')) {
+        approved.push({pluginId:plugin.id,pluginName:plugin.name,digest:plugin.packageDigest,
+          capability:'tools:model',granted:true,scope:'workspace',risk:'medium',description:'会话工具'});
+      }
+    }
     for (const isolatedTool of this.plugins.isolated?.listTools(session.workspaceId) ?? []) {
       const permission = approved.find(
         (item) => item.granted && item.pluginId === isolatedTool.pluginId && item.capability === 'tools:model',
@@ -205,7 +213,9 @@ export class PluginCapabilities {
       if (!permission) continue;
       descriptors.push({
         kind: 'isolated',
-        name: makeMcpToolName(isolatedTool.instanceId, isolatedTool.name),
+        name: isolatedTool.name==='plugin_project' && this.plugins.resolveServiceSelection('developer.tools.v1',
+          {workspaceId:session.workspaceId,allowSingleCandidate:true}).instanceId===isolatedTool.instanceId
+          ? 'hm_plugin_project' : makeMcpToolName(isolatedTool.instanceId, isolatedTool.name),
         description: isolatedTool.description,
         readOnly: Boolean(isolatedTool.readOnly),
         inputSchema: isolatedTool.inputSchema,
@@ -281,6 +291,7 @@ export class PluginCapabilities {
     const current = currentTools ?? this.getTools(scope);
     return lease.tools.filter((tool) => current.some((candidate) => {
       if (candidate.kind !== tool.kind) return false;
+      if (candidate.name !== tool.name) return false;
       if (candidate.permission.pluginId !== tool.permission.pluginId ||
           candidate.permission.capability !== tool.permission.capability ||
           candidate.permission.digest !== tool.permission.digest) return false;

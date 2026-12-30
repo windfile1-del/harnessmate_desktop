@@ -3,8 +3,8 @@ import type { InstalledPluginInfo } from '@harnessmate/protocol';
 
 export function isTrustedUiBridgeCaller(plugins: readonly InstalledPluginInfo[], instanceId: string): boolean {
   const plugin = plugins.find((info) => (info.instanceId ?? info.id) === instanceId);
-  return Boolean(plugin?.enabled && (plugin.devTrustedLocal
-    || (plugin.sourceKind === 'bundled' && (plugin.executionMode === 'in-process' || plugin.runtimeMode === 'trusted-local'))));
+  return Boolean(plugin?.enabled && (plugin.devTrustedLocal || plugin.runtimeMode === 'trusted-local'
+    || (plugin.sourceKind === 'bundled' && plugin.executionMode === 'in-process')));
 }
 
 export function canSubscribeSandboxPeer(contract: string, trusted: boolean): boolean {

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { shouldDeferBundledReload, watchBundledBuilds } from '../plugins/bundled-build-watcher.js';
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
 import type { IncomingMessage } from 'node:http';
 import cors from '@fastify/cors';
@@ -176,6 +177,7 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
     return isAllowedDesktopTransport(request.socket.remoteAddress, encrypted) && (!encrypted || Boolean(getRemoteUrl()));
   };
   let wsGateway: WsGateway;
+  let stopWatchingBuilds: (() => void) | undefined;
 
   const app = Fastify({ logger: false, bodyLimit: 24 * 1024 * 1024 });
 
@@ -250,7 +252,7 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
     }
   }
 
-  const pluginManager = new PluginManager(
+  const pluginManager: PluginManager = new PluginManager(
     paths.pluginsDir,
     registry,
     () => config.disabledPlugins,
@@ -277,6 +279,8 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
       crashPolicy: opts.pluginCrashPolicy,
       safeMode: opts.pluginSafeMode,
       bundledPluginsDir: opts.bundledPluginsDir,
+      isBusy: () => Boolean(pluginManager.host.get<SessionManager>('session.manager.internal')
+        ?.getRuntimeController?.()?.listActiveTurnSessionIds().length),
       onDevReload: () => wsGateway?.notifyPluginsChanged(),
     },
   );
@@ -755,7 +759,7 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
     if (typeof uiPath !== 'string' || !uiPath.trim()) {
       return reply.code(400).send({ error: '缺少 UI 入口路径 path', code: 'E_INVALID_INPUT' });
     }
-    const pkg = pluginManager.getPluginPackageRoot(id);
+    const pkg = await pluginManager.getPluginUiRoot(id);
     if (!pkg) {
       return reply.code(404).send({ error: '插件不存在或未启用', code: 'E_SERVICE_UNAVAILABLE' });
     }
@@ -778,7 +782,7 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
 
   app.get('/api/v1/plugins/:id/ui/*', async (request, reply) => {
     const { id, '*': wildcardPath } = request.params as { id: string; '*': string };
-    const pkg = pluginManager.getPluginPackageRoot(id);
+    const pkg = await pluginManager.getPluginUiRoot(id);
     if (!pkg) {
       return reply.code(404).send({ error: '插件不存在或未启用', code: 'E_SERVICE_UNAVAILABLE' });
     }
@@ -1257,9 +1261,26 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
         boundPort = addrObj.port;
       }
       await startRemoteAccess();
+      const watchRoot = process.env.HARNESSMATE_PLUGIN_DEV_DIR;
+      if (watchRoot && process.env.HARNESSMATE_SOURCE_RUN === '1' && !opts.pluginSafeMode) {
+        stopWatchingBuilds = watchBundledBuilds(watchRoot, pluginManager, (changedIds) => {
+          const controller = pluginManager.host.get<SessionManager>('session.manager.internal')?.getRuntimeController?.();
+          if (!controller) return false;
+          if (!controller.listActiveTurnContexts) {
+            return Boolean(controller.listActiveTurnSessionIds().length);
+          }
+          return shouldDeferBundledReload({
+            changedIds,
+            activeTurns: controller.listActiveTurnContexts(),
+            plugins: pluginManager.listInstalled(),
+            resolveDriverInstanceId: (harnessId) => registry.get(harnessId)?.providerInstanceId,
+          });
+        }, () => wsGateway.notifyPluginsChanged());
+      }
       return { port: boundPort, host: boundHost };
     },
     async stop() {
+      stopWatchingBuilds?.();
       wsGateway.close();
       await stopRemoteAccess();
       await app.close();

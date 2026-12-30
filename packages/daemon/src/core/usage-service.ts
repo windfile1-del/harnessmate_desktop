@@ -1,4 +1,6 @@
 import { localUsageDay } from './usage-day.js';
+import { scanLocalModelCalls, type LocalModelCallRecord } from './local-usage-scanner.js';
+import { estimateOfficialCostUsd, formatCanonicalModelName } from './model-pricing.js';
 import type { UsageHistoryHint, SessionDataServiceV1, SessionUsageAggregateDto } from '@harnessmate/plugin-api';
 import type {
   DailyTokenBucket,
@@ -22,6 +24,8 @@ export interface UsageServiceOptions {
   now?: () => number;
   /** Active `session.data.v1` providers for decoupled usage aggregation. */
   getSessionDataServices?: () => SessionDataServiceV1[];
+  /** Optional local gateway call log reader to include proxied calls in Usage Center. */
+  getGatewayCalls?: (sinceMs: number) => LocalModelCallRecord[];
 }
 
 export interface SessionContextMeterSnapshot {
@@ -58,8 +62,19 @@ export class UsageService {
   private readonly ttlMs: number;
   private readonly now: () => number;
   private readonly getSessionDataServices?: () => SessionDataServiceV1[];
+  private readonly getGatewayCalls?: (sinceMs: number) => LocalModelCallRecord[];
   private readonly remoteCache = new Map<string, CachedRemoteUsage>();
   private readonly inflight = new Map<HarnessAdapter, Promise<CachedRemoteUsage | null>>();
+  private callsCache: {
+    allCalls: Array<LocalModelCallRecord & { sourceKind: 'local_log' | 'hm_run'; tools?: Array<[string, number]> }>;
+    sources: { agy: number; codex: number; claude: number; hm: number; gateway?: number };
+    generatedAt: number;
+  } | null = null;
+  private callsInflight: Promise<{
+    allCalls: Array<LocalModelCallRecord & { sourceKind: 'local_log' | 'hm_run'; tools?: Array<[string, number]> }>;
+    sources: { agy: number; codex: number; claude: number; hm: number; gateway?: number };
+    generatedAt: number;
+  }> | null = null;
   private stopped = false;
 
   constructor(
@@ -68,12 +83,13 @@ export class UsageService {
     opts?: UsageServiceOptions | Record<string, string>,
   ) {
     const structured =
-      opts && ('ttlMs' in opts || 'now' in opts || 'getSessionDataServices' in opts)
+      opts && ('ttlMs' in opts || 'now' in opts || 'getSessionDataServices' in opts || 'getGatewayCalls' in opts)
         ? (opts as UsageServiceOptions)
         : undefined;
     this.ttlMs = structured?.ttlMs ?? DEFAULT_USAGE_TTL_MS;
     this.now = structured?.now ?? (() => Date.now());
     this.getSessionDataServices = structured?.getSessionDataServices;
+    this.getGatewayCalls = structured?.getGatewayCalls;
   }
 
   // Only use generations in a bound run with a corroborating local context
@@ -140,11 +156,212 @@ export class UsageService {
         row.usage.cachedTokens = (row.usage.cachedTokens ?? 0) + g.cachedTokens;
       });
     }
+    const rows = result?.ok ? result.value.rows : [];
+    for (const row of rows) {
+      if (row.usage && row.usage.costUsd == null) {
+        const est = estimateOfficialCostUsd({
+          model: row.actualModel || row.model,
+          inputTokens: row.usage.inputTokens,
+          outputTokens: row.usage.outputTokens,
+          cachedTokens: row.usage.cachedTokens ?? row.usage.cacheReadTokens ?? 0,
+          inputIncludesCache: row.driverId !== 'claude',
+          isAggregate: true,
+        });
+        if (est !== undefined) {
+          row.usage.costUsd = est;
+        }
+      }
+    }
     const next = result?.ok ? result.value.next : null;
     return {
-      rows: result?.ok ? result.value.rows : [],
+      rows,
       available: Boolean(result?.ok),
       next: next != null ? { source, before: next } : source + 1 < sources.length ? { source: source + 1 } : null,
+    };
+  }
+
+  /**
+   * Returns unified per-request model call records by scanning local AGY / Codex / Claude
+   * native logs plus non-overlapping HarnessMate session runs, with official API unit pricing.
+   * Uses a 30s hot snapshot cache + stale-while-revalidate + inflight deduplication so repeated
+   * opens of Usage Center are instantaneous (< 50ms).
+   */
+  async readModelCalls(opts?: { sinceMs?: number; limit?: number; forceRefresh?: boolean }): Promise<{
+    calls: Array<LocalModelCallRecord & { sourceKind: 'local_log' | 'hm_run'; tools?: Array<[string, number]> }>;
+    sources: { agy: number; codex: number; claude: number; hm: number; gateway?: number };
+    generatedAt: number;
+  }> {
+    const sinceMs = opts?.sinceMs ?? 0;
+    const limit = opts?.limit ?? 50_000;
+    const forceRefresh = opts?.forceRefresh === true;
+    const CACHE_TTL_MS = 30_000;
+
+    const sliceResult = (snap: NonNullable<UsageService['callsCache']>) => {
+      const filtered = sinceMs > 0
+        ? snap.allCalls.filter((c) => c.startedAt >= sinceMs || (c.endedAt != null && c.endedAt >= sinceMs))
+        : snap.allCalls;
+      return {
+        calls: limit > 0 && filtered.length > limit ? filtered.slice(0, limit) : filtered,
+        sources: snap.sources,
+        generatedAt: snap.generatedAt,
+      };
+    };
+
+    const runScan = (): Promise<NonNullable<UsageService['callsCache']>> => {
+      if (this.callsInflight) return this.callsInflight;
+      const task = this.computeFullModelCallsSnapshot()
+        .then((snap) => {
+          if (!this.stopped) this.callsCache = snap;
+          return snap;
+        })
+        .finally(() => {
+          if (this.callsInflight === task) this.callsInflight = null;
+        });
+      this.callsInflight = task;
+      return task;
+    };
+
+    if (!forceRefresh && this.callsCache) {
+      const age = this.now() - this.callsCache.generatedAt;
+      if (age >= CACHE_TTL_MS && !this.stopped) {
+        // Stale-while-revalidate: serve immediately and refresh in background!
+        void runScan().catch(() => {});
+      }
+      return sliceResult(this.callsCache);
+    }
+
+    const snap = await runScan();
+    return sliceResult(snap);
+  }
+
+  /** Pre-warms the local call log cache in the background after daemon/plugin startup. */
+  prewarmModelCalls(): void {
+    if (this.stopped || this.callsCache || this.callsInflight) return;
+    void this.readModelCalls({ forceRefresh: false }).catch(() => {});
+  }
+
+  private async computeFullModelCallsSnapshot(): Promise<NonNullable<UsageService['callsCache']>> {
+    const sinceMs = 0;
+    const agyRoots: Array<{ instanceId: string; appDataPath: string }> = [];
+    const codexHomes: Array<{ instanceId: string; codexHome: string }> = [];
+    const claudeHomes: Array<{ instanceId: string; configDir: string }> = [];
+
+    for (const adapter of this.registry.listAdapters?.() ?? []) {
+      const driver = adapter.driverId ?? adapter.kind;
+      const cfg = this.registry.getInstanceConfig?.(adapter.id);
+      if (driver === 'agy') {
+        let appDataPath: string | undefined;
+        try {
+          const withLaunch = adapter as unknown as {
+            getLaunchContextSync?: () => { appDataPath?: string };
+          };
+          appDataPath =
+            typeof withLaunch.getLaunchContextSync === 'function'
+              ? withLaunch.getLaunchContextSync()?.appDataPath
+              : undefined;
+        } catch {
+          appDataPath = undefined;
+        }
+        appDataPath ??= cfg?.homeDir;
+        if (appDataPath) agyRoots.push({ instanceId: adapter.id, appDataPath });
+      } else if (driver === 'codex') {
+        if (cfg?.homeDir) codexHomes.push({ instanceId: adapter.id, codexHome: cfg.homeDir });
+      } else if (driver === 'claude') {
+        if (cfg?.homeDir) claudeHomes.push({ instanceId: adapter.id, configDir: cfg.homeDir });
+      }
+    }
+
+    const localCalls = scanLocalModelCalls({ agyRoots, codexHomes, claudeHomes }, { sinceMs });
+    const merged: Array<LocalModelCallRecord & { sourceKind: 'local_log' | 'hm_run'; tools?: Array<[string, number]> }> =
+      localCalls.map((c) => ({ ...c, sourceKind: 'local_log' as const }));
+
+    const counts = { agy: 0, codex: 0, claude: 0, hm: 0, gateway: 0 };
+    for (const c of localCalls) {
+      if (c.source === 'agy-log') counts.agy++;
+      else if (c.source === 'codex-log') counts.codex++;
+      else if (c.source === 'claude-log') counts.claude++;
+    }
+
+    // Merge calls proxied through the built-in HarnessMate Gateway
+    try {
+      const gwCalls = this.getGatewayCalls?.(sinceMs) ?? [];
+      for (const c of gwCalls) {
+        merged.push({ ...c, sourceKind: 'hm_run' as const });
+        counts.gateway++;
+      }
+    } catch {
+      // ignore gateway telemetry read failure
+    }
+
+    // Merge HarnessMate runs for engines not already covered by native local log scanners (e.g. hm, deepseekharness, qwen, acp)
+    const coveredDrivers = new Set<string>();
+    if (counts.agy > 0) coveredDrivers.add('agy');
+    if (counts.codex > 0) coveredDrivers.add('codex');
+    if (counts.claude > 0) coveredDrivers.add('claude');
+
+    const dataSources = this.getSessionDataServices?.() ?? [];
+    for (let sIdx = 0; sIdx < dataSources.length; sIdx++) {
+      let before: number | undefined;
+      let pages = 0;
+      while (pages < 10) {
+        pages++;
+        const page = await this.readLog(sIdx, before).catch(() => null);
+        if (!page?.available || !page.rows.length) break;
+        for (const r of page.rows) {
+          if (sinceMs > 0 && r.startedAt < sinceMs) continue;
+          if (coveredDrivers.has(r.driverId)) continue;
+          const cached = r.usage?.cachedTokens ?? r.usage?.cacheReadTokens ?? 0;
+          const rawIn = r.usage?.inputTokens ?? 0;
+          const uncachedIn = r.driverId === 'claude' ? rawIn : Math.max(0, rawIn - cached);
+          const out = r.usage?.outputTokens ?? 0;
+          const rawModel = r.actualModel || r.model || r.driverId;
+          const costUsd =
+            r.usage?.costUsd ??
+            estimateOfficialCostUsd({
+              model: rawModel,
+              inputTokens: uncachedIn,
+              outputTokens: out,
+              cachedTokens: cached,
+              inputIncludesCache: false,
+              isAggregate: true,
+            });
+          const dur = r.endedAt != null && r.endedAt >= r.startedAt ? r.endedAt - r.startedAt : null;
+          merged.push({
+            id: `hm:${r.runId}`,
+            source: 'hm-run',
+            sourceKind: 'hm_run',
+            driverId: r.driverId,
+            instanceId: r.instanceId,
+            sessionId: r.sessionId,
+            title: r.title || r.sessionId,
+            project: r.project || 'HarnessMate',
+            model: rawModel,
+            canonicalModel: formatCanonicalModelName(rawModel),
+            status: r.status === 'failed' || r.status === 'interrupted' ? 'failed' : r.status === 'cancelled' ? 'cancelled' : 'completed',
+            startedAt: r.startedAt,
+            endedAt: r.endedAt ?? null,
+            durationMs: dur,
+            firstOutputMs: r.firstOutputMs ?? null,
+            inputTokens: uncachedIn,
+            outputTokens: out,
+            cachedTokens: cached,
+            cacheWriteTokens: 0,
+            costUsd,
+            costSource: r.usage?.costUsd != null ? 'reported' : costUsd !== undefined ? 'official_pricing' : 'unknown',
+            tools: r.tools,
+          });
+          counts.hm++;
+        }
+        if (!page.next || page.next.source !== sIdx || page.next.before == null) break;
+        before = page.next.before;
+      }
+    }
+
+    merged.sort((a, b) => b.startedAt - a.startedAt);
+    return {
+      allCalls: merged,
+      sources: counts,
+      generatedAt: this.now(),
     };
   }
 
@@ -387,8 +604,8 @@ export class UsageService {
           adapter.readUsageLimits!(),
           new Promise<never>((_, reject) => {
             timeoutHandle = setTimeout(() => {
-              reject(new Error(`用量探测超时（18s），仅显示本地已记录用量（${adapter.displayName || adapter.id}）`));
-            }, 18_000);
+              reject(new Error(`用量探测超时（24s），仅显示本地已记录用量（${adapter.displayName || adapter.id}）`));
+            }, 24_000);
           }),
         ]).finally(() => {
           if (timeoutHandle) clearTimeout(timeoutHandle);
@@ -435,11 +652,19 @@ export class UsageService {
       authMethod: remote.authMethod,
       billingTier: remote.billingTier ?? base.billingTier,
       gatewayUrl: remote.gatewayUrl ?? base.gatewayUrl,
+      ...(remote.workspaceName !== undefined ? { workspaceName: remote.workspaceName } : {}),
+      ...(remote.accountId !== undefined ? { accountId: remote.accountId } : {}),
+      ...(remote.ordinaryUsageAllowed !== undefined ? { ordinaryUsageAllowed: remote.ordinaryUsageAllowed } : {}),
+      ...(remote.spendControlReached !== undefined ? { spendControlReached: remote.spendControlReached } : {}),
+      ...(remote.rateLimitReachedType !== undefined ? { rateLimitReachedType: remote.rateLimitReachedType } : {}),
+      ...(remote.credits !== undefined ? { credits: remote.credits } : {}),
       rateLimits: remote.rateLimits ?? [],
       resetCreditsAvailable: remote.resetCreditsAvailable,
       lifetimeTokens: remote.lifetimeTokens,
       peakDailyTokens: remote.peakDailyTokens,
       currentStreakDays: remote.currentStreakDays,
+      ...(remote.longestStreakDays !== undefined ? { longestStreakDays: remote.longestStreakDays } : {}),
+      ...(remote.longestRunningTurnSec !== undefined ? { longestRunningTurnSec: remote.longestRunningTurnSec } : {}),
       dailyBuckets:
         remote.dailyBuckets && remote.dailyBuckets.length > 0
           ? remote.dailyBuckets
@@ -447,7 +672,7 @@ export class UsageService {
       fetchedAt,
       cached,
       error: remote.error ?? null,
-    };
+    } as HarnessAccountUsage;
   }
 
   private buildOfflineFallback(

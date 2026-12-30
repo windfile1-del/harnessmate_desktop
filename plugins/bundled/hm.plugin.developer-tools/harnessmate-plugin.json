@@ -13,6 +13,7 @@
     "developer.tools.v1"
   ],
   "permissions": [
+    "tools:model",
     "session:send",
     "storage:plugin"
   ],

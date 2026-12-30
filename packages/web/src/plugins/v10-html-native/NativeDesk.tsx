@@ -7,13 +7,15 @@ import type { DeskApi, DeskApp, PageId } from './desk-types';
 import type { TrustedModulePageBridge } from '../../slots/TrustedPluginModuleHost';
 import { EngineLogo } from './brand-icons';
 import { ExtensionTray } from './ExtensionTray';
-import { MountedPage, useWorkspacePages, WorkspacePages } from './WorkspacePages';
+import { MountedPage, PageShortcuts, useWorkspacePages, WorkspacePages } from './WorkspacePages';
 import type { InspectTab } from './RoomInspector';
 import { layoutSnapshot, useExternalChat } from './chat-peer';
 import { Dashboard } from './Dashboard';
 import { QuickFind } from './QuickFind';
 import { SailMark,sceneFor } from './WorkSignal';
 import { loadSessionTags } from './session-tags';
+import { EditDirectoriesPanel } from './EditDirectories';
+import { buildSessionTree, loadCollapsedParents, saveCollapsedParents, type SessionTreeNode } from './session-tree';
 import tideCss from './tide.css?inline';
 import constellationCss from './constellation.css?inline';
 import readingCss from './reading.css?inline';
@@ -22,6 +24,7 @@ import deskCss from './desk.css?inline';
 import approvedCss from './approved-v10.css?inline';
 import { readV10Preferences, V10_PREFERENCES_CHANGE } from './tools-preferences';
 import { useAttentionNotifier } from './attention-notifier';
+import { usePluginInboxReadyCount } from './PluginCustomization';
 
 const chatContext={slotPresentation:'inline'};
 const ComposerDialogs=lazy(()=>import('./Controls').then((m)=>({default:m.ComposerDialogs})));
@@ -52,7 +55,39 @@ export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBr
       if(result.status!=='accepted')throw Error(result.message||'未找到已绑定的管理工作页，请检查插件状态。');
     }catch(e){shell.app.notify(String(e),'error');}
   }:undefined};
-  const [requestedInspect,setRequestedInspect]=useState<{tab:InspectTab;seq:number}>();
+  const [requestedInspect,setRequestedInspect]=useState<{tab:InspectTab;agySurface?:string;agySubagentId?:string;codexTab?:string;codexThreadId?:string;seq:number}>();
+  const [railCodexData,setRailCodexData]=useState<{sessionId:string;subagents:Array<{id:string;threadId?:string;role:string;status:string}>}|null>(null);
+  useEffect(()=>{
+    const sid=app.session?.id;
+    if(!sid||app.session?.harnessKind!=='codex'||!app.connected){setRailCodexData(null);return;}
+    const h=app.harnesses.find((item)=>item.id===app.session?.harnessId)??app.harnesses.find((item)=>item.kind==='codex');
+    const inst=h?.providerInstanceId||'harness-codex';
+    let cancelled=false;
+    const load=()=>{
+      void app.api.get<{value?:{subagents?:Array<{id:string;threadId?:string;role:string;status:string}>}}>(`/api/v1/plugin-instances/${encodeURIComponent(inst)}/routes/desktop?action=snapshot&sessionId=${encodeURIComponent(sid)}`)
+        .then((res)=>{if(!cancelled)setRailCodexData({sessionId:sid,subagents:Array.isArray(res?.value?.subagents)?res.value.subagents:[]});})
+        .catch(()=>{/* optional */});
+    };
+    load();
+    if(app.session.status!=='running')return()=>{cancelled=true;};
+    const t=window.setInterval(load,6000);
+    return()=>{cancelled=true;window.clearInterval(t);};
+  },[app.api,app.connected,app.harnesses,app.session?.id,app.session?.harnessId,app.session?.harnessKind,app.session?.status,app.session?.lastSeq]);
+  const [railAgyData,setRailAgyData]=useState<{sessionId:string;subagents:Array<{id:string;conversationId?:string;role?:string;swarmRosterName?:string;status:string;isSwarmMember?:boolean}>;swarm?:{title:string;members:Array<{name:string;role:string;phase:string}>}|null}|null>(null);
+  useEffect(()=>{
+    const sid=app.session?.id;
+    if(!sid||app.session?.harnessKind!=='agy'||!app.connected){setRailAgyData(null);return;}
+    let cancelled=false;
+    const load=()=>{
+      void app.api.get<{subagents?:Array<{id:string;conversationId?:string;role?:string;swarmRosterName?:string;status:string;isSwarmMember?:boolean}>;swarm?:{title:string;members:Array<{name:string;role:string;phase:string}>}|null}>(`/api/v1/sessions/${encodeURIComponent(sid)}/agy/subagents`)
+        .then((res)=>{if(!cancelled)setRailAgyData({sessionId:sid,subagents:Array.isArray(res?.subagents)?res.subagents:[],swarm:res?.swarm??null});})
+        .catch(()=>{/* optional */});
+    };
+    load();
+    if(app.session.status!=='running')return()=>{cancelled=true;};
+    const t=window.setInterval(load,6000);
+    return()=>{cancelled=true;window.clearInterval(t);};
+  },[app.api,app.connected,app.session?.id,app.session?.harnessKind,app.session?.status,app.session?.lastSeq]);
   const syncedToneRef=useRef(app.tone);
   // Bidirectional theme sync with the kernel so child pages, management settings, and iframes never drift.
   useEffect(()=>{
@@ -119,6 +154,47 @@ export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBr
     window.addEventListener('pointercancel',onUp);
   };
   const [folded,setFolded]=useState(new Set<string>());
+  const [collapsedParents,setCollapsedParents]=useState<Set<string>>(loadCollapsedParents);
+  const [contextMenu,setContextMenu]=useState<{session:Session;x:number;y:number}|null>(null);
+  const [dirDialogSession,setDirDialogSession]=useState<Session|null>(null);
+  const contextMenuRef=useRef<HTMLDivElement>(null);
+  const toggleParentFold=(id:string)=>{
+    setCollapsedParents((prev)=>{
+      const next=new Set(prev);
+      if(!next.delete(id))next.add(id);
+      saveCollapsedParents(next);
+      return next;
+    });
+  };
+  useEffect(()=>{
+    if(!contextMenu)return;
+    const onPointerDown=(e:PointerEvent)=>{
+      const el=contextMenuRef.current;
+      if(el&&e.composedPath().includes(el))return;
+      setContextMenu(null);
+    };
+    const onKeyDown=(e:KeyboardEvent)=>{
+      if(e.key==='Escape'){e.preventDefault();e.stopPropagation();setContextMenu(null);}
+    };
+    const onClose=()=>setContextMenu(null);
+    window.addEventListener('pointerdown',onPointerDown,true);
+    window.addEventListener('keydown',onKeyDown,true);
+    window.addEventListener('resize',onClose);
+    window.addEventListener('scroll',onClose,true);
+    return()=>{
+      window.removeEventListener('pointerdown',onPointerDown,true);
+      window.removeEventListener('keydown',onKeyDown,true);
+      window.removeEventListener('resize',onClose);
+      window.removeEventListener('scroll',onClose,true);
+    };
+  },[contextMenu]);
+  const openSessionContextMenu=(e:React.MouseEvent<HTMLElement>,s:Session)=>{
+    e.preventDefault();
+    e.stopPropagation();
+    const x=Math.max(8,Math.min(e.clientX,window.innerWidth-228));
+    const y=Math.max(8,Math.min(e.clientY,window.innerHeight-216));
+    setContextMenu({session:s,x,y});
+  };
   const [railQuery,setRailQuery]=useState('');
   const [sessionTags,setSessionTags]=useState(()=>loadSessionTags());
   useEffect(()=>{
@@ -198,6 +274,7 @@ export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBr
   openNewRef.current=openNew;
   useEffect(()=>{if(app.dialog)setRail(false);},[app.dialog]);
   const pending=countPending(app.sessions);
+  const inboxReady=usePluginInboxReadyCount(app.connected);
   const connectionLabel=app.connected?'本地在线':shell.loadError?'本地离线':'连接中';
   const nav=(entry:(typeof NAV)[number])=>{
     const [page,label,icon]=entry;
@@ -208,9 +285,10 @@ export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBr
       data-act="nav" data-id={page} onClick={()=>go(page)}><Icon name={icon} size={15}/>{label}
       {page==='approval'&&pending>0&&<span className="navnum" aria-label={`${pending} 条待审批`}>{pending}</span>}</button>;
   };
-  const shortcutNav=(key:string,label:string,icon:string,active:boolean,onClick:()=>void)=>(
+  const shortcutNav=(key:string,label:string,icon:string,active:boolean,onClick:()=>void,badge=0)=>(
     <button key={key} type="button" className={'navitem'+(active?' current':'')} aria-current={active?'page':undefined}
-      data-act="nav" data-id={key} onClick={onClick}><Icon name={icon} size={15}/>{label}</button>
+      data-act="nav" data-id={key} onClick={onClick}><Icon name={icon} size={15}/>{label}
+      {badge>0&&<span className="navnum" aria-label={`${badge} 个待更新插件包`}>{badge}</span>}</button>
   );
   const onBack=()=>{
     if(app.route.page!=='work'&&app.session){app.openSession(app.session.id);return;}
@@ -235,6 +313,8 @@ export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBr
           <Icon name="search" size={15}/>搜索项目、会话或命令 <kbd>Ctrl K</kbd>
         </button>
         <div className="apptools">
+          {bridge&&<PageShortcuts app={app} bridge={bridge} pages={pages.pages} placement="appbar"/>}
+          {bridge&&<ExtensionTray app={app} bridge={bridge} items={pages.status} status/>}
           <div id="work-activity">{pending>0&&<button className="text-btn" type="button" onClick={()=>go('approval')} title="审批中心">
             <Icon name="shield" size={12}/>{pending} 项待处理</button>}</div>
           
@@ -286,30 +366,79 @@ export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBr
                     <button type="button" className="iconbtn" data-act="new-from" data-id={w.id} aria-label={`在 ${w.name} 新建会话`}
                       onClick={()=>openNew(w.id)}><Icon name="plus" size={14}/></button>
                   </div>{show&&<div id={`project-${w.id}`} className="project-list">
-                    {sessions.length?sessions.map((s)=>{
-                      const on=app.route.page==='work'&&app.session?.id===s.id;
-                      const hasDraft=shell.draftIds.has(s.id);
-                      const tags=sessionTags[s.id]??[];
-                      const state=s.pendingApprovalCount||s.status==='awaiting_approval'?'待审批':s.status==='running'?'运行中':hasDraft?'草稿':s.importMode==='mirror'?'镜像':'';
-                      return <button key={s.id} type="button" data-act="session" data-id={s.id} className={`session-item${on?' current':''}`}
-                        aria-current={on?'true':undefined} aria-label={[s.title,state,hasDraft&&state!=='草稿'?'有草稿':'',tags.length?'标签 '+tags.join(' '):''].filter(Boolean).join('，')} onClick={()=>open(s)}
-                        title={`${s.title} · ${app.harnesses.find((h)=>h.id===s.harnessId)?.displayName??s.harnessId}${tags.length?' · #'+tags.join(' #'):''}`}>
-                        <EngineLogo kind={s.harnessKind} id={s.harnessId} size={13}/>
-                        <span className="sess-title">{s.title}{tags.length>0&&<span className="hm-rail-tag">#{tags[0]}</span>}</span><span className={`sess-state${hasDraft?' draft':''}`}>
-                        {app.pinned.has(s.id)&&<Icon name="pin" size={11}/>} <span data-status={s.status}>{state}</span></span></button>;
-                    }):<p className="no-data">{q?'无匹配会话':'暂无会话'}</p>}
+                    {sessions.length?(()=>{
+                      const treeNodes=buildSessionTree(sessions,{flatten:Boolean(q)});
+                      const hasBranches=treeNodes.some((n)=>n.children.length>0);
+                      const renderNode=(node:SessionTreeNode):ReactNode=>{
+                        const s=node.session;
+                        const on=app.route.page==='work'&&app.session?.id===s.id;
+                        const hasDraft=shell.draftIds.has(s.id);
+                        const tags=sessionTags[s.id]??[];
+                        const state=s.pendingApprovalCount||s.status==='awaiting_approval'?'待审批':s.status==='running'?'运行中':hasDraft?'草稿':s.importMode==='mirror'?'镜像':'';
+                        const hasKids=node.children.length>0;
+                        const expanded=hasKids&&!collapsedParents.has(s.id);
+                        const engName=app.harnesses.find((h)=>h.id===s.harnessId)?.displayName??s.harnessId;
+                        const childLabel=node.depth>0?'子代理，':'';
+                        const showToggleSlot=hasKids||(hasBranches&&node.depth===0);
+                        return <div key={s.id} className={`session-tree-node${node.depth>0?' is-child':''}${hasKids?' has-children':''}`}>
+                          <div className="session-tree-row" style={{'--tree-depth':Math.min(node.depth,4)} as CSSProperties}>
+                            {showToggleSlot&&(hasKids?<button type="button" className={`tree-toggle${expanded?' open':''}`} data-act="tree-toggle" data-id={s.id}
+                              aria-expanded={expanded} aria-label={`${expanded?'收起':'展开'} ${s.title} 的 ${node.totalDescendants} 个子代理会话`}
+                              title={`${expanded?'收起':'展开'} ${node.totalDescendants} 个子代理会话`}
+                              onClick={(e)=>{e.stopPropagation();toggleParentFold(s.id);}}>
+                              <Icon name="chevron" size={9}/>
+                            </button>:<span className="tree-toggle-slot" aria-hidden="true"/>)}
+                            <button type="button" data-act="session" data-id={s.id} className={`session-item${on?' current':''}`}
+                              aria-current={on?'true':undefined}
+                              aria-label={[childLabel+s.title,state,hasDraft&&state!=='草稿'?'有草稿':'',tags.length?'标签 '+tags.join(' '):'',hasKids?`${node.totalDescendants} 个子代理`:''].filter(Boolean).join('，')}
+                              onClick={()=>open(s)}
+                              onContextMenu={(e)=>openSessionContextMenu(e,s)}
+                              title={`${node.depth>0?'[子代理] ':''}${s.title} · ${engName}${tags.length?' · #'+tags.join(' #'):''}${hasKids?` · ${node.totalDescendants} 个子代理`:''}（右键打开菜单）`}>
+                              <EngineLogo kind={s.harnessKind} id={s.harnessId} size={13}/>
+                              <span className="sess-title">{s.title}{tags.length>0&&<span className="hm-rail-tag">#{tags[0]}</span>}</span>
+                              <span className={`sess-state${hasDraft?' draft':''}`}>
+                                {hasKids&&<span className={`sess-branch-count${node.hasApprovalDescendant?' is-waiting':node.hasRunningDescendant?' is-running':''}`} title={`包含 ${node.totalDescendants} 个子代理会话`}>{node.totalDescendants}</span>}
+                                {app.pinned.has(s.id)&&<Icon name="pin" size={11}/>} <span data-status={s.status}>{state}</span>
+                              </span>
+                            </button>
+                          </div>
+                          {expanded&&<div className="session-tree-children" role="group" aria-label={`${s.title} 的子代理会话`}>
+                            {node.children.map(renderNode)}
+                          </div>}
+                          {on&&s.harnessKind==='agy'&&railAgyData?.sessionId===s.id&&(railAgyData.subagents.length>0||railAgyData.swarm)&&<div className="rail-agy-subagents" role="group" aria-label="AGY 原生子代理与蜂群成员">
+                            {railAgyData.swarm&&<button type="button" className="rail-agy-item is-swarm" onClick={()=>{
+                              const agySlot=pages.inspectorTabs.find((it)=>it.key==='agy-native-runtime');
+                              setRequestedInspect({tab:agySlot?`slot:${agySlot.registrationKey}`:'agy-subagents',agySurface:'swarm',seq:Date.now()});
+                              setRail(false);
+                            }}><Icon name="nodes" size={11}/><span className="fit">Swarm 蜂群 · {railAgyData.swarm.title}</span><small>{Math.max(0,railAgyData.swarm.members.length-1)}</small></button>}
+                            {railAgyData.subagents.map((sub)=><button key={sub.id} type="button" className="rail-agy-item" title={`点击在侧边栏查看 ${sub.role||sub.swarmRosterName||sub.id} 的对话`} onClick={()=>{
+                              setRequestedInspect({tab:'agy-subagents',agySubagentId:sub.conversationId||sub.id,seq:Date.now()});
+                              setRail(false);
+                            }}><Icon name="spark" size={11}/><span className="fit">{sub.swarmRosterName?'@'+sub.swarmRosterName:(sub.role||sub.id.slice(0,10))}</span><small>{sub.isSwarmMember?'蜂群':sub.status.replace(/^SUBAGENT_STATE_/,'').toLowerCase()}</small></button>)}
+                          </div>}
+                          {on&&s.harnessKind==='codex'&&railCodexData?.sessionId===s.id&&railCodexData.subagents.length>0&&<div className="rail-codex-subagents" role="group" aria-label="Codex 原生子代理">
+                            {railCodexData.subagents.map((sub)=><button key={sub.threadId||sub.id} type="button" className="rail-agy-item" title={`点击在侧边栏查看 Codex 子代理 ${sub.role} 的对话`} onClick={()=>{
+                              setRequestedInspect({tab:'codex-subagents',codexThreadId:sub.threadId||sub.id,seq:Date.now()});
+                              setRail(false);
+                            }}><Icon name="nodes" size={11}/><span className="fit">{sub.role}</span><small>{sub.status==='running'?'运行中':sub.status==='failed'?'失败':'完成'}</small></button>)}
+                          </div>}
+                        </div>;
+                      };
+                      return treeNodes.map(renderNode);
+                    })():<p className="no-data">{q?'无匹配会话':'暂无会话'}</p>}
                   </div>}</section>;
                 });
                 return <>{nodes}{q&&renderedGroups===0&&<p className="no-data">未找到匹配「{railQuery}」的会话</p>}</>;
               })()}
               {!app.workspaces.length&&<p className="no-data">暂无项目</p>}
             </div>
+            {bridge&&<PageShortcuts app={app} bridge={bridge} pages={pages.pages} placement="sidebar"/>}
             {bridge&&<ExtensionTray app={app} bridge={bridge} items={pages.tools} sidebar/>}
             <nav className="rail-utility" aria-label="辅助视图">
               {NAV.slice(4,7).map(nav)}
               {shortcutNav('usage','账号与用量','wave',app.route.page==='tool-detail'&&app.route.id==='usage',()=>go('tool-detail','usage'))}
               {nav(NAV[7])}
-              {shortcutNav('plugins','插件管理','plugin',app.route.page==='connect'&&app.route.tab==='plugins',()=>go('connect',undefined,'plugins'))}
+              {shortcutNav('plugins','插件管理','plugin',app.route.page==='connect'&&app.route.tab==='plugins',()=>go('connect',undefined,'plugins'),inboxReady)}
               {nav(NAV[10])}
             </nav>
             <footer className="rail-foot">
@@ -335,7 +464,10 @@ export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBr
               <header className="flex"><h2>{chatPage.title}</h2><button type="button" className="text-btn" onClick={()=>void app.openManagement?.('instances')}>实例与绑定</button></header>
               <MountedPage key={chatPage.registrationKey} app={app} bridge={bridge} page={chatPage} context={chatContext}/>
             </main>:
-            app.route.page==='work'?<Room app={{...app,composerActions:bridge&&<ExtensionTray key={app.session?.id} app={app} bridge={bridge} items={pages.actions}/>}} bridge={bridge} inspectorSlots={pages.inspectorTabs} chatBlockSlots={pages.chatBlocks} focusTurn={shell.focusTurn} onFocused={shell.clearFocusedTurn} requestedInspect={requestedInspect} onInspectHandled={()=>setRequestedInspect(undefined)}/>:
+            app.route.page==='work'?<Room app={{...app,composerActions:bridge&&<>
+              <PageShortcuts app={app} bridge={bridge} pages={pages.pages} placement="composer"/>
+              <ExtensionTray key={app.session?.id} app={app} bridge={bridge} items={pages.actions}/>
+            </>}} bridge={bridge} inspectorSlots={pages.inspectorTabs} chatBlockSlots={pages.chatBlocks} focusTurn={shell.focusTurn} onFocused={shell.clearFocusedTurn} requestedInspect={requestedInspect} onInspectHandled={()=>setRequestedInspect(undefined)}/>:
             app.route.page==='plugin-pages'?<WorkspacePages app={app} bridge={bridge} {...pages}/>:WORK.has(app.route.page)?<WorkPage app={app}/>:
             TOOLS.has(app.route.page)?<ToolsPages app={app} bridge={bridge}/>:
             PARALLEL.has(app.route.page)?<ParallelPages app={app}/>:
@@ -347,6 +479,42 @@ export function NativeDesk({api,bridge}:{api:DeskApi;bridge?:TrustedModulePageBr
     </div>
     <ShellDialogs app={app} onRetry={()=>void shell.retryConnection()} issue={shell.loadError}/>
     {app.dialog&&COMPOSER_DIALOGS.has(app.dialog.kind)&&<Suspense fallback={null}><ComposerDialogs app={app}/></Suspense>}
+    {contextMenu&&(()=>{
+      const target=contextMenu.session;
+      const busy=target.status==='running'||target.status==='awaiting_approval';
+      const isArchived=target.status==='archived';
+      const isMirror=target.importMode==='mirror';
+      const isChild=Boolean(target.parentSessionId&&!target.forkMode);
+      return <div ref={contextMenuRef} className="hm-ctx-menu" role="menu" aria-label={`${target.title} 的操作菜单`}
+        style={{left:`${contextMenu.x}px`,top:`${contextMenu.y}px`}}>
+        <div className="hm-ctx-head"><strong>{target.title}</strong>{isChild&&<span className="hm-ctx-tag">子代理</span>}</div>
+        <button type="button" role="menuitem" className="hm-ctx-item" disabled={isMirror||isArchived}
+          title={isMirror?'镜像会话不支持修改工作目录':isArchived?'请先恢复归档会话':undefined}
+          onClick={()=>{setContextMenu(null);setDirDialogSession(target);}}>
+          <Icon name="folder" size={13}/><span>添加可执行目录…</span>
+        </button>
+        <button type="button" role="menuitem" className="hm-ctx-item" disabled={busy||!app.connected}
+          title={busy?'运行中或待审批的会话请先停止':undefined}
+          onClick={()=>{setContextMenu(null);void app.archiveSession?.(target.id,!isArchived);}}>
+          <Icon name="history" size={13}/><span>{isArchived?'恢复到项目栏':'归档会话'}</span>
+        </button>
+        <button type="button" role="menuitem" className="hm-ctx-item"
+          onClick={()=>{setContextMenu(null);go('archive-detail',target.id);}}>
+          <Icon name="paper" size={13}/><span>查看会话档案</span>
+        </button>
+        <div className="hm-ctx-sep" role="separator"/>
+        <button type="button" role="menuitem" className="hm-ctx-item is-danger" disabled={busy||!app.connected}
+          title={busy?'请先停止正在运行或等待审批的会话':undefined}
+          onClick={()=>{setContextMenu(null);void app.deleteSession?.(target.id);}}>
+          <Icon name="close" size={13}/><span>彻底删除会话</span>
+        </button>
+      </div>;
+    })()}
+    {dirDialogSession&&<ManagedDialog kind="session-dirs" title="附加可执行工作目录" description={`会话：${dirDialogSession.title}`}
+      onClose={()=>setDirDialogSession(null)}>
+      <EditDirectoriesPanel app={app} id={dirDialogSession.id} cwd={dirDialogSession.cwd} autoLoad/>
+      <div className="modal-actions"><button type="button" className="btn primary" data-initial onClick={()=>setDirDialogSession(null)}>完成</button></div>
+    </ManagedDialog>}
     {shell.confirmation&&<ManagedDialog kind="confirm" title={shell.confirmation.title} description={shell.confirmation.description}
       onClose={()=>shell.resolveConfirm(false)}>
       <div className="modal-actions"><button type="button" className="btn subtle" data-initial onClick={()=>shell.resolveConfirm(false)}>取消</button>

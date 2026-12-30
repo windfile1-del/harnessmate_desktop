@@ -1,5 +1,6 @@
 import { EditGrants } from './edit-grants.js';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import type {
   ApprovalAnnotationDto,
@@ -23,6 +24,7 @@ export interface ApprovalAnnotateContext {
   sessionId: string;
   workspaceId: string;
   cwd?: string;
+  additionalTrustedDirs?: readonly string[];
   kind: RuntimeRequestKind;
   toolName: string;
   toolKind: ToolKind;
@@ -283,7 +285,59 @@ function extractFilePaths(ctx: ApprovalAnnotateContext): string[] {
   return paths;
 }
 
-function detectOutOfWorkspacePath(filePaths: string[], cwd?: string): string | null {
+function isWithinDirectory(base: string, target: string): boolean {
+  const rel = path.relative(base, target);
+  return !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function isWithinTrustedAdditionalDir(resolvedTarget: string, additionalTrustedDirs?: readonly string[]): boolean {
+  if (!additionalTrustedDirs?.length) return false;
+  for (const rawBase of additionalTrustedDirs) {
+    if (!rawBase || !path.isAbsolute(rawBase)) continue;
+    const base = path.resolve(rawBase);
+    if (!isWithinDirectory(base, resolvedTarget)) continue;
+    try {
+      // Ensure the granted root and every existing ancestor along the target path
+      // resolve strictly inside the granted directory (defend against symlink/junction escapes).
+      const realBase = fs.realpathSync.native(base);
+      if (path.relative(realBase, base) !== '') continue;
+      let probe = resolvedTarget;
+      let safe = true;
+      while (true) {
+        const st = fs.lstatSync(probe, { throwIfNoEntry: false });
+        if (st) {
+          if (st.isSymbolicLink()) {
+            safe = false;
+            break;
+          }
+          const realProbe = fs.realpathSync.native(probe);
+          if (!isWithinDirectory(realBase, realProbe)) {
+            safe = false;
+            break;
+          }
+          break;
+        }
+        if (path.relative(base, probe) === '') break;
+        const parent = path.dirname(probe);
+        if (parent === probe) {
+          safe = false;
+          break;
+        }
+        probe = parent;
+      }
+      if (safe) return true;
+    } catch {
+      continue;
+    }
+  }
+  return false;
+}
+
+function detectOutOfWorkspacePath(
+  filePaths: string[],
+  cwd?: string,
+  additionalTrustedDirs?: readonly string[],
+): string | null {
   for (const raw of filePaths) {
     if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(raw)) {
       return raw;
@@ -291,8 +345,7 @@ function detectOutOfWorkspacePath(filePaths: string[], cwd?: string): string | n
     if (cwd && path.isAbsolute(raw)) {
       const resolvedCwd = path.resolve(cwd);
       const resolvedTarget = path.resolve(raw);
-      const rel = path.relative(resolvedCwd, resolvedTarget);
-      if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      if (!isWithinDirectory(resolvedCwd, resolvedTarget) && !isWithinTrustedAdditionalDir(resolvedTarget, additionalTrustedDirs)) {
         return raw;
       }
     }
@@ -429,8 +482,11 @@ export class ApprovalCenterService {
     const metaText = [commandText, ...filePaths].filter(Boolean).join('\n');
     const allText = [commandText, ...filePaths, ctx.diffPreview ?? ''].filter(Boolean).join('\n');
 
-    // Out-of-workspace path traversal check
-    const escapedPath = this.config.annotateOutsideWorkspace === false ? null : detectOutOfWorkspacePath(filePaths, ctx.cwd);
+    // Out-of-workspace path traversal check (primary cwd and verified additional trusted workspace directories)
+    const escapedPath =
+      this.config.annotateOutsideWorkspace === false
+        ? null
+        : detectOutOfWorkspacePath(filePaths, ctx.cwd, ctx.additionalTrustedDirs);
     if (escapedPath) {
       const readOnlyOutside = ctx.toolKind === 'file_read' || ctx.toolKind === 'search';
       annotations.push({

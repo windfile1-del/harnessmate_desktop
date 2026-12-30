@@ -524,7 +524,7 @@ describe('CodexAppServerAdapter (hm.adapter.codex) V2 & Offline NDJSON Replay', 
       await handle.sendTurn({ turnId: 'plan', text: 'plan' });
       await waitFor(() => events.some(e => e.type === 'turn.completed' && e.turnId === 'plan'));
       await handle.updateConfig({ permissionMode: 'auto' });
-      await handle.sendTurn({ turnId: 'execute', text: 'execute' });
+      await handle.sendTurn({ turnId: 'execute', text: 'execute', turnOptions: { serviceTier: 'default' } });
       await waitFor(() => events.some(e => e.type === 'turn.completed' && e.turnId === 'execute'));
       expect(events).toEqual(expect.arrayContaining([
         expect.objectContaining({ type: 'turn_block.ext', blockType: 'ext:codex.plan', status: 'running' }),
@@ -554,7 +554,10 @@ describe('CodexAppServerAdapter (hm.adapter.codex) V2 & Offline NDJSON Replay', 
         collaborationMode: { mode: 'plan', settings: { model: 'gpt-5.4' } } });
       expect(turns.at(-1)?.params).toMatchObject({ approvalPolicy: 'never',
         sandboxPolicy: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
+        serviceTierForTurn: 'default',
         collaborationMode: { mode: 'default', settings: { model: 'gpt-5.4' } } });
+      expect(turns.at(-1)?.params?.serviceTier).toBeUndefined();
+      expect(turns.at(-2)?.params?.serviceTier).toBe('fast');
       expect(recorded.some((r) => r.method === 'turn/steer')).toBe(true);
       expect(recorded.some((r) => r.method === 'thread/fork')).toBe(true);
       expect(recorded.find(r => r.method === 'review/start')?.params).toEqual({

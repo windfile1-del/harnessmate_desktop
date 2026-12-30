@@ -156,6 +156,69 @@ declare global {
     harnessMateBridge?: {
       daemonUrl?: string;
       pickDirectory: () => Promise<string | null>;
+      customizePlugin?: (action: string, id?: string, extra?: Record<string, unknown>) => Promise<{
+        id?: string; customized?: boolean; active?: boolean; directory?: string; watching?: boolean;
+        safeMode?: boolean; canRollback?: boolean; digest?: string; error?: string;
+        inboxDir?: string; cancelled?: boolean; archivedTo?: string;
+        busy?: boolean;
+        job?: { key: string; id: string; digest: string; state: string; error?: string; updatedAt: number };
+        hostBaseline?: {
+          hostVersion: string;
+          pluginApiVersion: string;
+          maxUiAssetBytes: number;
+          compatUiAssetBytes: number;
+          safeMode: boolean;
+          inboxDir: string;
+          defaultInboxDir: string;
+          isCustomDir: boolean;
+        };
+        packages?: Array<{
+          sourcePath: string;
+          directory: string;
+          name: string;
+          kind: 'update_bundle' | 'standalone';
+          format: 'dir' | 'zip';
+          status: 'ready' | 'up_to_date' | 'incompatible' | 'conflict' | 'invalid';
+          version: string;
+          notes?: string;
+          createdAt?: string | number;
+          targetHostVersion?: string;
+          pluginApiVersion?: string;
+          digest: string;
+          expected: string | null;
+          reviewId: string;
+          builtin: boolean;
+          executionMode?: string;
+          permissions: string[];
+          plugins: Array<{
+            id: string;
+            name?: string;
+            kind: 'builtin_update' | 'standalone';
+            status: 'ready' | 'up_to_date' | 'incompatible' | 'conflict' | 'invalid';
+            fromVersion?: string;
+            toVersion?: string;
+            fromDigest?: string;
+            baseDigest?: string;
+            liveDigest?: string | null;
+            toDigest?: string;
+            executionMode?: string;
+            maxAssetBytes?: number;
+            maxAssetPath?: string;
+            assetWarning?: string;
+            reason?: string;
+          }>;
+          warnings: string[];
+          reason?: string;
+          sizeBytes: number;
+          modifiedAt: number;
+          job?: { key: string; id: string; digest: string; state: string; error?: string; updatedAt: number };
+        }>;
+        readyCount?: number;
+        scannedAt?: number;
+      } | null>;
+      onPluginInboxChanged?: (
+        listener: (payload: { readyCount: number; scannedAt: number; inboxDir?: string }) => void,
+      ) => () => void;
       pluginLocalFolder?: (owner: string, method: string, data?: Record<string, unknown>) => Promise<unknown>;
       openExternal: (url: string) => Promise<void>;
       revealInFolder?: (targetPath: string) => Promise<{ ok: boolean; error?: string }>;
