@@ -1,0 +1,24 @@
+{
+  "id": "hm.plugin.personal-agent",
+  "version": "1.0.0",
+  "name": "个人 Agent · Mate",
+  "description": "独立长期会话、任务分派、定时唤醒、专属浏览器与手机同步。需本机信任。",
+  "apiVersion": 4,
+  "engines": {"pluginApi":"^4.0"},
+  "category": "workflow",
+  "executionMode": "in-process",
+  "main": "index.mjs",
+  "permissions": [],
+  "contributes": {
+    "slots": [
+      {
+        "slot": "workspace.pages",
+        "id": "personal-agent",
+        "title": "个人 Agent",
+        "ui": "ui/index.html",
+        "module": "ui/module.mjs",
+        "order": 5
+      }
+    ]
+  }
+}
