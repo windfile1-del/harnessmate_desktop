@@ -1,0 +1,78 @@
+import { fixture, wait, until } from './fixture.mjs'
+import { createRequire } from 'node:module'
+import { join } from 'node:path'
+import assert from 'node:assert/strict'
+const {chromium}=createRequire(import.meta.url)('playwright')
+const f=await fixture({tls:true,zip:process.argv[2]})
+let browser,d,m
+const capture=async(page,s)=>{if(page && process.env.HM_SCREEN_DIR)await page.screenshot({path:join(process.env.HM_SCREEN_DIR,s+'.png')})}
+const btn=(page,name)=>page.getByRole('button',{name,exact:true}).first()
+const click=(page,name)=>btn(page,name).click({timeout:14000})
+const text=(page,value)=>page.getByText(value,{exact:true}).first().waitFor({timeout:15000})
+const send=async(page,msg)=>{
+  await page.getByLabel('发消息给 Mate').fill(msg)
+  await click(page,'发送 ↑')
+}
+try {
+  browser=await chromium.launch({executablePath:process.env.HM_AGENT_BROWSER,headless:true,args:['--host-resolver-rules=MAP mate.test 127.0.0.1','--no-proxy-server','--disable-gpu']})
+  d=await browser.newPage({viewport:{width:1320,height:810}})
+  d.setDefaultTimeout(14000)
+  d.on('pageerror',e=>console.log('Desktop error',e.message.slice(0,180)))
+  await d.goto(f.url)
+  await click(d,'个人 Agent')
+  await click(d,'创建个人会话')
+  await send(d,'桌面先发')
+  await text(d,'回声 · "桌面先发"')
+  console.log('PASS V10 sidebar, setup, send on desktop')
+  await capture(d,'desktop')
+  await click(d,'管理')
+  await click(d,'生成手机二维码')
+  const link=await d.getByLabel('一次性配对链接').inputValue()
+  assert(link.startsWith('https://mate.test:'))
+  m=await browser.newPage({ignoreHTTPSErrors:true,viewport:{width:390,height:844},deviceScaleFactor:1,isMobile:true,hasTouch:true})
+  m.on('pageerror',e=>console.log('Mobile error',e.message.slice(0,180)))
+  const loopback=link.replace('mate.test','127.0.0.1')
+  await m.goto(loopback)
+  await text(m,'回声 · "桌面先发"')
+  assert(!m.url().includes('#'))
+  await click(d,'对话')
+  await send(m,'手机接着说')
+  await text(d,'回声 · "手机接着说"')
+  await text(m,'回声 · "手机接着说"')
+  await capture(m,'phone')
+  console.log('PASS scoped TLS mobile link, shared history and reply on both surfaces')
+  const third=await browser.newPage({ignoreHTTPSErrors:true})
+  await third.goto(loopback)
+  await text(third,'连接到你的电脑')
+  await third.close()
+  console.log('PASS single use QR link')
+  await m.context().setOffline(true)
+  await send(m,'断线后补发')
+  await wait(700)
+  await m.context().setOffline(false)
+  await m.reload()
+  await text(d,'回声 · "断线后补发"')
+  await text(m,'回声 · "断线后补发"')
+  assert.equal(f.calls.filter(t=>t.includes('当前用户目标 "断线后补发"')).length,1)
+  console.log('PASS reload and reconnect outbox exactly one dispatch')
+  await send(d,'HOLD')
+  await until(()=>f.calls.some(s=>s.includes('当前用户目标 "HOLD"')))
+  await click(m,'任务')
+  await click(m,'停止任务')
+  await text(m,'已取消')
+  await click(d,'任务')
+  await text(d,'已取消')
+  await capture(d,'tasks')
+  await click(d,'管理')
+  await click(d,'撤销')
+  await text(m,'连接到你的电脑')
+  console.log('PASS stop on phone, desktop task log, browser credential revocation')
+} catch(e) {
+  console.log('UI FAIL',String(e).replace(/#[\w-]{32,}/g,'#...').slice(0,800))
+  if(d) {
+    console.log((await d.locator('body').innerText()).slice(0,750))
+    await capture(d,'error')
+  }
+  if(m)await capture(m,'phone-error')
+  process.exitCode=1
+}finally{await browser?.close();await f.close()}

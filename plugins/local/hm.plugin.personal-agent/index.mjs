@@ -21,7 +21,7 @@ function who(req,db) {
     return 'device:'+id
   }
   onPhone(req)
-  const raw=(req.headers.cookie||'').split(/;\s*/).find(c=>c.startsWith(cookie+'='))?.slice(cookie.length+1)
+  const raw=req.headers['x-mate-link'] || (req.headers.cookie||'').split(/;\s*/).find(c=>c.startsWith(cookie+'='))?.slice(cookie.length+1)
   const link=raw && db.read(s=>s.tx.get('SELECT id FROM pa_links WHERE digest=? AND expiry>?',[hash(raw),Date.now()]))
   check(link,'需要重新扫码配对',401)
   return 'web:'+link.id
@@ -192,11 +192,13 @@ export function apply(ctx) {
     onPhone(req)
     check(invitation && Date.now()<invitation.expiry && hash(string(req.body.code,80))===invitation.digest,'邀请过期或已使用',401)
     const id=randomUUID(),raw=token()
+    const android=req.body.client==='android' && !req.headers.origin && !req.headers['sec-fetch-site']
     db.write(s=>{
       s.tx.run('DELETE FROM pa_links WHERE expiry<=?',[Date.now()])
-      s.tx.run('INSERT INTO pa_links VALUES(?,?,?,?)',[id,hash(raw),'手机网页 '+id.slice(0,6),Date.now()+30*86400000])
+      s.tx.run('INSERT INTO pa_links VALUES(?,?,?,?)',[id,hash(raw),(android?'Android ':'手机网页 ')+id.slice(0,6),Date.now()+30*86400000])
     })
     invitation=null
+    if(android)return {id,linkToken:raw}
     res.header('set-cookie',cookie+'='+raw+cookieOptions+2592000)
     return {id}
   })

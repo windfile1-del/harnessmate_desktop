@@ -92,6 +92,8 @@ export class Engine {
     const {profile,jobs}=this.db.read(s=>({profile:s.profile,jobs:s.jobs()}))
     if(!profile.home) return
     const seen=new Set()
+    // Reconcile active work first even when a newer command has a backdated due time.
+    jobs.sort((a,b)=>Number(!!b.request)-Number(!!a.request))
     for(const j of jobs) {
       const id=j.target.id
       if(j.due>Date.now() || j.state==='waiting' || seen.has(id)) continue
@@ -110,7 +112,7 @@ export class Engine {
         })
       }).finally(()=>this.inFlight.delete(id))
     }
-    if(!this.inFlight.has(profile.home.id)&&!this.mirroring && !jobs.some(j=>j.target.id===profile.home.id && j.state==='dispatching')) {
+    if(!this.inFlight.has(profile.home.id)&&!this.mirroring && !jobs.some(j=>j.target.id===profile.home.id && j.request && !j.turnId)) {
       this.mirroring=true
       this.mirror(profile).catch(e=>{if(!this.closed)this.lastError=note(e)}).finally(()=>{this.mirroring=false})
     }
@@ -121,7 +123,7 @@ export class Engine {
     const {events}=await this.data('listEvents',{sessionId:p.home.id,afterSeq:p.sourceSeq,limit:250})
     if(!events.length || this.closed) return
     this.db.write(s=>{
-      if(p.sourceSeq!==s.profile.sourceSeq || s.jobs().some(j=>j.target.id===p.home.id && j.state==='dispatching'))return
+      if(p.sourceSeq!==s.profile.sourceSeq || s.jobs().some(j=>j.target.id===p.home.id && j.request && !j.turnId))return
       for(const ev of events) {
         if(ev.seq<=p.sourceSeq||ev.payload?.parentToolUseId||!ev.payload?.text) continue
         if(!['message.user','message.assistant.completed'].includes(ev.type)) continue
@@ -141,7 +143,7 @@ export class Engine {
         if(Date.now()-j.updatedAt>30000) this.db.write(s=>this.finish(s,s.job(j.id),'uncertain','未查到回执，未自动重发，请核对原会话'))
         return
       }
-      if(!j.turnId) this.db.write(s=>this.record(s,s.job(j.id),receipt))
+      if(!j.turnId) this.db.write(s=>{const current=s.job(j.id);if(!current.turnId)this.record(s,current,receipt)})
       if(receipt.status==='running') {
         if(j.state==='stopping' && active?.turnId===receipt.turnId && active.requestId===requestId) {
           await this.runtime('interrupt',{sessionId:id,reason:'personal-agent-stop'})
@@ -186,14 +188,24 @@ export class Engine {
       return now.request
     })
     if(!request)return
+    // Some drivers settle sendTurn only after generation. The polling loop
+    // must remain free to interrupt the recorded turn in the meantime.
+    void this.dispatch(j,request).catch(e=>{if(!this.closed)this.lastError=note(e)})
+  }
+  async dispatch(j,request) {
+    const id=j.target.id
     try {
       const receipt=await this.runtime('sendTurn',request)
-      if(!this.closed)this.db.write(s=>this.record(s,s.job(j.id),receipt))
+      if(!this.closed)this.db.write(s=>{
+        const current=s.job(j.id)
+        if(current.request?.requestId===request.requestId && !current.turnId)this.record(s,current,receipt)
+      })
     } catch(e) {
       if(this.closed)return
       const status=await this.runtime('getTurnStatus',{sessionId:id,requestId:request.requestId})
       if(!this.closed)this.db.write(s=>{
         const now=s.job(j.id)
+        if(now.request?.requestId!==request.requestId || now.turnId)return
         if(status.receipt)this.record(s,now,status.receipt)
         else this.finish(s,now,e.status===409?'failed':'uncertain',note(e))
       })

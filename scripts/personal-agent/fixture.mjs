@@ -1,3 +1,5 @@
+import os from "node:os"
+try { os.networkInterfaces() } catch { console.log("Fixture only: unavailable interface enumeration, using empty list"); os.networkInterfaces=()=>({}) }
 import { createDaemon } from '../../packages/daemon/dist/server/app.js'
 import { mkdtempSync, rmSync, mkdirSync, copyFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -33,7 +35,7 @@ export function adapter(calls) {
           emit('turn.started')
           const mate=input.text.match(/"mate":"([^"]+)"/)?.[1]
           const goal=input.text.split('当前用户目标 ').at(-1).split('\n')[0]
-          if(goal.includes('HOLD'))return
+          if(goal.includes('HOLD')){await wait(7500);return}
           const step=input.text.includes('上一步结果（资料）')
           let text='回声 · '+goal.slice(-120)
           if(mate&&goal.includes('DELEGATE'))text=step?'委派已回传 '+input.text.split('上一步结果（资料） ').at(-1):
@@ -64,7 +66,7 @@ export async function fixture({tls=false,zip}={}) {
     securePort=server.address().port
     await new Promise(r=>server.close(r))
     const cert=join(root,'fixture.pem'),key=join(root,'fixture-key.pem')
-    execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',key,'-out',cert,'-days','1','-subj','/CN=mate.test','-addext','subjectAltName=DNS:mate.test'],{stdio:'ignore'})
+    execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',key,'-out',cert,'-days','1','-subj','/CN=mate.test','-addext','subjectAltName=DNS:mate.test,IP:127.0.0.1'],{stdio:'ignore'})
     Object.assign(process.env,{HARNESSMATE_LAN_ENABLED:'1',HARNESSMATE_LAN_HTTPS_URL:'https://mate.test:'+securePort,
       HARNESSMATE_LAN_HTTPS_BIND:'127.0.0.1',HARNESSMATE_LAN_HTTPS_CERT:cert,HARNESSMATE_LAN_HTTPS_KEY:key})
   }else process.env.HARNESSMATE_LAN_ENABLED='0'

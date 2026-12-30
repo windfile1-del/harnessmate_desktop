@@ -13,6 +13,7 @@
     "slots": [
       {
         "slot": "workspace.pages",
+        "key": "sidebar",
         "id": "personal-agent",
         "title": "个人 Agent",
         "ui": "ui/index.html",
