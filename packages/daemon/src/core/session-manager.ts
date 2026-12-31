@@ -1864,6 +1864,43 @@ export class SessionManager {
     return { count, status: handleInfo.pluginToolLease.discovered ? ('connected' as const) : ('configured' as const) };
   }
 
+  getModelToolActiveTurnId(sessionId: string): string | undefined {
+    return this.runtimeController?.getActiveTurnId(sessionId);
+  }
+
+  getModelPluginToolEvidence(session: Session, callerInstanceId: string): import('@harnessmate/plugin-api').PublicModelToolsEvidence {
+    const router=this.getModelToolRouter(session.id);
+    const owned=(router?.list(session)??[]).filter(tool=>tool.kind==='isolated'&&tool.instanceId===callerInstanceId);
+    const toolCount=owned.length;
+    const result=(status: import('@harnessmate/plugin-api').PublicModelToolsEvidence['status'], reason:string,
+      extra:Partial<import('@harnessmate/plugin-api').PublicModelToolsEvidence>={})=>({status,reason,toolCount,transport:'unknown' as const,
+      discoveredToolCount:0,imageResult:'unavailable' as const,modelImageUnderstanding:'unverified' as const,...extra});
+    const adapter=this.registry.get(session.harnessId);
+    if(!adapter)return result('unknown','driver_not_resolved');
+    if(!adapter.pluginMcpTransport)return result('unsupported','driver_has_no_session_mcp',{transport:'none'});
+    if(!toolCount)return result('none','plugin_tools_not_granted_or_registered');
+    const live=this.runtimeController?.getLiveHandleInfo(session.id,session.harnessId);
+    if(!live)return result('next_turn','no_live_driver_handle');
+    if(!live.pluginToolLease){
+      // If tool membership changed since that handle was created, this is a
+      // pending refresh rather than proof the newly requested setup failed.
+      if(live.pluginToolKey!==this.pluginToolKey(router,router?.list(session)??[]))return result('next_turn','tool_configuration_changed');
+      return result('unsupported','actual_session_mcp_not_attached',{transport:'none'});
+    }
+    const lease=live.pluginToolLease;
+    if(!this.pluginCapabilities?.isLeaseActive(lease))return result('next_turn','stale_session_mcp_lease');
+    const leased=this.pluginCapabilities.filterAuthorizedLeaseTools(lease,{workspaceId:session.workspaceId});
+    if(!owned.every(tool=>leased.some(candidate=>candidate.name===tool.name&&candidate.permission.digest===tool.permission.digest&&candidate.kind==='isolated'&&tool.kind==='isolated'&&candidate.runId===tool.runId)))
+      return result('next_turn','plugin_tools_not_in_current_lease');
+    const discoveredToolCount=owned.filter(t=>lease.discoveredToolNames?.has(t.name)).length;
+    const observed=owned.map(t=>lease.imageResponseAtByTool?.get(t.name)??0);
+    const lastImageResultAt=Math.max(0,...observed);
+    const transport=live.handle.pluginMcpDelivery ?? (adapter.pluginMcpTransport==='http'?'http':'unknown');
+    return result(discoveredToolCount>0||lastImageResultAt>0?'connected':'configured',discoveredToolCount>0?'tool_catalog_observed':lastImageResultAt>0?'tool_image_response_prepared':'awaiting_tool_discovery',{
+      transport,discoveredToolCount,imageResult:lastImageResultAt>0?'host_response_prepared':'not_observed',...(lastImageResultAt?{lastImageResultAt}:{})
+    });
+  }
+
   async runPluginAction(sessionId: string, req: RunPluginActionRequest): Promise<HarnessCommandResult> {
     return this.withSessionStartup(sessionId, async () => {
       const session = await this.getSessionAsync(sessionId);

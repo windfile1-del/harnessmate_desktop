@@ -1105,6 +1105,7 @@ export class CodexSessionHandle implements AdapterSessionHandle {
   }
 
   get pluginMcpAvailable(): boolean { return Boolean(this.config.pluginMcp); }
+  get pluginMcpDelivery(): 'http' | undefined { return this.pluginMcpAvailable ? 'http' : undefined; }
 
   isReusable(): boolean { return this.account?.generation === this.accountGeneration; }
 

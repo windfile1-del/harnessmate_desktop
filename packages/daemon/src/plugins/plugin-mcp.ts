@@ -11,6 +11,7 @@ import { isConsumerAgyTarget } from '../harnesses/agy/native/wiring/provenance.j
 import { AgyAdapter } from '../harnesses/agy/agy-driver.js';
 import type { HarnessRegistry } from '../harnesses/registry.js';
 import { isLoopbackAddress } from '../server/auth.js';
+import { encodeModelToolMcpResult } from '../plugin-host/model-tool-result.js';
 import { extractInteractionToolName, type ActionToolDescriptor } from './interaction/tools.js';
 import type { PluginCapabilities } from './plugin-capabilities.js';
 import type { PluginManager } from './plugin-manager.js';
@@ -538,7 +539,6 @@ export function registerPluginMcp(
       }
       case 'ping': return respond({});
       case 'tools/list': {
-        lease.discovered = true;
         const tools = (await capabilities.listLeaseTools(lease)).map(({ name, description, readOnly, inputSchema }) => ({
           name,
           description,
@@ -585,6 +585,8 @@ export function registerPluginMcp(
         if (shouldExposeOrchestratorTools(capabilities, opts.isOrchestratorEnabled)) {
           tools.push(...ORCHESTRATOR_MCP_DESCRIPTORS);
         }
+        lease.discovered = true;
+        lease.discoveredToolNames = new Set(tools.map(tool=>tool.name));
         return respond({ tools });
       }
       case 'tools/call': {
@@ -717,8 +719,14 @@ export function registerPluginMcp(
           }
         }
         try {
-          const text = await capabilities.dispatchLeaseTool(lease, call.data.name, call.data.arguments);
-          return respond({ content: [{ type: 'text', text }] });
+          const result = await capabilities.dispatchLeaseTool(lease, call.data.name, call.data.arguments);
+          // A plugin may return native image content; never stringify images into text.
+          const encoded = encodeModelToolMcpResult(result);
+          if (!capabilities.isLeaseActive(lease)) throw new Error('Model tool authorization changed; result withheld. Execution may have occurred.');
+          if (encoded.content.some(part=>part.type==='image') && lease.tools?.some(tool=>tool.name===call.data.name)) {
+            (lease.imageResponseAtByTool ??= new Map()).set(call.data.name,Date.now());
+          }
+          return respond(encoded);
         } catch (error) {
           return respond({ content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }], isError: true });
         }

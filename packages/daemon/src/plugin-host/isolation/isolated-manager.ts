@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { normalizeModelToolResult } from '../model-tool-result.js';
 import path from 'node:path';
 import {
   HARNESS_DRIVER_CONTRACT,
@@ -23,6 +24,7 @@ import {
   type PluginRouteRequest,
   type PluginRouteResponse,
   type PluginRuntimeSlotDescriptor,
+  type PublicModelToolResult,
   type PublicAdapterUsageLimitResult,
   type PublicCommandResult,
   type PublicHarnessDriverDescriptor,
@@ -149,6 +151,8 @@ export interface ActiveIsolatedPlugin {
 }
 
 export interface IsolatedManagerOptions {
+  /** Internal programmatic test dependency only. Never exposed via config or plugin RPC. */
+  testWebSocketConnect?: (url: URL) => import('ws').WebSocket;
   dataDirectory?: string;
   requestHost?: (request: { method?: string; path: string; body?: unknown }) => Promise<unknown>;
   authRegistry?: KernelAuthRegistry;
@@ -236,6 +240,7 @@ export class IsolatedPluginManager {
     }
     opts.host.setHandoffRedactor((input) => this.redactHandoff(input));
     this.router = new IsolatedPluginRpcRouter({
+      testWebSocketConnect: opts.testWebSocketConnect,
       requestHost: async (instanceId, runId, request) => {
         const active = this.active.get(instanceId);
         if (!active || active.runId !== runId || !active.trustedLocal) {
@@ -410,6 +415,7 @@ export class IsolatedPluginManager {
           leaseId,
           nativeSessionId: handle.nativeSessionId ?? null,
           pluginMcpAvailable: handle.pluginMcpAvailable ?? false,
+          pluginMcpDelivery: handle.pluginMcpDelivery,
           supportsSteer: typeof handle.steerTurn === 'function',
           supportsInjectContext: typeof handle.injectContext === 'function',
         };
@@ -1003,7 +1009,7 @@ export class IsolatedPluginManager {
     input: Record<string, unknown>,
     meta: { sessionId: string; workspaceId: string },
     instanceId?: string,
-  ): Promise<string> {
+  ): Promise<PublicModelToolResult> {
     const entry = this.active.get(instanceId ?? pluginId);
     if (!entry || entry.runId !== expectedRunId) {
       throw new PluginApiError('E_STALE_RUN', '插件工具所属实例已重启或卸载');
@@ -1015,7 +1021,7 @@ export class IsolatedPluginManager {
       ISOLATED_TIMEOUTS.tool,
       expectedRunId,
     );
-    return typeof result === 'string' ? result : JSON.stringify(result);
+    return normalizeModelToolResult(result);
   }
 
   async collectHandoffSections(event: HandoffComposeEvent): Promise<Array<{ id: string; source: string; order: number; text: string }>> {
@@ -1526,6 +1532,7 @@ export class IsolatedPluginManager {
         const created = await entry.process.call<{
           nativeSessionId?: string | null;
           pluginMcpAvailable?: boolean;
+          pluginMcpDelivery?: 'http' | 'stdio';
           supportsInjectContext?: boolean;
         }>(
           'host.driver.createSession',
@@ -1547,6 +1554,7 @@ export class IsolatedPluginManager {
             return sessionEntry.nativeSessionId;
           },
           pluginMcpAvailable: created?.pluginMcpAvailable ?? false,
+          pluginMcpDelivery: created?.pluginMcpDelivery==='http'||created?.pluginMcpDelivery==='stdio'?created.pluginMcpDelivery:undefined,
           sendTurn: async (input: TurnInput) => {
             const { contextSync, ...rest } = input;
             const sanitizedContextSync = contextSync

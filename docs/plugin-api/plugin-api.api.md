@@ -31,12 +31,25 @@ export interface PublicSession {
     createdAt: number;
     updatedAt: number;
 }
+/** Evidence for the current plugin's own tools in the actual bound session.
+ * Image response prepared is a host-transport fact, not model comprehension. */
+export interface PublicModelToolsEvidence {
+    status: 'none' | 'unsupported' | 'next_turn' | 'configured' | 'connected' | 'unknown';
+    transport: 'http' | 'stdio' | 'unknown' | 'none';
+    toolCount: number;
+    discoveredToolCount: number;
+    imageResult: 'unavailable' | 'not_observed' | 'host_response_prepared';
+    lastImageResultAt?: number;
+    modelImageUnderstanding: 'unverified';
+    reason: string;
+}
 export interface PublicSessionCapabilities {
     harnessId: string;
     harnessKind: string;
     supportsAttachments: boolean;
     supportsNativeCommands: boolean;
     supportsModelTools: boolean;
+    modelToolsEvidence?: PublicModelToolsEvidence;
 }
 export interface PublicTaskLedger {
     sessionId: string;
@@ -104,6 +117,21 @@ export type PublicCommandResult = {
 } | {
     kind: 'none';
 };
+/** Opt-in `tools.model.content.v1` results. Only inline bounded PNG/JPEG images
+ * and plain text are supported; no resource links, file paths or external URLs. */
+export type PublicModelToolContent = {
+    type: 'text';
+    text: string;
+} | {
+    type: 'image';
+    mimeType: 'image/png' | 'image/jpeg';
+    data: string;
+};
+export interface PublicModelToolContentResult {
+    content: PublicModelToolContent[];
+    isError?: boolean;
+}
+export type PublicModelToolResult = string | PublicModelToolContentResult;
 export interface PublicModelTool {
     name: string;
     description: string;
@@ -112,7 +140,7 @@ export interface PublicModelTool {
     handler: (input: Record<string, unknown>, meta: {
         sessionId: string;
         workspaceId: string;
-    }) => Promise<string> | string;
+    }) => Promise<PublicModelToolResult> | PublicModelToolResult;
 }
 export interface PublicFsEntry {
     name: string;
@@ -137,6 +165,28 @@ export interface PublicNetResponse {
     ok: boolean;
     headers: Record<string, string>;
     body: string;
+}
+/** Scoped WSS connection; feature `net.websocket.v1`. A concrete owning session
+ * and workspace, the destination-domain grant and current run are mandatory. */
+export interface PublicNetWebSocketInit {
+    workspaceId: string;
+    sessionId: string;
+    maxDurationMs?: number;
+}
+export type PublicNetWebSocketReceive = {
+    type: 'message';
+    data: string;
+} | {
+    type: 'idle';
+} | {
+    type: 'closed';
+    code: number;
+};
+export interface PublicNetWebSocketHandle {
+    readonly socketId: string;
+    send(message: string): Promise<void>;
+    receive(waitMs?: number): Promise<PublicNetWebSocketReceive>;
+    close(): Promise<void>;
 }
 export interface PublicNetStreamInit {
     method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -582,6 +632,7 @@ export interface PublicAdapterUsageLimitResult {
 export interface PluginHarnessSessionHandle {
     readonly nativeSessionId?: string | null;
     readonly pluginMcpAvailable?: boolean;
+    readonly pluginMcpDelivery?: 'http' | 'stdio';
     sendTurn(input: PublicDriverTurnInput): Promise<{
         driverUsed?: PublicContextInjectionDriver;
     } | void>;
@@ -1523,6 +1574,7 @@ export interface IsolatedPluginContextV5 extends IsolatedPluginContext {
     };
     readonly net: IsolatedPluginContext['net'] & {
         openStream(url: string, init?: PublicNetStreamInit): Promise<PublicNetStreamHandle>;
+        openWebSocket?(url: string, init: PublicNetWebSocketInit): Promise<PublicNetWebSocketHandle>;
     };
     readonly secrets: {
         resolve(secretRef: string): Promise<string | null>;
@@ -1745,7 +1797,7 @@ import type { PluginRuntimeSlotDescriptor } from './slots.js';
 export declare const PLUGIN_RPC_PROTOCOL_VERSION = 1;
 export declare const HOST_FEATURES_V5: readonly ["harness.driver.v2", "runtime.spawnCli", "handoff.protocol.v2", "sessions.items.read", "sessions.fork", "ui.slots.v5"];
 export type HostFeatureV5 = typeof HOST_FEATURES_V5[number];
-export declare const HOST_SUPPORTED_FEATURES: readonly ["rpc.v1", "isolation.process", "services.third-party", "permissions.v4", "handoff.compose", "handoff.shouldOffer", "approvals.annotate", "tools.model", "commands.v4", "storage.kv", "fs.workspace", "net.fetch", "ui.slots", "harness.driver.v2", "runtime.spawnCli", "handoff.protocol.v2", "sessions.items.read", "sessions.fork", "ui.slots.v5", "ui.workspace.pages", "runtime.trustedLocal", "runtime.requestHost", "peer.assembly.v1", "desktop.view.v1", "plugin.routes.v1", "approval.policy.v1", "auth.provider.v1", "sql.shared.v1", "remote.access.v1", "ui.filePreview.v1"];
+export declare const HOST_SUPPORTED_FEATURES: readonly ["rpc.v1", "isolation.process", "services.third-party", "permissions.v4", "handoff.compose", "handoff.shouldOffer", "approvals.annotate", "tools.model", "tools.model.content.v1", "sessions.model-tools.evidence.v1", "session.orchestration.plugin-owned.v1", "commands.v4", "storage.kv", "fs.workspace", "net.fetch", "net.websocket.v1", "ui.slots", "harness.driver.v2", "runtime.spawnCli", "handoff.protocol.v2", "sessions.items.read", "sessions.fork", "ui.slots.v5", "ui.workspace.pages", "runtime.trustedLocal", "runtime.requestHost", "peer.assembly.v1", "desktop.view.v1", "plugin.routes.v1", "approval.policy.v1", "auth.provider.v1", "sql.shared.v1", "remote.access.v1", "ui.filePreview.v1"];
 export type HostSupportedFeature = typeof HOST_SUPPORTED_FEATURES[number];
 export interface PluginHandshakeRequest {
     trustedLocal?: boolean;

@@ -1095,6 +1095,7 @@ export interface AcpSessionRuntimeOptions {
 
 export class AcpSessionHandle implements AdapterSessionHandle {
   pluginMcpAvailable = false;
+  pluginMcpDelivery: 'http' | 'stdio' | undefined;
   private readonly listeners = new Set<(event: NormalizedAdapterEvent) => void>();
   private readonly earlyBuffer: NormalizedAdapterEvent[] = [];
   private readonly rpc: StdioJsonRpcClient;
@@ -1307,6 +1308,7 @@ export class AcpSessionHandle implements AdapterSessionHandle {
       headers: [{ name: 'Authorization', value: `Bearer ${mcp.token}` }],
     } : pluginMcpStdioConfig(mcp));
     this.pluginMcpAvailable = Boolean(server);
+    this.pluginMcpDelivery = server ? (initRes?.agentCapabilities?.mcpCapabilities?.http ? 'http' : 'stdio') : undefined;
     const requestSession = async (method: string, params: Record<string, unknown>) => {
       const callMethod = async (callParams: Record<string, unknown>) => {
         if (method === 'session/load') {
@@ -1344,6 +1346,7 @@ export class AcpSessionHandle implements AdapterSessionHandle {
             throw err;
           }
           this.pluginMcpAvailable = false;
+          this.pluginMcpDelivery = undefined;
           this.emit({ type: 'diagnostic.log', level: 'warn', stream: 'protocol', message: 'ACP 无法挂载会话插件工具，使用原会话能力重试' });
         }
       }
@@ -2991,10 +2994,43 @@ export function pickAcpOption(
     ? options.find((option) => typeof option?.optionId === 'string') : undefined;
 }
 
+// ACP agents can report native MCP results in rawOutput. Keep image bytes in
+// the agent's actual tool response, but never duplicate those bytes into the
+// host's textual timeline or session handoff. Ordinary textual results retain
+// their existing representation.
+function stringifyAcpToolOutput(value: unknown): { text: string; imageOmitted: boolean } {
+  let imageOmitted = false;
+  const text = JSON.stringify(value, (_key, item) => {
+    if (item && typeof item === 'object' &&
+        (item.type === 'image' || item.type === 'input_image') &&
+        (typeof item.data === 'string' || typeof item.image_url === 'string' || item.source)) {
+      imageOmitted = true;
+      return { type: item.type, ...(typeof item.mimeType === 'string' ? { mimeType: item.mimeType } : {}), omitted: true };
+    }
+    if (typeof item === 'string' && /^data:image\/[^;,]+;base64,[A-Za-z0-9+/=]+$/.test(item)) {
+      imageOmitted = true;
+      return '[image omitted from timeline]';
+    }
+    return item;
+  }, 2);
+  return { text, imageOmitted };
+}
+
 export function extractAcpToolOutput(obj: Record<string, unknown>): string | undefined {
-  if (typeof obj.rawOutput === 'string') return obj.rawOutput;
+  if (typeof obj.rawOutput === 'string') {
+    const raw = obj.rawOutput;
+    if (/^data:image\/[^;,]+;base64,[A-Za-z0-9+/=]+$/.test(raw)) return '[image omitted from timeline]';
+    // Some drivers report the already serialized MCP result instead of its object.
+    if (/^\s*[\[{]/.test(raw) && raw.length <= 4 * 1024 * 1024) {
+      try {
+        const redacted = stringifyAcpToolOutput(JSON.parse(raw));
+        if (redacted.imageOmitted) return redacted.text;
+      } catch { /* ordinary non-JSON tool output */ }
+    }
+    return raw;
+  }
   if (obj.rawOutput && typeof obj.rawOutput === 'object') {
-    return JSON.stringify(obj.rawOutput, null, 2);
+    return stringifyAcpToolOutput(obj.rawOutput).text;
   }
   if (Array.isArray(obj.content)) {
     const chunks = obj.content

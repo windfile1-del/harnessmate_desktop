@@ -204,6 +204,7 @@ export type NormalizedAdapterEvent =
 export interface AdapterSessionHandle {
   readonly nativeSessionId: string | null;
   readonly pluginMcpAvailable?: boolean;
+  readonly pluginMcpDelivery?: 'http' | 'stdio';
   isReusable?(): boolean;
   /** Reserve the current connection through context injection and turn dispatch. */
   acquireTurnDispatch?(): () => void;

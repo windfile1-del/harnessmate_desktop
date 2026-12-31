@@ -27,6 +27,7 @@ const STATIC_PERMISSION_META: Record<string, PermissionMeta> = {
   'session:send': { description: '准备一轮待用户确认发送的对话', risk: 'medium', scope: 'workspace' },
   'session:fork': { description: '基于现有会话分叉创建新会话', risk: 'medium', scope: 'workspace' },
   'session:switch': { description: '切换会话的活跃 Harness 实例', risk: 'medium', scope: 'workspace' },
+  'session:delegate': { description: '通过已授权工作区的编排器发起实际模型子任务并管理本插件运行创建的任务（可能消耗模型额度）', risk: 'high', scope: 'workspace' },
   'session:orchestrate': { description: '向会话时间线写入系统通知与编排状态', risk: 'medium', scope: 'workspace' },
   'composer:suggest': { description: '向输入区提议文本或附加块', risk: 'low', scope: 'workspace' },
   'handoff:section': { description: '向交接快照追加用户侧上下文段落', risk: 'low', scope: 'workspace' },

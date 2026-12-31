@@ -791,6 +791,7 @@ function isClaudeToolInputObject(input: unknown): input is Record<string, unknow
 
 export class ClaudeSessionHandle implements AdapterSessionHandle {
   get pluginMcpAvailable(): boolean { return Boolean(this.config.pluginMcp); }
+  get pluginMcpDelivery(): 'http' | undefined { return this.pluginMcpAvailable ? 'http' : undefined; }
   private readonly listeners = new Set<(event: NormalizedAdapterEvent) => void>();
   private readonly earlyBuffer: NormalizedAdapterEvent[] = [];
   private readonly parser: ResilientJsonLineParser;

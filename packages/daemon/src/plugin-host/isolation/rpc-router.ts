@@ -27,6 +27,7 @@ import {
   type PublicNetStreamInit,
   type PublicSession,
   type PublicSessionCapabilities,
+  type PublicModelToolsEvidence,
   type PublicSessionNotice,
   type PublicTaskLedger,
   type PublicTaskLedgerAppend,
@@ -52,6 +53,7 @@ import {
   type TurnBlockRecord,
   type Workspace,
 } from '@harnessmate/protocol';
+import type { SessionManager } from '../../core/session-manager.js';
 import type { ContextCompiler } from '../../core/context-compiler.js';
 import type { TaskLedgerService } from '../../core/task-ledger-service.js';
 import type { KernelDatabase } from '../../db/kernel-db.js';
@@ -62,6 +64,7 @@ import { GLOBAL_WORKSPACE_SCOPE, type PluginPermissionService } from '../permiss
 import type { PluginHost } from '../runtime/lifecycle.js';
 import { toPluginEvent } from '../runtime/map-event.js';
 import type { CliProcessManager } from './cli-process-manager.js';
+import { ScopedWebSocketManager } from './scoped-websocket.js';
 import { parseSecretNamespace, type PluginSecretStore } from './plugin-secrets.js';
 
 const MAX_FS_BYTES = 2 * 1024 * 1024;
@@ -84,6 +87,8 @@ export interface PluginLogEntry {
 }
 
 export interface PluginRouterDeps {
+  /** Internal programmatic test dependency only. Never exposed via config or plugin RPC. */
+  testWebSocketConnect?: (url: URL) => import('ws').WebSocket;
   requestHost?: (instanceId: string, runId: string, request: { method?: string; path: string; body?: unknown }) => Promise<unknown>;
   kernelDb: KernelDatabase;
   host: PluginHost;
@@ -111,6 +116,7 @@ export interface PluginRouterDeps {
     leaseId: string;
     nativeSessionId: string | null;
     pluginMcpAvailable: boolean;
+    pluginMcpDelivery?: 'http' | 'stdio';
     supportsSteer: boolean;
     supportsInjectContext: boolean;
   }>;
@@ -289,13 +295,29 @@ export class IsolatedPluginRpcRouter {
   private readonly pendingSuggestions = new Map<string, Array<{ pluginId: string; suggestion: PublicComposerSuggestion; createdAt: number }>>();
   private readonly preparedTurns = new Map<string, Array<{ pluginId: string; text: string; parts?: Array<{ label: string; text: string }>; createdAt: number }>>();
   private readonly activeNetStreams = new Map<string, { pluginId: string; runId: string; controller: AbortController }>();
+  private readonly webSockets: ScopedWebSocketManager;
+  private readonly orchestrationClaims = new Map<string, { instanceId: string; runId: string; parentId: string; providerId: string }>();
   private readonly peerSnapshots = new Map<string, { instanceId: string; runId: string; workspaceId?: string }>();
   readonly notifications: Array<{ pluginId: string; title: string; body?: string; level: string; timestamp: number }> = [];
   readonly clipboardWrites: Array<{ pluginId: string; text: string; timestamp: number }> = [];
 
-  constructor(private readonly deps: PluginRouterDeps) {}
+  constructor(private readonly deps: PluginRouterDeps) {
+    this.webSockets = new ScopedWebSocketManager({
+      connect: deps.testWebSocketConnect,
+      isCurrent: scope => this.deps.isCurrentRun(scope.instanceId,scope.runId),
+      authorize: async scope => {
+        const plugin = this.deps.getPluginInfo(scope.instanceId) ?? this.deps.getPluginInfo(scope.pluginId);
+        if (!plugin || !this.deps.isCurrentRun(scope.instanceId,scope.runId)) return false;
+        const session = await this.getSessionOrThrow(scope.sessionId);
+        return session.workspaceId === scope.workspaceId && session.status !== 'archived' &&
+          this.deps.permissions.isGranted(plugin,'session:read',scope.workspaceId) &&
+          this.deps.permissions.isGranted(plugin,`net:${scope.host}`,scope.workspaceId);
+      },
+    });
+  }
 
   abortNetStreamsForRun(pluginId: string, runId?: string): void {
+    this.webSockets.abortRun(pluginId,runId);
     for (const [streamId, entry] of [...this.activeNetStreams.entries()]) {
       if (entry.pluginId === pluginId && (!runId || entry.runId === runId)) {
         this.activeNetStreams.delete(streamId);
@@ -305,6 +327,7 @@ export class IsolatedPluginRpcRouter {
   }
 
   abortAllNetStreams(): void {
+    this.webSockets.abortAll();
     for (const [streamId, entry] of [...this.activeNetStreams.entries()]) {
       this.activeNetStreams.delete(streamId);
       try { entry.controller.abort(); } catch {}
@@ -416,6 +439,101 @@ export class IsolatedPluginRpcRouter {
       throw new PluginApiError('E_PERMISSION_DENIED', '该服务或方法不对插件开放');
     }
     if (!requiresResourcePeerAuthorization(contract) || plugin.builtin) return target;
+    // Public plugins may coordinate a specifically authorized parent session.
+    // Keep this allowlist separate from raw resource peers: never expose
+    // merge/worktree cleanup, approval decisions, or unscoped subagent reads.
+    if (contract === PEER_CONTRACTS.sessionOrchestration) {
+      const scopedMethods = new Set(['delegateTask', 'listSubagents', 'getSubagentResult', 'stopSubagent']);
+      if (!scopedMethods.has(method) || args.length !== 1 || !args[0] || typeof args[0] !== 'object' || Array.isArray(args[0])) {
+        throw new PluginApiError('E_PERMISSION_DENIED', '仅公开受已授权父会话约束的委派、列表、结果和停止操作');
+      }
+      const req = args[0] as Record<string, unknown>;
+      const byParent = method === 'delegateTask' || method === 'listSubagents';
+      if (method !== 'delegateTask') {
+        const fields = method === 'listSubagents' ? ['parentSessionId','cohortId','status']
+          : method === 'stopSubagent' ? ['subagentId','reason'] : ['subagentId'];
+        if (Object.keys(req).some(k=>!fields.includes(k)) || (req.reason !== undefined && (typeof req.reason!=='string' || req.reason.length>500))) {
+          throw new PluginApiError('E_INVALID_INPUT','编排查询或取消参数不在公开范围内');
+        }
+      }
+      const parentId = byParent ? this.readOptionalString(req.parentSessionId) : target.sessionId;
+      if (!parentId || (target.sessionId && target.sessionId !== parentId)) {
+        throw new PluginApiError('E_PERMISSION_DENIED', '委派操作需要相符的父会话范围');
+      }
+      const { session } = await this.resolveSessionWithProvider(parentId);
+      if (target.workspaceId && target.workspaceId !== session.workspaceId) {
+        throw new PluginApiError('E_PERMISSION_DENIED', '父会话工作区范围不符');
+      }
+      this.assertSessionRead(plugin, session.workspaceId);
+      this.deps.permissions.assertGranted(plugin, 'session:orchestrate', session.workspaceId);
+      this.deps.permissions.assertGranted(plugin, 'session:delegate', session.workspaceId);
+      if (method === 'delegateTask') {
+        this.deps.permissions.assertGranted(plugin, 'session:send', session.workspaceId);
+        const allowed = new Set(['parentSessionId','targetInstanceId','roleTitle','prompt','cohortId','isolation','requestedApprovalPolicy','model','timeoutMs']);
+        const str = (v: unknown, max: number) => typeof v === 'string' && v.trim().length > 0 && v.length <= max;
+        if (Object.keys(req).some(k => !allowed.has(k)) || !str(req.targetInstanceId, 160) || !str(req.roleTitle, 80)
+          || !str(req.prompt, 8000) || !['read_only','shared_write'].includes(String(req.isolation))
+          || !['manual','plan'].includes(String(req.requestedApprovalPolicy))
+          || (req.model !== undefined && req.model !== null && !str(req.model, 160))
+          || (req.timeoutMs !== undefined && (!Number.isInteger(req.timeoutMs) || Number(req.timeoutMs) < 1000 || Number(req.timeoutMs) > 900000))) {
+          throw new PluginApiError('E_INVALID_INPUT', '外部委派必须明确限定任务、只读或手动审批共享工作区、以及有限超时');
+        }
+      }
+      const resolution = this.resolveServiceWithFallback(contract, {
+        callerInstanceId: callerId, sessionId: session.id, workspaceId: session.workspaceId,
+        allowSingleCandidate: true,
+      });
+      if (resolution.status !== 'ready' || (target.explicitInstanceId && target.explicitInstanceId !== resolution.instanceId)) {
+        throw new PluginApiError('E_PERMISSION_DENIED', '编排服务不可用或提供者与父会话绑定不符');
+      }
+      const service = this.deps.host.getServiceByInstance<{
+        listSubagents(p: { parentSessionId: string; cohortId?: string }): Promise<{ ok: boolean; value?: { subagents?: Array<Record<string, unknown>> } }>;
+      }>(resolution.instanceId, contract);
+      const ownsClaim = (claim: { instanceId: string; runId: string; parentId: string; providerId: string } | undefined) =>
+        !!claim && claim.instanceId === callerId && claim.runId === runId && claim.parentId === session.id && claim.providerId === resolution.instanceId;
+      const cohortKey = (cohortId: string) => session.id + '\u0000' + cohortId;
+      if (method === 'delegateTask' || method === 'listSubagents') {
+        const cohortId = this.readOptionalString(req.cohortId);
+        if (!cohortId || !/^[a-zA-Z0-9_.:-]{16,128}$/.test(cohortId)) {
+          throw new PluginApiError('E_INVALID_INPUT', '外部插件必须使用唯一 cohortId，不能列出其它编排任务');
+        }
+        const key = cohortKey(cohortId);
+        if (method === 'delegateTask') {
+          // Reserve before querying so parallel calls cannot submit the same
+          // cohort twice or take over another plugin's in-flight delegation.
+          for (const [oldKey, claim] of this.orchestrationClaims) {
+            if (!this.deps.isCurrentRun(claim.instanceId, claim.runId)) this.orchestrationClaims.delete(oldKey);
+          }
+          if (this.orchestrationClaims.has(key) || this.orchestrationClaims.size >= 512) {
+            throw new PluginApiError('E_CONFLICT', '委派 cohort 已存在或达到本次宿主运行的上限');
+          }
+          this.orchestrationClaims.set(key, { instanceId: callerId, runId, parentId: session.id, providerId: resolution.instanceId });
+          const existing = await service?.listSubagents({ parentSessionId: session.id, cohortId });
+          if (!existing?.ok || existing.value?.subagents?.length) {
+            this.orchestrationClaims.delete(key);
+            throw new PluginApiError('E_PERMISSION_DENIED', '委派 cohort 已存在或无法验证为空');
+          }
+        } else if (!ownsClaim(this.orchestrationClaims.get(key))) {
+          throw new PluginApiError('E_PERMISSION_DENIED', '该 cohort 不属于当前插件运行');
+        }
+      } else {
+        const subagentId = this.readOptionalString(req.subagentId);
+        if (!subagentId) throw new PluginApiError('E_INVALID_INPUT', '缺少子任务标识');
+        const list = await service?.listSubagents({ parentSessionId: session.id });
+        const member = list?.ok && list.value?.subagents?.find(run => run.subagentId === subagentId && run.parentSessionId === session.id);
+        if (!member || typeof member.cohortId !== 'string' || !ownsClaim(this.orchestrationClaims.get(cohortKey(member.cohortId)))) {
+          throw new PluginApiError('E_PERMISSION_DENIED', '该子任务不属于当前插件运行与指定父会话');
+        }
+      }
+      // Recheck after the awaited provider lookup. A revoked run or grant
+      // cannot use a previously computed scope to reach a side effect.
+      if (!this.deps.isCurrentRun(callerId, runId)) throw new PluginApiError('E_STALE_RUN','插件运行已过期');
+      this.assertSessionRead(plugin, session.workspaceId);
+      this.deps.permissions.assertGranted(plugin, 'session:orchestrate', session.workspaceId);
+      this.deps.permissions.assertGranted(plugin, 'session:delegate', session.workspaceId);
+      if (method === 'delegateTask') this.deps.permissions.assertGranted(plugin, 'session:send', session.workspaceId);
+      return { sessionId: session.id, workspaceId: session.workspaceId, explicitInstanceId: resolution.instanceId };
+    }
     if (!isSessionDataPeer(contract)) {
       throw new PluginApiError('E_PERMISSION_DENIED', '资源服务必须通过带权限校验的 SDK 方法访问');
     }
@@ -733,6 +851,22 @@ export class IsolatedPluginRpcRouter {
             throw new PluginApiError('E_SERVICE_UNAVAILABLE', `服务 ${contract}.${fnName} 不存在`);
           }
           const result = await fn(...args);
+          if (contract === PEER_CONTRACTS.sessionOrchestration && !plugin.builtin) {
+            const request = args[0] as Record<string, unknown>;
+            const wrapped = result as {ok?: boolean; value?: { subagent?: Record<string,unknown>; subagents?: Array<Record<string,unknown>> }};
+            if (wrapped?.ok && fnName === 'listSubagents') {
+              const members = wrapped.value?.subagents;
+              return { ok:true, value:{ subagents:(Array.isArray(members)?members:[]).filter(item => item.parentSessionId===authorized.sessionId && item.cohortId===request.cohortId) } };
+            }
+            if (wrapped?.ok) {
+              const item = wrapped.value?.subagent;
+              if (!item || item.parentSessionId !== authorized.sessionId ||
+                (fnName==='delegateTask' ? item.cohortId!==request.cohortId || item.targetInstanceId!==request.targetInstanceId
+                  : item.subagentId!==request.subagentId)) {
+                throw new PluginApiError('E_PERMISSION_DENIED','编排返回结果与已授权父会话不符');
+              }
+            }
+          }
           if (authorized.snapshot) {
             this.rememberPeerSnapshot(result, resolution.instanceId, meta.runId, authorized.workspaceId);
           }
@@ -889,6 +1023,10 @@ export class IsolatedPluginRpcRouter {
           driverId: session.harnessKind,
         });
         const adapter = resolved?.adapter;
+        const manager=this.deps.host.get<SessionManager>('session.manager.internal');
+        const evidence: PublicModelToolsEvidence = manager?.getModelPluginToolEvidence?.(session,instanceId) ?? {
+          status:'unknown',transport:'unknown',toolCount:0,discoveredToolCount:0,imageResult:'unavailable',modelImageUnderstanding:'unverified',reason:'session_runtime_evidence_unavailable',
+        };
         const caps: PublicSessionCapabilities = {
           harnessId: session.harnessId,
           harnessKind: session.harnessKind,
@@ -897,9 +1035,9 @@ export class IsolatedPluginRpcRouter {
             this.deps.host.get('native-commands')
             && (adapter?.supportedCommands?.some((c) => c.supported) ?? (adapter?.capabilitiesV2?.nativeCommands?.length ?? 0) > 0),
           ),
-          supportsModelTools: Boolean(
-            adapter?.pluginMcpTransport
-            ?? (
+          modelToolsEvidence:evidence,
+          supportsModelTools: evidence.status==='unsupported' ? false : Boolean(
+            adapter ? adapter.pluginMcpTransport : (
               session.harnessKind === 'codex' ||
               session.harnessKind === 'claude' ||
               session.harnessKind === 'agy' ||
@@ -1619,6 +1757,29 @@ export class IsolatedPluginRpcRouter {
         } finally {
           clearTimeout(timer);
         }
+      }
+
+      case 'net.websocket.open': {
+        const init = params.init as {workspaceId?: unknown;sessionId?: unknown;maxDurationMs?:unknown} | null | undefined;
+        if (!init || typeof init.workspaceId !== 'string' || typeof init.sessionId !== 'string' ||
+            (init.maxDurationMs !== undefined && typeof init.maxDurationMs !== 'number')) {
+          throw new PluginApiError('E_INVALID_INPUT','WebSocket requires a scoped workspace and session.');
+        }
+        return this.webSockets.open(params.url,{instanceId,runId:meta.runId,pluginId:meta.pluginId},{
+          workspaceId:init.workspaceId,sessionId:init.sessionId,maxDurationMs:init.maxDurationMs as number | undefined,
+        });
+      }
+      case 'net.websocket.send': {
+        await this.webSockets.send(params.socketId,{instanceId,runId:meta.runId,pluginId:meta.pluginId},params.message);
+        return {ok:true};
+      }
+      case 'net.websocket.receive': {
+        if(params.waitMs!==undefined&&typeof params.waitMs!=='number')throw new PluginApiError('E_INVALID_INPUT','Invalid WebSocket receive wait.');
+        return this.webSockets.receive(params.socketId,{instanceId,runId:meta.runId,pluginId:meta.pluginId},params.waitMs as number|undefined);
+      }
+      case 'net.websocket.close': {
+        this.webSockets.close(params.socketId,{instanceId,runId:meta.runId,pluginId:meta.pluginId});
+        return {ok:true};
       }
 
       case 'net.stream.open': {

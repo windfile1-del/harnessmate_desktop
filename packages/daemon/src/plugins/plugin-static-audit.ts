@@ -21,6 +21,7 @@ const RESERVED_CORE_SERVICES = new Set([
 ]);
 
 const HIGH_RISK_PERMISSIONS = new Set([
+  'session:delegate',
   'harness:driver:register',
   'fs:workspace:write',
   'workspace:git:write',

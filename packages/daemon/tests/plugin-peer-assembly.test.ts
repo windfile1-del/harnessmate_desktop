@@ -486,6 +486,7 @@ it('supports trusted-local dev inheritance, approval.policy.v1 enforcement, cand
     return {
       nativeSessionId: 'peer-thread',
       pluginMcpAvailable: Boolean(config.pluginMcp),
+      pluginMcpDelivery: config.pluginMcp ? 'http' : undefined,
       onEvent(listener) { entry.emit = listener; return () => { entry.emit = undefined; }; },
       async sendTurn({ turnId }) { entry.emit?.({ type: 'turn.started', turnId }); },
       async interrupt() {},
@@ -552,7 +553,7 @@ export function apply(ctx) {
       engines: { pluginApi: '^4.0' },
       category: 'tool',
       main: 'index.mjs',
-      permissions: ['tools:model'],
+      permissions: ['tools:model', 'session:read'],
     },
     {
       'index.mjs': `
@@ -569,12 +570,35 @@ export function apply(ctx) {
     inputSchema: { type: 'object', properties: {} },
     handler: () => 'EXECUTED_SAFE',
   });
+  ctx.tools.register({
+    name: 'image_fixture',
+    description: 'Synthetic model observation; no desktop data',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    handler: (_input, meta) => {
+      if (!ctx.api.has('tools.model.content.v1')) throw new Error('missing image result feature');
+      return { content: [ { type: 'text', text: 'SESSION=' + meta.sessionId },
+        { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGP4z8DAAMIM/4EAAB/uBfsL2WiLAAAAAElFTkSuQmCC' } ] };
+    },
+  });
+  ctx.tools.register({
+    name: 'evidence_fixture',
+    description: 'Real session tool transport evidence',
+    inputSchema: { type:'object',properties:{},additionalProperties:false },
+    handler: async (_input, meta) => JSON.stringify((await ctx.sessions.capabilities(meta.sessionId)).modelToolsEvidence),
+  });
+  ctx.tools.register({
+    name: 'image_refused',
+    description: 'Synthetic model refusal',
+    inputSchema: { type: 'object', properties: {} },
+    handler: () => ({ content: [{ type: 'text', text:'NO_CAPTURE' }], isError: true }),
+  });
 }
 `,
     },
   );
   const toolPreview = await installTrustedDir(daemon, toolDir);
   await grantPermission(daemon, 'user.sample-tools', toolPreview.digest!, 'tools:model', ws.id);
+  await grantPermission(daemon, 'user.sample-tools', toolPreview.digest!, 'session:read', ws.id);
 
   // Create configured instance of bundled approval policy denying 'danger_tool'
   await daemon.app.inject({
@@ -609,6 +633,20 @@ export function apply(ctx) {
   const safeRes = (await mcp('tools/call', { name: safeName, arguments: {} })).json().result;
   expect(safeRes.isError).not.toBe(true);
   expect(safeRes.content[0].text).toBe('EXECUTED_SAFE');
+
+  const imageName = mcpTools.find(t => t.name.includes('image_fixture'))!.name;
+  const imageResult = (await mcp('tools/call', { name: imageName, arguments: {} })).json().result;
+  expect(imageResult.content).toEqual([
+    { type: 'text', text: 'SESSION=' + session.id },
+    { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGP4z8DAAMIM/4EAAB/uBfsL2WiLAAAAAElFTkSuQmCC' },
+  ]);
+  const evidenceName=mcpTools.find(t=>t.name.includes('evidence_fixture'))!.name;
+  const evidenceResult=(await mcp('tools/call',{name:evidenceName,arguments:{}})).json().result;
+  expect(evidenceResult.isError).not.toBe(true);
+  expect(JSON.parse(evidenceResult.content[0].text)).toMatchObject({status:'connected',transport:'http',toolCount:5,discoveredToolCount:5,imageResult:'host_response_prepared',lastImageResultAt:expect.any(Number),modelImageUnderstanding:'unverified'});
+  const refusedName = mcpTools.find(t => t.name.includes('image_refused'))!.name;
+  const refused = (await mcp('tools/call', { name: refusedName, arguments: {} })).json().result;
+  expect(refused).toEqual({ content: [{ type:'text', text:'NO_CAPTURE' }], isError:true });
 
   const dangerRes = (await mcp('tools/call', { name: dangerName, arguments: {} })).json().result;
   expect(dangerRes.isError).toBe(true);
@@ -666,4 +704,5 @@ export function apply(ctx) {
   expect(restoreBuiltin.json().emptyComposition).toBe(false);
   const activeAfterRestore = await daemon.app.inject({ method: 'GET', url: '/api/v1/plugins/services?contract=browser.v1' });
   expect(activeAfterRestore.json().providers.some((p: { instanceId: string }) => p.instanceId === 'hm.plugin.browser-desktop')).toBe(true);
-}, 25_000);
+// Includes extra isolated tool/visual-evidence round trips and full composition restart.
+}, 60_000);

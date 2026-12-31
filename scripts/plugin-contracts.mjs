@@ -184,7 +184,7 @@ const aiBuilderContext = [
   `- Error codes: ${pluginErrorCodes.map((c) => `\`${c}\``).join(', ')}.`,
   `- Static permissions (${STATIC_PLUGIN_PERMISSIONS.length}): ${STATIC_PLUGIN_PERMISSIONS.map((p) => `\`${p}\``).join(', ')}.`,
   `- Dynamic permissions: \`net:<host>\` (medium), \`service:provide:<name>\` (medium), \`process:spawn:<bin>\` (high), \`secrets:read:<ns>\` (high).`,
-  `- High-risk permissions requiring explicit review: \`harness:driver:register\`, \`process:spawn:*\`, \`secrets:read:*\`, \`fs:workspace:write\`, \`workspace:git:write\`, \`process:pty:workspace\`, \`handoff:redact\`.`,
+  `- High-risk permissions requiring explicit review: \`session:delegate\`, \`harness:driver:register\`, \`process:spawn:*\`, \`secrets:read:*\`, \`fs:workspace:write\`, \`workspace:git:write\`, \`process:pty:workspace\`, \`handoff:redact\`.`,
   ``,
   `## 6. Five Mandatory Security Redlines`,
   `1. **No Core Hijacking**: Never use \`core.*\`/\`broken.*\` plugin IDs, and never override reserved security services (\`auth\`, \`permissions\`, \`mcpHub\`, \`session-kernel\`). Peer \`codex\`/\`claude\`/\`acp\` drivers are open via \`harness:driver:register\` and \`harness.driver.<id>.v1\`; remote access is open via \`remote.access.v1\` and \`ctx.auth\`.`,

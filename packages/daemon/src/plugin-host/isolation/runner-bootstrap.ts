@@ -356,6 +356,7 @@ function buildContext(handshake) {
         const handle = {
           get nativeSessionId() { return entry.nativeSessionId; },
           pluginMcpAvailable: Boolean(opened && opened.pluginMcpAvailable),
+          pluginMcpDelivery: opened && opened.pluginMcpDelivery,
           sendTurn: async (input) => {
             const res = await rpcCall('harnesses.session.sendTurn', { leaseId, input: input || {} });
             if (res && 'nativeSessionId' in res) entry.nativeSessionId = res.nativeSessionId || null;
@@ -609,6 +610,32 @@ function buildContext(handshake) {
     },
     net: {
       fetch: (url, init) => rpcCall('net.fetch', { url, init }),
+      async openWebSocket(url, init) {
+        const opened = await rpcCall('net.websocket.open', { url, init });
+        const socketId = String(opened.socketId || '');
+        let closed = false;
+        const undo = registerEffect(() => () => {
+          if (!closed && !disposed && activeRunId) rpcNotify('net.websocket.close', { socketId });
+          closed = true;
+        });
+        return {
+          socketId,
+          async send(message) {
+            if (closed) throw new PluginApiError('E_STALE_RUN','WebSocket closed');
+            await rpcCall('net.websocket.send', { socketId, message });
+          },
+          async receive(waitMs) {
+            if (closed) return { type: 'closed', code: 1000 };
+            return rpcCall('net.websocket.receive', { socketId, waitMs });
+          },
+          async close() {
+            if (closed) return;
+            closed = true;
+            try { await rpcCall('net.websocket.close', { socketId }); }
+            finally { undo(); }
+          },
+        };
+      },
       async openStream(url, init) {
         const opened = await rpcCall('net.stream.open', { url, init });
         const streamId = opened.streamId;
@@ -1033,6 +1060,7 @@ async function handleMessage(message) {
       result = {
         nativeSessionId: handle.nativeSessionId ?? null,
         pluginMcpAvailable: handle.pluginMcpAvailable ?? false,
+        pluginMcpDelivery: handle.pluginMcpDelivery,
         supportsInjectContext: typeof handle.injectContext === 'function',
       };
     } else if (method === 'host.driver.sendTurn') {

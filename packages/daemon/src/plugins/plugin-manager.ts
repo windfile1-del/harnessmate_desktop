@@ -83,6 +83,8 @@ export class PluginRevisionConflictError extends PluginApiError {
 }
 
 export interface PluginManagerOptions {
+  /** Internal programmatic test dependency only. Never exposed via config or plugin RPC. */
+  testWebSocketConnect?: (url: URL) => import('ws').WebSocket;
   getInstanceConfig?: (instanceId: string) => Record<string, unknown> | undefined;
   requestHost?: (request: { method?: string; path: string; body?: unknown }) => Promise<unknown>;
   safeMode?: boolean;
@@ -174,6 +176,7 @@ export class PluginManager {
         },
       });
       this.isolated = new IsolatedPluginManager({
+        testWebSocketConnect: options?.testWebSocketConnect,
         dataDirectory: this.dataDir,
         requestHost: options?.requestHost,
         authRegistry: options?.authRegistry,

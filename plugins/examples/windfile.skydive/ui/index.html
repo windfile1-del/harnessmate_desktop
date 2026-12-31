@@ -1,0 +1,1060 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Skydive · 电脑操作</title>
+<style>
+:root{
+  color-scheme:dark;--bg:#131619;--surface:#1b1f22;--surface2:#21262b;--line:#323a40;--text:#edf2f0;--muted:#9da9ae;--dim:#75838a;--mint:#72e4ba;--mint-soft:#1f3933;--accent:#77e7bd;--danger:#ff8e91;--danger-bg:#402a2e;--warn:#eecb8d;--stage:#101315;--shadow:0 14px 42px #0003;
+  font-family:Inter,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+}
+:root[data-theme="light"]{
+  color-scheme:light;--bg:#f5f7f7;--surface:#fff;--surface2:#f0f4f3;--line:#d9e1df;--text:#233532;--muted:#667c77;--dim:#83958e;--mint:#0b7355;--mint-soft:#dcf4e9;--accent:#0b7355;--danger:#b63b43;--danger-bg:#fce8e9;--warn:#98601a;--stage:#1c2626;--shadow:0 14px 42px #162e2512;
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--text);font-size:13px;line-height:1.5}
+button,select,input,textarea{font:inherit}
+button,select,textarea,input.live-input{color:var(--text)}
+button{cursor:pointer}
+button:disabled,select:disabled,textarea:disabled,input.live-input:disabled{cursor:not-allowed;opacity:.48}
+button:focus-visible,select:focus-visible,textarea:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+button{border:1px solid var(--line);border-radius:9px;background:var(--surface2);padding:9px 11px;font-weight:600;transition:background .12s,border-color .12s}
+button:not(:disabled):hover{border-color:var(--muted)}
+svg{flex-shrink:0}
+.muted{color:var(--muted)} .tiny{font-size:11px}.small{font-size:12px}
+.wrap{width:min(100%,1536px);padding:24px clamp(14px,2.5vw,35px) 27px;margin:auto}
+.head{display:flex;align-items:center;justify-content:space-between;gap:15px;margin-bottom:24px}
+.brand{display:flex;align-items:center;gap:13px;min-width:0}
+.brand-icon{width:42px;height:42px;display:grid;place-items:center;border:1px solid var(--line);border-radius:13px;background:var(--mint-soft);color:var(--accent)}
+.kicker{font-size:10px;letter-spacing:.16em;color:var(--dim);font-weight:750}
+h1{margin:0;font-size:24px;letter-spacing:-.045em;line-height:1.2}h1 span{font-size:13px;letter-spacing:0;font-weight:500;color:var(--muted);margin-left:8px}
+.head-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+.top-stop{display:flex;align-items:center;gap:5px;padding:7px 10px;color:var(--danger);background:var(--danger-bg);border-color:color-mix(in srgb,var(--danger) 30%,transparent);font-size:11px;font-weight:750;border-radius:100px;white-space:nowrap}
+.head-flag{display:flex;align-items:center;gap:7px;border:1px solid var(--line);border-radius:100px;padding:7px 11px;font-size:11px;color:var(--muted);white-space:nowrap}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--dim);display:inline-block;flex-shrink:0}
+.dot.live{background:var(--mint);box-shadow:0 0 0 4px color-mix(in srgb,var(--mint) 14%,transparent)}
+.dot.warn{background:var(--warn)}.dot.error{background:var(--danger)}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) 310px;gap:16px;align-items:start}
+.card{border:1px solid var(--line);background:var(--surface);border-radius:15px;overflow:hidden;box-shadow:var(--shadow)}
+.monitor-header{display:flex;justify-content:space-between;align-items:center;min-height:55px;padding:12px 16px;border-bottom:1px solid var(--line);gap:9px}
+.monitor-name{display:flex;align-items:center;min-width:0;gap:9px;font-weight:650}
+.monitor-name span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.badge{font-size:10px;font-weight:700;border:1px solid var(--line);background:var(--surface2);color:var(--muted);border-radius:6px;padding:3px 7px;white-space:nowrap;letter-spacing:.01em}
+.badge.active{background:var(--mint-soft);color:var(--mint);border-color:transparent}
+.badge.warn{color:var(--warn)}
+.monitor-badges{display:flex;align-items:center;flex-wrap:wrap;justify-content:flex-end;gap:5px;flex-shrink:0}
+.metric-panel{border-top:1px solid var(--line);padding:10px 16px;color:var(--muted);font-size:11px}
+.metric-panel summary{cursor:pointer;display:flex;align-items:center;gap:8px;list-style:none}
+.metric-panel summary::-webkit-details-marker{display:none}
+.metric-panel summary:before{content:"›";font-size:18px;line-height:12px;color:var(--dim)}
+.metric-panel[open] summary:before{transform:rotate(90deg)}
+.stats-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;padding:11px 0 0}
+.stat{background:var(--surface2);border-radius:7px;padding:9px;min-width:0}
+.stat span{display:block;font-size:10px;color:var(--dim)}
+.stat b{display:block;font-size:13px;font-weight:650;color:var(--text);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.monitor-util{margin-left:auto;display:flex;gap:6px;flex-wrap:wrap}
+@media(max-width:460px){.stats-grid{grid-template-columns:1fr 1fr}.metric-panel{padding:8px 11px}.monitor-badges{max-width:125px}.monitor-util{margin-left:0}}
+
+.stage{height:clamp(245px,39vw,550px);background:var(--stage);position:relative;display:flex;align-items:center;justify-content:center;overflow:hidden;color:#d7e0dc;isolation:isolate;background-image:radial-gradient(#9fa9a51b 1px,transparent 1px);background-size:20px 20px}
+.stage:after{content:"";pointer-events:none;position:absolute;inset:0;border:1px solid #fff0;box-shadow:inset 0 0 80px #0003;z-index:0}
+.empty{max-width:330px;text-align:center;padding:24px;z-index:1}
+.empty-mark{position:relative;width:88px;height:66px;border:1px solid #84958a86;border-radius:12px;margin:0 auto 20px;display:grid;place-items:center;background:#c9e1ce07;box-shadow:0 12px 24px #0003}
+.empty-mark:before,.empty-mark:after{content:"";position:absolute;width:16px;height:16px;border:1px solid #80d5ae}
+.empty-mark:before{top:-6px;left:-6px;border-right:0;border-bottom:0;border-radius:4px 0 0 0}
+.empty-mark:after{bottom:-6px;right:-6px;border-left:0;border-top:0;border-radius:0 0 4px 0}
+.empty h2{font-size:17px;color:#e6eee9;font-weight:600;letter-spacing:-.02em;margin:0 0 6px}
+.empty p{font-size:12px;color:#9ba8a2;margin:0}
+.image-layer{position:absolute;inset:0;display:block;z-index:1;overflow:hidden}
+.screen-frame{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:block;user-select:none;pointer-events:none}
+#annotations{position:absolute;pointer-events:none;overflow:hidden;z-index:2}
+.annotation{position:absolute;min-width:2px;min-height:2px;border:2px solid #7df7bc;box-shadow:0 0 0 2px #102820a8,0 0 14px #1aff9e3d;border-radius:5px;background:#76f7bc20}
+.annotation.point{border-radius:50%;width:22px;height:22px;transform:translate(-50%,-50%);background:transparent}
+.annotation.user{border-color:#f6c76d;background:#f6c76d19;box-shadow:0 0 0 2px #3c2a1da8}
+.annotation.user .annotation-label{background:#533a16;border-color:#f3cb82a0;color:#fff0ca}
+.annotation-text.user{background:#392b17ec;color:#fff0ca;border-color:#f3cb82a0}
+.action-pointer{position:absolute;width:24px;height:24px;border-radius:50%;border:2px solid #9ec6ff;background:#5799ff28;transform:translate(-50%,-50%);box-shadow:0 0 0 3px #162d4a90;z-index:3}
+.action-pointer.pulse:after{content:"";position:absolute;inset:-7px;border:1px solid #9ec6ff99;border-radius:50%;animation:pulse-ring .8s ease-out 1}
+@keyframes pulse-ring{from{transform:scale(.65);opacity:1}to{transform:scale(1.45);opacity:0}}
+.stage.marking{cursor:crosshair;touch-action:none}
+.draft-mark{position:absolute;border:2px dashed #ffd17a;background:#f6c76d2b;min-width:3px;min-height:3px;border-radius:4px;z-index:4;pointer-events:none}
+.draft-mark.point{width:25px;height:25px;border-radius:50%;transform:translate(-50%,-50%)}
+.guide-toolbar{padding:10px 16px;border-top:1px solid var(--line);display:grid;gap:9px;background:var(--surface2)}
+.tools-row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.guide-toolbar .ghost{background:var(--surface)}
+.guide-toolbar .ghost.chosen{color:var(--mint);border-color:var(--accent)}
+.guide-toolbar textarea{min-height:52px;resize:vertical}
+.guide-toolbar .button-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.guide-toolbar .button-row button{font-size:11px;padding:7px 10px}
+.guide-toolbar .field-note{margin:0}
+.roi-card{padding:12px 16px;border-top:1px solid var(--line);display:grid;gap:7px}
+.roi-heading{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:12px;color:var(--muted)}
+#roi-canvas{display:block;max-width:100%;max-height:245px;object-fit:contain;justify-self:center;image-rendering:auto;border:1px solid var(--line);border-radius:6px;background:var(--stage)}
+.pipeline{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin:10px 0 0}
+.pipeline-step{background:var(--surface);border:1px solid var(--line);border-radius:9px;padding:10px;min-width:0;display:grid;gap:4px}
+.pipeline-step .tag{display:flex;align-items:center;gap:6px;color:var(--dim);font-size:10px;font-weight:600}
+.pipeline-step b{color:var(--text);font-size:12px;font-weight:650;overflow-wrap:anywhere}
+.pipeline-step small{color:var(--muted);font-size:10px;overflow-wrap:anywhere;line-height:1.4}
+.live-feedback{margin-top:10px;border:1px solid var(--line);border-radius:10px;background:var(--surface);padding:13px;display:grid;gap:8px;min-width:0}
+.live-feedback.side-feedback{margin:0;border-radius:0;border-width:0 0 1px 0;box-shadow:none;padding:15px 16px}
+.live-feedback h3{font-size:12px;font-weight:700;margin:0;display:flex;align-items:center;gap:7px}
+.live-feedback pre{margin:0;font:12px/1.6 system-ui,sans-serif;color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere;max-height:160px;overflow:auto}
+.live-feedback .field-note{margin:0}
+.live-feedback textarea{min-height:54px}
+.live-feedback .tools-row{justify-content:space-between}
+@media(max-width:460px){.pipeline{grid-template-columns:1fr}.pipeline-step{grid-template-columns:95px minmax(0,1fr)}.pipeline-step .tag{grid-row:1/3;align-self:center}.guide-toolbar,.roi-card{padding:10px 11px}}
+
+.annotation-text{position:absolute;left:10px;right:10px;bottom:10px;max-width:550px;margin:auto;padding:9px 12px;background:#142c26ec;color:#d1f8df;border:1px solid #7fe2b687;border-radius:8px;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;box-shadow:0 4px 20px #0008}
+.annotation-label{position:absolute;top:-23px;left:-2px;padding:2px 6px;background:#0e3124;color:#c3f9db;border:1px solid #7df7bc99;border-radius:4px;font-size:10px;white-space:nowrap;max-width:220px;overflow:hidden;text-overflow:ellipsis}
+.stage-footer{display:flex;flex-wrap:wrap;gap:7px 18px;align-items:center;padding:10px 16px;border-top:1px solid var(--line);color:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
+.stage-footer b{color:var(--text);font-size:11px;font-weight:600}
+.stage-footer .right{margin-left:auto}
+.ghost{display:inline-flex;align-items:center;justify-content:center;gap:6px;background:transparent;padding:6px 9px;font-size:11px;line-height:1.2}
+.ghost svg{width:14px;height:14px}
+.readouts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:12px}
+.readout{border:1px solid var(--line);background:var(--surface);border-radius:11px;padding:12px;min-width:0}
+.readout .tag{color:var(--dim);font-size:10px;letter-spacing:.025em}
+.readout .value{font-size:13px;font-weight:650;line-height:1.5;margin-top:4px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;min-height:20px}
+.readout .sub{color:var(--muted);font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:3px}
+.section{padding:16px;border-bottom:1px solid var(--line)}
+.section:last-child{border:none}
+.shead{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:13px}
+.shead h2{margin:0;font-size:14px;font-weight:700;letter-spacing:-.02em}
+.no{font-variant-numeric:tabular-nums;color:var(--dim);font-size:10px;font-weight:750;letter-spacing:.1em}
+label.field{font-size:11px;font-weight:650;color:var(--muted);display:block;margin-bottom:6px}
+.select-wrap{position:relative}
+select{width:100%;max-width:100%;border:1px solid var(--line);background:var(--surface2);padding:10px 28px 10px 10px;border-radius:8px;appearance:none;min-height:42px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.select-wrap:after{content:"";position:absolute;right:13px;top:15px;width:7px;height:7px;border-bottom:1.6px solid var(--muted);border-right:1.6px solid var(--muted);transform:rotate(45deg);pointer-events:none}
+.field-note{font-size:11px;color:var(--muted);margin:7px 0 0;overflow-wrap:anywhere}
+.actor-field{margin-top:15px}
+.mode-group{display:grid;gap:8px}
+.mode-option{position:relative;display:grid;grid-template-columns:1fr 15px;align-items:center;padding:10px 11px;border:1px solid var(--line);background:var(--surface2);border-radius:9px;cursor:pointer}
+.mode-option:has(input:checked){border-color:var(--accent);background:var(--mint-soft)}
+.mode-option:has(input:disabled){opacity:.6;cursor:not-allowed}
+.mode-option input{margin:0;accent-color:var(--accent);width:14px;height:14px}
+.mode-title{font-weight:650;font-size:12px;display:flex;align-items:center;gap:6px}
+.mode-caption{margin-top:3px;color:var(--muted);font-size:11px}
+.consent{display:flex;align-items:flex-start;gap:8px;color:var(--muted);font-size:11px;cursor:pointer;margin:12px 0}
+.consent input{margin:3px 0 0;accent-color:var(--accent);width:14px;height:14px;flex-shrink:0}
+.consent b{color:var(--text)}
+.primary{display:flex;align-items:center;justify-content:center;gap:8px;background:var(--accent);color:var(--bg);border-color:transparent;width:100%;min-height:42px;font-weight:760}
+:root[data-theme="light"] .primary{color:white}
+.primary:not(:disabled):hover{filter:brightness(1.08);border-color:transparent}
+.stop{display:flex;align-items:center;justify-content:center;gap:7px;min-height:40px;width:100%;background:var(--danger-bg);color:var(--danger);border-color:color-mix(in srgb,var(--danger) 30%,transparent);margin-top:8px}
+.stop:not(:disabled):hover{border-color:var(--danger)}
+.statusline{display:flex;align-items:flex-start;min-height:36px;gap:8px;margin-top:12px;font-size:11px;color:var(--muted);overflow-wrap:anywhere}
+.statusline .dot{margin-top:4px}.statusline.error{color:var(--danger)}
+.active-summary{background:var(--surface2);border:1px solid var(--line);border-radius:10px;padding:12px;display:grid;gap:9px;margin-bottom:12px}
+.active-summary strong{font-size:13px;overflow-wrap:anywhere}
+.active-row{display:flex;justify-content:space-between;gap:8px;font-size:11px;color:var(--muted)}
+.active-row b{color:var(--text);font-variant-numeric:tabular-nums;text-align:right;overflow-wrap:anywhere}
+.sessionctl{display:grid;gap:8px}
+.sessionctl label{margin-bottom:0}
+.info{display:flex;align-items:flex-start;gap:8px;font-size:11px;color:var(--muted);line-height:1.6;margin:0}
+.info svg{width:15px;height:15px;color:var(--mint);margin-top:1px}
+.receipt{margin-top:10px;display:flex;align-items:flex-start;gap:10px;border:1px solid var(--line);background:var(--surface);border-radius:10px;padding:10px 12px;font-size:11px;color:var(--muted)}
+.receipt-icon{display:grid;place-items:center;width:21px;height:21px;border-radius:6px;background:var(--surface2);color:var(--mint)}
+.receipt b{color:var(--text)}
+.footer{margin-top:13px;display:flex;justify-content:space-between;gap:12px;color:var(--dim);font-size:10px}
+#live-settings{margin-top:12px;padding:11px;border:1px solid var(--line);border-radius:9px;background:var(--surface2)}
+#live-settings .field{margin-top:9px}
+.live-input{width:100%;border:1px solid var(--line);padding:9px;border-radius:7px;background:var(--surface);font-size:12px;min-width:0}
+.live-note{font-size:11px;color:var(--muted);margin:8px 0 0;line-height:1.5}
+.live-mode-label{display:flex;align-items:center;gap:7px;color:var(--mint);font-weight:650;font-size:12px}
+#delegate-box{margin-top:12px;border-top:1px dashed var(--line);padding-top:12px}
+textarea{background:var(--surface2);width:100%;min-height:74px;resize:vertical;border:1px solid var(--line);border-radius:9px;padding:9px;line-height:1.5}
+.request-card{margin:12px 0;padding:11px;border:1px solid var(--line);border-radius:8px;background:var(--surface2)}
+.request-card p{margin:6px 0;font-size:11px;color:var(--muted);white-space:pre-wrap;overflow-wrap:anywhere;max-height:100px;overflow:auto}
+.request-title{font-size:12px;font-weight:700;color:var(--accent)}
+@media(max-width:1020px){.layout{grid-template-columns:minmax(0,1fr) 284px;gap:11px}.wrap{padding:18px 15px}.stage{height:clamp(255px,43vw,470px)}}
+@media(max-width:740px){.layout{grid-template-columns:1fr}.head{margin-bottom:15px}.head-flag{padding:6px 9px}.stage{height:clamp(230px,57vw,450px)}.wrap{padding:14px 11px}.section{padding:15px}.readout{padding:9px}.readouts{gap:5px}.footer{flex-wrap:wrap}h1 span{display:none}}
+@media(max-width:460px){.head{flex-wrap:wrap;gap:9px}.head-actions{justify-content:space-between;width:100%}.brand-icon{width:36px;height:36px}.kicker{font-size:9px;letter-spacing:.08em}.readouts{grid-template-columns:1fr 1fr}.readout:last-child{grid-column:1/-1}.stage{height:250px}.monitor-header{padding:9px 11px}.stage-footer{padding:9px 11px;gap:7px 10px}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<main class="wrap">
+<header class="head">
+  <div class="brand">
+    <div class="brand-icon" aria-hidden="true"><svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18v11H3zM9 20h6m-3-4v4"/><path d="m8 11 3-2 2 3 3-3"/><path d="M18 3h3v3"/></svg></div>
+    <div><div class="kicker">HARNESSMATE / COMPUTER USE</div><h1>Skydive <span>电脑操作工作台</span></h1></div>
+  </div>
+  <div class="head-actions"><div class="head-flag" role="status"><span class="dot" id="global-dot"></span><span id="global-state">检查连接…</span></div><button class="top-stop" id="top-stop" type="button" hidden aria-label="立即停止并撤销电脑授权"><svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>停止</button></div>
+</header>
+<div class="layout">
+  <div>
+  <section class="card" aria-label="选定窗口预览">
+    <div class="monitor-header">
+      <div class="monitor-name"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="3" y="5" width="18" height="13" rx="2"/><path d="M8 5v13m4-8h5m-5 4h3"/></svg><span id="monitor-title">尚未连接窗口</span></div>
+      <div class="monitor-badges"><span class="badge" id="overlay-badge">面板标注</span><span class="badge" id="preview-badge">本地预览</span></div>
+    </div>
+    <div class="stage" id="stage">
+      <div class="empty" id="empty">
+        <div class="empty-mark" aria-hidden="true"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#8ac8aa" stroke-width="1.2" stroke-linecap="round"><rect x="4" y="5" width="16" height="12" rx="2"/><path d="M9 20h6m-3-3v3M8 9h3m-3 4h6"/></svg></div>
+        <h2 id="empty-title">等待一次窗口授权</h2>
+        <p id="empty-text">在右侧选择你想共享的窗口。预览不会自动开始，也不会自行输入或点击。</p>
+      </div>
+      <div class="image-layer" id="image-layer" hidden><img id="frame" class="screen-frame" alt="已授权窗口的实际截图" draggable="false"><img id="buffer-frame" class="screen-frame" alt="" draggable="false" hidden aria-hidden="true"><div id="annotations" aria-hidden="true"></div></div>
+    </div>
+    <div class="stage-footer">
+      <span>捕获确认 <b id="capture-time">—</b></span><span>画面 <b id="resolution">—</b></span><span>图像更新 <b id="preview-rate">—</b></span><span>桌面授权至 <b id="lease-expiry">—</b></span>
+      <div class="monitor-util"><button class="ghost" id="mark-toggle" type="button" disabled title="仅在预览画面画圈或指引，不下发鼠标输入"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 8V4h4m8 0h4v4m0 8v4h-4m-8 0H4v-4"/><circle cx="12" cy="12" r="3"/></svg>引导 / 局部查看</button><button class="ghost right" id="preview-toggle" type="button" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M9 5v14m6-14v14"/></svg><span id="preview-toggle-text">暂停预览</span></button></div>
+    </div>
+    <div class="guide-toolbar" id="guide-toolbar" hidden>
+      <div class="tools-row">
+        <button type="button" class="ghost chosen" id="mark-point">指针</button><button type="button" class="ghost" id="mark-rect">圈选矩形</button><button type="button" class="ghost" id="mark-text">文字引导</button><button type="button" class="ghost" id="mark-roi">局部放大</button>
+        <button type="button" class="ghost" id="clear-guide">清除标注</button>
+      </div>
+      <textarea id="guide-text" maxlength="200" rows="2" placeholder="可附一条引导说明；文字模式必填"></textarea>
+      <p id="mark-hint" class="field-note">在已授权图像上选择位置。本面板不会把点击转换成桌面输入。</p>
+      <div class="button-row"><button type="button" id="publish-guide">确认发布标注</button><button type="button" id="cancel-guide" class="ghost">取消并恢复预览</button></div>
+    </div>
+    <div class="roi-card" id="roi-box" hidden>
+      <div class="roi-heading"><span id="roi-caption">本地局部放大 · 不向模型传图</span><button type="button" class="ghost" id="close-roi">关闭</button></div>
+      <canvas id="roi-canvas" width="1" height="1" aria-label="仅本地的局部放大画面"></canvas>
+    </div>
+    <details class="metric-panel"><summary>实时连接与预览性能 <span class="muted" id="preview-health">未连接</span></summary><div class="stats-grid">
+      <div class="stat"><span>预览往返时间</span><b id="stat-rtt">—</b></div>
+      <div class="stat"><span>检查周期</span><b id="stat-interval">—</b></div>
+      <div class="stat"><span>省去重复图像</span><b id="stat-saved">0 次</b></div>
+      <div class="stat"><span>UI 图像数据</span><b id="stat-bytes">0 B</b></div>
+      <div class="stat"><span>原生差量命中</span><b id="stat-native-hits">—</b></div>
+      <div class="stat" title="按省去的重复 data URL 字节计；不等于网络或模型 token 用量"><span>本机 IPC 省图负载</span><b id="stat-native-bytes">—</b></div>
+      <div class="stat"><span>原子动作已派发</span><b id="stat-atomic">—</b></div>
+      <div class="stat"><span>原子陈旧帧拒绝</span><b id="stat-atomic-rejects">—</b></div>
+    </div><p class="field-note" id="stat-explain">本地捕获、IPC、模型观察和输入回执分别计数，不相互替代。</p></details>
+  </section>
+  <section class="readouts" aria-label="会话实际状态">
+    <div class="readout"><div class="tag">授权目标</div><div class="value" id="metric-target">未选择</div><div class="sub" id="metric-target-sub">用户决定共享范围</div></div>
+    <div class="readout"><div class="tag">执行模式</div><div class="value" id="metric-mode">未授权</div><div class="sub" id="metric-actor">未绑定执行者</div></div>
+    <div class="readout"><div class="tag" id="model-observed-label">模型工具观察</div><div class="value" id="model-observed">尚未观察</div><div class="sub" id="model-observed-sub">面板预览 ≠ 模型已收到图片</div></div>
+  </section>
+  <section class="pipeline" aria-label="真实执行链路">
+    <div class="pipeline-step"><span class="tag"><span class="dot" id="capture-lamp"></span>01 · 本地画面</span><b id="capture-lane">等待授权</b><small id="capture-lane-detail">预览采样独立于模型</small></div>
+    <div class="pipeline-step"><span class="tag"><span class="dot" id="model-lamp"></span>02 · 模型观察</span><b id="model-lane">待确认</b><small id="model-lane-detail">不将高帧率预览当作流式推理</small></div>
+    <div class="pipeline-step"><span class="tag"><span class="dot" id="action-lamp"></span>03 · 操作回执</span><b id="action-lane">待执行</b><small id="action-lane-detail">仅统计真实动作/验证</small></div>
+  </section>
+  <div id="receipt" class="receipt" hidden><span class="receipt-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 13 9 17 19 7"/></svg></span><div><b id="receipt-title">最新操作回执</b><div id="receipt-detail"></div></div></div>
+  </div>
+  <aside class="card" aria-label="电脑操作设置">
+    <section class="section" id="setup-section">
+      <div class="shead"><h2>选择目标窗口</h2><button class="ghost" id="refresh" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 8a8 8 0 1 0 1 7M20 3v5h-5"/></svg>刷新</button></div>
+      <label class="field" for="target">共享范围</label>
+      <div class="select-wrap"><select id="target" aria-describedby="target-note"><option value="">正在读取窗口…</option></select></div>
+      <p class="field-note" id="target-note">只有你选中的目标会被授权。</p>
+      <div class="actor-field"><label class="field" for="actor">执行者 · 操作方式</label><div class="select-wrap"><select id="actor"><option value="">当前会话（直接执行）</option></select></div><p class="field-note" id="actor-note">默认使用现有 CLI 的关键帧观察，无需视频模型或额外 API Key。</p></div>
+      <p class="field-note" id="transport-note">正在确认宿主模型图片传输能力…</p>
+      <p class="field-note" id="actor-capability">引擎实例可用不代表模型已验证能看图；专职执行应选用支持公开 MCP 和视觉输入的模型。</p>
+      <p class="field-note" id="live-capability-note">连续视觉 API 为可选增强；普通 CLI 不需要视频输入。</p>
+      <div id="live-settings" hidden>
+        <div class="live-mode-label"><span class="dot live"></span>Gemini Live · 连续视觉</div>
+        <label class="field" for="live-model">Live 兼容模型 ID（必填）</label>
+        <input id="live-model" class="live-input" type="text" maxlength="180" placeholder="填入你可用的 Live 模型 ID" autocomplete="off" spellcheck="false">
+        <label class="field" for="live-key">本次 API Key（不会保存）</label>
+        <input id="live-key" class="live-input" type="password" maxlength="1024" placeholder="使用自备 Gemini API Key" autocomplete="off" spellcheck="false" autocapitalize="off">
+        <p class="live-note">以最多 1fps 发送目标窗口变化图像，保持同一实时 API 会话。单次最多约 110 秒 / 115 帧 / 64 次动作；达到上限即停止，不自动重连。此功能与 CLI/AGY 订阅不同，不采集麦克风、不播放语音，API 可能产生费用（包含模型音频输出）。</p>
+      </div>
+    </section>
+    <section class="section">
+      <div class="shead"><h2 id="mode-heading">选择操作方式</h2><span class="no" id="mode-step">02 / MODE</span></div>
+      <div id="active-summary" class="active-summary" hidden>
+        <strong id="active-target">授权窗口</strong>
+        <div class="active-row"><span>模式</span><b id="active-mode">—</b></div>
+        <div class="active-row"><span>执行者</span><b id="active-executor">—</b></div>
+        <div class="active-row"><span>授权有效至</span><b id="active-expiry">—</b></div>
+        <p id="active-note" class="field-note">你可以随时停止并撤销授权。</p>
+      </div>
+      <div class="mode-group" id="mode-group">
+        <label class="mode-option"><div><span class="mode-title"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.7"/></svg>观察引导</span><div class="mode-caption">截图、理解、标注；不会控制鼠标键盘</div></div><input type="radio" id="guide" name="mode" value="guide" checked></label>
+        <label class="mode-option"><div><span class="mode-title"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M5 3l13 11-6 1-3 6L5 3Z"/><path d="m12 15 4 5"/></svg>授权控制</span><div class="mode-caption">允许绑定会话操作选定窗口</div></div><input type="radio" id="control" name="mode" value="control"></label>
+      </div>
+      <div id="pending-box" class="request-card" hidden>
+        <div class="request-title">执行者提出了委派请求</div><p id="pending-objective"></p><div style="display:flex;flex-wrap:wrap;gap:6px"><button id="adopt-pending" type="button" class="ghost">采用请求并检查授权</button><button id="reject-pending" type="button" class="ghost">拒绝请求</button></div>
+      </div>
+      <div id="delegate-box" hidden>
+        <label class="field" id="objective-label" for="objective">专职执行任务</label>
+        <textarea id="objective" maxlength="3000" placeholder="例如：在此测试窗口完成指定操作，并核实结果"></textarea>
+        <p class="field-note" id="delegate-note">仅在用户点击授权并委派后，把任务交给所选 CLI 实例。</p>
+      </div>
+      <div id="task-box" class="request-card" hidden><div class="request-title" id="task-state">委派任务</div><p id="task-result"></p></div>
+      <label class="consent" id="consent-wrap"><input id="consent" type="checkbox"><span id="consent-text">我确认共享选定窗口的画面，并允许执行者进行观察。</span></label>
+      <button id="start" class="primary" type="button" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="m8 5 12 7-12 7V5Z"/></svg><span id="start-label">授权并开始</span></button>
+      <button id="stop" class="stop" type="button" disabled><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>停止并撤销授权</button>
+      <div class="statusline" id="statusline" role="status" aria-live="polite"><span class="dot" id="status-dot"></span><span id="status">正在连接插件…</span></div>
+
+    </section>
+  <section id="live-feedback" class="live-feedback side-feedback" hidden>
+    <h3><span class="dot" id="live-feedback-dot"></span>实时模型反馈 <span class="badge" id="live-limit">单次独立连接</span></h3>
+    <pre id="live-text">等待模型事件…</pre>
+    <p id="live-note" class="field-note"></p>
+    <div id="steer-box">
+      <label class="field" for="steer-text">插话 / 补充任务</label>
+      <textarea id="steer-text" maxlength="1000" rows="2" placeholder="例如：先暂停当前步骤，核对窗口上的结果"></textarea>
+      <div class="tools-row"><span class="tiny muted">仅发送文字，仍受当前窗口和操作模式限制。</span><button id="steer-send" type="button" class="ghost" disabled>发送补充指令</button></div>
+      <p id="steer-status" class="field-note" role="status"></p>
+    </div>
+  </section>
+    <section class="section">
+      <p class="info"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="m12 2 8 4v5c0 5-4 8-8 11-4-3-8-6-8-11V6z"/><path d="m8 12 3 3 5-5"/></svg><span><b>你始终保有控制权。</b><br>只批准必要窗口；预览和模型取图分开。授权最长 10 分钟；离开面板、预览心跳失效约 25 秒后撤销。停止不会自动恢复执行。</span></p>
+    </section>
+  </aside>
+</div>
+<footer class="footer"><span>独立 Computer Use 插件 · 文字操作模式</span><span>仅显示实际连接状态和回传画面</span></footer>
+</main>
+<script>
+'use strict';
+(() => {
+  const hm=window.harnessMate;
+  const $=id=>document.getElementById(id);
+  const e={globalDot:$('global-dot'),globalState:$('global-state'),topStop:$('top-stop'),monitorTitle:$('monitor-title'),previewBadge:$('preview-badge'),overlayBadge:$('overlay-badge'),stage:$('stage'),empty:$('empty'),emptyTitle:$('empty-title'),emptyText:$('empty-text'),layer:$('image-layer'),frame:$('frame'),buffer:$('buffer-frame'),annotations:$('annotations'),captureTime:$('capture-time'),resolution:$('resolution'),rate:$('preview-rate'),health:$('preview-health'),statRtt:$('stat-rtt'),statInterval:$('stat-interval'),statSaved:$('stat-saved'),statBytes:$('stat-bytes'),statExplain:$('stat-explain'),statNativeHits:$('stat-native-hits'),statNativeBytes:$('stat-native-bytes'),statAtomic:$('stat-atomic'),statAtomicRejects:$('stat-atomic-rejects'),leaseExpiry:$('lease-expiry'),markToggle:$('mark-toggle'),guideToolbar:$('guide-toolbar'),markPoint:$('mark-point'),markRect:$('mark-rect'),markText:$('mark-text'),markRoi:$('mark-roi'),clearGuide:$('clear-guide'),guideText:$('guide-text'),markHint:$('mark-hint'),publishGuide:$('publish-guide'),cancelGuide:$('cancel-guide'),roiBox:$('roi-box'),roiCanvas:$('roi-canvas'),roiCaption:$('roi-caption'),closeRoi:$('close-roi'),captureLamp:$('capture-lamp'),captureLane:$('capture-lane'),captureDetail:$('capture-lane-detail'),modelLamp:$('model-lamp'),modelLane:$('model-lane'),modelDetail:$('model-lane-detail'),actionLamp:$('action-lamp'),actionLane:$('action-lane'),actionDetail:$('action-lane-detail'),liveFeedback:$('live-feedback'),liveFeedbackDot:$('live-feedback-dot'),liveLimit:$('live-limit'),liveText:$('live-text'),liveNote:$('live-note'),steerBox:$('steer-box'),steerText:$('steer-text'),steerSend:$('steer-send'),steerStatus:$('steer-status'),previewToggle:$('preview-toggle'),toggleText:$('preview-toggle-text'),metricTarget:$('metric-target'),metricTargetSub:$('metric-target-sub'),metricMode:$('metric-mode'),metricActor:$('metric-actor'),modelObservedLabel:$('model-observed-label'),modelObserved:$('model-observed'),modelObservedSub:$('model-observed-sub'),setupSection:$('setup-section'),activeSummary:$('active-summary'),activeTarget:$('active-target'),activeMode:$('active-mode'),activeExecutor:$('active-executor'),activeExpiry:$('active-expiry'),activeNote:$('active-note'),modeHeading:$('mode-heading'),modeStep:$('mode-step'),modeGroup:$('mode-group'),consentWrap:$('consent-wrap'),refresh:$('refresh'),target:$('target'),targetNote:$('target-note'),actor:$('actor'),actorNote:$('actor-note'),transportNote:$('transport-note'),actorCapability:$('actor-capability'),liveCapabilityNote:$('live-capability-note'),liveSettings:$('live-settings'),liveModel:$('live-model'),liveKey:$('live-key'),guide:$('guide'),control:$('control'),consent:$('consent'),consentText:$('consent-text'),start:$('start'),startLabel:$('start-label'),stop:$('stop'),statusline:$('statusline'),statusDot:$('status-dot'),status:$('status'),delegateBox:$('delegate-box'),objective:$('objective'),objectiveLabel:$('objective-label'),delegateNote:$('delegate-note'),pendingBox:$('pending-box'),pendingObjective:$('pending-objective'),adoptPending:$('adopt-pending'),rejectPending:$('reject-pending'),taskBox:$('task-box'),taskState:$('task-state'),taskResult:$('task-result'),receipt:$('receipt'),receiptTitle:$('receipt-title'),receiptDetail:$('receipt-detail')};
+  const state={contextId:hm?.session?.id??null,generation:0,session:null,targets:[],actors:[],busy:null,ready:false,listBusy:false,previewPaused:false,polling:false,timer:null,frame:null,annotations:[],lastFrameTime:null,avgGap:null,lastStatusAt:0,idleFrames:0,lastAckAt:0,lastCaptureAt:null,rtt:null,decodeMs:null,previewBytes:0,savedImages:0,captureChecks:0,nextPeriod:230,previewFresh:false,decodeCancel:null,overlay:null,metrics:null,stream:null,streamSampling:null,producerFps:null,lastPulsedAction:null,engineReadiness:null,liveCapability:null,steerInFlight:false,marker:null,markRequested:false,roi:null,stopUncertain:false,pendingTask:null,task:null,adopted:null,otherBusy:false,panelVisible:true,imageTransport:null,dead:false,failures:0,statusCount:0};
+  let contextVersion=0,stopVersion=0;
+  const LIVE_ACTOR='__hm_skydive_gemini_live__';
+  const mode=()=>e.control.checked?'control':'guide';
+  const active=()=>['active','awaiting_worker'].includes(state.session?.state);
+  const paused=()=>state.session?.state==='paused';
+  const owned=()=>!state.session||state.session.id===state.contextId;
+  const taskRunning=()=>!!state.task&&['queued','starting','launching','awaiting_worker','running','active','dispatching','finishing'].includes(state.task.state);
+  const locked=()=>active()||paused()||taskRunning()||['starting','stopping'].includes(state.session?.state)||!!state.busy||state.stopUncertain;
+  const selected=()=>state.targets.find(t=>t.id===e.target.value);
+  const actor=()=>e.actor.value||null;
+  const liveSelected=()=>actor()===LIVE_ACTOR;
+  const liveActive=()=>['starting','active','awaiting_worker','paused','stopping'].includes(state.session?.state)&&(state.session?.executionMode==='live'||!!state.session?.live);
+  const canLive=()=>state.liveCapability?.available===true;
+  const visualControl=()=>liveSelected()||liveActive()?canLive():state.imageTransport==='native_mcp';
+  const selectedActor=()=>state.actors.find(a=>a.id===actor());
+  const alive=()=>!state.dead&&!document.hidden&&state.panelVisible;
+  const string=(v,fallback='')=>typeof v==='string'?v:fallback;
+  function text(el,value){const next=String(value??'');if(el.textContent!==next)el.textContent=next;}
+  function cleanError(err){if(typeof err==='string')return err.slice(0,300);if(err&&typeof err.message==='string')return err.message.slice(0,300);if(err&&typeof err.code==='string')return err.code;return '请求失败，请稍后重试。';}
+  function message(value,kind='normal'){text(e.status,value);e.statusline.classList.toggle('error',kind==='error');e.statusDot.className='dot'+(kind==='error'?' error':kind==='warn'?' warn':kind==='live'?' live':'');}
+  function flag(value,kind=''){text(e.globalState,value);e.globalDot.className='dot'+(kind?' '+kind:'');}
+  async function call(op,extra={}){
+    if(!hm||typeof hm.sendToPlugin!=='function')throw new Error('请在 HarnessMate 中打开此插件。');
+    const res=await hm.sendToPlugin({op,...extra});
+    if(!res||res.ok!==true)throw new Error(cleanError(res?.error??'插件未返回有效结果。'));
+    return res;
+  }
+  function token(){return {context:contextVersion,generation:state.generation};}
+  function still(t){return !state.dead&&t.context===contextVersion&&t.generation===state.generation;}
+  function stopTimer(){if(state.timer!==null){clearTimeout(state.timer);state.timer=null;}}
+  function clearFrame(title='等待一次窗口授权',detail='在右侧选择窗口并确认授权。'){
+    if(state.decodeCancel)state.decodeCancel();
+    resetMark();clearRoi();
+    state.frame=null;state.annotations=[];state.lastFrameTime=null;state.avgGap=null;state.lastAckAt=0;state.lastCaptureAt=null;state.idleFrames=0;state.previewFresh=false;
+    for(const img of [e.frame,e.buffer]){img.removeAttribute('src');img.hidden=true;}
+    e.annotations.replaceChildren();e.layer.hidden=true;e.empty.hidden=false;
+    text(e.emptyTitle,title);text(e.emptyText,detail);text(e.captureTime,'—');text(e.resolution,'—');text(e.rate,'—');
+    e.previewBadge.className='badge';text(e.previewBadge,'本地预览');
+  }
+  function invalidate(){state.generation++;stopTimer();clearFrame();resetMetrics();}
+  function resetMetrics(){
+    state.rtt=null;state.decodeMs=null;state.previewBytes=0;state.savedImages=0;state.captureChecks=0;state.nextPeriod=230;state.lastStatusAt=0;
+    updateMetrics();
+  }
+  function humanBytes(n){
+    if(!Number.isFinite(n)||n<=0)return '0 B';
+    return n>=1024*1024?(n/1024/1024).toFixed(1)+' MB':n>=1024?(n/1024).toFixed(1)+' KB':Math.round(n)+' B';
+  }
+  function updateMetrics(){
+    text(e.statRtt,state.rtt===null?'—':Math.round(state.rtt)+' ms');
+    text(e.statInterval,active()&&owned()&&!state.previewPaused?Math.round(state.nextPeriod)+' ms':'—');
+    text(e.statSaved,state.savedImages+' 次');text(e.statBytes,humanBytes(state.previewBytes));
+    text(e.health,state.frame?(state.previewFresh?' · '+(state.idleFrames?'画面无变化':'正在更新')+' · '+(state.rtt===null?'—':Math.round(state.rtt)+'ms'):' · 最近画面'):'未连接');
+    const stream=state.stream,m=state.metrics||{};
+    const count=(v)=>Number.isFinite(v)&&v>=0?v+' 次':'—';
+    text(e.statNativeHits,count(m.nativeConditionalHits));
+    text(e.statNativeBytes,Number.isFinite(m.nativeImageBytesAvoided)&&m.nativeImageBytesAvoided>=0?humanBytes(m.nativeImageBytesAvoided):'—');
+    text(e.statAtomic,count(m.atomicActions));text(e.statAtomicRejects,count(m.atomicStaleRejects));
+    const push=stream?.pushContextFrames===false?'；本地持续采样，按需取图':stream?.pushContextFrames===true?'；原生上下文图像推送已开启':'；原生推图模式未报告';
+    text(e.statExplain,'UI 检查 '+state.captureChecks+' 次 · 解码 '+(state.decodeMs===null?'—':Math.round(state.decodeMs)+' ms')+
+      (stream?.active?' · 原生采集目标 '+(stream.targetFps??'—')+' fps，累计 '+(stream.captured??'—')+' 帧，丢弃 '+(stream.dropped??'—')+' 帧，捕获 '+ms(stream.captureMs)+'，编码 '+ms(stream.encodeMs)+'，画面年龄 '+ms(stream.ageMs)+push:' · 原生流未确认或回退到按需抓取')+'。IPC 省图按重复 data URL 字节计，不代表网络流量、模型 token 或推理帧率。');
+  }
+  function checkSession(res){
+    if(res.overlay!==undefined)state.overlay=res.overlay;
+    if(res.metrics&&typeof res.metrics==='object')state.metrics=res.metrics;
+    if(res.liveCapability&&typeof res.liveCapability==='object'){
+      const old=canLive();state.liveCapability=res.liveCapability;
+      if(old!==canLive()||!Array.from(e.actor.options).some(o=>o.value===LIVE_ACTOR))updateActors();
+    }
+    if(res.engineReadiness!==undefined)state.engineReadiness=res.engineReadiness;
+    if(res.stream!==undefined)updateStream(res.stream);
+    if(['native_mcp','unavailable'].includes(res.imageTransport))state.imageTransport=res.imageTransport;
+    if(Object.prototype.hasOwnProperty.call(res,'busy'))state.otherBusy=res.busy===true;
+    if(Object.prototype.hasOwnProperty.call(res,'pendingTask')){
+      state.pendingTask=res.pendingTask&&typeof res.pendingTask==='object'?res.pendingTask:null;
+      if(state.adopted&&state.adopted.requestId!==state.pendingTask?.requestId){state.adopted=null;e.consent.checked=false;}
+    }
+    if(Object.prototype.hasOwnProperty.call(res,'task'))state.task=res.task&&typeof res.task==='object'?res.task:null;
+    if(!Object.prototype.hasOwnProperty.call(res,'session')&&!Object.prototype.hasOwnProperty.call(res,'active'))return;
+    const s=res.session;
+    if(s&&typeof s==='object'&&typeof s.id==='string'&&['active','awaiting_worker','starting','paused','stopped','stopping','error'].includes(s.state)){
+      const changed=state.session?.id!==s.id||state.session?.targetId!==s.targetId||state.session?.leaseEpoch!==s.leaseEpoch||state.session?.state!==s.state;
+      const actionChanged=state.session?.lastReceipt?.actionId!==s.lastReceipt?.actionId||state.session?.lastReceipt?.state!==s.lastReceipt?.state;
+      const activityChanged=actionChanged||state.session?.modelFrameId!==s.modelFrameId;
+      if(state.session?.leaseEpoch!==s.leaseEpoch)state.lastPulsedAction=null;
+      state.session=s;
+      if(s.overlayState!==undefined)state.overlay={state:s.overlayState,note:s.overlayNote};
+      else if(s.overlay!==undefined)state.overlay=s.overlay;
+      if(s.metrics&&typeof s.metrics==='object')state.metrics=s.metrics;
+      if(s.stream!==undefined)updateStream(s.stream);
+      if(s.engineReadiness!==undefined)state.engineReadiness=s.engineReadiness;
+      if(actionChanged&&state.marker){resetMark();message('模型刚执行了动作；为避免旧位置误导，已取消本次圈选。','warn');}
+      if(activityChanged){
+        state.idleFrames=0;state.nextPeriod=230;
+        if(state.frame&&!state.marker){state.previewFresh=false;text(e.previewBadge,'操作更新中 · 最近画面');e.previewBadge.className='badge warn';}
+      }
+      if(changed||!active()&&state.frame)clearFrame(s.state==='paused'?'操作已暂停':active()?'正在接收授权画面':'当前没有正在运行的预览',s.state==='paused'?'须再次确认授权后恢复。':active()?'等待选定窗口的新画面。':'旧画面已清除。');
+      if(s.task)state.task=s.task;
+    }else if(res.active===false||s===null){state.session=null;state.metrics=null;updateStream(null);clearFrame();}
+    if(Array.isArray(res.annotations))state.annotations=res.annotations;
+  }
+  function toTime(value){
+    if(value===null||value===undefined)return '—';
+    const d=new Date(typeof value==='number'&&value<1e11?value*1000:value);
+    if(!Number.isFinite(d.getTime()))return '—';
+    return d.toLocaleTimeString('zh-CN',{hour12:false,hour:'2-digit',minute:'2-digit',second:'2-digit'});
+  }
+  function render(){
+    const s=state.session,a=active(),p=paused(),busy=!!state.busy,workerPaused=p&&(liveActive()||(s.actorSessionId&&s.actorSessionId!==state.contextId)),blocked=state.otherBusy;
+    e.target.disabled=locked()||state.listBusy||!state.ready||!state.targets.length;
+    e.actor.disabled=locked()||!state.ready;
+    e.guide.disabled=locked();e.control.disabled=locked()||!visualControl();
+    if(!locked()&&!visualControl()&&e.control.checked){e.guide.checked=true;e.control.checked=false;e.consent.checked=false;}
+    const transport=state.imageTransport,isLive=liveSelected()||liveActive();
+    text(e.transportNote,isLive?'独立实时 API 传输图像流，无需当前 CLI 或视频分析能力。':transport==='native_mcp'?'普通 CLI：默认原生本地连续采集，按工具请求返回关键帧，不主动向模型推视频，不要求视频输入。':transport==='unavailable'?'旧宿主不支持 MCP 图片返回。CLI 仅开放观察引导；兼容补丁后才能控制。':'尚未确认模型图片通道，暂不开放 CLI 控制。');
+    e.transportNote.style.color=isLive?canLive()?'var(--mint)':'var(--warn)':transport==='native_mcp'?'var(--mint)':transport==='unavailable'?'var(--warn)':'var(--muted)';
+    text(e.liveCapabilityNote,canLive()?'实时观察为可选增强，普通 CLI 无需视频输入或 API Key。':'实时 API 暂不可用'+(state.liveCapability?.reason?'：'+state.liveCapability.reason:'（需要支持实时通道的宿主）')+'。不影响普通 CLI 路径。');
+    e.liveSettings.hidden=!isLive||a;
+    e.liveModel.disabled=locked();e.liveKey.disabled=locked();
+    if(locked()||!isLive)e.liveKey.value='';
+    const actorName=String(selectedActor()?.engine||selectedActor()?.title||'').toLowerCase();
+    const readiness=state.engineReadiness;
+    const proof=readiness&&typeof readiness==='object'?
+      [readiness.status?'工具状态 '+String(readiness.status).slice(0,45):'',readiness.transport?'通道 '+String(readiness.transport).slice(0,45):'',
+       Number.isFinite(readiness.discoveredToolCount)?'已发现 '+readiness.discoveredToolCount+' 个工具':'',
+       readiness.lastImageResultAt?'最近图片回执 '+toTime(readiness.lastImageResultAt):'',readiness.reason||'','模型理解未验证'].filter(Boolean).join(' · '):'';
+    text(e.actorCapability,isLive?'独立官方 API 路径，仅显示实际已发送帧与模型事件；逐帧理解未经验证。':readiness?.note||readiness?.message||proof||(actorName.includes('zcode')?'ZCode 原生 AppServer 无公共 MCP；请选择其支持公开 MCP 的 ACP 模式与已验证视觉模型。':'引擎实例可用不代表模型已验证能看图；专职执行应选用支持公开 MCP 与视觉输入的模型。'));
+    if(p){e.guide.checked=s.mode==='guide';e.control.checked=s.mode==='control';}
+    if(p&&s.targetId&&state.targets.some(x=>x.id===s.targetId))e.target.value=s.targetId;
+    if(p&&s.targetInstanceId&&state.actors.some(x=>x.id===s.targetInstanceId))e.actor.value=s.targetInstanceId;
+    const dedicated=Boolean(actor())&&!liveSelected()&&!p,usingLive=liveSelected()&&!p,transitioning=['starting','stopping'].includes(s?.state);
+    e.consent.disabled=busy||transitioning||a||taskRunning()||state.stopUncertain||blocked||workerPaused||(!p&&!selected())||!state.contextId;
+    e.start.disabled=busy||transitioning||a||taskRunning()||state.stopUncertain||!state.ready||(!p&&!selected())||!e.consent.checked||!state.contextId||blocked||workerPaused||(mode()==='control'&&!visualControl())||(dedicated&&(!selectedActor()||!e.objective.value.trim()))||(usingLive&&(!canLive()||!e.liveModel.value.trim()||!e.liveKey.value.trim()||!e.objective.value.trim()));
+    text(e.startLabel,a?'授权已建立':p?'重新授权并恢复':state.busy==='start'?'正在等待授权…':state.busy==='delegate'?'正在提交…':state.busy==='startLive'?'正在连接实时 API…':usingLive?'授权并启动实时观察':dedicated?'授权并委派任务':'授权并开始');
+    e.stop.disabled=(!a&&!p&&!taskRunning()&&!state.busy&&!state.stopUncertain&&!transitioning)||state.busy==='stop'||!owned();
+    e.topStop.hidden=e.stop.disabled&&!state.stopUncertain&&state.busy!=='stop';e.topStop.disabled=e.stop.disabled;
+    e.previewToggle.disabled=!a||busy||state.stopUncertain||!owned();
+    e.markToggle.disabled=!a||busy||state.stopUncertain||!owned()||state.previewPaused||!state.frame||(!state.previewFresh&&!state.marker);
+    e.guideToolbar.hidden=!state.marker;
+    if(state.markRequested){e.markToggle.disabled=true;text(e.markHint,'等待当前捕获完成…');}
+    renderMarker();
+    text(e.toggleText,state.previewPaused?'恢复预览':'暂停预览');
+    e.refresh.disabled=state.listBusy||locked()||blocked||!state.contextId;
+    if(!a&&!p)text(e.consentText,usingLive?'我明确同意将选定窗口的持续图像帧发送至 Gemini Live 官方 API，并了解可能产生费用（含模型音频输出）。'+(mode()==='control'?'授权在此窗口执行鼠标和键盘操作。':'仅观察及引导，不允许鼠标键盘输入。'):mode()==='control'?'我确认共享选定窗口，并授权所选会话在此窗口执行鼠标和键盘操作。':'我确认共享选定窗口的画面，并允许执行者进行观察。');
+    else if(p)text(e.consentText,workerPaused?'专职任务暂停后需停止并重新发布，不会恢复旧执行者。':'我确认授权范围没有改变，允许恢复之前暂停的会话。');
+    text(e.leaseExpiry,a||p?toTime(s?.expiresAt):'—');
+    const target=(a||p||s?.state==='starting'?s?.targetTitle:null)||selected()?.title;
+    text(e.monitorTitle,(a||p)?s?.targetTitle||'等待目标连接':'尚未连接窗口');
+    e.setupSection.hidden=a&&!state.stopUncertain;
+    e.modeGroup.hidden=a;e.consentWrap.hidden=a;e.start.hidden=a;
+    e.activeSummary.hidden=!a;
+    text(e.modeHeading,a?'当前授权会话':'选择操作方式');text(e.modeStep,a?'LIVE / SESSION':'02 / MODE');
+    text(e.activeTarget,s?.targetTitle||'授权窗口');
+    text(e.activeMode,s?.mode==='control'?'授权控制':'观察引导');
+    text(e.activeExecutor,isLive?'Gemini Live':s?.executionMode==='worker'?'专职 CLI':'当前 CLI');
+    text(e.activeExpiry,toTime(s?.expiresAt));
+    text(e.activeNote,isLive?'独立 Live 连接单次最多约110秒；达到上限后停止，不自动续连。':'暂停预览只停本地画面，不会撤销模型执行授权。若要中止，点击停止。');
+    text(e.metricTarget,target||'未选择');text(e.metricTargetSub,(a||p)&&s?.targetId?'已绑定目标，不随列表刷新更改':'用户决定共享范围');
+    text(e.metricMode,a||p?(s?.mode==='guide'?'观察引导':s?.mode==='control'?'授权控制':'未授权'):'未授权');
+    text(e.metricActor,isLive?'Gemini Live · '+(s?.live?.model||e.liveModel.value.trim()||'独立 API'):(a||p)&&s?(s.actorTitle||s.actorSessionId||state.task?.actorSessionId||state.contextId||'绑定的 CLI 会话'):(selectedActor()?.title|| (state.contextId?'当前 CLI 会话':'未绑定执行者')));
+    text(e.modelObservedLabel,isLive?'实时 API 最近送帧':'模型工具观察');
+    text(e.modelObserved,isLive?(s?.live?.lastFrameSentAt?toTime(s.live.lastFrameSentAt):'尚未发送实时帧'):state.imageTransport==='unavailable'?'图片通道不可用':s?.modelObservedAt?toTime(s.modelObservedAt):'暂无有效模型帧');
+    text(e.modelObservedSub,isLive?'传输完成 ≠ 模型逐帧理解':state.imageTransport==='unavailable'?'本地预览仍可用，未向模型传图':s?.modelVerifiedAt?'画面重采一致 '+toTime(s.modelVerifiedAt):s?.modelObservedAt?'工具取图时间 · 非面板刷新':'面板预览 ≠ 模型已收到图片');
+    const receipt=s?.lastReceipt;
+    e.receipt.hidden=!receipt;
+    if(receipt){
+      const verbs={click:'点击',doubleClick:'双击',move:'移动',scroll:'滚动',type:'输入文字',key:'键盘操作',drag:'拖动'};
+      const labels={not_started:'尚未发送',dispatching:'正在发送',applied:'输入已派发 · 应用效果未确认',rejected:'未执行 / 已拒绝',unknown:'已发送或中断 · 结果未知',verified:'回执校验 · 应用效果需核实'};
+      text(e.receiptTitle,'最新回执 · '+(verbs[receipt.kind]||'操作'));
+      text(e.receiptDetail,(labels[receipt.state]||'状态 '+receipt.state)+(receipt.error?' · '+receipt.error:'')+(receipt.appliedAt?' · '+toTime(receipt.appliedAt):''));
+    }
+    const v=selected()?.bounds;
+    text(e.targetNote,selected()?(v?.width>0&&v?.height>0?('窗口尺寸 '+v.width+' × '+v.height+' · '+(selected().app||'仅此目标')):'仅共享 '+selected().title):state.targets.length?'请选择想共享的窗口。':'没有可用的目标窗口。');
+    e.delegateBox.hidden=a||!actor()&&!state.task&&!liveActive();
+    text(e.objectiveLabel,isLive?'实时操作任务':'专职执行任务');
+    e.objective.disabled=locked();e.objective.readOnly=Boolean(state.adopted)&&!isLive;
+    e.pendingBox.hidden=!state.pendingTask;
+    text(e.pendingObjective,state.pendingTask?.objective||'');
+    e.adoptPending.disabled=locked()||!state.pendingTask||!state.contextId;
+    e.rejectPending.disabled=!state.pendingTask||state.busy||!state.contextId;
+    text(e.delegateNote,isLive?'只发送本次任务和授权窗口图像。Key 仅用于此次实时连接，不保存。':state.adopted?'已采用模型原请求。若要修改目标文字，请先拒绝该请求再填写新任务。':'仅在用户点击授权并委派后，把任务交给所选 CLI 实例。');
+    e.taskBox.hidden=!state.task;
+    const taskLabels={queued:'等待调度',starting:'正在启动专职会话',launching:'正在启动专职会话',awaiting_worker:'等待专职会话',finishing:'等待编排器确认结果',completed_unverified:'任务结束 · 效果尚未验证',completed_verified:'任务完成 · 已验证',unknown:'任务结果未确认',dispatching:'正在派发',running:'专职任务执行中',active:'专职任务执行中',pending:'待用户确认',completed:'任务完成',done:'任务结束',stopped:'已停止',failed:'任务失败',error:'任务异常',cancelled:'已取消',unconfirmed:'结果待确认'};
+    text(e.taskState,state.task?taskLabels[state.task.state]||state.task.state||'委派任务':'');
+    text(e.taskResult,state.task?state.task.error||state.task.summary||(typeof state.task.verification==='string'?state.task.verification:state.task.verification?JSON.stringify(state.task.verification):'')||state.task.actorSessionId||'等待执行者返回结果…':'');
+    const overlay=state.overlay;
+    const overlayState=string(overlay?.state,string(overlay));
+    const nativeOverlay=overlay===true||overlayState==='native'||overlayState==='active'||overlayState==='available'||overlay?.available===true;
+    text(e.overlayBadge,overlayState==='active'?'桌面标注中':nativeOverlay?'桌面标注可用':overlayState==='error'?'桌面标注异常':'仅面板标注');
+    e.overlayBadge.title=overlay?.note|| (nativeOverlay?'驱动报告原生桌面标注可用':'原生桌面标注尚不可用或未确认，圈注只显示在此面板');
+    e.overlayBadge.className='badge'+(overlayState==='active'?' active':overlayState==='error'?' warn':'');
+    updateMetrics();renderPipeline();renderLiveFeedback();
+    if(state.stopUncertain)flag('停止未确认','error');
+    else if(state.busy==='stop'||s?.state==='stopping')flag('正在停止','warn');
+    else if(state.busy==='start'||state.busy==='resume'||state.busy==='delegate'||state.busy==='startLive')flag('正在授权','warn');
+    else if(taskRunning()&&!a)flag('专职任务已提交','warn');
+    else if(a&&!owned())flag('主会话已授权','warn');
+    else if(a)flag(state.previewPaused||!alive()?'授权有效 · 预览暂停':'授权有效','live');
+    else if(p)flag('需要重新授权','warn');
+    else if(s?.state==='error')flag('会话异常','error');
+    else if(blocked)flag('其它会话正占用设备','warn');
+    else if(!state.contextId)flag('未绑定会话','warn');
+    else if(state.ready)flag('等待授权');
+  }
+  function fillSelect(el,items,placeholder,preserve){
+    el.replaceChildren();
+    const o=document.createElement('option');o.value='';o.textContent=placeholder;el.appendChild(o);
+    for(const item of items){
+      const opt=document.createElement('option');opt.value=item.id;opt.textContent=item.title||item.name||item.id;opt.disabled=item.disabled===true;el.appendChild(opt);
+    }
+    if(items.some(x=>x.id===preserve&&!x.disabled))el.value=preserve;else el.value='';
+  }
+  function validTargets(arr){return Array.isArray(arr)?arr.filter(t=>t&&typeof t.id==='string'&&t.id.length>0&&t.id.length<4096).map(t=>({...t,title:string(t.title,string(t.name,t.id))})):[];}
+  async function refresh(){
+    if(state.listBusy||state.dead||locked()||state.otherBusy||!state.contextId)return;
+    const version=contextVersion;state.listBusy=true;render();
+    try{
+      const r=await call('list');
+      if(version!==contextVersion||state.dead)return;
+      state.targets=validTargets(r.targets);
+      fillSelect(e.target,state.targets,state.targets.length?'请选择窗口':'没有可用窗口',e.target.value);
+      if(!locked())e.consent.checked=false;
+      state.ready=true;
+      if(!active()&&!paused()&&!state.busy)message(state.targets.length?'请选择目标窗口与授权方式。':'没有可用窗口，请打开应用后刷新。');
+    }catch(err){
+      if(version!==contextVersion||state.dead)return;
+      state.ready=false;state.targets=[];fillSelect(e.target,[],'窗口读取失败','');message('无法读取窗口：'+cleanError(err),'error');flag('连接异常','error');
+    }finally{if(version===contextVersion){state.listBusy=false;render();}}
+  }
+  function updateActors(){
+    const options=[...state.actors.filter(a=>a.id!==LIVE_ACTOR),{id:LIVE_ACTOR,title:canLive()?'Gemini Live · 连续视觉（可选 API）':'Gemini Live · 暂不支持',disabled:!canLive()}];
+    fillSelect(e.actor,options,state.contextId?'当前 CLI · 关键帧直连':'未绑定 HarnessMate 会话',e.actor.value);
+    if(!liveSelected())e.liveKey.value='';
+  }
+  async function refreshActors(){
+    const version=contextVersion;
+    try{
+      const r=await call('actors');if(version!==contextVersion||state.dead)return;
+      state.actors=validTargets(r.targets??r.actors);
+      updateActors();
+      text(e.actorNote,state.actors.length?'默认直接使用当前 CLI；也可选择专职 CLI 或可用实时 API 增强。':'直接使用当前 CLI；实时 API 是独立可选增强。');
+    }catch(err){if(version===contextVersion&&!state.dead){state.actors=[];updateActors();text(e.actorNote,state.contextId?'当前会话直接模式可用；专职委派不可用：'+cleanError(err):'选择有效 CLI 会话后再来授权。');}}
+    finally{if(version===contextVersion)render();}
+  }
+  function schedule(delay=230){
+    stopTimer();
+    if(!alive()||state.busy||state.polling||!state.contextId)return;
+    state.timer=setTimeout(()=>{state.timer=null;void poll();},delay);
+  }
+  function frameValid(f){
+    return f&&typeof f.id==='string'&&typeof f.targetId==='string'&&f.targetId===state.session?.targetId&&Number.isInteger(f.width)&&f.width>0&&f.width<=8192&&Number.isInteger(f.height)&&f.height>0&&f.height<=8192&&typeof f.dataUrl==='string'&&f.dataUrl.length<=22*1024*1024&&/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(f.dataUrl);
+  }
+  function placeAnnotations(){
+    e.annotations.replaceChildren();
+    const f=state.frame;if(!f||e.layer.hidden)return;
+    const box=e.stage.getBoundingClientRect(),ratio=Math.min(box.width/f.width,box.height/f.height);
+    if(!Number.isFinite(ratio)||ratio<=0)return;
+    const w=f.width*ratio,h=f.height*ratio;
+    Object.assign(e.annotations.style,{left:(box.width-w)/2+'px',top:(box.height-h)/2+'px',width:w+'px',height:h+'px'});
+    for(const annotation of state.annotations.slice(-32)){
+      if(!annotation||typeof annotation!=='object')continue;
+      if(annotation.targetId&&annotation.targetId!==f.targetId)continue;
+      if(annotation.kind==='text'){
+        const node=document.createElement('div');node.className='annotation-text'+(annotation.source==='user'?' user':'');node.textContent=(annotation.source==='user'?'你的引导：':'模型引导：')+string(annotation.text).slice(0,200);e.annotations.appendChild(node);continue;
+      }
+      const a=annotation.rect||annotation.point||annotation;
+      if(!Number.isFinite(a.x)||!Number.isFinite(a.y))continue;
+      const s=state.session;
+      let modelW=f.width,modelH=f.height;
+      if(annotation.frameId!==f.id){
+        // Annotation is based on the separate model frame. Only project it when
+        // the backend vouches for its current model frame AND exact target geometry.
+        const ownGeometry=annotation.source==='user'&&sameGeometry(annotation.bounds,f.bounds)&&annotation.targetId===f.targetId;
+        if(ownGeometry){modelW=annotation.frameWidth;modelH=annotation.frameHeight;}
+        else{
+          if(!annotation.frameId||annotation.frameId!==s?.modelFrameId||!s?.modelBounds||!f.bounds||
+            !['x','y','width','height'].every(k=>Number.isFinite(s.modelBounds[k])&&s.modelBounds[k]===f.bounds[k]))continue;
+          modelW=s.modelFrameWidth;modelH=s.modelFrameHeight;
+        }
+      }
+      if(!Number.isFinite(modelW)||!Number.isFinite(modelH)||modelW<=0||modelH<=0||a.x<0||a.y<0||a.x>=modelW||a.y>=modelH)continue;
+      const rx=a.width??a.w,ry=a.height??a.h;
+      const point=annotation.kind==='point'||!(Number.isFinite(rx)&&Number.isFinite(ry)&&rx>0&&ry>0);
+      const node=document.createElement('div');node.className='annotation'+(point?' point':'')+(annotation.source==='user'?' user':'');
+      Object.assign(node.style,{left:a.x/modelW*w+'px',top:a.y/modelH*h+'px'});
+      if(!point){node.style.width=Math.min(rx,modelW-a.x)/modelW*w+'px';node.style.height=Math.min(ry,modelH-a.y)/modelH*h+'px';}
+      const label=string(annotation.label,string(annotation.text));
+      if(label||annotation.source==='user'){const n=document.createElement('span');n.className='annotation-label';n.textContent=(annotation.source==='user'?'你：':'')+label.slice(0,60);node.appendChild(n);}
+      e.annotations.appendChild(node);
+    }
+    // Only plot an action receipt once the driver has actually dispatched it,
+    // in the correct screenshot coordinate space; never a planned click.
+    const receipt=state.session?.lastReceipt,hit=receipt?.point;
+    if(hit&&['applied','verified','completed_verified'].includes(receipt.state)&&
+       (!receipt.targetId||receipt.targetId===f.targetId)&&(!hit.targetId||hit.targetId===f.targetId)&&
+       (sameGeometry(hit.bounds??receipt.bounds,f.bounds)||receipt.frameId===f.id)&&
+       Number.isFinite(hit.x)&&Number.isFinite(hit.y)){
+      const mw=hit.frameWidth??receipt.frameWidth??hit.width,mh=hit.frameHeight??receipt.frameHeight??hit.height;
+      if(mw>0&&mh>0&&hit.x>=0&&hit.y>=0&&hit.x<mw&&hit.y<mh){
+        const n=document.createElement('span');n.className='action-pointer'+(state.lastPulsedAction!==receipt.actionId?' pulse':'');state.lastPulsedAction=receipt.actionId;n.title='实际动作回执位置';n.style.left=hit.x/mw*w+'px';n.style.top=hit.y/mh*h+'px';e.annotations.appendChild(n);
+      }
+    }
+    drawDraft(w,h);
+  }
+  function updateStream(stream){
+    state.stream=stream&&typeof stream==='object'?stream:null;
+    if(!state.stream?.active){state.streamSampling=null;state.producerFps=null;return;}
+    if(!Number.isFinite(stream.captured))return;
+    const now=performance.now(),prior=state.streamSampling;
+    if(!prior||stream.captured<prior.count){state.streamSampling={at:now,count:stream.captured};state.producerFps=null;return;}
+    if(now-prior.at>=600){
+      const fps=(stream.captured-prior.count)*1000/(now-prior.at);
+      if(Number.isFinite(fps)&&fps>=0){state.producerFps=state.producerFps===null?fps:state.producerFps*.6+fps*.4;}
+      state.streamSampling={at:now,count:stream.captured};
+    }
+  }
+  function ms(v){return Number.isFinite(v)&&v>=0?Math.round(v)+'ms':'—';}
+  function lamp(el,kind=''){el.className='dot'+(kind?' '+kind:'');}
+  function renderPipeline(){
+    const s=state.session,m=state.metrics||{},l=s?.live||null;
+    const streaming=s?.executionMode==='live'||!!l;
+    const view=active()&&owned()&&!state.previewPaused;
+    lamp(e.captureLamp,state.previewFresh&&view?'live':state.frame?'warn':'');
+    text(e.captureLane,!view?'等待或暂停预览':state.marker?'冻结图像 · 选择标注':state.stream?.active?(state.stream.pushContextFrames===false?'本地连续采集 · 按需取图':'原生帧流 · UI 自适应'):state.previewFresh?'动态预览 '+Math.round(state.nextPeriod)+'ms':state.frame?'最近画面':'等待新画面');
+    text(e.captureDetail,(state.stream?.active?'采集目标 '+(state.stream.targetFps??'—')+'fps · '+(state.producerFps!==null?'本地实测 '+state.producerFps.toFixed(1)+'帧/秒 · ':'')+(Number.isFinite(state.stream.captured)?'已采 '+state.stream.captured+' 帧 · ':''):'')+'UI取图 '+(Number.isFinite(m.previewCaptures)?m.previewCaptures:state.captureChecks)+' 次 · RTT '+ms(state.rtt));
+    if(streaming){
+      const labels={connecting:'正在连接实时 API',streaming:'持续发送视觉帧',waiting:'等待模型事件',acting:'模型正在调用动作',stopping:'正在停止',stopped:'实时会话已停止',error:'实时会话异常',completed_unverified:'任务结束 · 效果未验证'};
+      lamp(e.modelLamp, l?.state==='error'?'error':l?.state==='streaming'||l?.state==='acting'?'live':'warn');
+      text(e.modelLane,labels[l?.state]||'准备独立实时流');
+      text(e.modelDetail,'实际发送 '+(Number.isFinite(l?.framesSent)?l.framesSent:'—')+' 帧 · 跳过 '+(Number.isFinite(l?.framesSkipped)?l.framesSkipped:'—')+' · '+(l?.lastFrameSentAt?'最近 '+toTime(l.lastFrameSentAt)+' · ':'')+(Number.isFinite(l?.lastFrameAgeMs)?'画面年龄 '+ms(l.lastFrameAgeMs)+' · ':'')+'模型逐帧理解未验证');
+    }else{
+      lamp(e.modelLamp,s?.modelObservedAt?'live':state.imageTransport==='unavailable'?'warn':'');
+      text(e.modelLane,state.imageTransport==='unavailable'?'仅文字引导':'CLI 工具回合 · 关键帧');
+      text(e.modelDetail,(Number.isFinite(m.modelObservations)?'模型观察 '+m.modelObservations+' 次 · ':'')+
+        (state.imageTransport==='native_mcp'&&Number.isFinite(m.modelImages)?'工具图像 '+m.modelImages+' 张 · ':'')+(s?.modelVerifiedAt?'画面重采确认 '+toTime(s.modelVerifiedAt)+' · ':'')+'按需返回，不主动向模型推视频');
+    }
+    const receipt=s?.lastReceipt;
+    const labels={not_started:'动作尚未发送',dispatching:'正在派发动作',applied:'输入已派发 · 效果未确认',rejected:'动作已拒绝 · 未输入',unknown:'动作结果未知',verified:'回执已校验 · 效果需核实'};
+    lamp(e.actionLamp,receipt?.state==='applied'||receipt?.state==='verified'?'live':receipt?.state==='unknown'?'warn':receipt?.state==='rejected'?'error':'');
+    text(e.actionLane,labels[receipt?.state]|| (streaming&&l?.state==='acting'?'执行动作中':'等待真实动作'));
+    const attempted=!!receipt&&(receipt.state==='applied'||receipt.state==='rejected'||receipt.state==='unknown'||receipt.state==='verified');
+    const applied=receipt?.state==='applied'||receipt?.state==='verified';
+    const atomic=Number.isFinite(m.atomicActions)&&Number.isFinite(m.atomicStaleRejects)?'原子派发 '+m.atomicActions+' 次 / 拒绝 '+m.atomicStaleRejects+' 次 · ':'';
+    text(e.actionDetail,atomic+'前检 '+ms(attempted?m.lastPreflightMs:null)+' · 实际输入 '+ms(applied?m.lastNativeActionMs:null)+
+      ' · 派发总耗时 '+ms(applied?m.lastActionMs:null)+
+      (receipt?.settling==='awaiting_live_frame'?' · 等待下次实时帧':receipt?.observedFrameId?' · 后置观察 '+ms(m.lastSettleMs):'')+
+      (Number.isFinite(l?.lastDecisionMs)?' · 锚点到工具 '+ms(l.lastDecisionMs):''));
+  }
+  function renderLiveFeedback(){
+    const l=state.session?.live;
+    const valid=!!l&&alive();
+    e.liveFeedback.hidden=!valid;
+    if(!valid){text(e.liveText,'');text(e.liveNote,'');e.steerText.value='';return;}
+    lamp(e.liveFeedbackDot,l.state==='error'?'error':l.state==='acting'||l.state==='streaming'?'live':'warn');
+    text(e.liveLimit,'≤110s · '+(l.framesSent??0)+'/115帧 · '+(l.actions??0)+'/64动作');
+    text(e.liveText,l.summary||l.lastText||'等待实际模型事件或文字转录…');
+    text(e.liveNote,[l.note||'',Number.isFinite(l.contextFramesSent)?'上下文帧 '+l.contextFramesSent+' 张':'',Number.isFinite(l.actionAnchors)?'动作锚点 '+l.actionAnchors+' 次':'',Number.isFinite(l.firstFrameMs)?'首帧 '+ms(l.firstFrameMs):'',Number.isFinite(l.firstActionMs)?'首动作 '+ms(l.firstActionMs):'','已发送图像不代表模型逐帧理解经过验证。'].filter(Boolean).join(' · '));
+    const canDraft=liveActive()&&owned()&&active()&&!state.stopUncertain;
+    const canSteer=canDraft&&!state.busy&&!state.steerInFlight&&['streaming','waiting'].includes(l.state);
+    e.steerBox.hidden=!liveActive()||!active()||!owned();
+    e.steerText.disabled=!canDraft;
+    e.steerSend.disabled=!canSteer||!e.steerText.value.trim();
+    if(!liveActive())e.steerText.value='';
+  }
+  async function steerLive(){
+    if(e.steerSend.disabled||state.steerInFlight)return;
+    const value=e.steerText.value.trim().slice(0,1000),ctx=contextVersion,sv=stopVersion;
+    if(!value)return;state.steerInFlight=true;e.steerText.value='';text(e.steerStatus,'提交中…');renderLiveFeedback();
+    try{const r=await call('steerLive',{text:value});if(ctx!==contextVersion||sv!==stopVersion||!alive())return;
+      checkSession(r);text(e.steerStatus,'补充指令已提交；请观察模型实际事件。');
+    }catch(err){if(ctx===contextVersion&&sv===stopVersion&&alive()){e.steerText.value=value;text(e.steerStatus,'未确认提交：'+cleanError(err)+'。不会自动重发。');}}
+    finally{if(ctx===contextVersion){state.steerInFlight=false;render();}}
+  }
+  function resetMark(){
+    state.marker=null;state.markRequested=false;e.stage.classList.remove('marking');e.guideToolbar.hidden=true;e.guideText.value='';
+    e.annotations.querySelectorAll('.draft-mark').forEach(node=>node.remove());
+  }
+  function clearRoi(){
+    state.roi=null;e.roiCanvas.width=1;e.roiCanvas.height=1;e.roiBox.hidden=true;
+  }
+  function drawRoi(){
+    const roi=state.roi,f=state.frame;
+    if(!roi)return;
+    if(!f||!active()||!alive()||state.previewPaused||roi.targetId!==f.targetId||!sameGeometry(roi.bounds,f.bounds)||roi.frameWidth!==f.width||roi.frameHeight!==f.height){
+      clearRoi();return;
+    }
+    const scale=Math.min(3,800/Math.max(1,roi.width),400/Math.max(1,roi.height));
+    const w=Math.max(1,Math.round(roi.width*scale)),h=Math.max(1,Math.round(roi.height*scale));
+    if(e.roiCanvas.width!==w)e.roiCanvas.width=w;if(e.roiCanvas.height!==h)e.roiCanvas.height=h;
+    const ctx=e.roiCanvas.getContext('2d');
+    if(!ctx||!e.frame.complete||e.frame.naturalWidth!==f.width)return;
+    ctx.clearRect(0,0,w,h);ctx.drawImage(e.frame,roi.x,roi.y,roi.width,roi.height,0,0,w,h);
+    text(e.roiCaption,'本地局部 '+roi.width+' × '+roi.height+' · 放大 '+scale.toFixed(1)+'× · 不向模型传图');
+    e.roiBox.hidden=false;
+  }
+  function beginMarker(){
+    if(!alive()||!active()||!owned()||state.previewPaused||state.busy||state.stopUncertain||!state.frame||!state.previewFresh){
+      state.markRequested=false;message('请等到授权窗口有最新画面，再开始引导。','warn');render();return;
+    }
+    stopTimer();
+    const f=state.frame;state.marker={kind:'point',frameId:f.id,leaseEpoch:state.session.leaseEpoch,width:f.width,height:f.height,bounds:f.bounds,targetId:f.targetId,shape:null,drag:null};
+    state.markRequested=false;e.guideText.value='';renderMarker();render();
+    text(e.previewBadge,'选择标注 · 冻结预览');e.previewBadge.className='badge warn';
+    schedule(1600);
+  }
+  function cancelMarker(){
+    resetMark();placeAnnotations();
+    if(active()&&!state.previewPaused){text(e.previewBadge,'恢复实时预览…');e.previewBadge.className='badge';schedule(0);}
+    render();
+  }
+  function chooseMarker(kind){
+    const marker=state.marker;if(!marker||state.busy)return;
+    marker.kind=kind;marker.shape=null;marker.drag=null;renderMarker();placeAnnotations();
+  }
+  function renderMarker(){
+    const m=state.marker;
+    if(!m){e.stage.classList.remove('marking');return;}
+    e.guideToolbar.hidden=false;
+    for(const [button,kind] of [[e.markPoint,'point'],[e.markRect,'rect'],[e.markText,'text'],[e.markRoi,'roi']]){
+      button.classList.toggle('chosen',m.kind===kind);button.disabled=!!state.busy;
+    }
+    e.stage.classList.toggle('marking',m.kind!=='text'&&!state.busy);
+    e.guideText.hidden=m.kind==='roi';e.guideText.disabled=!!state.busy;
+    e.clearGuide.disabled=!!state.busy;
+    e.publishGuide.disabled=!!state.busy||(m.kind==='text'?!e.guideText.value.trim():!m.shape);
+    e.cancelGuide.disabled=!!state.busy;
+    text(e.publishGuide,m.kind==='roi'?'查看此区域（仅本地）':'确认呈现引导');
+    text(e.markHint,m.kind==='text'?'输入文字后确认。标注不会派发鼠标或键盘动作。':m.kind==='roi'?'在预览上拖选矩形，确认后仅在本面板实时放大。':'在冻结的预览上'+(m.kind==='point'?'点选位置':'拖动矩形')+'，再确认。后台模型仍可能执行动作，不是远程鼠标。');
+  }
+  function localPoint(evt,clamp=false){
+    const f=state.frame;if(!f)return null;
+    const stage=e.stage.getBoundingClientRect(),r=Math.min(stage.width/f.width,stage.height/f.height);
+    const left=stage.left+(stage.width-f.width*r)/2,top=stage.top+(stage.height-f.height*r)/2;
+    if(!Number.isFinite(r)||r<=0)return null;
+    let x=Math.floor((evt.clientX-left)/r),y=Math.floor((evt.clientY-top)/r);
+    if(!clamp&&(x<0||y<0||x>=f.width||y>=f.height))return null;
+    return {x:Math.max(0,Math.min(f.width-1,x)),y:Math.max(0,Math.min(f.height-1,y))};
+  }
+  function markDown(evt){
+    const m=state.marker;if(!m||m.kind==='text'||state.busy||evt.button!==0)return;
+    const point=localPoint(evt);if(!point)return;
+    evt.preventDefault();evt.stopPropagation();e.stage.setPointerCapture?.(evt.pointerId);
+    if(m.kind==='point'){m.shape=point;m.drag=null;}
+    else{m.drag=point;m.shape=null;}
+    placeAnnotations();renderMarker();
+  }
+  function markMove(evt){
+    const m=state.marker;if(!m?.drag||state.busy)return;
+    const point=localPoint(evt,true);if(!point)return;
+    const x=Math.min(point.x,m.drag.x),y=Math.min(point.y,m.drag.y);
+    m.shape={x,y,width:Math.abs(point.x-m.drag.x)+1,height:Math.abs(point.y-m.drag.y)+1};
+    placeAnnotations();renderMarker();
+  }
+  function markUp(evt){
+    const m=state.marker;if(!m?.drag)return;
+    markMove(evt);m.drag=null;
+    if(m.shape&&(m.shape.width<4||m.shape.height<4))m.shape=null;
+    if(e.stage.hasPointerCapture?.(evt.pointerId))e.stage.releasePointerCapture(evt.pointerId);
+    placeAnnotations();renderMarker();
+  }
+  function markCancel(){if(state.marker){state.marker.drag=null;state.marker.shape=null;placeAnnotations();renderMarker();}}
+  function drawDraft(w,h){
+    const marker=state.marker;if(!marker?.shape||!state.frame||marker.frameId!==state.frame.id)return;
+    const rect=marker.shape,n=document.createElement('div');n.className='draft-mark'+(marker.kind==='point'?' point':'');
+    n.style.left=rect.x/marker.width*w+'px';n.style.top=rect.y/marker.height*h+'px';
+    if(marker.kind!=='point'){n.style.width=rect.width/marker.width*w+'px';n.style.height=rect.height/marker.height*h+'px';}
+    e.annotations.appendChild(n);
+  }
+  async function publishMarker(){
+    const m=state.marker;if(!m||e.publishGuide.disabled||state.busy||!active()||!owned()||m.frameId!==state.frame?.id||m.leaseEpoch!==state.session?.leaseEpoch)return;
+    if(m.kind==='roi'){
+      state.roi={...m.shape,targetId:m.targetId,bounds:m.bounds,frameWidth:m.width,frameHeight:m.height};cancelMarker();drawRoi();
+      message('已打开本地局部放大，不向模型发送额外画面。','live');return;
+    }
+    const t=token(),cursor=m.shape||{},ctx=contextVersion,sv=stopVersion;state.busy='highlight';render();
+    try{
+      const r=await call('highlight',{kind:m.kind,frameId:m.frameId,...cursor,...(e.guideText.value.trim()?{text:e.guideText.value.trim().slice(0,200)}:{})});
+      if(!still(t)||ctx!==contextVersion||sv!==stopVersion)return;
+      checkSession(r);
+      if(r.annotation&&!Array.isArray(r.annotations))state.annotations=[...state.annotations,r.annotation];
+      resetMark();placeAnnotations();message(state.overlay?.state==='active'?'桌面和面板标注已呈现，无鼠标键盘输入。':'面板标注已呈现；原生桌面标注不可用或未确认，无鼠标键盘输入。','live');
+    }catch(err){if(still(t)){message('标注未呈现：'+cleanError(err)+'。请恢复预览，重新选择。','error');resetMark();placeAnnotations();}}
+    finally{if(ctx===contextVersion&&sv===stopVersion){state.busy=null;render();schedule(0);}}
+  }
+  async function clearGuides(){
+    if(!active()||!owned()||state.busy)return;
+    const t=token(),ctx=contextVersion,sv=stopVersion;state.busy='clearGuide';render();
+    try{
+      const r=await call('clearGuide');if(!still(t))return;
+      checkSession(r);state.annotations=[];placeAnnotations();message(state.overlay?.state==='error'?'面板标注已清除；原生桌面标注清除未确认。':'引导标注已清除。',state.overlay?.state==='error'?'warn':'live');
+    }catch(err){if(still(t))message('清除标注失败：'+cleanError(err),'error');}
+    finally{if(ctx===contextVersion&&sv===stopVersion){state.busy=null;render();schedule(0);}}
+  }
+  function sameGeometry(a,b){
+    return !!a&&!!b&&['x','y','width','height'].every(k=>Number.isFinite(a[k])&&a[k]===b[k]);
+  }
+  function confirmedFrame(f,at,{changed=false,cached=false}={}){
+    state.previewFresh=!cached;state.lastAckAt=performance.now();
+    if(!cached&&at!==undefined&&at!==null)state.lastCaptureAt=at;
+    text(e.captureTime,toTime(state.lastCaptureAt??f.capturedAt));text(e.resolution,f.width+' × '+f.height);
+    if(cached){text(e.previewBadge,'输入中 · 最近画面');e.previewBadge.className='badge warn';text(e.rate,'缓存画面');}
+    else if(changed){text(e.previewBadge,'实时 · 更新');e.previewBadge.className='badge active';text(e.rate,state.avgGap>0?(1000/state.avgGap).toFixed(1)+' 帧/秒':'已接收');}
+    else{text(e.previewBadge,'实时 · 静止');e.previewBadge.className='badge active';text(e.rate,'画面无变化');}
+    placeAnnotations();updateMetrics();
+  }
+  async function showFrame(f,{cached=false}={}){
+    if(!frameValid(f))throw new Error('回传的画面无效，已丢弃。');
+    if(f.leaseEpoch!==undefined&&f.leaseEpoch!==state.session?.leaseEpoch)throw new Error('画面来自已经撤销的授权。');
+    state.previewBytes+=Math.floor(f.dataUrl.slice(f.dataUrl.indexOf(',')+1).length*3/4);
+    if(state.frame?.id===f.id&&!e.layer.hidden){
+      if(state.frame.width!==f.width||state.frame.height!==f.height||!sameGeometry(state.frame.bounds,f.bounds))throw new Error('重复画面与缓存几何不一致。');
+      confirmedFrame(state.frame,f.capturedAt,{cached:true});return false;
+    }
+    const tokenAtDecode=token(),start=performance.now(),next=e.buffer;
+    // Double buffer: keep the last known frame during decoding rather than
+    // briefly flashing to the empty state; atomically switch only on success.
+    // If geometry changed, the old frame must not continue to be visible.
+    if(state.frame&&!sameGeometry(state.frame.bounds,f.bounds))clearFrame('窗口位置已改变','等待新窗口画面。');
+    state.previewFresh=false; if(state.frame){text(e.previewBadge,'解码中 · 最近画面');e.previewBadge.className='badge';}
+    const ok=await new Promise(resolve=>{
+      let finished=false;
+      const complete=value=>{
+        if(finished)return;finished=true;clearTimeout(timeout);
+        next.onload=null;next.onerror=null;
+        if(state.decodeCancel===cancel)state.decodeCancel=null;
+        resolve(value);
+      };
+      const cancel=()=>complete(false);
+      const timeout=setTimeout(cancel,3000);
+      state.decodeCancel=cancel;
+      next.onload=()=>complete(next.naturalWidth===f.width&&next.naturalHeight===f.height);
+      next.onerror=cancel;
+      next.hidden=true;next.src=f.dataUrl;
+      if(next.complete&&next.naturalWidth>0)next.onload();
+    });
+    if(!still(tokenAtDecode)||!alive()||!active()||state.previewPaused||state.stopUncertain)return false;
+    if(!ok)throw new Error('截图不能解码或实际尺寸不匹配。');
+    state.decodeMs=performance.now()-start;
+    const now=performance.now();
+    if(!cached&&state.lastFrameTime!==null){const gap=now-state.lastFrameTime;state.avgGap=state.avgGap===null?gap:state.avgGap*.65+gap*.35;}
+    if(!cached)state.lastFrameTime=now;
+    const old=e.frame;
+    old.hidden=true;old.removeAttribute('src');old.id='buffer-frame';old.alt='';old.setAttribute('aria-hidden','true');
+    next.id='frame';next.alt='已授权窗口的实际截图';next.removeAttribute('aria-hidden');next.hidden=false;
+    e.frame=next;e.buffer=old;state.frame=f;e.layer.hidden=false;e.empty.hidden=true;
+    confirmedFrame(f,f.capturedAt,{changed:!cached,cached});drawRoi();return !cached;
+  }
+  function retainUnchanged(r,requestedId){
+    const f=state.frame;
+    if(!requestedId||!f||f.id!==requestedId||r.frameId!==requestedId||e.layer.hidden||
+       f.targetId!==state.session?.targetId||(f.leaseEpoch!==undefined&&f.leaseEpoch!==state.session?.leaseEpoch))throw new Error('增量预览与当前画面不匹配。');
+    if(r.targetId&&r.targetId!==f.targetId)throw new Error('增量预览窗口不一致。');
+    if(r.bounds&&!sameGeometry(r.bounds,f.bounds))throw new Error('增量预览的窗口位置已改变。');
+    const cached=r.cached===true||r.busy===true;
+    state.savedImages++;
+    if(!cached)state.idleFrames++;
+    confirmedFrame(f,r.capturedAt,{cached});
+  }
+  function previewPeriod(){
+    if(state.failures)return Math.min(5000,Math.max(500,450*2**Math.min(state.failures,4)));
+    if(!active()||!owned()||state.previewPaused||state.stopUncertain||state.marker)return 1600;
+    if(state.frame&&!state.previewFresh)return 450;
+    return state.idleFrames>=8?1200:state.idleFrames>=5?800:state.idleFrames>=3?500:state.idleFrames>=1?320:230;
+  }
+  function reportSessionProblem(){
+    if(paused()){message('会话已暂停。检查状态后重新确认授权才能恢复。','warn');}
+    else if(state.session?.state==='stopped'){e.consent.checked=false;message('授权已撤销。','normal');}
+    else if(state.session?.state==='error'){e.consent.checked=false;message('会话发生错误。请检查窗口后重新授权。','error');}
+    else if(!active()&&!state.busy){e.consent.checked=false;message('当前没有活动授权。');}
+  }
+  async function poll(){
+    if(!alive()||state.polling||state.busy||!state.contextId)return;
+    const t=token(),started=performance.now();state.polling=true;
+    const observing=active()&&owned()&&!state.previewPaused&&!state.stopUncertain&&!state.marker&&
+      ((!state.frame&&state.failures===0)||started-state.lastStatusAt<3000);
+    const requestedId=observing&&state.frame&&!e.layer.hidden?state.frame.id:null;
+    try{
+      const requestStarted=performance.now();
+      const r=await call(observing?'observe':'status',observing&&requestedId?{sinceFrameId:requestedId}:{});
+      if(!still(t)||!alive())return;
+      if(observing){
+        const elapsed=performance.now()-requestStarted;
+        state.rtt=state.rtt===null?elapsed:state.rtt*.7+elapsed*.3;state.captureChecks++;
+      }else state.lastStatusAt=performance.now();
+      const wasActive=active(),priorBusy=state.otherBusy;checkSession(r);
+      if(active()&&observing){
+        if(r.unchanged===true){retainUnchanged(r,requestedId);}
+        else if(r.frame){if(await showFrame(r.frame,{cached:r.cached===true})){state.idleFrames=0;}}
+        else throw new Error('没有收到当前窗口的截图。');
+        if(still(t)&&alive()){state.failures=0;message('授权有效。可随时停止并撤销。','live');}
+      }else if(active()&&!observing){placeAnnotations();}
+      else if(state.stopUncertain&&state.session?.state==='stopped'&&!taskRunning()){state.stopUncertain=false;message('已确认授权撤销。');}
+      else if(paused()||state.session?.state==='error'||wasActive){reportSessionProblem();}
+      if(!active()&&!locked()&&!state.otherBusy&&(!state.ready||priorBusy))void refresh();
+    }catch(err){
+      if(still(t)&&alive()){
+        state.failures++;clearFrame('画面暂不可用','无法确认当前画面，已隐藏旧截图。');
+        message((observing?'预览失败：':'状态读取失败：')+cleanError(err),'error');
+        state.lastStatusAt=-1e9;
+      }
+    }finally{
+      state.polling=false;
+      if(state.markRequested){state.markRequested=false;if(still(t)&&alive()&&active())beginMarker();}
+      state.nextPeriod=previewPeriod();render();
+      if(alive()&&!state.busy)schedule(still(t)?Math.max(25,state.nextPeriod-(performance.now()-started)):0);
+    }
+  }
+  async function syncStatus({quiet=false}={}){
+    if(!alive()||state.busy||state.polling||!state.contextId)return;
+    const t=token();state.polling=true;
+    try{
+      const r=await call('status');if(!still(t))return;
+      checkSession(r);state.failures=0;state.lastStatusAt=performance.now();
+      if(active()){
+        if(!owned()){clearFrame('由主会话授权','请返回发起授权的主会话查看画面或停止。');message('该授权归主会话管理。','warn');}
+        else if(!quiet&&!state.stopUncertain)message('授权有效；可随时停止并撤销。','live');
+      }else if(!quiet||paused()||state.session?.state==='error'){reportSessionProblem();}
+    }catch(err){if(still(t)){clearFrame('状态无法确认','连接中断，已隐藏画面。');message('无法读取会话状态：'+cleanError(err),'error');}}
+    finally{state.polling=false;render();schedule(0);}
+  }
+  async function start(){
+    if(e.start.disabled||!e.consent.checked||state.busy||active()||state.stopUncertain||!state.contextId)return;
+    const resuming=paused(),targetId=resuming?state.session?.targetId:e.target.value,targetInstanceId=actor();
+    if(!targetId)return;
+    const op=resuming?'resume':liveSelected()?'startLive':targetInstanceId?'delegate':'start',ctx=contextVersion,sv=stopVersion;
+    const objective=e.objective.value.trim(),taskMode=resuming?state.session.mode:mode();
+    if(op==='delegate'&&(!objective||!selectedActor()))return;
+    // This secret is consumed exactly once, never placed in storage or logs.
+    let key=op==='startLive'?e.liveKey.value.trim():'';
+    const liveModel=e.liveModel.value.trim();
+    if(op==='startLive'&&(!canLive()||!key||!liveModel||!objective))return;
+    e.liveKey.value='';
+    const pending=state.adopted;
+    const requestId=pending&&pending.objective===objective?pending.requestId:null;
+    const payload={targetId,mode:taskMode,...(op==='startLive'?{provider:'gemini-live',model:liveModel,apiKey:key,objective,consent:true}:op==='delegate'?{objective,targetInstanceId,...(selectedActor()?.model?{model:selectedActor().model}:{}),...(requestId?{requestId}:{})}:{})};
+    invalidate();state.busy=op;e.consent.checked=false;state.previewPaused=false;state.failures=0;render();message(op==='startLive'?'正在建立独立实时视觉会话…':op==='delegate'?'正在授权并委派任务…':resuming?'正在重新确认授权…':'正在授权选定窗口…','warn');
+    const current=()=>ctx===contextVersion&&sv===stopVersion&&!state.dead;
+    try{
+      const r=await call(op,payload);
+      if(ctx!==contextVersion||state.dead)return;
+      if(sv!==stopVersion){
+        if(r.active===true||r.session?.state==='active'||r.task?.state==='running')void stop(true);
+        return;
+      }
+      checkSession(r);if(op==='startLive'){state.adopted=null;message('实时请求已提交，以连接状态和实际发送帧为准。','live');}
+      else if(op==='delegate'){state.adopted=null;message('委派请求已提交；请关注实际任务状态。','live');}
+      else if(active())message('授权已建立。可随时停止并撤销。','live');
+      else reportSessionProblem();
+    }catch(err){if(current()){
+      const detail=op==='startLive'?'请检查 Live 模型 ID、API Key 权限、API 额度和网络。为避免泄露，未显示提供方原始错误；Key 未保存。':cleanError(err);
+      message(op==='startLive'?'实时连接未建立：'+detail:op==='delegate'?'任务未提交：'+detail:'授权未建立：'+detail,'error');
+      clearFrame('授权未建立','请检查绑定会话及窗口。');
+    }}
+    finally{if(op==='startLive'){payload.apiKey='';key='';}if(current()){state.busy=null;render();schedule(0);}}
+  }
+  async function stop(reconcile=false){
+    if(state.dead||(!reconcile&&e.stop.disabled))return;
+    const ctx=contextVersion,sv=++stopVersion;
+    invalidate();e.steerText.value='';text(e.steerStatus,'');state.busy='stop';state.stopUncertain=true;e.consent.checked=false;render();message('正在撤销授权…','warn');
+    const current=()=>ctx===contextVersion&&sv===stopVersion&&!state.dead;
+    try{
+      const r=await call('stop');if(!current())return;
+      checkSession(r);
+      if(r.active===true||active()||taskRunning()||['stopping','error'].includes(state.session?.state)){state.stopUncertain=true;message('停止尚未确认。可再次停止或检查会话。','warn');}
+      else{state.stopUncertain=false;state.previewPaused=false;message('授权已撤销，画面已清除。');clearFrame('已停止操作','旧画面与圈注已清除。可重新选择窗口。');}
+    }catch(err){if(current()){message('停止尚未确认：'+cleanError(err)+'。请重试。','error');}}
+    finally{if(current()){state.busy=null;render();schedule(0);if(!locked()&&!state.otherBusy)void refresh();}}
+  }
+  function adoptPending(){
+    const p=state.pendingTask;if(!p||locked()||typeof p.objective!=='string')return;
+    state.adopted=p;
+    if(p.targetInstanceId&&state.actors.some(a=>a.id===p.targetInstanceId))e.actor.value=p.targetInstanceId;
+    e.objective.value=p.objective.slice(0,3000);
+    e.consent.checked=false;render();message('已填入委派目标。请选择 CLI 实例、窗口与授权模式。','warn');
+  }
+  async function rejectPending(){
+    const pending=state.pendingTask;if(!pending||state.busy||!pending.requestId)return;
+    const ctx=contextVersion,sv=stopVersion;state.busy='reject';render();
+    try{const r=await call('cancelTask',{requestId:pending.requestId});if(ctx!==contextVersion||sv!==stopVersion)return;
+      checkSession(r);state.pendingTask=null;if(state.adopted?.requestId===pending.requestId){state.adopted=null;e.objective.value='';}
+      e.consent.checked=false;message('已拒绝模型的委派请求。');
+    }catch(err){if(ctx===contextVersion&&sv===stopVersion)message('拒绝请求失败：'+cleanError(err),'error');}
+    finally{if(ctx===contextVersion&&sv===stopVersion){state.busy=null;render();schedule(0);}}
+  }
+  function resetConsent(){e.consent.checked=false;render();}
+  function contextChanged(session){
+    const next=session?.id??null;
+    if(next===state.contextId)return;
+    contextVersion++;stopVersion++;invalidate();
+    state.contextId=next;state.session=null;state.targets=[];state.actors=[];state.busy=null;state.metrics=null;state.stream=null;state.streamSampling=null;state.producerFps=null;state.engineReadiness=null;state.liveCapability=null;state.steerInFlight=false;e.steerText.value='';text(e.steerStatus,'');state.ready=false;state.listBusy=false;state.stopUncertain=false;state.previewPaused=false;state.pendingTask=null;state.task=null;state.adopted=null;state.otherBusy=false;state.imageTransport=null;state.overlay=null;e.consent.checked=false;e.objective.value='';e.liveKey.value='';e.liveModel.value='';
+    fillSelect(e.target,[],'正在读取窗口…','');fillSelect(e.actor,[],next?'当前会话（直接执行）':'未绑定会话','');flag('检查会话…');message('会话已切换，旧画面已清除。');render();
+    void initialize();
+  }
+  async function initialize(){
+    if(!state.contextId)return;
+    const c=contextVersion;await syncStatus({quiet:true});
+    if(c!==contextVersion||state.dead)return;
+    if(active()||paused()){state.ready=true;render();}else if(!state.otherBusy)void refresh();
+    void refreshActors();
+  }
+  function setTheme(theme){document.documentElement.dataset.theme=theme==='light'?'light':'dark';}
+  e.steerText.addEventListener('input',renderLiveFeedback);e.steerSend.addEventListener('click',()=>void steerLive());
+  e.markToggle.addEventListener('click',()=>{if(state.marker){cancelMarker();return;}if(state.polling){state.markRequested=true;render();return;}beginMarker();});
+  for(const [button,kind] of [[e.markPoint,'point'],[e.markRect,'rect'],[e.markText,'text'],[e.markRoi,'roi']])button.addEventListener('click',()=>chooseMarker(kind));
+  e.guideText.addEventListener('input',renderMarker);e.publishGuide.addEventListener('click',()=>void publishMarker());e.cancelGuide.addEventListener('click',cancelMarker);
+  e.clearGuide.addEventListener('click',()=>void clearGuides());e.closeRoi.addEventListener('click',clearRoi);
+  e.stage.addEventListener('pointerdown',markDown);e.stage.addEventListener('pointermove',markMove);e.stage.addEventListener('pointerup',markUp);e.stage.addEventListener('pointercancel',markCancel);
+  e.refresh.addEventListener('click',()=>{void refresh();void refreshActors();void syncStatus({quiet:true});});
+  e.target.addEventListener('change',resetConsent);
+  e.actor.addEventListener('change',()=>{if(!liveSelected())e.liveKey.value='';resetConsent();});e.liveKey.addEventListener('input',resetConsent);e.liveModel.addEventListener('input',resetConsent);
+  e.guide.addEventListener('change',resetConsent);e.control.addEventListener('change',resetConsent);e.consent.addEventListener('change',render);
+  e.start.addEventListener('click',()=>void start());e.stop.addEventListener('click',()=>void stop());e.topStop.addEventListener('click',()=>void stop());
+  e.objective.addEventListener('input',resetConsent);e.adoptPending.addEventListener('click',adoptPending);e.rejectPending.addEventListener('click',()=>void rejectPending());
+  e.previewToggle.addEventListener('click',()=>{
+    if(!active()||state.busy)return;
+    state.previewPaused=!state.previewPaused;invalidate();
+    if(state.previewPaused){clearFrame('本地预览已暂停','授权状态未改变；执行者仍可能操作。若需终止操作，请停止并撤销授权。');message('仅暂停本地预览。请用停止按钮撤销授权。','warn');schedule(1600);}
+    else{message('正在恢复本地预览…','live');void syncStatus();}
+    render();
+  });
+  function visibilityChanged(){
+    // Hidden panels do not retain any image, draft key or prolong the lease heartbeat.
+    if(!alive()){e.liveKey.value='';e.consent.checked=false;}
+    invalidate();
+    if(!alive()){render();return;}
+    void syncStatus();schedule(0);render();
+  }
+  document.addEventListener('visibilitychange',visibilityChanged);
+  if(typeof IntersectionObserver==='function'){
+    // HM may merely hide a tab's iframe with CSS; document.hidden by itself
+    // does not detect that. Observe the document's projected visible area.
+    new IntersectionObserver(entries=>{
+      const entry=entries[entries.length-1];if(!entry)return;
+      const next=entry.isIntersecting&&entry.intersectionRect.width>0&&entry.intersectionRect.height>0;
+      if(next!==state.panelVisible){state.panelVisible=next;visibilityChanged();}
+    },{threshold:[0]}).observe(document.documentElement);
+  }
+  window.addEventListener('pagehide',()=>{state.dead=true;e.liveKey.value='';invalidate();});
+  window.addEventListener('resize',placeAnnotations);
+  if(typeof ResizeObserver==='function')new ResizeObserver(placeAnnotations).observe(e.stage);
+  setTheme(hm?.theme);
+  if(!hm||typeof hm.sendToPlugin!=='function'){flag('未连接 HarnessMate','error');message('此页面需通过 HarnessMate 插件入口打开。','error');clearFrame('未连接 HarnessMate','独立页面不能读取电脑画面。');render();return;}
+  hm.onTheme?.(setTheme);hm.onContext?.(contextChanged);
+  render();void initialize();if(!state.contextId){message('请在具体 HarnessMate 会话中打开此面板。','warn');flag('未绑定会话','warn');}
+})();
+</script>
+</body>
+</html>

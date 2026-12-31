@@ -309,7 +309,11 @@ export class ZCodeAdapter implements HarnessAdapter {
     imageInput: true,
     subagents: true,
   };
-  readonly pluginMcpTransport = 'acp' as const;
+  get pluginMcpTransport(): 'acp' | undefined {
+    // The native app-server has no session MCP injection. For auto mode the
+    // actual live handle is the final authority after protocol selection.
+    return this.transportPreference === 'app-server' ? undefined : 'acp';
+  }
 
   private readonly binaryOverride?: string;
   private readonly transportPreference: ZCodeTransportMode;

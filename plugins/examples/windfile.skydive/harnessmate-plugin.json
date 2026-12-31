@@ -1,0 +1,45 @@
+{
+  "id": "windfile.skydive",
+  "name": "Skydive · 桌面协作",
+  "version": "1.2.0",
+  "description": "独立窗口级电脑协作：默认连续采集/按需关键帧多 CLI MCP，选用官方 Live 视频模型加速，用户显式授权、指引与紧急停止。",
+  "apiVersion": 4,
+  "engines": {
+    "pluginApi": "^4.0"
+  },
+  "category": "tool",
+  "main": "index.mjs",
+  "permissions": [
+    "tools:model",
+    "session:read",
+    "session:orchestrate",
+    "session:delegate",
+    "session:send",
+    "events:turn",
+    "process:spawn:python3",
+    "process:spawn:powershell.exe",
+    "net:generativelanguage.googleapis.com"
+  ],
+  "contributes": {
+    "slots": [
+      {
+        "slot": "inspector.tabs",
+        "id": "skydive",
+        "title": "Skydive · 桌面协作",
+        "ui": "ui/index.html",
+        "order": 3
+      }
+    ],
+    "settingsVersion": 1,
+    "settings": {
+      "linuxDisplay": {
+        "type": "string",
+        "default": ""
+      },
+      "linuxXauthority": {
+        "type": "string",
+        "default": ""
+      }
+    }
+  }
+}

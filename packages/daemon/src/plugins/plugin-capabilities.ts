@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { PEER_CONTRACTS, PluginApiError, type SessionDataServiceV1 } from '@harnessmate/plugin-api';
+import { PEER_CONTRACTS, PluginApiError, type SessionDataServiceV1, type PublicModelToolResult } from '@harnessmate/plugin-api';
 import type { InstalledPluginInfo, PluginAction, PluginPermission, PluginProgram, Session, SetPluginPermissionRequest } from '@harnessmate/protocol';
 import type { PluginMcpConnection } from '../harnesses/types.js';
 import { GLOBAL_WORKSPACE_SCOPE, PluginPermissionService } from '../plugin-host/permissions/permissions.js';
@@ -43,12 +43,15 @@ export interface PluginToolLease {
   readonly generation?: string;
   readonly isHarnessCurrent?: () => boolean;
   discovered?: boolean;
+  // Only names and timestamps; no result bodies, pixels, or credentials.
+  discoveredToolNames?: ReadonlySet<string>;
+  imageResponseAtByTool?: Map<string, number>;
   release(): void;
 }
 
 export interface ModelToolRouterOrchestrator {
   listLeaseTools?(lease: PluginToolLease): Promise<ToolDescriptor[]> | ToolDescriptor[];
-  invoke(lease: PluginToolLease, name: string, args: Record<string, unknown>): Promise<string>;
+  invoke(lease: PluginToolLease, name: string, args: Record<string, unknown>): Promise<PublicModelToolResult>;
   onLeaseReleased?(lease: PluginToolLease): void;
 }
 
@@ -298,7 +301,7 @@ export class PluginCapabilities {
     tool: ToolDescriptor,
     args: Record<string, unknown>,
     context: { sessionId: string; workspaceId: string },
-  ): Promise<string> {
+  ): Promise<PublicModelToolResult> {
     if (tool.kind === 'program') {
       const text = typeof args.text === 'string' && args.text.length <= pluginTextLimit ? args.text : null;
       if (text === null) throw new Error('Invalid tool arguments');
@@ -329,21 +332,27 @@ export class PluginCapabilities {
     return this.plugins.host.getServiceByInstance<ModelToolRouter>(lease.ownerInstanceId, PEER_CONTRACTS.sessionModelTools);
   }
 
-  async dispatchLeaseTool(lease: PluginToolLease, name: string, args: Record<string, unknown>): Promise<string> {
+  async dispatchLeaseTool(lease: PluginToolLease, name: string, args: Record<string, unknown>): Promise<PublicModelToolResult> {
     if (!this.isLeaseActive(lease)) throw new PluginApiError('E_STALE_RUN', '会话工具租约已失效');
-    if (!lease.ownerInstanceId) return this.invokeDirectAuthorizedTool(lease, name, args);
-    const router = this.getLeaseRouter(lease);
-    if (!router || router.generation !== lease.generation) {
+    const router = lease.ownerInstanceId ? this.getLeaseRouter(lease) : undefined;
+    if (lease.ownerInstanceId && (!router || router.generation !== lease.generation)) {
       throw new PluginApiError('E_STALE_RUN', '会话工具实例已换代');
     }
-    return router.invoke(lease, name, args);
+    const result = await (router ? router.invoke(lease, name, args) : this.invokeDirectAuthorizedTool(lease, name, args));
+    // Permission upgrade/revocation and connection switch can race with a tool
+    // awaiting capture, execution or a human approval. Withhold every result
+    // (especially image bytes) if the original scope no longer applies.
+    if (!this.isLeaseActive(lease) || !this.filterAuthorizedLeaseTools(lease,{workspaceId:lease.workspaceId}).some(tool=>tool.name===name)) {
+      throw new PluginApiError('E_STALE_RUN','工具授权已变化，结果未返回。动作可能已执行，请核实。');
+    }
+    return result;
   }
 
   private async invokeDirectAuthorizedTool(
     lease: PluginToolLease,
     name: string,
     args: Record<string, unknown>,
-  ): Promise<string> {
+  ): Promise<PublicModelToolResult> {
     const tool = this.filterAuthorizedLeaseTools(lease, { workspaceId: lease.workspaceId }).find(
       (entry) => entry.name === name,
     );

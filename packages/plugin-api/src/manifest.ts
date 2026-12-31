@@ -170,6 +170,7 @@ export const STATIC_PLUGIN_PERMISSIONS = [
   'session:fork',
   'session:switch',
   'session:orchestrate',
+  'session:delegate',
   'composer:suggest',
   'handoff:section',
   'handoff:redact',

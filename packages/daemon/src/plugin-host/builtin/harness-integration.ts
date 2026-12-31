@@ -1,4 +1,4 @@
-import { PEER_CONTRACTS, type ResolveServiceSelectionOptions } from '@harnessmate/plugin-api';
+import { PEER_CONTRACTS, type ResolveServiceSelectionOptions, type PublicModelToolResult } from '@harnessmate/plugin-api';
 import type { HarnessInfo, Session } from '@harnessmate/protocol';
 import type { FailoverCoordinator, classifyTerminalFailure } from '../../core/failover-service.js';
 import type { McpService } from '../../core/mcp-service.js';
@@ -58,6 +58,6 @@ export interface ModelToolRouter {
   list(session: Session): ToolDescriptor[];
   listLeaseTools?(lease: PluginToolLease): Promise<ToolDescriptor[]> | ToolDescriptor[];
   prepareLease(session: Session, harnessId: string, tools: ToolDescriptor[], isHarnessCurrent: () => boolean): ReturnType<PluginCapabilities['openLease']>;
-  invoke(lease: PluginToolLease, name: string, args: Record<string, unknown>): Promise<string>;
+  invoke(lease: PluginToolLease, name: string, args: Record<string, unknown>): Promise<PublicModelToolResult>;
   release(lease: PluginToolLease): void;
 }

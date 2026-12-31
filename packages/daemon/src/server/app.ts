@@ -68,6 +68,8 @@ import {
 } from './self-signed-tls.js';
 
 export interface CreateDaemonOptions {
+  /** Internal programmatic test dependency only. Never exposed via config or plugin RPC. */
+  testWebSocketConnect?: (url: URL) => import('ws').WebSocket;
   dataDir?: string;
   port?: number;
   hostOverride?: string;
@@ -256,6 +258,7 @@ export function createDaemon(opts: CreateDaemonOptions = {}): DaemonInstance {
     () => config.disabledPlugins,
     {
       getInstanceConfig: (id) => config.pluginConfig?.[id],
+      testWebSocketConnect: opts.testWebSocketConnect,
       requestHost: async (input) => {
         const response = await app.inject({
           method: (input.method ?? 'GET') as import('fastify').HTTPMethods,

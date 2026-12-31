@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { PEER_CONTRACTS, PluginApiError } from '@harnessmate/plugin-api';
+import { PEER_CONTRACTS, PluginApiError, type PublicModelToolResult } from '@harnessmate/plugin-api';
 import { ORCHESTRATOR_PLUGIN_ID } from '../../core/orchestrator-service.js';
 import { SessionDataClient } from '../../core/session-data-client.js';
 import type { SessionManager } from '../../core/session-manager.js';
@@ -70,9 +70,20 @@ export function apply(ctx: HostPluginContext): void {
       const allowedTools = capabilities.filterAuthorizedLeaseTools(lease, { workspaceId: session.workspaceId });
       const tool = allowedTools.find((entry) => entry.name === name);
       if (!tool) throw new Error('插件工具未授权或版本已变更');
+      const manager=ctx.host?.get<SessionManager>('session.manager.internal');
+      const boundTurnId=manager?.getModelToolActiveTurnId(session.id);
+      if(manager&&!boundTurnId)throw new PluginApiError('E_STALE_RUN','当前模型轮次已结束');
+      const current = async () => {
+        const live = await dataClient.getSession(session.id).catch(()=>null);
+        return (live?.status==='running'||live?.status==='awaiting_approval') &&
+          live.harnessId===lease.harnessId && live.workspaceId===session.workspaceId &&
+          (!manager || manager.getModelToolActiveTurnId(session.id)===boundTurnId) &&
+          capabilities.isLeaseActive(lease) && capabilities.filterAuthorizedLeaseTools(lease,{workspaceId:session.workspaceId})
+            .some(entry=>entry.name===tool.name&&entry.permission.digest===tool.permission.digest);
+      };
 
       const broker = resolveRequestBroker(kernel.pluginManager, session.id);
-      return await new Promise<string>((resolve, reject) => {
+      return await new Promise<PublicModelToolResult>((resolve, reject) => {
         const id = `appr_model_${randomBytes(8).toString('hex')}`;
         broker.register({
           workspaceId: session.workspaceId,
@@ -98,7 +109,7 @@ export function apply(ctx: HostPluginContext): void {
             providerInstanceId: lease.ownerInstanceId ?? session.harnessId,
             driverGeneration: lease.generation ?? 'local',
             nativeRequestId: id,
-            turnId: null,
+            turnId: boundTurnId ?? null,
             connectionId: 'model_tool',
           },
           deadlineAtMs: Date.now() + 120_000,
@@ -109,10 +120,7 @@ export function apply(ctx: HostPluginContext): void {
               reject(new PluginApiError('E_PERMISSION_DENIED', input.comment ?? '策略或用户拒绝工具请求'));
               return 'acknowledged';
             }
-            const stillAllowed = capabilities
-              .filterAuthorizedLeaseTools(lease, { workspaceId: session.workspaceId })
-              .some((entry) => entry.name === tool.name);
-            if (!capabilities.isLeaseActive(lease) || !stillAllowed) {
+            if (!await current()) {
               reject(new PluginApiError('E_STALE_RUN', '会话工具授权已变更'));
               return 'unavailable';
             }
@@ -121,7 +129,10 @@ export function apply(ctx: HostPluginContext): void {
                 sessionId: session.id,
                 workspaceId: session.workspaceId,
               });
-              broker.recordExecution(id, 'succeeded');
+              // Do not return sensitive images/text to a retired driver, turn,
+              // or permission scope after an asynchronous tool invocation.
+              if (!await current()) throw new PluginApiError('E_STALE_RUN','工具授权或轮次已变更；结果未返回，动作可能已执行，请重新核实。');
+              broker.recordExecution(id, typeof result !== 'string' && result.isError ? 'failed' : 'succeeded');
               resolve(result);
             } catch (error) {
               broker.recordExecution(id, 'failed');
